@@ -1,17 +1,17 @@
 {
   "application": {
     "artifactDigests": {
-      "app.css": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "app.mjs": "sha256:eb30bfcba396080082abfbcf127e5d7d51ee97e6cc88498dbc3ad0527e3e37be",
-      "app.mjs.map": "sha256:9e0e8432107781dfe541ebb00c0c519f879d7474931b3876588bccc5fbe74405",
-      "build-info.json": "sha256:064a92f53f682c38fee6be99267fe079c63b553e8972cc86086aaf281c43dc6a"
+      "app.css": "sha256:b05068e6e801f30ac62bb436535f8dec95897b1f9a44016227a384cff0b0f425",
+      "app.mjs": "sha256:4ec2d46ed0eb16a9cb2174d649d640c223cca31003c7564b17cd96586c0831ab",
+      "app.mjs.map": "sha256:5182202085d625197f3a8673ba7f2f5ff80d8151387953287e84069a01e5755f",
+      "build-info.json": "sha256:ecbaf4ac1493b2c983584f6faff8f1736cf0ef2253c4467e07478d3a628785a3"
     },
-    "buildId": "sha256:069c2fe7656af62cf883618dc6fd13d72620221f67760abf8a0ce7cc3e3e5584",
-    "entryDigest": "sha256:eb30bfcba396080082abfbcf127e5d7d51ee97e6cc88498dbc3ad0527e3e37be",
+    "buildId": "sha256:0e17b680a55ec6ed39d8bb3ee9f34ea22dccdac6f11b1d3f2168087c738ee909",
+    "entryDigest": "sha256:4ec2d46ed0eb16a9cb2174d649d640c223cca31003c7564b17cd96586c0831ab",
     "fonts": [],
     "id": "dev.example.counter",
     "sourceMap": "app.mjs.map",
-    "sourceMapDigest": "sha256:9e0e8432107781dfe541ebb00c0c519f879d7474931b3876588bccc5fbe74405",
+    "sourceMapDigest": "sha256:5182202085d625197f3a8673ba7f2f5ff80d8151387953287e84069a01e5755f",
     "styleSystem": {
       "configDigest": "sha256:864ab49f77e8240f0abc9c85c23764f2eb766d29c61091c83c908d47e69f1ee1",
       "name": "lightningcss",
@@ -59,8 +59,8 @@
     "timeZone": "UTC"
   },
   "dependencies": {
-    "bunLockDigest": "sha256:b362e63e1684dfac053a62c6e86bd17ed5e9097d3e95e7dd1e1c05ef272fbb26",
-    "cargoLockDigest": "sha256:fc354ceaf7380b45a4ce1440ed2e2d4cf2af9a04d2825738cdf43b8507f7ff79",
+    "bunLockDigest": "sha256:a280da5e5a02ba7f476537b3cebc1014574afb37e541011d204e317a20b7cb37",
+    "cargoLockDigest": "sha256:a8cf8019804629131bf881ecfb83457fe824558637f1423a0b8596c81d0de39e",
     "javascriptIdentityKind": "exact bun lockfile v2 package resolution keys",
     "quickJsEngineRevision": "6d46d07d04041b40f4f49eaa7fdebe44c314c699",
     "resolvedCargoPackages": [
@@ -1097,7 +1097,7 @@
       },
       {
         "name": "host-services",
-        "version": "0.1.3"
+        "version": "0.1.4"
       },
       {
         "checksum": "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0",
@@ -1437,7 +1437,7 @@
       },
       {
         "name": "js-runtime",
-        "version": "0.1.3"
+        "version": "0.1.4"
       },
       {
         "checksum": "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a",
@@ -2913,7 +2913,7 @@
       },
       {
         "name": "ui-bridge",
-        "version": "0.1.3"
+        "version": "0.1.4"
       },
       {
         "checksum": "7c8a2469e56e6e5095c82ccd3afb98dad95f7af7929aab6d8ba8d6e0f73657da",
@@ -3704,7 +3704,7 @@
       },
       {
         "name": "zgui-host",
-        "version": "0.1.3"
+        "version": "0.1.4"
       },
       {
         "name": "zgui-image",
@@ -4253,12 +4253,12 @@
   "host": {
     "profile": "debug",
     "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
-    "sourceTreeDigest": "sha256:948df508e061e92dc5f6b37600b6da9a622be99e672409b9e763bf91a2e36978",
+    "sourceTreeDigest": "sha256:82783f67cd6b35ad06d9686f8e181295f110f027ee2243c9e9e783fc35136cbe",
     "sourceTreeScope": "workspace Rust sources, manifests, lockfiles and local native patches; includes test sources",
     "target": "x86_64-unknown-linux-gnu",
-    "version": "0.1.3"
+    "version": "0.1.4"
   },
-  "hostRootStyleDigest": "sha256:65b171e165c60ba4628b00c100d7dcd36503b3ae42b0ec1447436a51fd95149c",
+  "hostRootStyleDigest": "sha256:f9f310698f42981f41770f1f9a3bd8ab899ea21ef94f64e5b8c14b9a3b31322e",
   "inputPolicy": {
     "dispatch": "one native deliver_all burst per action; no frame between low-level events",
     "modifiers": "key-local; restored to none after key-up",

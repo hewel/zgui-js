@@ -1,7 +1,7 @@
 {
   "bun": "1.4.4",
   "cargoLock": {
-    "digest": "sha256:fc354ceaf7380b45a4ce1440ed2e2d4cf2af9a04d2825738cdf43b8507f7ff79",
+    "digest": "sha256:a8cf8019804629131bf881ecfb83457fe824558637f1423a0b8596c81d0de39e",
     "path": "Cargo.lock"
   },
   "conditions": [
@@ -138,7 +138,7 @@
   },
   "hostApiVersion": 1,
   "lockfile": {
-    "digest": "sha256:b362e63e1684dfac053a62c6e86bd17ed5e9097d3e95e7dd1e1c05ef272fbb26",
+    "digest": "sha256:a280da5e5a02ba7f476537b3cebc1014574afb37e541011d204e317a20b7cb37",
     "path": "bun.lock"
   },
   "packageManager": "bun@1.4.4",

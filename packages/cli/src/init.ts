@@ -125,6 +125,8 @@ dist-package/
 *.module.css.d.ts
 `,
     "src/app.css": `:root {
+  margin: 0;
+  padding: 0;
   font-family: sans-serif;
   font-size: 16px;
 }

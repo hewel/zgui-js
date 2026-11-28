@@ -80,6 +80,12 @@ test("WindowSurface renders, resizes, and hosts a zero-flicker auto-height Popup
       { id: "outputs", op: "monitors.set", monitors: [monitor] },
       capture("settings-initial", "settings"),
       capture("auto-120", "auto-menu"),
+      click("fix-popup"),
+      advance("settle-fixed"),
+      capture("fixed-180", "auto-menu"),
+      click("auto-popup"),
+      advance("settle-auto"),
+      capture("auto-restored", "auto-menu"),
       click("set-260"),
       advance("settle-260"),
       capture("auto-260", "auto-menu"),
@@ -101,6 +107,7 @@ test("WindowSurface renders, resizes, and hosts a zero-flicker auto-height Popup
   assert.deepEqual([settingsInitialPng.width, settingsInitialPng.height], [480, 320]);
   const settingsInitialTree = await readTree(out, "surfaces/settings/settings-initial");
   assert.equal(getNode(settingsInitialTree, "settings-title").text, "Settings");
+  assert.equal(getNode(settingsInitialTree, "settings-root").boundsLogical.height, 320);
 
   const settingsResizedPng = await readPng(
     path.join(out, "captures/surfaces/settings/settings-resized.png"),
@@ -120,6 +127,17 @@ test("WindowSurface renders, resizes, and hosts a zero-flicker auto-height Popup
   const tree120 = await readTree(out, "surfaces/auto-menu/auto-120");
   assert.equal(getNode(tree120, "auto-scroll").scrollMetrics?.overflowY, false);
 
+  // Switching height modes updates the same popup; auto sizing must ignore the prior fixed height.
+  const fixed = await readPng(path.join(out, "captures/surfaces/auto-menu/fixed-180.png"));
+  const restored = await readPng(path.join(out, "captures/surfaces/auto-menu/auto-restored.png"));
+  assert.equal(fixed.height, 180);
+  assert.equal(restored.height, 120);
+  const fixedTree = await readTree(out, "surfaces/auto-menu/fixed-180");
+  assert.equal(getNode(fixedTree, "auto-scroll").boundsLogical.height, 180);
+  const fixedFrame = await readFrame(out, "surfaces/auto-menu/fixed-180");
+  const restoredFrame = await readFrame(out, "surfaces/auto-menu/auto-restored");
+  assert.equal(restoredFrame.documentIdentity, fixedFrame.documentIdentity);
+
   // Growing content expands popup to 260px with no vertical overflow.
   const png260 = await readPng(path.join(out, "captures/surfaces/auto-menu/auto-260.png"));
   assert.deepEqual([png260.width, png260.height], [240, 260]);
@@ -138,7 +156,7 @@ test("WindowSurface renders, resizes, and hosts a zero-flicker auto-height Popup
   const tree80 = await readTree(out, "surfaces/auto-menu/auto-80");
   assert.equal(getNode(tree80, "auto-scroll").scrollMetrics?.overflowY, false);
 
-  assert.equal(result.captureCount, 6);
+  assert.equal(result.captureCount, 8);
 });
 
 test("PopupSurface inputRegion allows clicks inside active rect and passes through outside it", async () => {

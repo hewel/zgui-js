@@ -576,8 +576,8 @@ fn lock_size(monitor: &Monitor) -> Size<CssPx, Css> {
 
 pub(super) fn shell_window_content(transparent: bool, images: ImageChoice) -> WindowContent {
     let mut content = WindowContent::default();
-    // Live transparent shell surfaces must not inherit the opaque demo APPLICATION_STYLESHEET
-    // from a hybrid primary window. Preview mode injects its own profile surface background.
+    // A live transparent surface can share the application stylesheet with an opaque primary.
+    // Preview supplies the profile backdrop instead.
     if transparent && matches!(images, ImageChoice::Live) {
         content
             .window_stylesheets

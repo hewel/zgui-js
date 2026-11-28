@@ -15,6 +15,12 @@ packages version in lockstep using [Semantic Versioning](https://semver.org/).
 - Add bounded system file reads, image registration, Freedesktop thumbnail publication,
   non-recursive directory watches, and same-directory batch rename with recovery reports.
 
+### Changed
+
+- Live and Preview use an edge-to-edge root canvas with lower-priority host CSS.
+  Mount content can fill fixed-size surfaces without preventing auto-height popups from
+  shrinking to their content. The counter owns its demo styling.
+
 ### Fixed
 
 - Avoid Solid development-mode strict-read warnings when passing reactive JSX spread props to

@@ -218,10 +218,29 @@ pub struct Driver {
     /// first `check` reports it so the run can persist the cause before finish.
     startup_fault: Option<Fault>,
 }
-pub(super) fn stylesheet(profile:&LoadedProfile)->String {
-    format!("{} :root {{ display:block; box-sizing:border-box; width:100%; height:100%; background-color:{}; font-family:{}; {} }}",
-        crate::APPLICATION_STYLESHEET,profile.profile.surface.background,profile.font_family_css,
-        if profile.profile.theme=="light" { "color:#171b24;" } else { "" })
+pub(super) fn stylesheet(profile: &LoadedProfile) -> String {
+    let surface = &profile.profile.surface;
+    let scheme = &profile.profile.theme;
+    let foreground = if scheme == "light" {
+        "#171b24"
+    } else {
+        "#edf2fa"
+    };
+    // A theme's inherited background token must not fill a transparent canvas.
+    let (background_prefix, background_suffix) = if surface.opaque {
+        ("var(--zui-color-background, ", ")")
+    } else {
+        ("", "")
+    };
+    format!(
+        "@layer zgui.ua, zgui.tokens, zgui.components; \
+         @layer zgui.ua {{ :root {{ margin: 0; padding: 0; display: block; box-sizing: border-box; \
+         width: 100%; height: 100%; color-scheme: {scheme}; \
+         background-color: {background_prefix}{}{background_suffix}; \
+         color: var(--zui-color-foreground, {foreground}); font-size: 14px; }} }} \
+         :root {{ font-family: {}; }}",
+        surface.background, profile.font_family_css,
+    )
 }
 
 #[derive(Default)]

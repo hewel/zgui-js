@@ -49,6 +49,7 @@ export function mount(root: NativeNode) {
   return renderApp(() => {
     mountShellStylesheet("reset", ":root { padding: 0; }");
     const [bodyHeight, setBodyHeight] = createSignal(120);
+    const [popupHeight, setPopupHeight] = createSignal<number | "auto">("auto");
     const [windowWidth, setWindowWidth] = createSignal(480);
     const [windowTitle, setWindowTitle] = createSignal("Settings");
     const [showShaped, setShowShaped] = createSignal(false);
@@ -67,6 +68,12 @@ export function mount(root: NativeNode) {
         </control>
         <control testId="set-80" onClick={() => setBodyHeight(80)}>
           Set 80
+        </control>
+        <control testId="fix-popup" onClick={() => setPopupHeight(180)}>
+          Fix popup height
+        </control>
+        <control testId="auto-popup" onClick={() => setPopupHeight("auto")}>
+          Restore auto height
         </control>
         <control testId="open-shaped" onClick={() => setShowShaped(true)}>
           Open shaped popup
@@ -101,6 +108,7 @@ export function mount(root: NativeNode) {
           transparent={false}
         >
           <column
+            testId="settings-root"
             style={{ width: "100%", height: "100%", backgroundColor: "#1b202b", padding: "16px" }}
           >
             <text testId="settings-title">{windowTitle()}</text>
@@ -111,11 +119,18 @@ export function mount(root: NativeNode) {
           parent="settings"
           anchorRect={{ x: 16, y: 16, width: 80, height: 28 }}
           width={240}
-          height="auto"
+          height={popupHeight()}
           minHeight={48}
           maxHeight={400}
         >
-          <scroll testId="auto-scroll" style={{ maxHeight: "100vh", backgroundColor: "#243044" }}>
+          <scroll
+            testId="auto-scroll"
+            style={{
+              height: popupHeight() === "auto" ? undefined : "100%",
+              maxHeight: "100vh",
+              backgroundColor: "#243044",
+            }}
+          >
             <box
               testId="auto-body"
               style={{ width: "100%", height: `${bodyHeight()}px`, backgroundColor: "#3b82f6" }}

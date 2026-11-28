@@ -992,6 +992,10 @@ impl Session {
             .cloned()
     }
 
+    pub(crate) fn shell_region(&self, id: u32) -> Option<Rc<SessionRegion>> {
+        self.layers.borrow().get(&id).cloned()
+    }
+
     /// Snapshot region references for preview inspection and native scheduling.
     pub(crate) fn mount_regions(&self) -> Vec<(String, Rc<SessionRegion>)> {
         self.primary

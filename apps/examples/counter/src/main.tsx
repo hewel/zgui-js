@@ -13,7 +13,7 @@ function Counter() {
     increment = undefined;
   });
   return (
-    <column style={{ gap: "12px" }}>
+    <column style={{ gap: "12px", padding: "24px", fontSize: "22px" }}>
       <text testId="count-label">Count: {count()}</text>
       <text testId="doubled-label">Doubled: {doubled()}</text>
       <Button

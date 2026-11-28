@@ -2,6 +2,7 @@
 use std::{collections::BTreeSet, rc::Rc};
 use zgui::{platform::{InputRegion, InputSerial, PlatformCx, SurfaceId}, runtime::{Runtime, WindowToken}};
 
+use super::super::MountRootHeight;
 use super::{ImageChoice, Monitor, RuntimeSurface, Session, SessionHost, SessionSurface, ShellKind, ShellWindows, SurfaceOpacity, close_native_surface, open_region, present, shell_window_content};
 use crate::{session::Result, shell::PopupSpec};
 
@@ -104,9 +105,11 @@ impl ShellWindows {
             if let Some(index) = running {
                 let popup = &mut self.popups[index];
                 if !popup.spec.geometry_eq(&spec) {
+                    let was_auto = popup.spec.is_auto_height();
                     let placement = spec.placement(parent, popup.grab);
                     let auto = spec.auto_height(parent, popup.grab);
-                    let next_size = match (&auto, popup.spec.is_auto_height()) {
+                    let is_auto = auto.is_some();
+                    let next_size = match (&auto, was_auto) {
                         (Some(policy), true) => {
                             let old_insets = popup.spec.geometry_insets();
                             let old_vertical_bleed = old_insets.top.0 + old_insets.bottom.0;
@@ -121,6 +124,19 @@ impl ShellWindows {
                     };
                     runtime.reconfigure_popup(popup.token, placement, next_size).map_err(|error| error.to_string())?;
                     runtime.set_popup_auto_height(popup.token, auto).map_err(|error| error.to_string())?;
+                    if is_auto != was_auto {
+                        let owned = session
+                            .shell_region(id)
+                            .ok_or("running popup has no mount region")?;
+                        let height = if is_auto {
+                            MountRootHeight::Auto
+                        } else {
+                            MountRootHeight::Fill
+                        };
+                        owned.region.set_root_height(height);
+                        RuntimeSurface::new(runtime, cx, images)
+                            .request_frame(owned.region.document);
+                    }
                 }
                 if popup.spec.input != spec.input {
                     cx.surface(popup.surface).ok_or("running popup has no platform surface")?
@@ -142,6 +158,9 @@ impl ShellWindows {
             attrs.transparent = self.opacity == SurfaceOpacity::Transparent;
             let content = shell_window_content(attrs.transparent, images);
             let (token, surface, region) = open_region(runtime, cx, session, attrs, content)?;
+            if auto.is_some() {
+                region.set_root_height(MountRootHeight::Auto);
+            }
             runtime.set_popup_auto_height(token, auto).map_err(|error| error.to_string())?;
             let document = region.document;
             self.popups.push(RunningPopup { id, token, surface, parent, spec, grab });

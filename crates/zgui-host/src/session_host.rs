@@ -47,18 +47,52 @@ pub(crate) struct MountRegion {
     pub(crate) root_anchor: Rc<Cell<NodeId>>,
 }
 
+enum MountRootHeight {
+    Fill,
+    Auto,
+}
+
+impl MountRootHeight {
+    fn apply(self, dom: &DomHandle, root: NodeId) {
+        use zgui::view::AttrName;
+
+        let value = match self {
+            Self::Fill => "fill",
+            Self::Auto => "auto",
+        };
+        dom.set_attribute(root, AttrName::new("data-zgui-mount-root"), Some(value));
+    }
+}
+
+impl MountRegion {
+    fn create_root(dom: &DomHandle) -> NodeId {
+        let root = dom.create_element(ElementName::new("column"));
+        MountRootHeight::Fill.apply(dom, root);
+        root
+    }
+
+    fn set_root_height(&self, height: MountRootHeight) {
+        height.apply(&self.dom, self.root);
+    }
+}
+
 pub(crate) struct Root(pub(crate) Rc<RefCell<Vec<MountRegion>>>);
 pub(crate) struct RootAnchor(Rc<Cell<NodeId>>);
 impl View for Root {
     type State = RootAnchor;
     fn build(self, cx: &mut BuildCx<'_>) -> RootAnchor {
-        let root = cx.dom().create_element(ElementName::new("column"));
-        // These are editing semantics, not application chrome. Keep them owned
-        // by the Rust root across JS generations; application CSS may override.
+        let root = MountRegion::create_root(cx.dom());
+        // Mount sizing and editing defaults outlive JS generations, but remain author-overridable.
         let host = cx.host_handle();
         host.install_stylesheet(
             "zgui-js-controls",
-            "field { white-space: pre; } editor { white-space: pre-wrap; }",
+            r#"@layer zgui.ua, zgui.tokens, zgui.components;
+               @layer zgui.ua {
+                 [data-zgui-mount-root="fill"] { display: block; width: 100%; height: 100%; }
+                 [data-zgui-mount-root="auto"] { display: block; width: 100%; height: auto; }
+                 field { white-space: pre; }
+                 editor { white-space: pre-wrap; }
+               }"#,
         );
         let fonts = zgui::reactive::use_context::<zgui::app::Fonts>()
             .expect("native mount roots require the renderer font collection");
@@ -1279,7 +1313,7 @@ impl SessionHost {
             let Some(parent) = region.dom.parent(region.root) else {
                 return ReloadOutcome::Rejected("active mount root is detached".into());
             };
-            candidate_region.root = region.dom.create_element(ElementName::new("column"));
+            candidate_region.root = MountRegion::create_root(&region.dom);
             Some(parent)
         } else {
             None

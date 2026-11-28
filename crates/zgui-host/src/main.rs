@@ -725,9 +725,8 @@ impl AppHandler for Application {
     }
 }
 
-pub(crate) const APPLICATION_STYLESHEET: &str = ":root { background: #171b24; color: #edf2fa; font-family: sans-serif; font-size: 22px; padding: 24px; }";
-pub(crate) const PURE_SHELL_STYLESHEET: &str =
-    ":root { background: transparent; color: #edf2fa; font-family: sans-serif; padding: 0; }";
+pub(crate) const APPLICATION_STYLESHEET: &str = "@layer zgui.ua, zgui.tokens, zgui.components; @layer zgui.ua { :root { margin: 0; padding: 0; color-scheme: light dark; background-color: var(--zui-color-background, light-dark(#ffffff, #111318)); color: var(--zui-color-foreground, light-dark(#191c20, #e2e2e9)); font-family: var(--zui-type-family-sans, system-ui, sans-serif); font-size: 14px; } }";
+pub(crate) const PURE_SHELL_STYLESHEET: &str = "@layer zgui.ua, zgui.tokens, zgui.components; @layer zgui.ua { :root { margin: 0; padding: 0; background: transparent; color: #edf2fa; font-family: system-ui, sans-serif; font-size: 14px; } }";
 
 const USAGE: &str = "\
 Usage: zgui-host [OPTIONS] [-- APP_ARGS...]

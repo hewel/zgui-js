@@ -1,5 +1,5 @@
 {
-  "buildId": "sha256:069c2fe7656af62cf883618dc6fd13d72620221f67760abf8a0ce7cc3e3e5584",
+  "buildId": "sha256:0e17b680a55ec6ed39d8bb3ee9f34ea22dccdac6f11b1d3f2168087c738ee909",
   "frameOrdinal": 3,
   "generation": 1,
   "layoutVersion": 3,
@@ -7,17 +7,17 @@
   "nodes": [
     {
       "boundsDevice": {
-        "height": 243.0,
-        "width": 1316.0,
-        "x": 42.0,
-        "y": 42.0
+        "height": 1050.0,
+        "width": 1400.0,
+        "x": 0.0,
+        "y": 0.0
       },
       "boundsKind": "native-window-border-box",
       "boundsLogical": {
-        "height": 138.85714285714286,
-        "width": 752.0,
-        "x": 24.0,
-        "y": 24.0
+        "height": 600.0,
+        "width": 800.0,
+        "x": 0.0,
+        "y": 0.0
       },
       "generation": 1,
       "kind": "root",
@@ -44,17 +44,17 @@
     },
     {
       "boundsDevice": {
-        "height": 243.0,
-        "width": 1316.0,
-        "x": 42.0,
-        "y": 42.0
+        "height": 327.0,
+        "width": 1400.0,
+        "x": 0.0,
+        "y": 0.0
       },
       "boundsKind": "native-window-border-box",
       "boundsLogical": {
-        "height": 138.85714285714286,
-        "width": 752.0,
-        "x": 24.0,
-        "y": 24.0
+        "height": 186.85714285714286,
+        "width": 800.0,
+        "x": 0.0,
+        "y": 0.0
       },
       "generation": 1,
       "kind": "element",

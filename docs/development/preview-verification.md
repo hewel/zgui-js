@@ -444,12 +444,10 @@ differences and a diff PNG.
 
 ### Baseline review and required CI entrypoint
 
-`preview/baselines/counter` contains the unchanged successful native run, policy and
-review envelope. Both PNGs were visually inspected: Count/Doubled change from 0/0 to
-1/2 after a native click, with the shared live-host 22px foreground typography and
-24px padding. Review caught a preview-only missing root stylesheet before baseline
-creation; preview now receives the same root defaults as the live host, and records
-the actual stylesheet digest. The committed policy is exact with no masks.
+`preview/baselines/counter` contains a reviewed native run, policy and review
+envelope. Count/Doubled change from 0/0 to 1/2 after a native click. The counter
+owns its 22px typography, 24px padding and background; the host records its
+actual root stylesheet digest. The committed policy is exact with no masks.
 
 To replace a baseline, first inspect a fresh successful run and its original PNGs,
 then deliberately replace the saved run and policy and record their exact SHA-256

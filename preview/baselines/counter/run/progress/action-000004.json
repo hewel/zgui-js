@@ -2,17 +2,17 @@
   "actionSequence": 4,
   "build": {
     "artifactDigests": {
-      "app.css": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      "app.mjs": "sha256:eb30bfcba396080082abfbcf127e5d7d51ee97e6cc88498dbc3ad0527e3e37be",
-      "app.mjs.map": "sha256:9e0e8432107781dfe541ebb00c0c519f879d7474931b3876588bccc5fbe74405",
-      "build-info.json": "sha256:064a92f53f682c38fee6be99267fe079c63b553e8972cc86086aaf281c43dc6a"
+      "app.css": "sha256:b05068e6e801f30ac62bb436535f8dec95897b1f9a44016227a384cff0b0f425",
+      "app.mjs": "sha256:4ec2d46ed0eb16a9cb2174d649d640c223cca31003c7564b17cd96586c0831ab",
+      "app.mjs.map": "sha256:5182202085d625197f3a8673ba7f2f5ff80d8151387953287e84069a01e5755f",
+      "build-info.json": "sha256:ecbaf4ac1493b2c983584f6faff8f1736cf0ef2253c4467e07478d3a628785a3"
     },
-    "buildId": "sha256:069c2fe7656af62cf883618dc6fd13d72620221f67760abf8a0ce7cc3e3e5584",
-    "entryDigest": "sha256:eb30bfcba396080082abfbcf127e5d7d51ee97e6cc88498dbc3ad0527e3e37be",
+    "buildId": "sha256:0e17b680a55ec6ed39d8bb3ee9f34ea22dccdac6f11b1d3f2168087c738ee909",
+    "entryDigest": "sha256:4ec2d46ed0eb16a9cb2174d649d640c223cca31003c7564b17cd96586c0831ab",
     "fonts": [],
     "id": "dev.example.counter",
     "sourceMap": "app.mjs.map",
-    "sourceMapDigest": "sha256:9e0e8432107781dfe541ebb00c0c519f879d7474931b3876588bccc5fbe74405",
+    "sourceMapDigest": "sha256:5182202085d625197f3a8673ba7f2f5ff80d8151387953287e84069a01e5755f",
     "styleSystem": {
       "configDigest": "sha256:864ab49f77e8240f0abc9c85c23764f2eb766d29c61091c83c908d47e69f1ee1",
       "name": "lightningcss",
@@ -29,7 +29,7 @@
     "generation": 1,
     "nativeAcceptance": {
       "candidate": {
-        "buildId": "sha256:069c2fe7656af62cf883618dc6fd13d72620221f67760abf8a0ce7cc3e3e5584",
+        "buildId": "sha256:0e17b680a55ec6ed39d8bb3ee9f34ea22dccdac6f11b1d3f2168087c738ee909",
         "id": "dev.example.counter",
         "styleSystem": {
           "configDigest": "sha256:864ab49f77e8240f0abc9c85c23764f2eb766d29c61091c83c908d47e69f1ee1",
@@ -40,7 +40,7 @@
       "diagnostic": null,
       "document": "DocumentId(0)",
       "generation": 1,
-      "lastSuccessfulBuildId": "sha256:069c2fe7656af62cf883618dc6fd13d72620221f67760abf8a0ce7cc3e3e5584",
+      "lastSuccessfulBuildId": "sha256:0e17b680a55ec6ed39d8bb3ee9f34ea22dccdac6f11b1d3f2168087c738ee909",
       "schemaVersion": 1,
       "status": "accepted"
     },
@@ -52,7 +52,7 @@
     "requiredAssetsReady": true,
     "requiredFontsReady": true,
     "requiredMetadataRevision": 3,
-    "requiredStateRevision": 45,
+    "requiredStateRevision": 46,
     "requiredStyleRevision": 3,
     "resourceRevision": 1,
     "timeUs": 20000,

@@ -8,16 +8,16 @@
     "wallDuration": true
   },
   "captures": 2,
-  "jsHeapBytes": 610908,
-  "jsHeapLiveBytes": 610908,
-  "jsHeapPostDisposeBytes": 608126,
+  "jsHeapBytes": 612870,
+  "jsHeapLiveBytes": 612870,
+  "jsHeapPostDisposeBytes": 610088,
   "jsStackLimitBytes": 1048576,
-  "maxJsEntryDurationUs": 385,
+  "maxJsEntryDurationUs": 381,
   "nativeFrames": 4,
-  "privateDirtyBytes": 38379520,
-  "pssAnonBytes": 38379520,
-  "pssBytes": 109421568,
-  "pssFileBytes": 71042048,
-  "rssBytes": 127737856,
-  "wallDurationUs": 341058
+  "privateDirtyBytes": 38424576,
+  "pssAnonBytes": 38424576,
+  "pssBytes": 88130560,
+  "pssFileBytes": 49705984,
+  "rssBytes": 128978944,
+  "wallDurationUs": 354234
 }

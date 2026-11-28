@@ -249,6 +249,66 @@ test("pure-shell layer and popup capture transparent surround and retire cleanly
   }
 });
 
+test("inherited theme tokens style shell content without painting the transparent canvas", async () => {
+  const bundle = await buildFixtureApp(
+    path.join(temp.dir, "themed-shell"),
+    "transparent-themed-shell",
+    `
+    import { LayerSurface, PopupSurface, renderApp } from "@hewel/zgui";
+    import { ThemeProvider } from "@hewel/zgui/components";
+    import type { NativeNode } from "@hewel/zgui";
+    export const hostApiVersion = 1;
+    function Card() {
+      return <box style="position: fixed; left: 12px; top: 12px; width: 28px; height: 24px; background: var(--zui-color-background)" />;
+    }
+    export function mount(root: NativeNode) {
+      return renderApp(() => (
+        <ThemeProvider scheme="dark" dark={{ tokens: { "--zui-color-background": "#123456" } }}>
+          <LayerSurface name="bar" output="left" width={80} height={48}><Card /></LayerSurface>
+          <PopupSurface name="menu" parent="bar" anchorRect={{ x: 12, y: 12, width: 28, height: 24 }}
+            width={64} height={48}><Card /></PopupSurface>
+        </ThemeProvider>
+      ), root);
+    }
+  `,
+    { rawSource: true, capabilities: { shellSurfaces: true } },
+  );
+  const { out, result } = await runScenario({
+    projectDir: temp.dir,
+    bundle,
+    profile,
+    name: "themed-shell",
+    requiredCapabilities,
+    steps: [
+      {
+        id: "output",
+        op: "monitors.set",
+        monitors: [
+          {
+            id: "left",
+            name: "Left",
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 240,
+            scale: 1,
+            refreshRateMilliHz: 60000,
+          },
+        ],
+      },
+      capture("bar"),
+      capture("menu"),
+    ],
+  });
+  assert.equal(result.teardown.clean, true);
+  for (const name of ["bar", "menu"]) {
+    const image = await readPng(path.join(out, `captures/surfaces/${name}/${name}.png`));
+    assertRgba(pixelAt(image, 4, 4), [0, 0, 0, 0]);
+    assertRgba(pixelAt(image, image.width - 5, image.height - 5), [0, 0, 0, 0]);
+    assertRgba(pixelAt(image, 20, 20), [18, 52, 86, 255]);
+  }
+});
+
 test("lock surfaces stay opaque when author CSS makes the root transparent", async () => {
   const app = path.join(temp.dir, "lock");
   await mkdir(path.join(app, "src"), { recursive: true });

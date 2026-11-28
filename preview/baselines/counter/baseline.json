@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
   "run": "run",
-  "artifactsDigest": "sha256:094011172d6d3be183a9a654f0f34a14d5c03c9c0fc86b624a053a3824b1d3dc",
+  "artifactsDigest": "sha256:2cb4a559e7af2401d9a7f652737e3aaf7e88998d88fe485b93cdea98cf80bd98",
   "policyDigest": "sha256:618dc201dcc2cc976d3b0ff41d440eca02b71b68c79b01d10814734b044bbeb9",
   "review": {
-    "by": "coding-assistant",
-    "at": "2026-11-27T20:39:50Z",
-    "summary": "Counter baseline resealed after Wave 4. Verified initial.png (61b1c8d636...) and after-increment.png (0de971968a...) are byte-for-byte identical to the previously reviewed captures, with zero differing RGBA pixels.",
-    "buildId": "sha256:069c2fe7656af62cf883618dc6fd13d72620221f67760abf8a0ce7cc3e3e5584",
+    "by": "Sol-Zgui-RootUA",
+    "at": "2026-11-28T15:31:09Z",
+    "summary": "ADR-0011 root canvas refresh. Both captures retain the previous text and control bounds and now show the counter's own #171b24 background instead of the profile fallback #17191f.",
+    "buildId": "sha256:0e17b680a55ec6ed39d8bb3ee9f34ea22dccdac6f11b1d3f2168087c738ee909",
     "captures": [
       {
         "captureId": "initial",

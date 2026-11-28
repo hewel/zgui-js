@@ -6,6 +6,13 @@ Canonical styling guide for `zgui-js` applications and Wayland desktop shells (`
 
 Static layout, tokens, finite states, and interaction pseudo-classes belong in `src/app.css` and locally scoped `*.module.css` files. Inline `style={{ ... }}` (`NativeStyle`) is reserved for continuous runtime values that cannot be enumerated ahead of time.
 
+The host's `zgui.ua` layer provides a zero-margin, zero-padding canvas in Live and
+Preview. Use application CSS for layout and padding. A top-level `ThemeProvider`
+supplies scheme and color tokens; the host consumes the background token only on
+the themed application canvas, not on transparent shell surfaces. A `height: 100%`
+app wrapper can fill a fixed-size surface; leave an auto-height popup's content
+intrinsically sized. Preview's shipped font stack is an unlayered `:root` default.
+
 ## 1. Core Rule & Decision Table
 
 | Use case                                                                                                                           | Where it belongs                                                                | Why                                                                                                     |
