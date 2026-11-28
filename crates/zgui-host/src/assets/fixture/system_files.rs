@@ -1,4 +1,6 @@
-use host_services::system_files::{PreviewSystemFiles, ThumbnailSize, Volume, valid_preview_path};
+use host_services::system_files::{
+    PreviewSystemFiles, SystemWatchBatch, ThumbnailSize, Volume, valid_preview_path,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -18,6 +20,8 @@ object_struct! {
         #[serde(deserialize_with = "unique_entries", skip_serializing_if = "BTreeMap::is_empty")]
         files: BTreeMap<String, String>,
         #[serde(deserialize_with = "unique_entries", skip_serializing_if = "BTreeMap::is_empty")]
+        files_base64: BTreeMap<String, String>,
+        #[serde(deserialize_with = "unique_entries", skip_serializing_if = "BTreeMap::is_empty")]
         symlinks: BTreeMap<String, String>,
         #[serde(deserialize_with = "unique_entries", skip_serializing_if = "BTreeMap::is_empty")]
         metadata: BTreeMap<String, Metadata>,
@@ -31,6 +35,27 @@ object_struct! {
         dialogs: Vec<Option<PathBuf>>,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         trash_unavailable: bool,
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct DirectoryWatchEvent {
+    pub(super) directory: PathBuf,
+    pub(super) batch: SystemWatchBatch,
+}
+
+impl DirectoryWatchEvent {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if !self.directory.to_str().is_some_and(valid_preview_path)
+            || self.batch.events.len() > 4096
+        {
+            return Err(
+                "fixture directory watch requires an absolute directory and at most 4096 events"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 }
 
@@ -66,6 +91,7 @@ impl SystemFilesFixture {
             .dirs
             .iter()
             .chain(self.files.keys())
+            .chain(self.files_base64.keys())
             .chain(self.symlinks.keys())
             .chain(self.metadata.keys())
         {
@@ -112,6 +138,15 @@ impl SystemFilesFixture {
         {
             return Err("fixture systemFiles symlink target is invalid".into());
         }
+        if self
+            .files_base64
+            .keys()
+            .any(|path| self.files.contains_key(path))
+        {
+            return Err(
+                "fixture systemFiles contains the same path in files and filesBase64".into(),
+            );
+        }
         Ok(())
     }
 
@@ -132,7 +167,10 @@ impl SystemFilesFixture {
             }
         }
         for (path, value) in &self.files {
-            preview.seed_file(Path::new(path), value.len() as u64);
+            preview.seed_file_bytes(Path::new(path), Arc::from(value.as_bytes()));
+        }
+        for (path, value) in &self.files_base64 {
+            preview.seed_file_bytes(Path::new(path), Arc::from(decode_base64(value)?));
         }
         for (path, target) in &self.symlinks {
             preview.seed_symlink(Path::new(path), target.into());

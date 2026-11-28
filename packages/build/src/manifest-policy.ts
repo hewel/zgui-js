@@ -258,6 +258,36 @@ function parseDirectoryGrants(
   });
 }
 
+const handoffKeys = ["unixSockets", "namedSockets", "commands"] as const;
+type HandoffKey = (typeof handoffKeys)[number];
+
+function parseHandoff(value: unknown, field: string): Capabilities["descriptorHandoff"] {
+  if (!value || typeof value !== "object" || Array.isArray(value))
+    throw new Error(`${field} must be an object`);
+  const recipients: Partial<Record<HandoffKey, string[]>> = {};
+  for (const [name, list] of Object.entries(value as Record<string, unknown>)) {
+    const key = handoffKeys.find(candidate => candidate === name);
+    if (!key) throw new Error(`Unknown capability: ${field}.${name}`);
+    if (!Array.isArray(list)) throw new Error(`${field}.${key} must be an array`);
+    const entries = new Set<string>();
+    for (const item of list as unknown[]) {
+      if (
+        !capabilityString(item) ||
+        (key === "unixSockets" && !capabilityPath(item, "host")) ||
+        (key === "namedSockets" && !HOST_NAME.test(item)) ||
+        (key === "commands" &&
+          (item === "." || item === ".." || (item.includes("/") && !item.startsWith("/"))))
+      ) {
+        throw new Error(`${field}.${key} contains invalid entries`);
+      }
+      if (entries.has(item)) throw new Error(`${field}.${key} contains duplicates`);
+      entries.add(item);
+    }
+    if (entries.size) recipients[key] = [...entries].sort();
+  }
+  return Object.keys(recipients).length ? recipients : undefined;
+}
+
 /** Validate each source before any of its grants can enter the union. */
 function parseCapabilities(input: unknown, source: string): Capabilities {
   if (input !== undefined && (input === null || typeof input !== "object" || Array.isArray(input)))
@@ -274,6 +304,11 @@ function parseCapabilities(input: unknown, source: string): Capabilities {
         if (typeof value !== "boolean") throw new Error(`${field} must be a boolean`);
         if (value) capabilities[key] = true;
         break;
+      case "descriptorHandoff": {
+        const recipients = parseHandoff(value, field);
+        if (recipients) capabilities.descriptorHandoff = recipients;
+        break;
+      }
       case "clipboard": {
         if (!value || typeof value !== "object" || Array.isArray(value))
           throw new Error(`${field} must be an object`);
@@ -470,6 +505,10 @@ function parseCapabilities(input: unknown, source: string): Capabilities {
         throw new Error(`Unknown capability: ${field}`);
     }
   }
+  for (const key of handoffKeys) {
+    if (capabilities.descriptorHandoff?.[key]?.some(entry => !capabilities[key]?.includes(entry)))
+      throw new Error(`${source}.descriptorHandoff.${key} must also be declared in ${key}`);
+  }
   return capabilities;
 }
 
@@ -506,6 +545,17 @@ async function mergeCapabilities(
     sources.push(capabilityOverlay(overlay, source));
   }
   const merged: Capabilities = {};
+  for (const source of sources.slice(1)) {
+    for (const key of handoffKeys) {
+      if (
+        source.descriptorHandoff?.[key]?.some(
+          entry => !base.descriptorHandoff?.[key]?.includes(entry),
+        )
+      )
+        throw new Error(`overlays cannot grant capabilities.descriptorHandoff.${key}`);
+    }
+  }
+  if (base.descriptorHandoff) merged.descriptorHandoff = base.descriptorHandoff;
   for (const key of ["shellSurfaces", "controlChannel"] as const)
     if (sources.some(source => source[key])) merged[key] = true;
   if (base.sessionLock) merged.sessionLock = true;

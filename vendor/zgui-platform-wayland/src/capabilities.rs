@@ -28,7 +28,11 @@ pub fn of(offered: Offered) -> PlatformCapabilities {
     // offers itself and then never starts anything is worse than one that does not offer itself.
     capabilities.drag_source = false;
     capabilities.clipboard_formats = if offered.clipboard {
-        vec![ClipboardFormat::Text, ClipboardFormat::Image]
+        vec![
+            ClipboardFormat::Text,
+            ClipboardFormat::Image,
+            ClipboardFormat::FileSelection,
+        ]
     } else {
         Vec::new()
     };
@@ -132,6 +136,7 @@ mod tests {
         });
         assert!(wired.supports_clipboard_format(ClipboardFormat::Text));
         assert!(wired.supports_clipboard_format(ClipboardFormat::Image));
+        assert!(wired.supports_clipboard_format(ClipboardFormat::FileSelection));
     }
 
     #[test]

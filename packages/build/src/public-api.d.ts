@@ -42,6 +42,12 @@ export type NetworkCapabilities = {
   allowPrivateNetworks?: boolean;
 };
 
+export interface DescriptorHandoffCapabilities {
+  readonly unixSockets?: readonly string[];
+  readonly namedSockets?: readonly string[];
+  readonly commands?: readonly string[];
+}
+
 export type Capabilities = {
   shellSurfaces?: boolean;
   sessionLock?: boolean;
@@ -49,6 +55,7 @@ export type Capabilities = {
   unixSockets?: string[];
   namedSockets?: string[];
   commands?: string[];
+  descriptorHandoff?: Readonly<DescriptorHandoffCapabilities>;
   controlChannel?: boolean;
   /** Base package launch policy; overlays cannot enable this. */
   singleInstance?: boolean;

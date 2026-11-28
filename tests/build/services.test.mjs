@@ -575,6 +575,53 @@ test("clipboard services preserve receiver, options, owner cancellation, and ima
   }
 });
 
+test("owner disposal closes every clipboard entry even when native delivery wins the cancellation race", async () => {
+  const { clipboardReadSystemEntries } = await import("@hewel/zgui-services");
+  const { createRoot, flush } = await import("solid-js");
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "__zguiServices");
+  let complete;
+  let cancelled = false;
+  const open = new Set(["directory", "file"]);
+  const selection = {
+    action: "cut",
+    entries: [...open].map(name => ({
+      dir: { close: () => open.delete(name) },
+      relativePath: name,
+    })),
+  };
+  try {
+    Object.defineProperty(globalThis, "__zguiServices", {
+      configurable: true,
+      value: {
+        readClipboardSystemEntries() {
+          return {
+            promise: new Promise(resolve => {
+              complete = resolve;
+            }),
+            cancel() {
+              cancelled = true;
+            },
+          };
+        },
+      },
+    });
+    let dispose;
+    const clipboard = createRoot(cleanup => {
+      dispose = cleanup;
+      return clipboardReadSystemEntries();
+    });
+    complete(selection);
+    dispose();
+    flush();
+    assert.equal(await clipboard, null);
+    assert.equal(cancelled, true);
+    assert.equal(open.size, 0);
+  } finally {
+    if (previous) Object.defineProperty(globalThis, "__zguiServices", previous);
+    else delete globalThis.__zguiServices;
+  }
+});
+
 test("SQLite openDatabase and openKvStore close with owner and roll back on transaction failure or timeout", async () => {
   const { openDatabase, openKvStore } = await import("@hewel/zgui-services");
   const { createRoot, flush } = await import("solid-js");

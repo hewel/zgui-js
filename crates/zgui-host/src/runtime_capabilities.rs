@@ -1,5 +1,12 @@
 //! Session-local path authority. Only live resolution consults host directories and environment.
-use std::{borrow::Cow, cell::OnceCell, collections::BTreeMap, ffi::OsString, fs, io, path::{Path, PathBuf}};
+use std::{
+    borrow::Cow,
+    cell::OnceCell,
+    collections::BTreeMap,
+    ffi::OsString,
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use host_services::files::FileMode;
 
@@ -24,6 +31,7 @@ pub(crate) struct ResolvedCapabilities {
     image_prefixes: Vec<String>,
     unix_sockets: Vec<String>,
     named_sockets: BTreeMap<String, Option<String>>,
+    descriptor_sockets: Vec<String>,
     file_directories: Vec<ResolvedFileDirectory>,
     system_directories: Vec<ResolvedFileDirectory>,
 }
@@ -134,6 +142,13 @@ impl ResolvedCapabilities {
         };
         let image_prefixes = paths(&declarations.image_prefixes)?;
         let unix_sockets = paths(&declarations.unix_sockets)?;
+        let mut descriptor_sockets: Vec<_> = declarations
+            .unix_sockets
+            .iter()
+            .zip(&unix_sockets)
+            .filter(|(entry, _)| declarations.descriptor_handoff.unix_sockets.contains(entry))
+            .map(|(_, path)| path.clone())
+            .collect();
         let named_sockets = declarations
             .named_sockets
             .iter()
@@ -149,11 +164,19 @@ impl ResolvedCapabilities {
                 }
                 Ok((name.clone(), path))
             })
+            .inspect(|entry| {
+                if let Ok((name, Some(path))) = entry
+                    && declarations.descriptor_handoff.named_sockets.contains(name)
+                {
+                    descriptor_sockets.push(path.clone());
+                }
+            })
             .collect::<Result<_, _>>()?;
         Ok(Self {
             image_prefixes,
             unix_sockets,
             named_sockets,
+            descriptor_sockets,
             file_directories: Vec::new(),
             system_directories: Vec::new(),
         })
@@ -195,28 +218,57 @@ impl ResolvedCapabilities {
                 let (key, rest) = grant.path.split_once('/').unwrap_or((&grant.path, ""));
                 let base = match key {
                     "$HOME" => home(),
-                    "$XDG_DATA_HOME" => data.get_or_init(|| {
-                        resolve_data().or_else(|| Some(Cow::Owned(home()?.join(".local/share"))))
-                    }).as_deref(),
-                    "$XDG_DOCUMENTS_DIR" => documents.get_or_init(|| {
-                        resolve_documents().or_else(|| home().map(|home| Cow::Owned(documents_from_home(home))))
-                    }).as_deref(),
+                    "$XDG_DATA_HOME" => data
+                        .get_or_init(|| {
+                            resolve_data()
+                                .or_else(|| Some(Cow::Owned(home()?.join(".local/share"))))
+                        })
+                        .as_deref(),
+                    "$XDG_DOCUMENTS_DIR" => documents
+                        .get_or_init(|| {
+                            resolve_documents().or_else(|| {
+                                home().map(|home| Cow::Owned(documents_from_home(home)))
+                            })
+                        })
+                        .as_deref(),
                     _ => None,
                 }?;
-                if rest.is_empty() { base.to_path_buf() } else { base.join(rest) }
+                if rest.is_empty() {
+                    base.to_path_buf()
+                } else {
+                    base.join(rest)
+                }
             } else {
                 let path = Path::new(&grant.path);
-                if !path.is_absolute() { return None; }
+                if !path.is_absolute() {
+                    return None;
+                }
                 path.to_path_buf()
             };
-            Some(ResolvedFileDirectory { declaration: grant.path.clone(), path, mode: grant.mode })
+            Some(ResolvedFileDirectory {
+                declaration: grant.path.clone(),
+                path,
+                mode: grant.mode,
+            })
         };
-        self.file_directories = declarations.files.directories.iter().filter_map(resolve).collect();
-        self.system_directories = declarations.system_files.directories.iter().filter_map(resolve).collect();
+        self.file_directories = declarations
+            .files
+            .directories
+            .iter()
+            .filter_map(resolve)
+            .collect();
+        self.system_directories = declarations
+            .system_files
+            .directories
+            .iter()
+            .filter_map(resolve)
+            .collect();
         self
     }
 
-    pub(crate) fn system_directories(&self) -> &[ResolvedFileDirectory] { &self.system_directories }
+    pub(crate) fn system_directories(&self) -> &[ResolvedFileDirectory] {
+        &self.system_directories
+    }
 
     /// Manifest-order file grants; unresolved live templates do not grant authority.
     pub(crate) fn file_directories(&self) -> &[ResolvedFileDirectory] {
@@ -232,6 +284,12 @@ impl ResolvedCapabilities {
                 .values()
                 .flatten()
                 .any(|allowed| allowed == path)
+    }
+
+    pub(crate) fn allows_descriptor_socket(&self, path: &str) -> bool {
+        self.descriptor_sockets
+            .iter()
+            .any(|allowed| allowed == path)
     }
 }
 
@@ -301,7 +359,11 @@ fn env_text(env: &impl Fn(&str) -> Option<OsString>, key: &str) -> Result<Option
 }
 
 fn absolute_env_path(env: &impl Fn(&str) -> Option<OsString>, key: &str) -> Option<PathBuf> {
-    env_text(env, key).ok().flatten().map(PathBuf::from).filter(|path| path.is_absolute())
+    env_text(env, key)
+        .ok()
+        .flatten()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
 }
 
 fn live_documents_from_home(env: &impl Fn(&str) -> Option<OsString>, home: &Path) -> PathBuf {
@@ -361,6 +423,37 @@ mod tests {
     use std::os::unix::{fs::symlink, net::UnixListener};
 
     #[test]
+    fn handoff_uses_exact_resolved_paths_for_only_the_approved_socket_recipients() {
+        let declarations: Capabilities = serde_json::from_value(serde_json::json!({
+            "unixSockets": ["$XDG_RUNTIME_DIR/approved", "$XDG_RUNTIME_DIR/plain"],
+            "namedSockets": ["approved", "plain", "unbound"],
+            "descriptorHandoff": {"unixSockets":["$XDG_RUNTIME_DIR/approved"],"namedSockets":["approved","unbound"]},
+        })).unwrap();
+        declarations.validate().unwrap();
+        let resolved = ResolvedCapabilities::resolve(
+            &declarations,
+            |_| Ok("/runtime".into()),
+            || Ok(None),
+            |name| {
+                Ok(match name {
+                    "unbound" => None,
+                    _ => Some(format!("/named/{name}")),
+                })
+            },
+        )
+        .unwrap();
+        for path in ["/runtime/approved", "/named/approved"] {
+            assert!(resolved.allows_socket(path));
+            assert!(resolved.allows_descriptor_socket(path));
+        }
+        for path in ["/runtime/plain", "/named/plain"] {
+            assert!(resolved.allows_socket(path));
+            assert!(!resolved.allows_descriptor_socket(path));
+        }
+        assert!(!resolved.allows_descriptor_socket("/named/unbound"));
+    }
+
+    #[test]
     fn live_file_directories_keep_declarations_modes_and_skip_missing_roots() {
         use crate::package::{FileDirectoryGrant, FilesCapabilities};
         use host_services::files::FileMode;
@@ -372,29 +465,62 @@ mod tests {
                     ("$HOME/work", FileMode::ReadWrite),
                     ("$XDG_DATA_HOME/cache", FileMode::Read),
                     ("$XDG_DOCUMENTS_DIR/notes", FileMode::Read),
-                ].into_iter().map(|(path, mode)| FileDirectoryGrant { path: path.into(), mode }).collect(),
+                ]
+                .into_iter()
+                .map(|(path, mode)| FileDirectoryGrant {
+                    path: path.into(),
+                    mode,
+                })
+                .collect(),
                 ..Default::default()
             },
             ..Default::default()
         };
-        let resolve = |home, data, docs| ResolvedCapabilities::live(&declarations, &BTreeMap::new(), |key| {
-            match key {
-                "HOME" => home,
-                "XDG_DATA_HOME" => data,
-                "XDG_DOCUMENTS_DIR" => docs,
-                "XDG_CONFIG_HOME" => Some("/dev/null"),
-                _ => None,
-            }.map(OsString::from)
-        }).unwrap();
-        let all = resolve(Some("/test-home"), Some("/test-data"), Some("/test-documents"));
-        let paths = |caps: &ResolvedCapabilities| caps.file_directories().iter()
-            .map(|grant| grant.path.to_str().unwrap().to_owned()).collect::<Vec<_>>();
-        assert_eq!(paths(&all), ["/literal", "/test-home/work", "/test-data/cache", "/test-documents/notes"]);
+        let resolve = |home, data, docs| {
+            ResolvedCapabilities::live(&declarations, &BTreeMap::new(), |key| {
+                match key {
+                    "HOME" => home,
+                    "XDG_DATA_HOME" => data,
+                    "XDG_DOCUMENTS_DIR" => docs,
+                    "XDG_CONFIG_HOME" => Some("/dev/null"),
+                    _ => None,
+                }
+                .map(OsString::from)
+            })
+            .unwrap()
+        };
+        let all = resolve(
+            Some("/test-home"),
+            Some("/test-data"),
+            Some("/test-documents"),
+        );
+        let paths = |caps: &ResolvedCapabilities| {
+            caps.file_directories()
+                .iter()
+                .map(|grant| grant.path.to_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            paths(&all),
+            [
+                "/literal",
+                "/test-home/work",
+                "/test-data/cache",
+                "/test-documents/notes"
+            ]
+        );
         assert_eq!(all.file_directories()[1].declaration, "$HOME/work");
         assert_eq!(all.file_directories()[1].mode, FileMode::ReadWrite);
         assert_eq!(paths(&resolve(None, Some("relative"), None)), ["/literal"]);
-        assert_eq!(paths(&resolve(Some("/test-home"), None, None)),
-            ["/literal", "/test-home/work", "/test-home/.local/share/cache", "/test-home/Documents/notes"]);
+        assert_eq!(
+            paths(&resolve(Some("/test-home"), None, None)),
+            [
+                "/literal",
+                "/test-home/work",
+                "/test-home/.local/share/cache",
+                "/test-home/Documents/notes"
+            ]
+        );
     }
 
     #[test]

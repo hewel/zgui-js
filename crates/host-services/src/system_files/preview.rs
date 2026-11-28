@@ -1,19 +1,25 @@
 //! In-memory desktop filesystem used by preview. No method accesses host paths.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, Mutex, Weak, atomic::AtomicBool},
 };
 
 use super::{
     Conflict, ConflictAction, ConflictResolution, DirPage, EntryInfo, EntryKind, EntryRef, Job,
-    JobResult, Progress, ReadOptions, Root, Scope, ThumbnailSize, TrashEntry, Volume,
+    JobResult, Progress, ReadOptions, RenameItem, RenameOutcome, RenameReport, Root, Scope,
+    SystemDirectoryWatcher, SystemWatchBatch, ThumbnailSize, TrashEntry, Volume,
+    descriptor::not_regular,
     jobs::{Run, alternate_name, append_name},
     mime, paginate,
     path::{Access, denied, encode_name, entry_only_denied, locate_drop},
+    read::{check_range, decode_text, too_large},
+    rename::{Plan, Snapshot, basename},
+    thumbnail::{file_uri, prepare_thumbnail},
     trash::unavailable,
+    watcher::WatchPort,
 };
 use crate::{ServiceError, files::FileMode, locale::LocaleContext};
 
@@ -21,7 +27,6 @@ use crate::{ServiceError, files::FileMode, locale::LocaleContext};
 #[derive(Debug, Default)]
 pub struct PreviewSystemFiles {
     data: Mutex<Data>,
-    thumbnails: BTreeMap<(PathBuf, &'static str), CachedPng>,
     pub volumes: Vec<Volume>,
     pub trash_unavailable: bool,
     pub dialogs: Mutex<VecDeque<Option<PathBuf>>>,
@@ -36,6 +41,8 @@ struct CachedPng {
 #[derive(Debug, Default)]
 struct Data {
     nodes: BTreeMap<PathBuf, Node>,
+    thumbnails: BTreeMap<(PathBuf, &'static str), CachedPng>,
+    watches: BTreeMap<PathBuf, Vec<Weak<WatchPort>>>,
     trash: BTreeMap<String, Archived>,
     next_trash: u64,
 }
@@ -47,17 +54,18 @@ struct Archived {
     tree: Vec<(PathBuf, Node)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Node {
     body: Body,
     mode: u32,
     mtime: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Body {
     Dir,
-    File(u64),
+    File(Arc<[u8]>),
+    GeneratedFile(u64),
     Symlink(PathBuf),
 }
 
@@ -65,7 +73,7 @@ impl Body {
     fn kind(&self) -> EntryKind {
         match self {
             Self::Dir => EntryKind::Dir,
-            Self::File(_) => EntryKind::File,
+            Self::File(_) | Self::GeneratedFile(_) => EntryKind::File,
             Self::Symlink(_) => EntryKind::Symlink,
         }
     }
@@ -73,8 +81,21 @@ impl Body {
     fn size(&self) -> u64 {
         match self {
             Self::Dir => 0,
-            Self::File(size) => *size,
+            Self::File(bytes) => bytes.len() as u64,
+            Self::GeneratedFile(size) => *size,
             Self::Symlink(target) => target.as_os_str().len() as u64,
+        }
+    }
+}
+
+impl Body {
+    fn read(&self, offset: u64, max_bytes: usize) -> Result<Vec<u8>, ServiceError> {
+        let count = self.size().saturating_sub(offset).min(max_bytes as u64) as usize;
+        match self {
+            Self::File(bytes) if count != 0 => Ok(bytes[offset as usize..][..count].to_vec()),
+            Self::File(_) => Ok(Vec::new()),
+            Self::GeneratedFile(_) => Ok(vec![0; count]),
+            _ => Err(not_regular()),
         }
     }
 }
@@ -87,6 +108,16 @@ impl Node {
             mtime: 0,
         }
     }
+
+    fn require_readable(&self) -> Result<(), ServiceError> {
+        if self.mode & 0o444 == 0 {
+            return Err(ServiceError::new(
+                "PermissionDenied",
+                "fixture file is not readable",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl PreviewSystemFiles {
@@ -95,12 +126,24 @@ impl PreviewSystemFiles {
         self.seed(path, Node::directory());
     }
 
-    /// Seed file metadata; no system operation can read contents into JavaScript.
+    /// Seed a generated zero-filled file without allocating its contents.
     pub fn seed_file(&mut self, path: &Path, size: u64) {
         self.seed(
             path,
             Node {
-                body: Body::File(size),
+                body: Body::GeneratedFile(size),
+                mode: 0o644,
+                mtime: 0,
+            },
+        );
+    }
+
+    /// Seed bytes independently of the live filesystem.
+    pub fn seed_file_bytes(&mut self, path: &Path, bytes: Arc<[u8]>) {
+        self.seed(
+            path,
+            Node {
+                body: Body::File(bytes),
                 mode: 0o644,
                 mtime: 0,
             },
@@ -161,13 +204,17 @@ impl PreviewSystemFiles {
         mtime: i64,
         bytes: Vec<u8>,
     ) {
-        self.thumbnails.insert(
-            (path, size.folder()),
-            CachedPng {
-                mtime,
-                bytes: bytes.into(),
-            },
-        );
+        self.data
+            .get_mut()
+            .expect("preview system files lock poisoned")
+            .thumbnails
+            .insert(
+                (path, size.folder()),
+                CachedPng {
+                    mtime,
+                    bytes: bytes.into(),
+                },
+            );
     }
 
     /// Obtain a virtual root, following a symlink only for a new explicit grant.
@@ -215,6 +262,57 @@ impl PreviewSystemFiles {
         )
     }
 
+    /// Validate and identify a descriptor source without opening a real descriptor.
+    pub fn descriptor_path(
+        &self,
+        entry: &EntryRef,
+        role: super::DescriptorRole,
+    ) -> Result<PathBuf, ServiceError> {
+        let data = self.data();
+        match role {
+            super::DescriptorRole::RegularInput => Ok(data.readable_file(entry)?.0),
+            super::DescriptorRole::ArchiveDestinationDir => {
+                entry.scope.require_listable()?;
+                let path = data.follow(entry, Access::Write)?;
+                data.require_dir(&path)?;
+                if path != Path::new("/") {
+                    let node = data.node(&path)?;
+                    node.require_readable()?;
+                    if node.mode & 0o222 == 0 || node.mode & 0o111 == 0 {
+                        return Err(ServiceError::new(
+                            "PermissionDenied",
+                            "fixture directory is not writable",
+                        ));
+                    }
+                }
+                Ok(path)
+            }
+        }
+    }
+
+    /// Resolve an existing clipboard entry without following its final symlink.
+    pub fn selection_path(
+        &self,
+        entry: &EntryRef,
+        mode: FileMode,
+    ) -> Result<PathBuf, ServiceError> {
+        let access = if mode.can_write() {
+            Access::Write
+        } else {
+            Access::Read
+        };
+        let data = self.data();
+        if entry.relative_path.is_empty() {
+            entry.scope.require_listable()?;
+            let path = data.follow(entry, access)?;
+            data.require_dir(&path)?;
+            return Ok(path);
+        }
+        let path = data.leaf(entry, access)?;
+        entry.scope.check_leaf_kind(data.node(&path)?.body.kind())?;
+        Ok(path)
+    }
+
     /// Inspect the final link itself and separately report target status.
     pub fn lstat(&self, entry: &EntryRef) -> Result<EntryInfo, ServiceError> {
         let data = self.data();
@@ -254,6 +352,100 @@ impl PreviewSystemFiles {
         paginate(entries, &path, &entry.relative_path, options, locale)
     }
 
+    /// Read a virtual regular file without silent text truncation.
+    pub fn read_file_text(
+        &self,
+        entry: &EntryRef,
+        max_bytes: usize,
+    ) -> Result<String, ServiceError> {
+        let data = self.data();
+        let (_, node) = data.readable_file(entry)?;
+        if node.body.size() > max_bytes as u64 {
+            return Err(too_large());
+        }
+        decode_text(node.body.read(0, max_bytes)?)
+    }
+
+    /// Read a byte range at a position; EOF may shorten the result.
+    pub fn read_file_bytes(
+        &self,
+        entry: &EntryRef,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ServiceError> {
+        check_range(offset, max_bytes)?;
+        self.data()
+            .readable_file(entry)?
+            .1
+            .body
+            .read(offset, max_bytes)
+    }
+
+    /// Publish a thumbnail against the virtual file's metadata, never touching XDG paths.
+    pub fn save_cached_thumbnail(
+        &self,
+        entry: &EntryRef,
+        size: ThumbnailSize,
+        bytes: &[u8],
+    ) -> Result<(), ServiceError> {
+        let mut data = self.data();
+        let (path, node) = data.readable_file(entry)?;
+        let mtime = node.mtime.div_euclid(1000);
+        let bytes = prepare_thumbnail(&file_uri(&path)?, mtime, bytes)?;
+        data.thumbnails.insert(
+            (path, size.folder()),
+            CachedPng {
+                mtime,
+                bytes: bytes.into(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Register a virtual directory subscription; fixture deliveries supply the timing.
+    pub fn watch_directory(
+        &self,
+        entry: &EntryRef,
+        _debounce_ms: u64,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<SystemDirectoryWatcher, ServiceError> {
+        entry.scope.require_listable()?;
+        let mut data = self.data();
+        let path = data.follow(entry, Access::Read)?;
+        data.require_dir(&path)?;
+        let (watch, feed) = SystemDirectoryWatcher::preview(wake);
+        let feeds = data.watches.entry(path).or_default();
+        feeds.retain(|feed| feed.strong_count() > 0);
+        feeds.push(feed);
+        Ok(watch)
+    }
+
+    /// Deliver a scripted batch to watchers of exactly this canonical fixture directory.
+    pub fn trigger_directory_watch(
+        &self,
+        directory: &Path,
+        batch: SystemWatchBatch,
+    ) -> Result<(), ServiceError> {
+        for event in &batch.events {
+            basename(&event.path)?;
+        }
+        let feeds = {
+            let mut data = self.data();
+            let Some(feeds) = data.watches.get_mut(directory) else {
+                return Ok(());
+            };
+            let active: Vec<_> = feeds.iter().filter_map(Weak::upgrade).collect();
+            if batch.invalidated || active.is_empty() {
+                data.watches.remove(directory);
+            }
+            active
+        };
+        for feed in feeds {
+            feed.publish_preview(&batch);
+        }
+        Ok(())
+    }
+
     /// Return bytes only for the current virtual mtime and requested size.
     pub fn thumbnail(
         &self,
@@ -263,10 +455,11 @@ impl PreviewSystemFiles {
         let data = self.data();
         let path = data.follow(entry, Access::Read)?;
         let node = data.node(&path)?;
-        if !matches!(node.body, Body::File(_)) {
+        if node.body.kind() != EntryKind::File {
             return Ok(None);
         }
-        Ok(self
+        node.require_readable()?;
+        Ok(data
             .thumbnails
             .get(&(path, size.folder()))
             .and_then(|cached| {
@@ -283,7 +476,9 @@ impl PreviewSystemFiles {
         mut progress: impl FnMut(&Progress),
     ) -> Result<JobResult, ServiceError> {
         let mut run = Run::new(cancelled, &mut conflict, &mut progress);
-        run.check()?;
+        if !matches!(&job, Job::Rename { .. }) {
+            run.check()?;
+        }
         match job {
             Job::Copy {
                 sources,
@@ -293,6 +488,11 @@ impl PreviewSystemFiles {
                 sources,
                 destination,
             } => self.transfer(sources, &destination, FileMode::ReadWrite, &mut run)?,
+            Job::Rename { directory, items } => {
+                return self
+                    .rename(directory, items, &mut run)
+                    .map(JobResult::Rename);
+            }
             Job::RemovePermanent { entries, recursive } => {
                 run.state.items_total = entries.len();
                 for entry in entries {
@@ -347,6 +547,99 @@ impl PreviewSystemFiles {
             Job::RestoreFromTrash { ids, roots } => self.restore_trash(ids, &roots, &mut run)?,
         }
         Ok(JobResult::Done)
+    }
+
+    fn rename(
+        &self,
+        directory: EntryRef,
+        items: Vec<RenameItem>,
+        run: &mut Run<'_>,
+    ) -> Result<RenameReport, ServiceError> {
+        directory.scope.require_listable()?;
+        let path = {
+            let data = self.data();
+            let path = data.follow(&directory, Access::Write)?;
+            data.require_dir(&path)?;
+            path
+        };
+        let mut plan = Plan::new(items)?;
+        if let Err((i, error)) = plan.prepare(&directory.relative_path, run, |name| {
+            Ok(self
+                .data()
+                .nodes
+                .get(&path.join(name))
+                .map(|node| Snapshot {
+                    actual_name: name.to_owned(),
+                    token: node.clone(),
+                }))
+        }) {
+            plan.fail(i, error);
+            return Ok(plan.report);
+        }
+        {
+            let mut data = self.data();
+            if data.follow(&directory, Access::Write)? != path {
+                return Err(invalid());
+            }
+            data.require_dir(&path)?;
+            let sources: BTreeSet<_> = plan
+                .entries
+                .iter()
+                .filter(|e| e.active)
+                .map(|e| e.source.as_os_str())
+                .collect();
+            let validation = plan
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.active)
+                .find_map(|(i, entry)| {
+                    let error =
+                        || ServiceError::new("Io", "fixture rename entry changed before commit");
+                    if let Err(error) = run.check() {
+                        return Some((i, error));
+                    }
+                    if data.nodes.get(&path.join(&entry.source))
+                        != entry.original.as_ref().map(|old| &old.token)
+                    {
+                        return Some((i, error()));
+                    }
+                    if !sources.contains(entry.destination.as_os_str())
+                        && data.nodes.get(&path.join(&entry.destination))
+                            != entry.displaced.as_ref().map(|old| &old.token)
+                    {
+                        return Some((i, error()));
+                    }
+                    None
+                });
+            if let Some((i, error)) = validation {
+                plan.fail(i, error);
+                return Ok(plan.report);
+            }
+            let mut staged = Vec::with_capacity(sources.len());
+            for (i, entry) in plan
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.active)
+            {
+                staged.push((i, data.take_tree(&path.join(&entry.source))));
+            }
+            for (i, tree) in staged {
+                let entry = &plan.entries[i];
+                let destination = path.join(&entry.destination);
+                if entry.displaced.is_some() {
+                    data.take_tree(&destination);
+                }
+                data.place_tree(&destination, tree);
+                plan.report.items[i].outcome = RenameOutcome::Completed;
+            }
+        }
+        run.state.items_total = plan.entries.len();
+        for entry in plan.entries {
+            run.item_done(append_name(&directory.relative_path, &entry.destination));
+        }
+        Ok(plan.report)
     }
 
     fn data(&self) -> std::sync::MutexGuard<'_, Data> {
@@ -414,10 +707,8 @@ impl PreviewSystemFiles {
                 }
                 let size = data
                     .subtree(&from)
-                    .filter_map(|(_, node)| match node.body {
-                        Body::File(size) => Some(size),
-                        _ => None,
-                    })
+                    .filter(|(_, node)| node.body.kind() == EntryKind::File)
+                    .map(|(_, node)| node.body.size())
                     .fold(0, u64::saturating_add);
                 run.state.bytes_total = run.state.bytes_total.saturating_add(size);
                 entries.push((from, entry, size));
@@ -624,7 +915,7 @@ impl Data {
             entry
                 .scope
                 .resolve_with(parent, access, |parent| self.resolve(parent))?;
-            if !matches!(self.node(&path)?.body, Body::File(_)) {
+            if self.node(&path)?.body.kind() != EntryKind::File {
                 return Err(entry_only_denied());
             }
             return Ok(path);
@@ -632,6 +923,16 @@ impl Data {
         entry
             .scope
             .resolve_with(&path, access, |path| self.resolve(path))
+    }
+
+    fn readable_file(&self, entry: &EntryRef) -> Result<(PathBuf, &Node), ServiceError> {
+        let path = self.follow(entry, Access::Read)?;
+        let node = self.node(&path)?;
+        if node.body.kind() != EntryKind::File {
+            return Err(not_regular());
+        }
+        node.require_readable()?;
+        Ok((path, node))
     }
 
     fn leaf(&self, entry: &EntryRef, access: Access) -> Result<PathBuf, ServiceError> {

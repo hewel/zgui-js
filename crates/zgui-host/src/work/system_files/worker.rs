@@ -10,7 +10,9 @@ use std::{
     time::Duration,
 };
 
-use host_services::system_files::{Conflict, ConflictResolution, Progress, Volume};
+use host_services::system_files::{
+    Conflict, ConflictResolution, Progress, SystemWatchBatch, Volume,
+};
 
 use super::Outcome;
 
@@ -24,6 +26,7 @@ pub(crate) enum Event {
     Progress(u64, Progress),
     Conflict(u64, Conflict),
     Volumes(u64, Vec<Volume>),
+    Directory(u64, SystemWatchBatch),
 }
 
 /// Cancellation and a single conflict reply slot, shared only with the I/O worker.

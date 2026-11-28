@@ -1071,7 +1071,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             _ => return Err(format!("unknown argument: {arg} (run with --help for usage)").into()),
         }
     }
-    let activation = invocation::Activation {
+    let mut activation = invocation::Activation {
         info: invocation::ActivationInfo::launch(raw)?,
         token,
     };
@@ -1095,6 +1095,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let capabilities = package
         .as_ref()
         .map(|package| &package.manifest.capabilities);
+    if capabilities.is_some_and(|capabilities| capabilities.system_files.read) {
+        activation.info.resolve_operands();
+    }
     if layer_config.is_some()
         && !capabilities.is_some_and(|capabilities| capabilities.shell_surfaces)
     {

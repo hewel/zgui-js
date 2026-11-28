@@ -6,15 +6,17 @@ export type JsonValue =
   | boolean
   | number
   | string
-  | JsonValue[]
+  | readonly JsonValue[]
   | { [key: string]: JsonValue };
+
+const isJsonArray: (value: JsonValue) => value is readonly JsonValue[] = Array.isArray;
 
 export function sha256(bytes: string | Uint8Array): string {
   return `sha256:${new Bun.CryptoHasher("sha256").update(bytes).digest("hex")}`;
 }
 
 export function canonicalJson(value: JsonValue): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (isJsonArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
   if (value !== null && typeof value === "object") {
     return `{${Object.keys(value)
       .sort()

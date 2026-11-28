@@ -178,6 +178,46 @@ test("system file grants seal separately from workspace grants", async t => {
   );
 });
 
+test("descriptor handoff is a base-only subset of the normal endpoint declarations", async t => {
+  const publish = await publisher(t);
+  const base = {
+    unixSockets: ["$XDG_RUNTIME_DIR/peer.sock", "/tmp/plain.sock"],
+    namedSockets: ["media", "plain"],
+    commands: ["/usr/bin/cat", "echo"],
+    descriptorHandoff: {
+      unixSockets: ["$XDG_RUNTIME_DIR/peer.sock"],
+      namedSockets: ["media"],
+      commands: ["/usr/bin/cat"],
+    },
+  };
+  const { capabilities } = await publish({ capabilities: base }, { extraCapabilities: base });
+  checkSchema(capabilities, props.capabilities);
+  assert.deepEqual(capabilities.descriptorHandoff, base.descriptorHandoff);
+  for (const descriptorHandoff of [
+    { unixSockets: ["/tmp//bad"] },
+    { commands: ["./relative"] },
+    { namedSockets: ["media", "media"] },
+    { namedSockets: ["bad name"] },
+  ]) {
+    checkSchema(descriptorHandoff, caps.descriptorHandoff, false);
+    await assert.rejects(
+      publish({ capabilities: { ...base, descriptorHandoff } }),
+      /descriptorHandoff/,
+    );
+  }
+  await assert.rejects(
+    publish({ capabilities: { ...base, namedSockets: [] } }),
+    /must also be declared/,
+  );
+  await assert.rejects(
+    publish(
+      { capabilities: base },
+      { overlay: { namedSockets: ["plain"], descriptorHandoff: { namedSockets: ["plain"] } } },
+    ),
+    /overlays cannot grant/,
+  );
+});
+
 test("network policy canonicalizes origins and requires independent opt-ins per origin", async t => {
   const publish = await publisher(t);
   for (const { value, expected, error, schemaRejects } of cases.network) {

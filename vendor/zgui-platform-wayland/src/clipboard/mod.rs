@@ -1,5 +1,6 @@
 //! The desktop's clipboards, over the connection the window already owns.
 
+mod files;
 pub mod mime;
 pub mod pipe;
 pub mod selection;
@@ -31,9 +32,9 @@ use zgui_platform::{
 ///
 /// # What crosses
 ///
-/// Plain text and no more, which is what the contract promises and what the portable backend also
-/// does. A request for markup, an image or a file list is refused with a reason a caller can fall
-/// back from, rather than answered with an empty value it cannot tell from an empty clipboard.
+/// Plain text and PNG images cross both clipboards. File selections cross only the standard
+/// clipboard, using the native file-manager formats without discarding copy or cut intent.
+/// Markup and the legacy bare file-list representation are unsupported.
 #[derive(Debug)]
 pub struct WaylandClipboard {
     /// Identifiers for reads answered through the loop.
@@ -66,9 +67,8 @@ impl WaylandClipboard {
 impl Clipboard for WaylandClipboard {
     fn read(&self, kind: ClipboardKind, format: ClipboardFormat) -> ClipboardSerial {
         let serial = self.serials.take();
-        if !mime::is_supported(format) {
-            self.selections
-                .answer(serial, Err(ClipboardError::UnsupportedFormat(format)));
+        if let Err(error) = validate_read(kind, format) {
+            self.selections.answer(serial, Err(error));
             return serial;
         }
         // Owned by this application: the value is here, and asking a process for what it already
@@ -89,9 +89,7 @@ impl Clipboard for WaylandClipboard {
         kind: ClipboardKind,
         format: ClipboardFormat,
     ) -> Result<ClipboardData, ClipboardError> {
-        if !mime::is_supported(format) {
-            return Err(ClipboardError::UnsupportedFormat(format));
-        }
+        validate_read(kind, format)?;
         if let Some(answer) = self.selections.owned(kind, format) {
             return answer;
         }
@@ -110,7 +108,9 @@ impl Clipboard for WaylandClipboard {
     ) -> Result<(), ClipboardError> {
         match &data {
             ClipboardData::Text(_) => {}
-            ClipboardData::Image { media_type, .. } if media_type.eq_ignore_ascii_case(mime::PNG) => {}
+            ClipboardData::Image { media_type, .. }
+                if media_type.eq_ignore_ascii_case(mime::PNG) => {}
+            ClipboardData::FileSelection { .. } => validate_read(kind, data.format())?,
             _ => return Err(ClipboardError::UnsupportedFormat(data.format())),
         }
         self.selections.take_selection(kind, Some(data), options)
@@ -120,6 +120,16 @@ impl Clipboard for WaylandClipboard {
         self.selections
             .take_selection(kind, None, ClipboardWriteOptions::default())
     }
+}
+
+fn validate_read(kind: ClipboardKind, format: ClipboardFormat) -> Result<(), ClipboardError> {
+    if !mime::is_supported(format) {
+        return Err(ClipboardError::UnsupportedFormat(format));
+    }
+    if format == ClipboardFormat::FileSelection && kind != ClipboardKind::Standard {
+        return Err(ClipboardError::UnsupportedKind(kind));
+    }
+    Ok(())
 }
 
 /// Where a clipboard answer goes.

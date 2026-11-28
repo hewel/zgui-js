@@ -38,7 +38,14 @@ pub const LIMIT: usize = 32 * 1024 * 1024;
 ///
 /// Answers with what arrived before the deadline, or why it did not.
 pub fn read(source: impl Read + AsFd, patience: Duration) -> Result<Vec<u8>, Failed> {
-    let deadline = Instant::now() + patience;
+    read_bounded(source, Instant::now() + patience, LIMIT)
+}
+
+pub(super) fn read_bounded(
+    source: impl Read + AsFd,
+    deadline: Instant,
+    limit: usize,
+) -> Result<Vec<u8>, Failed> {
     let mut source = source;
     let mut taken = Vec::new();
     let mut chunk = [0_u8; 8192];
@@ -49,7 +56,7 @@ pub fn read(source: impl Read + AsFd, patience: Duration) -> Result<Vec<u8>, Fai
         match source.read(&mut chunk) {
             Ok(0) => return Ok(taken),
             Ok(read) => {
-                if taken.len() + read > LIMIT {
+                if taken.len() + read > limit {
                     return Err(Failed::TooLarge);
                 }
                 taken.extend_from_slice(&chunk[..read]);

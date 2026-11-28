@@ -27,12 +27,13 @@ mod external;
 mod network;
 mod system_files;
 use crate::frame_stream::SyntheticFrame;
-pub(crate) use external::ExternalDelivery;
 use external::{
     CommandScript, ControlMessage, ControlProvider, ExternalJob, ExternalState, SocketScript,
 };
+pub(crate) use external::{DescriptorHandoff, ExternalDelivery, LogicalDescriptor};
 pub(crate) use network::NetworkDelivery;
 use network::{NetworkFixture, NetworkJob, NetworkState};
+use system_files::DirectoryWatchEvent;
 
 const MAX_TRACE_RECORDS: usize = 4096;
 const MAX_TRACE_BYTES: usize = 1024 * 1024;
@@ -319,21 +320,52 @@ object_struct! {
         pub(crate) text: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub(crate) image_base64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub(crate) file_selection: Option<ClipboardFiles>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pub(crate) secret: bool,
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClipboardFiles {
+    pub paths: Vec<std::path::PathBuf>,
+    #[serde(default)]
+    pub cut: bool,
+}
+
 impl ClipboardFixture {
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if self.text.is_some() && self.image_base64.is_some() {
-            return Err("fixture services.clipboard cannot set both text and imageBase64".into());
+        if [
+            self.text.is_some(),
+            self.image_base64.is_some(),
+            self.file_selection.is_some(),
+        ]
+        .into_iter()
+        .filter(|present| *present)
+        .count()
+            > 1
+        {
+            return Err(
+                "fixture clipboard may set only one of text, imageBase64, and fileSelection".into(),
+            );
         }
         if let Some(encoded) = &self.image_base64 {
             let bytes = decode_base64(encoded)?;
             if bytes.is_empty() {
                 return Err("fixture services.clipboard.imageBase64 must not be empty".into());
             }
+        }
+        if let Some(files) = &self.file_selection
+            && (!(1..=4096).contains(&files.paths.len())
+                || files.paths.iter().any(|path| {
+                    !path
+                        .to_str()
+                        .is_some_and(host_services::system_files::valid_preview_path)
+                }))
+        {
+            return Err("fixture clipboard fileSelection requires 1..=4096 absolute paths".into());
         }
         Ok(())
     }
@@ -531,6 +563,12 @@ impl<'de> Deserialize<'de> for FixtureEvent {
                 at_ms: u32,
                 value: ActivationInfo,
             },
+            #[serde(rename = "system-files.watch")]
+            DirectoryWatch {
+                #[serde(rename = "atMs")]
+                at_ms: u32,
+                value: DirectoryWatchEvent,
+            },
             #[serde(rename = "frame-stream")]
             Frame {
                 #[serde(rename = "atMs")]
@@ -551,6 +589,10 @@ impl<'de> Deserialize<'de> for FixtureEvent {
                 at_ms,
                 update: StateEvent::Activation(value),
             },
+            Input::DirectoryWatch { at_ms, value } => Self {
+                at_ms,
+                update: StateEvent::DirectoryWatch(value),
+            },
             Input::Frame { at_ms, value } => Self {
                 at_ms,
                 update: StateEvent::Frame(value),
@@ -567,6 +609,8 @@ pub(crate) enum StateEvent {
     Control(ControlMessage),
     #[serde(rename = "activation")]
     Activation(ActivationInfo),
+    #[serde(rename = "system-files.watch")]
+    DirectoryWatch(DirectoryWatchEvent),
     #[serde(rename = "frame-stream")]
     Frame(SyntheticFrame),
 }
@@ -581,6 +625,8 @@ impl<'de> Deserialize<'de> for StateEvent {
             Control(ControlMessage),
             #[serde(rename = "activation")]
             Activation(ActivationInfo),
+            #[serde(rename = "system-files.watch")]
+            DirectoryWatch(DirectoryWatchEvent),
             #[serde(rename = "frame-stream")]
             Frame(SyntheticFrame),
         }
@@ -588,6 +634,7 @@ impl<'de> Deserialize<'de> for StateEvent {
             Input::Assets(value) => Self::Assets(value),
             Input::Control(value) => Self::Control(value),
             Input::Activation(value) => Self::Activation(value),
+            Input::DirectoryWatch(value) => Self::DirectoryWatch(value),
             Input::Frame(value) => Self::Frame(value),
         })
     }
@@ -694,6 +741,9 @@ impl FixtureDefinition {
             StateEvent::Control(message) if self.services.control.is_some() => message.validate(),
             StateEvent::Frame(frame) if self.services.sockets.is_some() => frame.validate(),
             StateEvent::Activation(info) => info.validate().map_err(str::to_owned),
+            StateEvent::DirectoryWatch(event) if self.services.system_files.is_some() => {
+                event.validate()
+            }
             _ => Err("fixture event requires its declared provider".into()),
         }
     }
@@ -1259,6 +1309,12 @@ impl FixtureRuntime {
             }
             StateEvent::Control(message) => self.dispatch_control(state, message),
             StateEvent::Frame(frame) => self.dispatch_frame(state, frame),
+            StateEvent::DirectoryWatch(event) => self
+                .system_files
+                .trigger_directory_watch(&event.directory, event.batch)
+                .map_err(|error| {
+                    self.record_failure(state, failure("E_FIXTURE_CONTRACT", error.message))
+                }),
             StateEvent::Activation(info) => {
                 if state.activations.len() >= 64 {
                     return Err(self.record_failure(
@@ -1498,7 +1554,10 @@ impl FixtureRuntime {
         if !matches!(
             (service, method),
             ("assets", "readTextAsset")
-                | ("sockets", "connectUnixSocket" | "send")
+                | (
+                    "sockets",
+                    "connectUnixSocket" | "send" | "sendDescriptorHandoff"
+                )
                 | ("commands", "spawnCommand")
                 | ("control", "onControlMessage" | "reply")
                 | ("activation", "getInitialActivation" | "onActivation")

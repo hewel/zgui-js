@@ -68,6 +68,29 @@
         },
         "files": { "$ref": "#/$defs/files" },
         "systemFiles": { "$ref": "#/$defs/systemFiles" },
+        "clipboard": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "text": { "type": "string" },
+            "imageBase64": { "type": "string", "contentEncoding": "base64" },
+            "secret": { "type": "boolean" },
+            "fileSelection": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["paths"],
+              "properties": {
+                "paths": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 4096,
+                  "items": { "$ref": "#/$defs/filePath" }
+                },
+                "cut": { "type": "boolean" }
+              }
+            }
+          }
+        },
         "sockets": {
           "type": "array",
           "maxItems": 1024,
@@ -120,6 +143,16 @@
               "atMs": { "$ref": "#/$defs/milliseconds" },
               "channel": { "const": "activation" },
               "value": { "$ref": "#/$defs/activation" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["atMs", "channel", "value"],
+            "properties": {
+              "atMs": { "$ref": "#/$defs/milliseconds" },
+              "channel": { "const": "system-files.watch" },
+              "value": { "$ref": "#/$defs/systemDirectoryWatch" }
             }
           }
         ]
@@ -203,6 +236,11 @@
           "propertyNames": { "$ref": "#/$defs/filePath" },
           "additionalProperties": { "type": "string" }
         },
+        "filesBase64": {
+          "type": "object",
+          "propertyNames": { "$ref": "#/$defs/filePath" },
+          "additionalProperties": { "type": "string", "contentEncoding": "base64" }
+        },
         "symlinks": {
           "type": "object",
           "propertyNames": { "$ref": "#/$defs/filePath" },
@@ -276,9 +314,43 @@
       "required": ["args"],
       "properties": {
         "args": { "type": "array", "maxItems": 64, "items": { "type": "string" } },
-        "cwd": { "type": ["string", "null"], "pattern": "^/[^\\u0000]*$" }
+        "cwd": { "type": ["string", "null"], "pattern": "^/[^\\u0000]*$" },
+        "paths": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "#/$defs/filePath" }
+        }
       },
       "description": "Application arguments total at most 64 KiB of UTF-8. An omitted cwd is null."
+    },
+    "systemDirectoryWatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["directory", "batch"],
+      "properties": {
+        "directory": { "$ref": "#/$defs/filePath" },
+        "batch": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "rescan": { "type": "boolean" },
+            "invalidated": { "type": "boolean" },
+            "events": {
+              "type": "array",
+              "maxItems": 4096,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["path", "kind"],
+                "properties": {
+                  "path": { "type": "string", "minLength": 1 },
+                  "kind": { "enum": ["create", "modify", "remove", "rename", "other"] }
+                }
+              }
+            }
+          }
+        }
+      }
     },
     "milliseconds": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
     "error": {
@@ -309,8 +381,8 @@
         "send": {
           "type": "array",
           "maxItems": 1024,
-          "items": { "type": "string" },
-          "description": "Exact outbound text in order, before scripted or explicit close. The run checks outstanding expectations at finalization; forced generation retirement discards pending work. Line framing forbids newline bytes."
+          "items": { "oneOf": [{ "type": "string" }, { "$ref": "#/$defs/descriptorHandoff" }] },
+          "description": "Exact outbound text or descriptor handoff in wire order before close. Handoff requires length framing."
         },
         "events": {
           "type": "array",
@@ -328,11 +400,33 @@
       "if": { "properties": { "framing": { "const": "line" } } },
       "then": {
         "properties": {
-          "send": { "items": { "not": { "pattern": "\\n" } } },
+          "send": { "items": { "type": "string", "not": { "pattern": "\\n" } } },
           "events": {
             "items": {
               "not": { "$ref": "#/$defs/socketImage" },
               "properties": { "text": { "not": { "pattern": "\\n" } } }
+            }
+          }
+        }
+      }
+    },
+    "descriptorHandoff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["headerJson", "descriptors"],
+      "properties": {
+        "headerJson": { "type": "string" },
+        "descriptors": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["role", "logicalPath"],
+            "properties": {
+              "role": { "enum": ["regular-input", "archive-destination"] },
+              "logicalPath": { "$ref": "#/$defs/filePath" }
             }
           }
         }
@@ -381,6 +475,12 @@
           "type": "array",
           "items": { "type": "string" },
           "description": "Ordered executable arguments, matched without shell interpretation."
+        },
+        "fds": {
+          "type": "array",
+          "maxItems": 16,
+          "items": { "$ref": "#/$defs/filePath" },
+          "description": "Ordered logical regular files installed at child FDs starting at 3."
         },
         "mode": { "enum": ["buffered", "streaming"] },
         "events": {

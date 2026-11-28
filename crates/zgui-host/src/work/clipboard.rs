@@ -2,12 +2,14 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, VecDeque},
+    path::PathBuf,
     rc::Rc,
     sync::Arc,
 };
 
+use host_services::files::FileMode;
 use rquickjs::{
-    Ctx, Exception, Function, IntoJs, Object, Persistent, TypedArray, Value,
+    Array, Ctx, Exception, Function, IntoJs, Object, Persistent, TypedArray, Value,
     function::{Func, Opt},
 };
 use zgui::platform::{
@@ -28,6 +30,7 @@ const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 enum ClipboardRequestKind {
     ReadText,
     ReadImage,
+    ReadFiles,
     Write,
 }
 
@@ -53,6 +56,7 @@ pub(crate) enum ClipboardResult {
     Void,
     Text(Option<String>),
     Image(Option<Arc<[u8]>>),
+    Files { paths: Vec<PathBuf>, cut: bool },
     Err { code: &'static str, message: String },
 }
 
@@ -134,6 +138,26 @@ impl Work {
                 }
                 owner(&weak, &ctx)?.start_clipboard_read(&ctx, ClipboardRequestKind::ReadImage)
             })),
+        )?;
+        let weak = Rc::downgrade(self);
+        services.prop(
+            "readClipboardSystemEntries",
+            data_property(Func::from(move |ctx: Ctx<'js>| {
+                owner(&weak, &ctx)?.start_clipboard_read(&ctx, ClipboardRequestKind::ReadFiles)
+            })),
+        )?;
+        let weak = Rc::downgrade(self);
+        services.prop(
+            "writeClipboardSystemEntries",
+            data_property(Func::from(
+                move |ctx: Ctx<'js>, entries: Array<'js>, options: Opt<Option<Object<'js>>>| {
+                    owner(&weak, &ctx)?.start_clipboard_write_files(
+                        &ctx,
+                        entries,
+                        options.0.flatten(),
+                    )
+                },
+            )),
         )?;
         let weak = Rc::downgrade(self);
         services.prop(
@@ -240,6 +264,16 @@ impl Work {
         let format = match kind {
             ClipboardRequestKind::ReadText => ClipboardFormat::Text,
             ClipboardRequestKind::ReadImage => ClipboardFormat::Image,
+            ClipboardRequestKind::ReadFiles => {
+                if !self.system_files.allows_read() {
+                    return Err(super::files::throw_file_error(
+                        ctx,
+                        "E_CAPABILITY",
+                        "requires capabilities.systemFiles.read",
+                    ));
+                }
+                ClipboardFormat::FileSelection
+            }
             ClipboardRequestKind::Write => unreachable!(),
         };
         self.enqueue_clipboard_request(ctx, kind, |id| ClipboardOp::Read { id, format })
@@ -283,47 +317,7 @@ impl Work {
     ) -> rquickjs::Result<Object<'js>> {
         self.require_creation(ctx)?;
         let write_options = parse_write_options(ctx, options)?;
-        let bytes: Arc<[u8]> = if let Ok(view) = TypedArray::<u8>::from_value(source.clone()) {
-            let raw = view.as_raw().ok_or_else(|| {
-                Exception::throw_type(ctx, "clipboard image bytes view is detached or out of bounds")
-            })?;
-            let len = raw.len();
-            if len == 0 || len > MAX_DIRECT_IMAGE_BYTES as usize {
-                return Err(Exception::throw_range(
-                    ctx,
-                    "clipboard image bytes must be between 1 byte and 8 MiB",
-                ));
-            }
-            // SAFETY: `view` keeps the backing ArrayBuffer alive while copied into `Arc<[u8]>`.
-            Arc::from(unsafe { raw.as_ref() })
-        } else if let Some(handle) = source.into_object() {
-            let src_val: Value = handle.get("src")?;
-            let src = src_val
-                .into_string()
-                .ok_or_else(|| {
-                    Exception::throw_type(
-                        ctx,
-                        "writeClipboardImage requires a Uint8Array or live ImageHandle",
-                    )
-                })?
-                .to_string()?;
-            self.image_blobs.lookup(&src).ok_or_else(|| {
-                let err = service_error(
-                    ctx,
-                    "InvalidState",
-                    "clipboard image handle is released or does not belong to this session",
-                );
-                match err {
-                    Ok(obj) => ctx.throw(obj.into_value()),
-                    Err(e) => e,
-                }
-            })?
-        } else {
-            return Err(Exception::throw_type(
-                ctx,
-                "writeClipboardImage requires a Uint8Array or ImageHandle",
-            ));
-        };
+        let bytes = self.image_source_bytes(ctx, source)?;
         if !bytes.starts_with(&PNG_SIGNATURE) {
             let error = service_error(
                 ctx,
@@ -342,18 +336,100 @@ impl Work {
         })
     }
 
+    pub(super) fn image_source_bytes(
+        &self,
+        ctx: &Ctx<'_>,
+        source: Value<'_>,
+    ) -> rquickjs::Result<Arc<[u8]>> {
+        if let Ok(view) = TypedArray::<u8>::from_value(source.clone()) {
+            let raw = view.as_raw().ok_or_else(|| {
+                Exception::throw_type(
+                    ctx,
+                    "clipboard image bytes view is detached or out of bounds",
+                )
+            })?;
+            let len = raw.len();
+            if len == 0 || len > MAX_DIRECT_IMAGE_BYTES as usize {
+                return Err(Exception::throw_range(
+                    ctx,
+                    "clipboard image bytes must be between 1 byte and 8 MiB",
+                ));
+            }
+            // SAFETY: `view` keeps the backing ArrayBuffer alive while copied into `Arc<[u8]>`.
+            Ok(Arc::from(unsafe { raw.as_ref() }))
+        } else if let Some(handle) = source.into_object() {
+            let src_val: Value = handle.get("src")?;
+            let src = src_val
+                .into_string()
+                .ok_or_else(|| {
+                    Exception::throw_type(ctx, "expected a Uint8Array or live ImageHandle")
+                })?
+                .to_string()?;
+            self.image_blobs.lookup(&src).ok_or_else(|| {
+                let err = service_error(
+                    ctx,
+                    "InvalidState",
+                    "image handle is released or does not belong to this session",
+                );
+                match err {
+                    Ok(obj) => ctx.throw(obj.into_value()),
+                    Err(e) => e,
+                }
+            })
+        } else {
+            Err(Exception::throw_type(
+                ctx,
+                "expected a Uint8Array or live ImageHandle",
+            ))
+        }
+    }
+
+    fn start_clipboard_write_files<'js>(
+        self: &Rc<Self>,
+        ctx: &Ctx<'js>,
+        entries: Array<'js>,
+        options: Option<Object<'js>>,
+    ) -> rquickjs::Result<Object<'js>> {
+        self.require_creation(ctx)?;
+        let cut = match options
+            .as_ref()
+            .map(|object| object.get::<_, Option<String>>("action"))
+            .transpose()?
+            .flatten()
+            .as_deref()
+        {
+            None | Some("copy") => false,
+            Some("cut") => true,
+            _ => {
+                return Err(Exception::throw_type(
+                    ctx,
+                    "clipboard action must be copy or cut",
+                ));
+            }
+        };
+        let options = parse_write_options(ctx, options.map(Object::into_value))?;
+        let mode = if cut {
+            FileMode::ReadWrite
+        } else {
+            FileMode::Read
+        };
+        let paths = self.clipboard_system_paths(ctx, entries, mode)?;
+        self.enqueue_clipboard_request(ctx, ClipboardRequestKind::Write, |id| ClipboardOp::Write {
+            id,
+            data: ClipboardData::FileSelection { paths, cut },
+            options,
+        })
+    }
+
     fn cancel_clipboard_request<'js>(&self, ctx: &Ctx<'js>, id: u64) -> rquickjs::Result<()> {
         let Some(pending) = self.clipboard.pending.borrow_mut().remove(&id) else {
             return Ok(());
         };
-        self.clipboard
-            .ops
-            .borrow_mut()
-            .retain(|op| match op {
-                ClipboardOp::Read { id: other, .. } | ClipboardOp::Write { id: other, .. } => {
-                    *other != id
-                }
-            });
+        self.clipboard.ops.borrow_mut().retain(|op| match op {
+            ClipboardOp::Read { id: other, .. } | ClipboardOp::Write { id: other, .. } => {
+                *other != id
+            }
+        });
         self.clipboard
             .completions
             .borrow_mut()
@@ -362,10 +438,11 @@ impl Work {
             .in_flight_reads
             .borrow_mut()
             .retain(|_, other| *other != id);
-        pending
-            .reject
-            .restore(ctx)?
-            .call::<_, ()>((service_error(ctx, "Cancelled", "clipboard request cancelled")?,))
+        pending.reject.restore(ctx)?.call::<_, ()>((service_error(
+            ctx,
+            "Cancelled",
+            "clipboard request cancelled",
+        )?,))
     }
 
     pub(crate) fn next_clipboard_completion(&self) -> Option<ClipboardCompletion> {
@@ -413,7 +490,10 @@ impl Work {
     }
 
     pub(crate) fn owns_clipboard_read(&self, serial: ClipboardSerial) -> bool {
-        self.clipboard.in_flight_reads.borrow().contains_key(&serial)
+        self.clipboard
+            .in_flight_reads
+            .borrow()
+            .contains_key(&serial)
     }
 
     pub(crate) fn finish_clipboard_read(
@@ -443,6 +523,23 @@ impl Work {
                 ClipboardRequestKind::ReadImage,
                 Err(ClipboardError::Empty(_) | ClipboardError::UnavailableFormat(_)),
             ) => ClipboardResult::Image(None),
+            (ClipboardRequestKind::ReadFiles, Ok(ClipboardData::FileSelection { paths, cut }))
+                if !paths.is_empty() =>
+            {
+                ClipboardResult::Files { paths, cut }
+            }
+            (
+                ClipboardRequestKind::ReadFiles,
+                Ok(ClipboardData::FileSelection { .. })
+                | Err(
+                    ClipboardError::Empty(_)
+                    | ClipboardError::UnsupportedFormat(_)
+                    | ClipboardError::UnavailableFormat(_),
+                ),
+            ) => ClipboardResult::Files {
+                paths: Vec::new(),
+                cut: false,
+            },
             (_, Err(error)) => map_clipboard_error(error),
             (_, Ok(_)) => ClipboardResult::Err {
                 code: "UnsupportedFormat",
@@ -467,30 +564,43 @@ impl Work {
             return Ok(());
         };
         match completion.result {
-            ClipboardResult::Void => {
-                pending
-                    .resolve
-                    .restore(ctx)?
-                    .call::<_, ()>((Value::new_undefined(ctx.clone()),))
-            }
+            ClipboardResult::Void => pending
+                .resolve
+                .restore(ctx)?
+                .call::<_, ()>((Value::new_undefined(ctx.clone()),)),
             ClipboardResult::Text(Some(text)) => {
                 pending.resolve.restore(ctx)?.call::<_, ()>((text,))
             }
-            ClipboardResult::Text(None) | ClipboardResult::Image(None) => {
-                pending
-                    .resolve
-                    .restore(ctx)?
-                    .call::<_, ()>((Value::new_null(ctx.clone()),))
+            ClipboardResult::Text(None) | ClipboardResult::Image(None) => pending
+                .resolve
+                .restore(ctx)?
+                .call::<_, ()>((Value::new_null(ctx.clone()),)),
+            ClipboardResult::Files { paths, cut } => {
+                if paths.is_empty() {
+                    return pending
+                        .resolve
+                        .restore(ctx)?
+                        .call::<_, ()>((Value::new_null(ctx.clone()),));
+                }
+                match self.redeem_system_paths(ctx, &paths) {
+                    Ok(entries) => {
+                        let value = Object::new(ctx.clone())?;
+                        value.prop("action", data_property(if cut { "cut" } else { "copy" }))?;
+                        value.prop("entries", data_property(entries))?;
+                        pending.resolve.restore(ctx)?.call::<_, ()>((value,))
+                    }
+                    Err(error) if error.is_exception() => {
+                        pending.reject.restore(ctx)?.call::<_, ()>((ctx.catch(),))
+                    }
+                    Err(error) => Err(error),
+                }
             }
             ClipboardResult::Image(Some(bytes)) => {
                 let len = match u32::try_from(bytes.len()) {
                     Ok(len) if (1..=MAX_DIRECT_IMAGE_BYTES).contains(&len) => len,
                     _ => {
-                        let error = service_error(
-                            ctx,
-                            "TooLarge",
-                            "clipboard image exceeds 8 MiB limit",
-                        )?;
+                        let error =
+                            service_error(ctx, "TooLarge", "clipboard image exceeds 8 MiB limit")?;
                         return pending.reject.restore(ctx)?.call::<_, ()>((error,));
                     }
                 };
@@ -498,11 +608,8 @@ impl Work {
                 if budget.handles >= MAX_DIRECT_IMAGES
                     || len > MAX_DIRECT_BYTES_PER_SESSION - budget.bytes
                 {
-                    let error = service_error(
-                        ctx,
-                        "TooLarge",
-                        "session direct image budget exceeded",
-                    )?;
+                    let error =
+                        service_error(ctx, "TooLarge", "session direct image budget exceeded")?;
                     return pending.reject.restore(ctx)?.call::<_, ()>((error,));
                 }
                 let handle = self.image_handle(ctx, bytes, ImageLease::Direct(len))?;

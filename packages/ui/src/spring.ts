@@ -8,7 +8,7 @@ import type { Accessor, NativeNode } from "./types.js";
 /** Numeric spring tuning option accepting either a static number or a reactive accessor. */
 export type SpringNumberOption = number | Accessor<number>;
 
-/** Configurable physics parameters; all options must resolve to positive finite numbers. */
+/** Configurable spring physics and reduced-motion behavior. */
 export interface SpringPhysicsOptions {
   readonly stiffness?: SpringNumberOption | undefined;
   readonly damping?: SpringNumberOption | undefined;
@@ -17,6 +17,8 @@ export interface SpringPhysicsOptions {
   readonly precision?: SpringNumberOption | undefined;
   /** Maximum speed at rest, in target units per second. */
   readonly velocityPrecision?: SpringNumberOption | undefined;
+  /** Animate this spring even when reduced motion is enabled. */
+  readonly ignoreReducedMotion?: boolean | Accessor<boolean> | undefined;
 }
 
 /** Spring creation options including an optional mount-only starting position. */
@@ -243,9 +245,19 @@ export function createSpring(target: Accessor<number>, options: SpringOptions = 
     throw new RangeError("Spring initial value must be finite");
   }
 
+  let overrides: SpringPhysicsOptions | undefined;
   const [overrideOptions, setOverrideOptions] = createSignal<SpringPhysicsOptions | undefined>(
     undefined,
   );
+  const resolveIgnoreReducedMotion = (from: SpringPhysicsOptions | undefined) => {
+    const option = from?.ignoreReducedMotion ?? options.ignoreReducedMotion;
+    return typeof option === "function" ? option() : (option ?? false);
+  };
+  const readIgnoreReducedMotion = () => {
+    overrideOptions();
+    return resolveIgnoreReducedMotion(overrides);
+  };
+  const isReduced = () => getReducedMotion() && !readIgnoreReducedMotion();
   const currentOptions = (): SpringPhysicsOptions => {
     const overrides = overrideOptions();
     if (!overrides) return options;
@@ -280,9 +292,8 @@ export function createSpring(target: Accessor<number>, options: SpringOptions = 
   const ticker = tickerFor(tryBridgeFor());
 
   let destination = untrack(readTarget);
-  const initialReduced = untrack(getReducedMotion);
   const startFromInitial =
-    !initialReduced && rawInitial !== undefined && rawInitial !== destination;
+    !untrack(isReduced) && rawInitial !== undefined && rawInitial !== destination;
   let position = startFromInitial ? rawInitial : destination;
   let velocity = 0;
   let previousTime: number | undefined;
@@ -309,7 +320,7 @@ export function createSpring(target: Accessor<number>, options: SpringOptions = 
     },
     step(time: number): boolean {
       if (disposed) return false;
-      if (untrack(getReducedMotion)) {
+      if (untrack(isReduced)) {
         settle();
         return false;
       }
@@ -382,14 +393,14 @@ export function createSpring(target: Accessor<number>, options: SpringOptions = 
     () => resolvePhysics(currentOptions()),
     next => {
       physics = next;
-      if (!disposed && !untrack(getReducedMotion) && !atRest()) {
+      if (!disposed && !untrack(isReduced) && !atRest()) {
         activate();
       }
     },
   );
 
   createEffect(
-    () => [readTarget(), getReducedMotion()] as const,
+    () => [readTarget(), isReduced()] as const,
     ([next, reduced]) => {
       const isFirstRun = !effectInitialized;
       effectInitialized = true;
@@ -410,14 +421,14 @@ export function createSpring(target: Accessor<number>, options: SpringOptions = 
 
   const readPosition: Accessor<number> = () => {
     if (disposed) return position;
-    if (getReducedMotion()) return readTarget();
+    if (isReduced()) return readTarget();
     value();
     return position;
   };
 
   const readSettled: Accessor<boolean> = () => {
     if (disposed) return true;
-    if (getReducedMotion()) return true;
+    if (isReduced()) return true;
     settledSignal();
     return isSettled;
   };
@@ -448,7 +459,7 @@ export function createSpring(target: Accessor<number>, options: SpringOptions = 
       position = next;
       velocity = 0;
       destination = nextDestination;
-      if (untrack(getReducedMotion) || atRest()) {
+      if (untrack(isReduced) || atRest()) {
         settle();
       } else {
         setValue(position);
@@ -457,13 +468,13 @@ export function createSpring(target: Accessor<number>, options: SpringOptions = 
     },
     velocityDelta => {
       if (disposed || velocityDelta === 0) return;
-      if (untrack(getReducedMotion)) return;
+      if (untrack(isReduced)) return;
       if (!Number.isFinite(velocity + velocityDelta)) {
         throw new RangeError("Spring velocity must remain finite");
       }
       const nextDestination = syncPendingTarget();
       if (nextDestination === undefined) return;
-      if (untrack(getReducedMotion)) {
+      if (untrack(isReduced)) {
         destination = nextDestination;
         settle();
         return;
@@ -482,7 +493,7 @@ export function createSpring(target: Accessor<number>, options: SpringOptions = 
     },
     next => {
       if (disposed) return;
-      const prev = untrack(overrideOptions);
+      const prev = overrides;
       const merged: SpringPhysicsOptions = {
         stiffness: "stiffness" in next ? next.stiffness : prev?.stiffness,
         damping: "damping" in next ? next.damping : prev?.damping,
@@ -490,6 +501,8 @@ export function createSpring(target: Accessor<number>, options: SpringOptions = 
         precision: "precision" in next ? next.precision : prev?.precision,
         velocityPrecision:
           "velocityPrecision" in next ? next.velocityPrecision : prev?.velocityPrecision,
+        ignoreReducedMotion:
+          "ignoreReducedMotion" in next ? next.ignoreReducedMotion : prev?.ignoreReducedMotion,
       };
       // Validate eagerly so invalid calls fail synchronously at the call site.
       const nextPhysics = untrack(() =>
@@ -504,9 +517,17 @@ export function createSpring(target: Accessor<number>, options: SpringOptions = 
               : options.velocityPrecision,
         }),
       );
+      const reduced = untrack(() => getReducedMotion() && !resolveIgnoreReducedMotion(merged));
+      // A pending reduced-motion effect must not let old velocity survive a new exemption.
+      if (reduced || untrack(isReduced)) {
+        destination = untrack(readTarget);
+        if (disposed) return;
+        settle();
+      }
       physics = nextPhysics;
+      overrides = merged;
       setOverrideOptions(merged);
-      if (!untrack(getReducedMotion) && !atRest()) {
+      if (!reduced && !atRest()) {
         activate();
       }
     },

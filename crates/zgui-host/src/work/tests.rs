@@ -1,8 +1,18 @@
 use super::*;
 use js_runtime::{Diagnostic, JsRuntime, RuntimeLimits};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, path::PathBuf, sync::{atomic::AtomicU64, mpsc::{self, Receiver}}};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::PathBuf,
+    sync::{
+        atomic::AtomicU64,
+        mpsc::{self, Receiver},
+    },
+};
 use zgui::view::stub::StubHost;
+
+mod wave41;
 
 const DEADLINE: Duration = Duration::from_secs(5);
 static NEXT_PACKAGE: AtomicU64 = AtomicU64::new(0);
@@ -19,10 +29,18 @@ impl Assets {
         fs::create_dir(&directory).unwrap();
         let style_system = serde_json::json!({"name":"lightningcss","profile":"lightningcss-v1",
             "configDigest":format!("sha256:{:x}", Sha256::digest(b"work-tests"))});
-        let metadata = serde_json::to_vec(&serde_json::json!({"styleSystem":style_system})).unwrap();
+        let metadata =
+            serde_json::to_vec(&serde_json::json!({"styleSystem":style_system})).unwrap();
         let files = BTreeMap::from([
-            ("app.mjs", b"export const hostApiVersion = 1; export function mount() { return () => {}; }".as_slice()),
-            ("app.mjs.map", br#"{"version":3,"sources":[],"names":[],"mappings":""}"#.as_slice()),
+            (
+                "app.mjs",
+                b"export const hostApiVersion = 1; export function mount() { return () => {}; }"
+                    .as_slice(),
+            ),
+            (
+                "app.mjs.map",
+                br#"{"version":3,"sources":[],"names":[],"mappings":""}"#.as_slice(),
+            ),
             ("invalid.txt", &[0xff][..]),
             ("text.txt", "owned asset: héllo\n".as_bytes()),
             ("build-info.json", metadata.as_slice()),
@@ -38,8 +56,15 @@ impl Assets {
             "assets": ["text.txt", "invalid.txt"], "fonts": [],
             "artifactDigests": digests, "styleSystem": style_system,
         });
-        manifest["buildId"] = serde_json::json!(format!("sha256:{:x}", Sha256::digest(serde_json::to_vec(&manifest).unwrap())));
-        fs::write(directory.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        manifest["buildId"] = serde_json::json!(format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_vec(&manifest).unwrap())
+        ));
+        fs::write(
+            directory.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
         Self(directory)
     }
 
@@ -73,24 +98,40 @@ struct Session {
 
 impl Session {
     fn new(package: Rc<Package>, generation: u64) -> Self {
+        Self::from_work(WorkSession {
+            capabilities: Arc::new(package.manifest.capabilities.clone()),
+            package: Some(package),
+            generation,
+            resolved: Default::default(),
+            assets: AssetSource::Live(host_services::Executor::new(1, 8).unwrap()),
+            launch: Default::default(),
+        })
+    }
+
+    fn from_work(session: WorkSession) -> Self {
         let host = Rc::new(StubHost::default());
         let (sender, wakes) = mpsc::channel();
         let work = Work::new(
-            WorkSession {
-                capabilities: Arc::new(package.manifest.capabilities.clone()),
-                package: Some(package), generation, resolved: Default::default(),
-                assets: AssetSource::Live(host_services::Executor::new(1, 8).unwrap()),
-                launch: Default::default(),
-            },
-            HostHandle::from_rc(host.clone()), SurfaceId::new(7), Arc::new(ChannelWaker(sender)),
+            session,
+            HostHandle::from_rc(host.clone()),
+            SurfaceId::new(7),
+            Arc::new(ChannelWaker(sender)),
         );
         let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
         engine.with_context(|ctx| work.install(&ctx)).unwrap();
-        Self { work, engine, host, wakes }
+        Self {
+            work,
+            engine,
+            host,
+            wakes,
+        }
     }
 
     fn script(&mut self, source: &str) -> String {
-        self.engine.with_context(|ctx| ctx.eval::<rquickjs::Coerced<String>, _>(source)).unwrap().0
+        self.engine
+            .with_context(|ctx| ctx.eval::<rquickjs::Coerced<String>, _>(source))
+            .unwrap()
+            .0
     }
 
     fn id(&mut self, name: &str) -> u64 {
@@ -98,16 +139,23 @@ impl Session {
     }
 
     fn completion(&self) -> Completion {
-        let wake = self.wakes.recv_timeout(DEADLINE).expect("executor did not publish a completion");
+        let wake = self
+            .wakes
+            .recv_timeout(DEADLINE)
+            .expect("executor did not publish a completion");
         match wake {
             WakeReason::ReactiveWork { surfaces } => assert_eq!(&*surfaces, &[SurfaceId::new(7)]),
             other => panic!("unexpected executor wake: {other:?}"),
         }
-        self.work.next_completion().expect("wake must follow completion publication")
+        self.work
+            .next_completion()
+            .expect("wake must follow completion publication")
     }
 
     fn settle(&mut self, completion: Completion) {
-        self.engine.with_context(|ctx| self.work.settle(&ctx, completion)).unwrap();
+        self.engine
+            .with_context(|ctx| self.work.settle(&ctx, completion))
+            .unwrap();
     }
 
     fn invoke_next(&mut self) -> Result<(), Diagnostic> {
@@ -124,21 +172,36 @@ impl Session {
     fn jobs(&mut self) {
         let pump = self.engine.pump_jobs();
         assert!(pump.diagnostics.is_empty(), "{:?}", pump.diagnostics);
-        assert!(!pump.has_pending_jobs, "finite test Promise chain did not drain");
+        assert!(
+            !pump.has_pending_jobs,
+            "finite test Promise chain did not drain"
+        );
         assert!(!pump.budget_exhausted);
     }
 
     fn root_token(&mut self) -> Rc<()> {
         let token = Rc::new(());
         let retained = token.clone();
-        self.engine.with_context(|ctx| {
-            ctx.globals().set("rootToken", Func::from(move || { drop(retained.clone()); }))
-        }).unwrap();
+        self.engine
+            .with_context(|ctx| {
+                ctx.globals().set(
+                    "rootToken",
+                    Func::from(move || {
+                        drop(retained.clone());
+                    }),
+                )
+            })
+            .unwrap();
         token
     }
 
     fn collect(&mut self) {
-        self.engine.with_context(|ctx| { ctx.run_gc(); Ok(()) }).unwrap();
+        self.engine
+            .with_context(|ctx| {
+                ctx.run_gc();
+                Ok(())
+            })
+            .unwrap();
     }
 }
 
@@ -168,7 +231,11 @@ fn preflight_rejects_timer_frame_and_request_without_retaining_roots() {
         rejected.join(',');
     "#), "TypeError,TypeError,TypeError");
     session.collect();
-    assert_eq!(Rc::strong_count(&token), 1, "rejected callbacks retained a JS root");
+    assert_eq!(
+        Rc::strong_count(&token),
+        1,
+        "rejected callbacks retained a JS root"
+    );
     assert_eq!(session.work.counts(), (0, 0, 0));
     assert_eq!(session.host.live_timers(), 0);
     assert_eq!(session.host.pending_frames(), 0);
@@ -181,7 +248,8 @@ fn first_frame_callback_cancels_later_native_fired_callback_in_ready_batch() {
     let assets = Assets::new();
     let mut session = Session::new(assets.package(), 2);
     session.work.mounted();
-    session.script(r#"
+    session.script(
+        r#"
         globalThis.events = [];
         globalThis.first = requestAnimationFrame(timestamp => {
             events.push(`first:${timestamp}`);
@@ -191,13 +259,18 @@ fn first_frame_callback_cancels_later_native_fired_callback_in_ready_batch() {
         globalThis.second = requestAnimationFrame(() => events.push('cancelled callback ran'));
         globalThis.third = requestAnimationFrame(timestamp => events.push(`third:${timestamp}`));
         'scheduled';
-    "#);
+    "#,
+    );
     for name in ["first", "second", "third"] {
         let id = session.id(name);
         session.work.fire(id, Arguments::Frame(12.5));
     }
     assert_eq!(session.work.counts(), (0, 3, 0));
-    assert_eq!(session.script("events.length"), "0", "native firing must not enter JS");
+    assert_eq!(
+        session.script("events.length"),
+        "0",
+        "native firing must not enter JS"
+    );
     session.invoke_next().unwrap();
     assert_eq!(session.work.counts(), (0, 1, 0));
     session.invoke_next().unwrap();
@@ -218,7 +291,8 @@ fn successful_and_throwing_one_shots_release_callback_roots() {
         ("requestAnimationFrame", Arguments::Frame(42.25), true),
     ] {
         let token = session.root_token();
-        session.script(&format!(r#"
+        session.script(&format!(
+            r#"
             globalThis.calls = 0;
             globalThis.oneShot = {schedule}((token => () => {{
                 token(); calls++;
@@ -226,13 +300,22 @@ fn successful_and_throwing_one_shots_release_callback_roots() {
             }})(rootToken));
             delete globalThis.rootToken;
             'scheduled';
-        "#));
+        "#
+        ));
         session.collect();
-        assert_eq!(Rc::strong_count(&token), 2, "scheduled callback did not retain its function closure");
+        assert_eq!(
+            Rc::strong_count(&token),
+            2,
+            "scheduled callback did not retain its function closure"
+        );
         session.work.mounted();
         let id = session.id("oneShot");
         session.work.fire(id, arguments);
-        assert_eq!(Rc::strong_count(&token), 2, "ready callback lost its function root");
+        assert_eq!(
+            Rc::strong_count(&token),
+            2,
+            "ready callback lost its function root"
+        );
         let result = session.invoke_next();
         if throws {
             assert!(result.unwrap_err().message.contains("one-shot failure"));
@@ -240,7 +323,11 @@ fn successful_and_throwing_one_shots_release_callback_roots() {
             result.unwrap();
         }
         session.collect();
-        assert_eq!(Rc::strong_count(&token), 1, "finished callback retained its JS closure");
+        assert_eq!(
+            Rc::strong_count(&token),
+            1,
+            "finished callback retained its JS closure"
+        );
         assert_eq!(session.script("calls"), "1");
         assert_eq!(session.work.counts(), (0, 0, 0));
         session.work.fire(id, arguments);
@@ -253,12 +340,14 @@ fn cancellation_wins_after_worker_success_but_before_owner_delivery() {
     let assets = Assets::new();
     let mut session = Session::new(assets.package(), 4);
     session.work.mounted();
-    session.script(r#"
+    session.script(
+        r#"
         globalThis.outcome = [];
         globalThis.request = __zguiServices.readTextAsset('text.txt');
         request.promise.then(text => outcome.push(text), error => outcome.push(error.code));
         'requested';
-    "#);
+    "#,
+    );
     assert_eq!(session.work.counts(), (0, 0, 1));
     let completion = session.completion();
     assert_eq!(completion.result.as_ref().unwrap(), "owned asset: héllo\n");
@@ -281,29 +370,40 @@ fn stale_generation_and_duplicate_completions_cannot_settle_a_new_request() {
 
     let mut session = Session::new(assets.package(), 6);
     session.work.mounted();
-    session.script(r#"
+    session.script(
+        r#"
         globalThis.outcome = [];
         globalThis.first = __zguiServices.readTextAsset('text.txt');
         first.promise.then(text => outcome.push(`first:${text}`));
         'requested';
-    "#);
+    "#,
+    );
     let first = session.completion();
-    assert_eq!(stale.request_id, first.request_id, "exercise ID reuse across generations");
+    assert_eq!(
+        stale.request_id, first.request_id,
+        "exercise ID reuse across generations"
+    );
     session.settle(stale);
     session.jobs();
     assert_eq!(session.script("outcome.length"), "0");
     assert_eq!(session.work.counts(), (0, 0, 1));
-    let duplicate = Completion { generation: first.generation, request_id: first.request_id, result: Ok("duplicate".into()) };
+    let duplicate = Completion {
+        generation: first.generation,
+        request_id: first.request_id,
+        result: Ok("duplicate".into()),
+    };
     session.settle(first);
     session.jobs();
     assert_eq!(session.script("outcome.length"), "1");
     assert_eq!(session.work.counts(), (0, 0, 0));
 
-    session.script(r#"
+    session.script(
+        r#"
         globalThis.second = __zguiServices.readTextAsset('text.txt');
         second.promise.then(text => outcome.push(`second:${text}`));
         'requested';
-    "#);
+    "#,
+    );
     let second = session.completion();
     assert_ne!(duplicate.request_id, second.request_id);
     session.settle(duplicate);
@@ -312,7 +412,10 @@ fn stale_generation_and_duplicate_completions_cannot_settle_a_new_request() {
     assert_eq!(session.work.counts(), (0, 0, 1));
     session.settle(second);
     session.jobs();
-    assert_eq!(session.script("JSON.stringify(outcome)"), "[\"first:owned asset: héllo\\n\",\"second:owned asset: héllo\\n\"]");
+    assert_eq!(
+        session.script("JSON.stringify(outcome)"),
+        "[\"first:owned asset: héllo\\n\",\"second:owned asset: héllo\\n\"]"
+    );
     assert_eq!(session.work.counts(), (0, 0, 0));
 }
 
@@ -339,7 +442,10 @@ fn real_executor_success_and_error_settle_promises_and_release_resolver_roots() 
     session.settle(failure);
     assert_eq!(session.work.counts(), (0, 0, 0));
     session.jobs();
-    assert_eq!(session.script("JSON.stringify(outcome)"), "[[\"success\",\"owned asset: héllo\\n\"],[\"error\",\"InvalidUtf8\",true]]");
+    assert_eq!(
+        session.script("JSON.stringify(outcome)"),
+        "[[\"success\",\"owned asset: héllo\\n\"],[\"error\",\"InvalidUtf8\",true]]"
+    );
     session.script("success.cancel(); failure.cancel(); 'already settled'");
     session.jobs();
     assert_eq!(session.script("outcome.length"), "2");
@@ -350,14 +456,23 @@ fn stopping_rejects_new_work_but_existing_cancellation_is_idempotent() {
     let assets = Assets::new();
     let mut session = Session::new(assets.package(), 8);
     session.work.mounted();
-    session.script(r#"
+    session.script(
+        r#"
         globalThis.timer = setTimeout(() => { throw Error('stopped timer ran'); }, 0);
         globalThis.frame = requestAnimationFrame(() => { throw Error('stopped frame ran'); });
         globalThis.request = __zguiServices.readTextAsset('text.txt');
         'scheduled';
-    "#);
+    "#,
+    );
     let completion = session.completion();
-    let cancellation = session.work.requests.borrow().get(&completion.request_id).unwrap().cancelled.clone();
+    let cancellation = session
+        .work
+        .requests
+        .borrow()
+        .get(&completion.request_id)
+        .unwrap()
+        .cancelled
+        .clone();
     session.work.begin_stop();
     assert!(cancellation.load(Ordering::Acquire));
     assert_eq!(session.script(r#"

@@ -1,8 +1,11 @@
 import { getOwner, onCleanup } from "#solid";
+import type { DroppedSystemEntry } from "@hewel/zgui/dnd";
 
 export interface ActivationInfo {
   readonly args: readonly string[];
   readonly cwd: string | null;
+  /** Existing path operands, scoped like external drops. Close each entry's directory when done. */
+  readonly systemEntries: readonly DroppedSystemEntry[];
 }
 
 interface HostActivation {

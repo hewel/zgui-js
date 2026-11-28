@@ -24,6 +24,9 @@ use std::{
 pub const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 /// Maximum bytes in one streaming line, excluding its LF delimiter.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
+/// Maximum regular input descriptors installed at consecutive child slots starting at 3.
+pub const MAX_INPUT_FDS: usize = 16;
+const FIRST_INPUT_FD: libc::c_int = 3;
 
 /// Determines how output is delivered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +119,25 @@ impl Process {
         mode: Mode,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Self> {
+        Self::spawn_with_fds(program, args, Vec::new(), mode, wake)
+    }
+
+    /// Schedules literal execution with read-only regular inputs at child FDs `3 + i`.
+    ///
+    /// The caller authorizes the recipient and supplies independently opened
+    /// descriptions. Ownership is transferred to the worker even on launch failure.
+    ///
+    /// # Errors
+    ///
+    /// Invalid inputs and scratch reservation errors are returned synchronously.
+    /// Launch and output errors arrive as [`Event::Error`].
+    pub fn spawn_with_fds(
+        program: String,
+        args: Vec<String>,
+        fds: Vec<OwnedFd>,
+        mode: Mode,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Self> {
         validate_program(&program)?;
         if args.iter().any(|arg| arg.as_bytes().contains(&0)) {
             return Err(io::Error::new(
@@ -123,12 +145,13 @@ impl Process {
                 "command arguments cannot contain NUL",
             ));
         }
+        let inputs = ChildInputs::new(fds)?;
         let worker =
             Worker::start(
                 "zgui-command",
                 MAX_OUTPUT_BYTES,
                 wake,
-                move |publisher| match run(program, args, mode, publisher) {
+                move |publisher| match run(program, args, inputs, mode, publisher) {
                     Ok(event) => event,
                     Err(error) => Some(Event::Error(error)),
                 },
@@ -188,9 +211,104 @@ unsafe impl Send for Argv {}
 // SAFETY: the same immutable allocations remain valid for all shared readers.
 unsafe impl Sync for Argv {}
 
-fn spawn_exact(path: &Path, args: &Arc<Argv>) -> io::Result<Child> {
+struct ChildInputs(Vec<OwnedFd>);
+
+impl ChildInputs {
+    fn new(inputs: Vec<OwnedFd>) -> io::Result<Self> {
+        use rustix::fs::{FileType, OFlags, fcntl_getfl, fstat};
+
+        if inputs.len() > MAX_INPUT_FDS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many child input descriptors",
+            ));
+        }
+        let scratch = FIRST_INPUT_FD + inputs.len() as libc::c_int + 4;
+        let mut copies = Vec::with_capacity(inputs.len());
+        for fd in &inputs {
+            let flags = fcntl_getfl(fd)?;
+            if FileType::from_raw_mode(fstat(fd)?.st_mode) != FileType::RegularFile
+                || flags.contains(OFlags::PATH)
+                || flags & OFlags::ACCMODE != OFlags::RDONLY
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "child input is not a read-only regular file",
+                ));
+            }
+            copies.push(rustix::io::fcntl_dupfd_cloexec(fd, scratch)?);
+        }
+        Ok(Self(copies))
+    }
+
+    fn exec(&self, argv: &Argv, path: &CString) -> io::Result<()> {
+        if self.0.is_empty() {
+            return argv.exec(path);
+        }
+        let first_scratch = FIRST_INPUT_FD + self.0.len() as libc::c_int + 4;
+        let mut saved = [-1; MAX_INPUT_FDS];
+        // SAFETY: operates only in the forked child on integer descriptor slots.
+        // All captured Rust allocations are read-only and the syscalls do not lock.
+        unsafe {
+            if libc::syscall(
+                libc::SYS_close_range,
+                FIRST_INPUT_FD as libc::c_uint,
+                libc::c_uint::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            ) < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // std creates its exec-error socketpair inside spawn(), after our
+            // scratch plan was built. Rescue any original slot (including that
+            // socket) before overwriting it and restore it if execv returns.
+            // A rescued socket remains open until successful exec makes it CLOEXEC.
+            for (i, slot) in saved[..self.0.len()].iter_mut().enumerate() {
+                *slot = libc::fcntl(
+                    FIRST_INPUT_FD + i as libc::c_int,
+                    libc::F_DUPFD_CLOEXEC,
+                    first_scratch,
+                );
+                if *slot < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() != Some(libc::EBADF) {
+                        return Err(error);
+                    }
+                }
+            }
+            let mut installed = 0;
+            let result = (|| {
+                for (i, fd) in self.0.iter().enumerate() {
+                    let target = FIRST_INPUT_FD + i as libc::c_int;
+                    // Scratch descriptors are strictly above the child input range.
+                    if libc::dup2(fd.as_raw_fd(), target) < 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    installed += 1;
+                }
+                argv.exec(path)
+            })();
+            for (i, &original) in saved[..installed].iter().enumerate() {
+                let target = FIRST_INPUT_FD + i as libc::c_int;
+                if original >= 0 {
+                    // Reinstall the CLOEXEC original, including std's error socket.
+                    while libc::dup3(original, target, libc::O_CLOEXEC) < 0
+                        && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+                    {
+                    }
+                } else {
+                    libc::close(target);
+                }
+            }
+            result
+        }
+    }
+}
+
+fn spawn_exact(path: &Path, args: &Arc<Argv>, inputs: &Arc<ChildInputs>) -> io::Result<Child> {
     let executable = CString::new(path.as_os_str().as_bytes())?;
     let args = Arc::clone(args);
+    let inputs = Arc::clone(inputs);
     let mut command = Command::new(path);
     command
         .process_group(0)
@@ -199,22 +317,24 @@ fn spawn_exact(path: &Path, args: &Arc<Argv>) -> io::Result<Child> {
         .stderr(Stdio::piped());
     // SAFETY: no allocation, locks or global modification in the post-fork
     // callback. execv, unlike execvp, never interprets ENOEXEC via a shell.
-    unsafe { command.pre_exec(move || args.exec(&executable)) };
+    unsafe { command.pre_exec(move || inputs.exec(&args, &executable)) };
     command.spawn()
 }
 
 fn launch(
     program: String,
     args: Vec<String>,
+    inputs: ChildInputs,
     publisher: &Publisher<Event>,
 ) -> io::Result<Option<Child>> {
     if publisher.stopped() {
         return Ok(None);
     }
     let argv = Arc::new(Argv::new(program, args)?);
+    let inputs = Arc::new(inputs);
     let program = Path::new(OsStr::from_bytes(argv.strings[0].as_bytes()));
     if program.is_absolute() {
-        return spawn_exact(program, &argv).map(Some);
+        return spawn_exact(program, &argv, &inputs).map(Some);
     }
     let path = env::var_os("PATH").unwrap_or_default();
     let mut denied = None;
@@ -224,7 +344,7 @@ fn launch(
         }
         let path = directory.join(program);
         let result = match fs::metadata(&path) {
-            Ok(metadata) if metadata.is_file() => spawn_exact(&path, &argv),
+            Ok(metadata) if metadata.is_file() => spawn_exact(&path, &argv, &inputs),
             Ok(_) => continue,
             Err(error) => Err(error),
         };
@@ -470,10 +590,11 @@ fn as_text(bytes: Vec<u8>) -> Result<String, ServiceError> {
 fn run(
     program: String,
     args: Vec<String>,
+    inputs: ChildInputs,
     mode: Mode,
     publisher: &Publisher<Event>,
 ) -> Result<Option<Event>, ServiceError> {
-    let Some(child) = launch(program, args, publisher)? else {
+    let Some(child) = launch(program, args, inputs, publisher)? else {
         return Ok(None);
     };
     let mut group = Group::new(child)?;
@@ -847,5 +968,153 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn child_inputs_keep_independent_offsets_and_do_not_leak_unrelated_fds() {
+        use std::io::{Seek, SeekFrom};
+        let dir = TempDir::new();
+        let input = dir.join("data");
+        fs::write(&input, b"alpha\nbeta\n").unwrap();
+        let mut first = fs::File::open(&input).unwrap();
+        first.seek(SeekFrom::Start(6)).unwrap();
+        let second = fs::File::open(&input).unwrap();
+        let extra = rustix::io::fcntl_dupfd_cloexec(&second, 80).unwrap();
+        let (wake, inbox) = waiter();
+        let process = Process::spawn_with_fds(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                r#"test ! -e "/proc/$$/fd/$1" || exit 20
+IFS= read -r first <&3 || exit 21
+IFS= read -r second <&4 || exit 22
+printf '%s:%s\n' "$first" "$second"
+cat /proc/self/fd/3 /proc/self/fd/4"#
+                    .into(),
+                "test".into(),
+                extra.as_raw_fd().to_string(),
+            ],
+            vec![first.into(), second.into()],
+            Mode::Buffered,
+            wake,
+        )
+        .unwrap();
+        assert_eq!(
+            observe(&inbox, || process.try_recv()),
+            Event::Output(Output {
+                status: Some(0),
+                stdout: "beta:alpha\nalpha\nbeta\nalpha\nbeta\n".into(),
+                stderr: String::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn descriptor_spawn_still_reports_exec_failure_and_refuses_wrong_input_types() {
+        let dir = TempDir::new();
+        let input = dir.join("data");
+        fs::write(&input, b"data").unwrap();
+        let (wake, inbox) = waiter();
+        let options = [
+            fs::File::open(input.parent().unwrap()).unwrap(),
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&input)
+                .unwrap(),
+        ];
+        for file in options {
+            let error = Process::spawn_with_fds(
+                "/bin/true".into(),
+                vec![],
+                vec![file.into()],
+                Mode::Buffered,
+                wake.clone(),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        let fds: Vec<_> = (0..=MAX_INPUT_FDS)
+            .map(|_| fs::File::open(&input).unwrap().into())
+            .collect();
+        assert_eq!(
+            Process::spawn_with_fds(
+                "/bin/true".into(),
+                vec![],
+                fds,
+                Mode::Buffered,
+                wake.clone()
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let fds = (0..MAX_INPUT_FDS)
+            .map(|_| fs::File::open(&input).unwrap().into())
+            .collect();
+        let process = Process::spawn_with_fds(
+            dir.join("missing").to_str().unwrap().into(),
+            vec![],
+            fds,
+            Mode::Buffered,
+            wake,
+        )
+        .unwrap();
+        let Event::Error(error) = observe(&inbox, || process.try_recv()) else {
+            panic!("exec failure must not become a normal child exit");
+        };
+        assert!(error.message.contains("os error 2"), "{error:?}");
+    }
+
+    #[test]
+    fn journalctl_can_open_an_inherited_sample_when_available() {
+        fn journal_in(root: &Path, recurse: bool) -> Option<fs::File> {
+            fs::read_dir(root).ok()?.flatten().find_map(|entry| {
+                let kind = entry.file_type().ok()?;
+                if recurse && kind.is_dir() {
+                    journal_in(&entry.path(), false)
+                } else if kind.is_file() && entry.path().extension() == Some(OsStr::new("journal"))
+                {
+                    fs::File::open(entry.path()).ok()
+                } else {
+                    None
+                }
+            })
+        }
+        if !Path::new("/usr/bin/journalctl").is_file() {
+            return;
+        }
+        let journal = env::var_os("ZGUI_TEST_JOURNAL")
+            .and_then(|path| fs::File::open(path).ok())
+            .or_else(|| journal_in(Path::new("/var/log/journal"), true))
+            .or_else(|| journal_in(Path::new("/run/log/journal"), true));
+        let Some(journal) = journal else {
+            return;
+        };
+        let (wake, inbox) = waiter();
+        let process = Process::spawn_with_fds(
+            "/usr/bin/journalctl".into(),
+            [
+                "--file=/proc/self/fd/3",
+                "--lines=1",
+                "--output=json",
+                "--no-pager",
+                "--quiet",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            vec![journal.into()],
+            Mode::Buffered,
+            wake,
+        )
+        .unwrap();
+        let Event::Output(output) = observe(&inbox, || process.try_recv()) else {
+            panic!("journalctl did not return output");
+        };
+        assert_eq!(output.status, Some(0), "{}", output.stderr);
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&output.stdout)
+                .is_ok_and(|value| value.is_object())
+        );
     }
 }

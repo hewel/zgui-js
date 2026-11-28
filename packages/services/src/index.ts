@@ -1,3 +1,7 @@
+import type { DroppedFileHandle, DroppedSystemEntry } from "@hewel/zgui/dnd";
+import type { FileHandle } from "./files.js";
+import type { SystemEntryRef } from "./system-files.js";
+import { ownedRead } from "./owned-read.js";
 import type { FrameStreamHandle } from "@hewel/zgui/frame-stream";
 export type { FrameStreamHandle } from "@hewel/zgui/frame-stream";
 
@@ -21,6 +25,11 @@ declare const globalThis: {
     readClipboardText(): HostRequest<string | null>;
     writeClipboardText(text: string, options?: ClipboardWriteOptions): HostRequest<void>;
     readClipboardImage(): HostRequest<ImageHandle | null>;
+    readClipboardSystemEntries(): HostRequest<ClipboardSystemEntries | null>;
+    writeClipboardSystemEntries(
+      entries: readonly SystemEntryRef[],
+      options?: WriteClipboardSystemEntriesOptions,
+    ): HostRequest<void>;
     writeClipboardImage(
       source: Uint8Array | ImageHandle,
       options?: ClipboardWriteOptions,
@@ -143,10 +152,19 @@ export interface UnixSocketOptions {
   onClose?(error: HostServiceError | null): void;
 }
 
+/** Native handles that can supply a read-only regular-file descriptor. */
+export type ReadableFileSource = SystemEntryRef | FileHandle | DroppedFileHandle;
+
+export type HandoffDescriptorSpec =
+  | { readonly role: "regular-input"; readonly source: ReadableFileSource }
+  | { readonly role: "archive-destination"; readonly source: SystemEntryRef };
+
 /** An open or connecting Unix domain socket. */
 export interface UnixSocket {
   /** Queues UTF-8 text; length mode sends it with kind 0x00. */
   send(text: string): void;
+  /** Queues a length-framed 0x03 transfer. Requires a descriptor handoff recipient grant. */
+  sendDescriptorHandoff(headerJson: string, descriptors: readonly HandoffDescriptorSpec[]): void;
   /** Stops callback delivery without waiting for the connection to close. */
   close(): void;
 }
@@ -170,11 +188,15 @@ export interface CommandResult {
 /** Capture stdout and stderr until the command completes (the default). */
 export interface BufferedCommandOptions {
   stream?: false;
+  /** Read-only regular files installed at child descriptors 3, 4, … in order. */
+  readonly fds?: readonly ReadableFileSource[];
 }
 
 /** Receive stdout and stderr one line at a time instead of buffering them. */
 export interface StreamingCommandOptions {
   stream: true;
+  /** Read-only regular files installed at child descriptors 3, 4, … in order. */
+  readonly fds?: readonly ReadableFileSource[];
   onStdout?(line: string): void;
   onStderr?(line: string): void;
   /** Reports the process exit code, or null if it did not exit normally. */
@@ -298,35 +320,7 @@ export function readClipboardImage(): HostRequest<ImageHandle | null> {
  * reads and releasing any resolved `ImageHandle` on owner cleanup.
  */
 export function clipboardReadImage(): Promise<ImageHandle | null> {
-  const request = readClipboardImage();
-  let disposed = false;
-  let resolvedHandle: ImageHandle | null = null;
-  if (getOwner()) {
-    onCleanup(() => {
-      disposed = true;
-      request.cancel();
-      if (resolvedHandle) {
-        resolvedHandle.release();
-        resolvedHandle = null;
-      }
-    });
-  }
-  return request.promise.then(
-    handle => {
-      if (disposed) {
-        handle?.release();
-        return null;
-      }
-      resolvedHandle = handle;
-      return handle;
-    },
-    (reason: unknown) => {
-      if (disposed && reason instanceof Error && "code" in reason && reason.code === "Cancelled") {
-        return null;
-      }
-      throw reason;
-    },
-  );
+  return ownedRead(readClipboardImage(), handle => handle.release());
 }
 
 /** Write PNG image bytes or a live `ImageHandle` to the system clipboard. */
@@ -335,6 +329,37 @@ export function writeClipboardImage(
   options?: ClipboardWriteOptions,
 ): HostRequest<void> {
   return globalThis.__zguiServices.writeClipboardImage(source, options);
+}
+
+export type ClipboardFileAction = "copy" | "cut";
+
+export interface ClipboardSystemEntries {
+  readonly action: ClipboardFileAction;
+  readonly entries: readonly DroppedSystemEntry[];
+}
+
+export interface WriteClipboardSystemEntriesOptions extends ClipboardWriteOptions {
+  readonly action?: ClipboardFileAction;
+}
+
+/** Read scoped clipboard entries; release them with `entry.dir.close()`. Cut grants no write access. */
+export function readClipboardSystemEntries(): HostRequest<ClipboardSystemEntries | null> {
+  return globalThis.__zguiServices.readClipboardSystemEntries();
+}
+
+/** Read clipboard entries, cancelling and closing them when the caller's Solid owner is disposed. */
+export function clipboardReadSystemEntries(): Promise<ClipboardSystemEntries | null> {
+  return ownedRead(readClipboardSystemEntries(), selection => {
+    for (const entry of selection.entries) entry.dir.close();
+  });
+}
+
+/** Offer granted paths without following final symlinks. Cut requires writable entry authority. */
+export function writeClipboardSystemEntries(
+  entries: readonly SystemEntryRef[],
+  options?: WriteClipboardSystemEntriesOptions,
+): HostRequest<void> {
+  return globalThis.__zguiServices.writeClipboardSystemEntries(entries, options);
 }
 
 export { openDatabase, openKvStore } from "./sqlite.js";
@@ -390,14 +415,21 @@ export {
   listTrash,
   listVolumes,
   loadCachedThumbnail,
+  loadSystemImage,
   openDroppedSystemDirectory,
   openExternal,
   openSystemDirectory,
   openSystemDirectoryDialog,
   persistSystemGrant,
+  readSystemFileBytes,
+  readSystemFileText,
+  registerSystemImage,
   restoreSystemGrant,
+  saveCachedThumbnail,
   startFileJob,
   startOutboundSystemDrag,
+  startRenameJob,
+  watchSystemDirectory,
   watchVolumes,
 } from "./system-files.js";
 export type {
@@ -409,15 +441,24 @@ export type {
   OpenExternalTarget,
   OutboundSystemDragOptions,
   ReadSystemDirOptions,
+  ReadSystemFileBytesOptions,
+  ReadSystemFileTextOptions,
+  RenameItem,
+  RenameItemResult,
+  RenameOutcome,
+  RenameReport,
+  SaveThumbnailOptions,
   SystemDirHandle,
   SystemDirPage,
   SystemEntryInfo,
   SystemEntryKind,
   SystemEntryRef,
   SystemVolume,
+  SystemWatchBatch,
   ThumbnailOptions,
   ThumbnailSize,
   TrashEntry,
+  WatchSystemDirectoryOptions,
 } from "./system-files.js";
 
 export { connectWebSocket, createScopedFetch, httpRequest, openEventStream } from "./network.js";

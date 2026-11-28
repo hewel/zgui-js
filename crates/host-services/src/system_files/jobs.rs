@@ -12,6 +12,7 @@ use std::{
 };
 
 use super::path::{Access, Leaf, Scope, encode_name, fd_path, path_error};
+use super::{RenameItem, RenameReport, rename};
 use super::{Root, Trash, TrashEntry, trash::unavailable};
 use crate::{ServiceError, files::map_io_error};
 
@@ -44,6 +45,10 @@ pub enum Job {
     Move {
         sources: Vec<EntryRef>,
         destination: EntryRef,
+    },
+    Rename {
+        directory: EntryRef,
+        items: Vec<RenameItem>,
     },
     RemovePermanent {
         entries: Vec<EntryRef>,
@@ -123,6 +128,7 @@ pub struct Progress {
 pub enum JobResult {
     Done,
     Trash(Vec<TrashEntry>),
+    Rename(RenameReport),
 }
 
 /// Execute a POSIX job on the caller's I/O worker. The callbacks run on that worker.
@@ -134,7 +140,9 @@ pub fn run_job(
     mut progress: impl FnMut(&Progress),
 ) -> Result<JobResult, ServiceError> {
     let mut run = Run::new(cancelled, &mut conflict, &mut progress);
-    run.check()?;
+    if !matches!(&job, Job::Rename { .. }) {
+        run.check()?;
+    }
     let trash = || trash.ok_or_else(|| unavailable("no home Trash directory is configured"));
     match job {
         Job::Copy {
@@ -145,6 +153,9 @@ pub fn run_job(
             sources,
             destination,
         } => run.transfer(sources, &destination, Transfer::Move)?,
+        Job::Rename { directory, items } => {
+            return rename::run(directory, items, &mut run).map(JobResult::Rename);
+        }
         Job::Trash { entries } => trash()?.put(entries, &mut run)?,
         Job::ListTrash { roots } => return Ok(JobResult::Trash(trash()?.list(&roots, &run)?)),
         Job::RestoreFromTrash { ids, roots } => trash()?.restore(ids, &roots, &mut run)?,
@@ -496,7 +507,7 @@ pub(super) fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn remove_tree(
+pub(super) fn remove_tree(
     path: &Path,
     meta: &Metadata,
     recursive: bool,

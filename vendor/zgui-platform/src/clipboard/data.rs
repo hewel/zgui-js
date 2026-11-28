@@ -35,6 +35,8 @@ pub enum ClipboardFormat {
     Html,
     /// A list of file paths.
     FileList,
+    /// A file selection with copy or cut intent.
+    FileSelection,
     /// An image.
     Image,
 }
@@ -61,6 +63,13 @@ pub enum ClipboardData {
     },
     /// A list of file paths.
     FileList(Vec<PathBuf>),
+    /// A selection of files; cut is an intent hint, not authority to delete them.
+    FileSelection {
+        /// The selected local paths.
+        paths: Vec<PathBuf>,
+        /// Whether the selection was cut rather than copied.
+        cut: bool,
+    },
     /// An image, as encoded bytes with the media type that says how to decode them.
     ///
     /// Encoded rather than decoded because this crate has no image decoder and must not acquire
@@ -81,6 +90,7 @@ impl ClipboardData {
             Self::Text(_) => ClipboardFormat::Text,
             Self::Html { .. } => ClipboardFormat::Html,
             Self::FileList(_) => ClipboardFormat::FileList,
+            Self::FileSelection { .. } => ClipboardFormat::FileSelection,
             Self::Image { .. } => ClipboardFormat::Image,
         }
     }
@@ -131,6 +141,14 @@ mod tests {
         assert_eq!(
             ClipboardData::FileList(Vec::new()).format(),
             ClipboardFormat::FileList
+        );
+        assert_eq!(
+            ClipboardData::FileSelection {
+                paths: vec!["/file".into()],
+                cut: true
+            }
+            .format(),
+            ClipboardFormat::FileSelection
         );
     }
 

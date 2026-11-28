@@ -585,3 +585,360 @@ fn cross_device_directory_move_preserves_entries_added_after_copying_a_subdirect
     assert_eq!(fs::read(dest.0.join("tree/left/copied")).unwrap(), b"L");
     assert_eq!(fs::read(dest.0.join("tree/right/copied")).unwrap(), b"RR");
 }
+
+#[test]
+fn authorized_regular_input_has_fresh_offsets_and_bounded_reads() {
+    use std::{
+        ffi::CString,
+        fs::File,
+        io::{Read, Seek, SeekFrom},
+        os::{
+            fd::AsRawFd,
+            unix::{ffi::OsStrExt, net::UnixListener},
+        },
+    };
+    let temp = Temp::new();
+    let grant = temp.0.join("grant");
+    let another = temp.0.join("other");
+    fs::create_dir(&grant).unwrap();
+    fs::create_dir(&another).unwrap();
+    fs::write(another.join("input"), "éabc").unwrap();
+    fs::write(grant.join("invalid"), [0xff]).unwrap();
+    symlink("../other/input", grant.join("link")).unwrap();
+    let fifo = CString::new(grant.join("fifo").as_os_str().as_bytes()).unwrap();
+    // SAFETY: fifo is a live NUL-terminated filesystem pathname.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let _socket = UnixListener::bind(grant.join("socket")).unwrap();
+    let mut scope = Scope::new(Root::open(&grant, FileMode::ReadWrite).unwrap());
+    assert_eq!(
+        scope.open_regular_input("link").unwrap_err().code,
+        "E_PATH_ESCAPE"
+    );
+    scope.add_root(Root::open(&another, FileMode::Read).unwrap());
+    for path in ["", "fifo", "socket"] {
+        assert_eq!(
+            scope.open_regular_input(path).unwrap_err().code,
+            "InvalidPath"
+        );
+    }
+    let mut first = File::from(scope.open_regular_input("link").unwrap());
+    let mut second = File::from(scope.open_regular_input("link").unwrap());
+    symlink(
+        format!("/proc/self/fd/{}", first.as_raw_fd()),
+        grant.join("magic"),
+    )
+    .unwrap();
+    assert_eq!(
+        scope.open_regular_input("magic").unwrap_err().code,
+        "E_PATH_ESCAPE"
+    );
+    first.seek(SeekFrom::Start(2)).unwrap();
+    let mut bytes = [0; 2];
+    second.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, "é".as_bytes());
+    let mut rest = String::new();
+    first.read_to_string(&mut rest).unwrap();
+    assert_eq!(rest, "abc");
+    assert_eq!(scope.read_file_text("link", 5).unwrap(), "éabc");
+    assert_eq!(
+        scope.read_file_text("link", 4).unwrap_err().code,
+        "TooLarge"
+    );
+    assert_eq!(
+        scope.read_file_text("invalid", 1).unwrap_err().code,
+        "InvalidUtf8"
+    );
+    assert_eq!(scope.read_file_bytes("link", 3, 50).unwrap(), b"bc");
+    assert!(scope.read_file_bytes("link", 50, 3).unwrap().is_empty());
+    assert_eq!(
+        scope.read_file_bytes("link", u64::MAX, 1).unwrap_err().code,
+        "InvalidOffset"
+    );
+    let dir = scope.open_archive_destination_dir("").unwrap();
+    assert!(
+        rustix::io::fcntl_getfd(&dir)
+            .unwrap()
+            .contains(rustix::io::FdFlags::CLOEXEC)
+    );
+    assert!(File::from(dir).metadata().unwrap().is_dir());
+    let read_only = Scope::new(Root::open(&grant, FileMode::Read).unwrap());
+    assert_eq!(
+        read_only.open_archive_destination_dir("").unwrap_err().code,
+        "E_CAPABILITY"
+    );
+}
+
+fn rename_items(pairs: &[(&str, &str)]) -> Vec<host_services::system_files::RenameItem> {
+    pairs
+        .iter()
+        .map(
+            |(source, destination)| host_services::system_files::RenameItem {
+                source_name: (*source).into(),
+                destination_name: (*destination).into(),
+            },
+        )
+        .collect()
+}
+
+#[test]
+fn rename_cycles_and_case_changes_use_only_same_parent_basenames() {
+    use host_services::system_files::{EntryRef, Job, JobResult, RenameOutcome, run_job};
+    use std::sync::atomic::AtomicBool;
+    let temp = Temp::new();
+    fs::write(temp.0.join("a"), b"A").unwrap();
+    fs::create_dir(temp.0.join("b")).unwrap();
+    fs::write(temp.0.join("b/file"), b"B").unwrap();
+    fs::write(temp.0.join("c"), b"C").unwrap();
+    fs::write(temp.0.join("case"), b"same").unwrap();
+    let scope = Scope::new(Root::open(&temp.0, FileMode::ReadWrite).unwrap());
+    let run = |pairs: &[(&str, &str)]| {
+        run_job(
+            Job::Rename {
+                directory: EntryRef::new(scope.clone(), String::new()),
+                items: rename_items(pairs),
+            },
+            None,
+            &AtomicBool::new(false),
+            |_| panic!("not an external conflict"),
+            |_| {},
+        )
+    };
+    for invalid in [
+        vec![("a", "../escape")],
+        vec![("a", "\\x2e\\x2e")],
+        vec![("a", "\\x00")],
+        vec![("a", "same"), ("b", "\\x73ame")],
+        vec![("a", "a"), ("\\x61", "b")],
+    ] {
+        assert_eq!(run(&invalid).unwrap_err().code, "InvalidPath");
+    }
+    let JobResult::Rename(report) =
+        run(&[("a", "b"), ("b", "c"), ("c", "a"), ("case", "Case")]).unwrap()
+    else {
+        panic!("expected per-item outcomes");
+    };
+    assert!(
+        report
+            .items
+            .iter()
+            .all(|item| item.outcome == RenameOutcome::Completed)
+    );
+    assert_eq!(fs::read(temp.0.join("a")).unwrap(), b"C");
+    assert_eq!(fs::read(temp.0.join("b")).unwrap(), b"A");
+    assert_eq!(fs::read(temp.0.join("c/file")).unwrap(), b"B");
+    assert_eq!(fs::read(temp.0.join("Case")).unwrap(), b"same");
+    assert!(!temp.0.join("case").exists());
+    assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 4);
+}
+
+#[test]
+fn late_rename_collision_rolls_back_publications_and_preserves_external_backup() {
+    use host_services::system_files::{
+        ConflictAction, ConflictResolution, EntryRef, Job, JobResult, RenameOutcome, run_job,
+    };
+    use std::sync::atomic::AtomicBool;
+    let temp = Temp::new();
+    for name in ["a", "b", "c", "external"] {
+        fs::write(temp.0.join(name), name).unwrap();
+    }
+    let scope = Scope::new(Root::open(&temp.0, FileMode::ReadWrite).unwrap());
+    let JobResult::Rename(report) = run_job(
+        Job::Rename {
+            directory: EntryRef::new(scope, String::new()),
+            items: rename_items(&[("a", "first"), ("b", "obstruction"), ("c", "external")]),
+        },
+        None,
+        &AtomicBool::new(false),
+        |conflict| {
+            assert_eq!(conflict.destination_path, "external");
+            // This target was previously checked and is not approved for overwrite.
+            fs::write(temp.0.join("obstruction"), b"another writer").unwrap();
+            ConflictResolution {
+                action: ConflictAction::Overwrite,
+                apply_to_all: false,
+            }
+        },
+        |_| {},
+    )
+    .unwrap() else {
+        panic!("expected rename report");
+    };
+    assert_eq!(report.items[0].outcome, RenameOutcome::RolledBack);
+    assert!(matches!(
+        report.items[1].outcome,
+        RenameOutcome::Failed {
+            code: "AlreadyExists",
+            ..
+        }
+    ));
+    assert_eq!(report.items[2].outcome, RenameOutcome::RolledBack);
+    for name in ["a", "b", "c", "external"] {
+        assert_eq!(fs::read_to_string(temp.0.join(name)).unwrap(), name);
+    }
+    assert_eq!(
+        fs::read(temp.0.join("obstruction")).unwrap(),
+        b"another writer"
+    );
+    assert!(!temp.0.join("first").exists());
+    assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 5);
+}
+
+#[test]
+fn watch_reports_encoded_immediate_names_and_invalidates_the_original_directory() {
+    use host_services::system_files::SystemDirectoryWatcher;
+    use std::{
+        ffi::OsStr,
+        os::unix::ffi::OsStrExt,
+        sync::{Arc, mpsc},
+        time::{Duration, Instant},
+    };
+    for move_dir in [true, false] {
+        let temp = Temp::new();
+        let watched = temp.0.join("watched");
+        fs::create_dir_all(watched.join("nested")).unwrap();
+        let scope = Scope::new(Root::open(&temp.0, FileMode::Read).unwrap());
+        let confined = Scope::new(scope.root().clone().confine_to_entry(OsStr::new("watched")));
+        assert_eq!(
+            SystemDirectoryWatcher::start(&confined, "watched", 10, Arc::new(|| {}))
+                .unwrap_err()
+                .code,
+            "E_CAPABILITY"
+        );
+        let (tx, inbox) = mpsc::channel();
+        let watch = SystemDirectoryWatcher::start(
+            &scope,
+            "watched",
+            10,
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .unwrap();
+        fs::write(watched.join("nested/no-event"), b"nested").unwrap();
+        fs::write(watched.join(OsStr::from_bytes(b"bad-\xff")), b"visible").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let await_batch =
+            |accept: &dyn Fn(&host_services::system_files::SystemWatchBatch) -> bool| {
+                loop {
+                    if let Some(batch) = watch.try_recv() {
+                        assert!(batch.events.iter().all(|event| !event.path.contains('/')));
+                        if accept(&batch) {
+                            break batch;
+                        }
+                    }
+                    inbox
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .expect("system watcher wake");
+                }
+            };
+        let batch =
+            await_batch(&|batch| batch.events.iter().any(|event| event.path == "bad-\\xff"));
+        assert!(batch.events.iter().all(|event| event.path == "bad-\\xff"));
+        if move_dir {
+            fs::rename(&watched, temp.0.join("moved")).unwrap();
+        } else {
+            fs::remove_dir_all(&watched).unwrap();
+        }
+        let terminal = await_batch(&|batch| batch.invalidated);
+        assert!(terminal.events.is_empty());
+        fs::create_dir(&watched).unwrap();
+        assert!(watch.try_recv().is_none());
+    }
+}
+
+#[test]
+fn preview_keeps_seeded_bytes_across_rename_and_coalesces_scripted_watch_overflow() {
+    use host_services::{
+        files::{WatchEvent, WatchEventKind},
+        system_files::{
+            ConflictResolution, EntryRef, Job, JobResult, PreviewSystemFiles, RenameOutcome,
+            SystemWatchBatch,
+        },
+    };
+    use std::{
+        path::Path,
+        sync::{Arc, atomic::AtomicBool},
+    };
+    let root = Path::new("/fixture");
+    let mut preview = PreviewSystemFiles::default();
+    preview.seed_file_bytes(&root.join("row"), Arc::from(b"hello".as_slice()));
+    preview.seed_file(&root.join("large"), 1 << 40);
+    let scope = Scope::new(preview.open(root, FileMode::ReadWrite).unwrap());
+    let entry = |name: &str| EntryRef::new(scope.clone(), name.into());
+    assert_eq!(
+        preview.read_file_text(&entry("row"), 4).unwrap_err().code,
+        "TooLarge"
+    );
+    assert_eq!(
+        preview
+            .read_file_bytes(&entry("large"), (1 << 40) - 1, 12)
+            .unwrap(),
+        [0]
+    );
+    let JobResult::Rename(report) = preview
+        .run_job(
+            Job::Rename {
+                directory: entry(""),
+                items: rename_items(&[("row", "large"), ("large", "row")]),
+            },
+            &AtomicBool::new(false),
+            |_| ConflictResolution::CANCEL,
+            |_| {},
+        )
+        .unwrap()
+    else {
+        panic!("expected preview rename report")
+    };
+    assert!(
+        report
+            .items
+            .iter()
+            .all(|item| item.outcome == RenameOutcome::Completed)
+    );
+    assert_eq!(
+        preview.read_file_bytes(&entry("large"), 2, 8).unwrap(),
+        b"llo"
+    );
+    let watch = preview
+        .watch_directory(&entry(""), 10, Arc::new(|| {}))
+        .unwrap();
+    let events = (0..5000)
+        .map(|i| WatchEvent {
+            path: format!("row-{i}"),
+            kind: WatchEventKind::Create,
+        })
+        .collect();
+    preview
+        .trigger_directory_watch(
+            root,
+            SystemWatchBatch {
+                events,
+                ..SystemWatchBatch::default()
+            },
+        )
+        .unwrap();
+    preview
+        .trigger_directory_watch(
+            root,
+            SystemWatchBatch {
+                events: vec![WatchEvent {
+                    path: "large".into(),
+                    kind: WatchEventKind::Modify,
+                }],
+                ..SystemWatchBatch::default()
+            },
+        )
+        .unwrap();
+    let overflow = watch.try_recv().unwrap();
+    assert!(overflow.rescan && overflow.events.is_empty() && !overflow.invalidated);
+    preview
+        .trigger_directory_watch(
+            root,
+            SystemWatchBatch {
+                invalidated: true,
+                ..SystemWatchBatch::default()
+            },
+        )
+        .unwrap();
+    assert!(watch.try_recv().unwrap().invalidated);
+}

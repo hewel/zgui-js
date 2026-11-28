@@ -1,8 +1,16 @@
-use std::{cell::{OnceCell, RefCell}, collections::BTreeMap, error::Error, fs, path::{Path, PathBuf}, rc::Rc, sync::Arc};
 use crate::bounded_fs::{self, BoundedReadError};
 use crate::runtime_paths::{canonical_absolute, socket_name, template};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::BTreeMap,
+    error::Error,
+    fs,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 const MAX_RESOURCE_BYTES: u64 = 64 * 1024 * 1024;
@@ -164,19 +172,30 @@ impl SystemFilesCapabilities {
             && (!other.thumbnails || self.thumbnails)
             && (!other.open_external || self.open_external)
             && other.directories.iter().all(|wanted| {
-                self.directories.iter().any(|grant| grant.path == wanted.path &&
-                    (grant.mode == wanted.mode || grant.mode == host_services::files::FileMode::ReadWrite))
+                self.directories.iter().any(|grant| {
+                    grant.path == wanted.path
+                        && (grant.mode == wanted.mode
+                            || grant.mode == host_services::files::FileMode::ReadWrite)
+                })
             })
     }
 }
 
-fn is_true(value: &bool) -> bool { *value }
+fn is_true(value: &bool) -> bool {
+    *value
+}
 
-fn default_allow_bookmarks() -> bool { true }
+fn default_allow_bookmarks() -> bool {
+    true
+}
 
 impl Default for FilesCapabilities {
     fn default() -> Self {
-        Self { directories: Vec::new(), allow_bookmarks: true, read_only_grants: false }
+        Self {
+            directories: Vec::new(),
+            allow_bookmarks: true,
+            read_only_grants: false,
+        }
     }
 }
 
@@ -186,7 +205,9 @@ impl FilesCapabilities {
         self.directories.is_empty() && self.allow_bookmarks && !self.read_only_grants
     }
 
-    pub(crate) fn workspace_grant_ceiling(&self) -> host_services::files::grants::WorkspaceGrantCeiling {
+    pub(crate) fn workspace_grant_ceiling(
+        &self,
+    ) -> host_services::files::grants::WorkspaceGrantCeiling {
         use host_services::files::grants::WorkspaceGrantCeiling;
         if !self.allow_bookmarks {
             WorkspaceGrantCeiling::Disabled
@@ -231,7 +252,10 @@ pub struct NetworkCapabilities {
 }
 }
 
-fn parse_canonical_network_origin(entry: &str, field: &str) -> std::result::Result<host_services::network::Origin, String> {
+fn parse_canonical_network_origin(
+    entry: &str,
+    field: &str,
+) -> std::result::Result<host_services::network::Origin, String> {
     let origin = host_services::network::Origin::parse_manifest_entry(entry)
         .map_err(|e| format!("invalid {field} entry {entry:?}: {e}"))?;
     if origin.to_string() != *entry {
@@ -252,13 +276,17 @@ impl NetworkCapabilities {
             && !self.allow_private_networks
     }
 
-    pub(crate) fn to_origin_rules(&self) -> std::result::Result<Vec<host_services::network::OriginRule>, String> {
+    pub(crate) fn to_origin_rules(
+        &self,
+    ) -> std::result::Result<Vec<host_services::network::OriginRule>, String> {
         let mut rules = Vec::with_capacity(self.origins.len() + self.origin_rules.len());
         let mut seen = std::collections::BTreeSet::new();
         for entry in &self.origins {
             let origin = parse_canonical_network_origin(entry, "capabilities.network.origins")?;
             if !seen.insert(origin.clone()) {
-                return Err(format!("duplicate capabilities.network.origins entry: {entry:?}"));
+                return Err(format!(
+                    "duplicate capabilities.network.origins entry: {entry:?}"
+                ));
             }
             rules.push(host_services::network::OriginRule {
                 origin,
@@ -267,7 +295,8 @@ impl NetworkCapabilities {
             });
         }
         for rule in &self.origin_rules {
-            let origin = parse_canonical_network_origin(&rule.origin, "capabilities.network.originRules")?;
+            let origin =
+                parse_canonical_network_origin(&rule.origin, "capabilities.network.originRules")?;
             if !seen.insert(origin.clone()) {
                 return Err(format!(
                     "duplicate capabilities.network origin rule: {:?}",
@@ -283,7 +312,9 @@ impl NetworkCapabilities {
         Ok(rules)
     }
 
-    pub(crate) fn to_origin_policy(&self) -> std::result::Result<host_services::network::OriginPolicy, String> {
+    pub(crate) fn to_origin_policy(
+        &self,
+    ) -> std::result::Result<host_services::network::OriginPolicy, String> {
         let rules = self.to_origin_rules()?;
         host_services::network::OriginPolicy::from_rules(rules)
             .map_err(|e| format!("invalid capabilities.network policy: {e}"))
@@ -305,6 +336,36 @@ pub(crate) fn valid_file_directory_path(path: &str) -> bool {
         t.split('/')
             .all(|part| crate::runtime_paths::safe_segment(part) && !part.contains('$'))
     })
+}
+
+crate::schema::object_struct! {
+/// Base-package recipients trusted to receive scoped descriptors.
+#[derive(Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct DescriptorHandoffCapabilities {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unix_sockets: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub named_sockets: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
+}
+}
+
+impl DescriptorHandoffCapabilities {
+    fn is_empty(&self) -> bool {
+        self.unix_sockets.is_empty() && self.named_sockets.is_empty() && self.commands.is_empty()
+    }
+
+    fn covers(&self, other: &Self) -> bool {
+        [
+            (&self.unix_sockets, &other.unix_sockets),
+            (&self.named_sockets, &other.named_sockets),
+            (&self.commands, &other.commands),
+        ]
+        .into_iter()
+        .all(|(allowed, requested)| requested.iter().all(|entry| allowed.contains(entry)))
+    }
 }
 
 crate::schema::object_struct! {
@@ -330,6 +391,9 @@ pub struct Capabilities {
     /// Exact command names the session may invoke.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<String>,
+    /// Explicit recipients for descriptor handoff, also authorized as endpoints or commands.
+    #[serde(skip_serializing_if = "DescriptorHandoffCapabilities::is_empty")]
+    pub descriptor_handoff: DescriptorHandoffCapabilities,
     /// Allows the session to expose a host control channel.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub control_channel: bool,
@@ -364,6 +428,7 @@ impl Capabilities {
             && self.unix_sockets.is_empty()
             && self.named_sockets.is_empty()
             && self.commands.is_empty()
+            && self.descriptor_handoff.is_empty()
             && !self.control_channel
             && !self.single_instance
             && self.clipboard.is_empty()
@@ -375,24 +440,37 @@ impl Capabilities {
 
     pub(crate) fn validate(&self) -> Result<()> {
         if !self.network.is_empty() {
-            self.network.to_origin_policy().map_err(Box::<dyn Error>::from)?;
+            self.network
+                .to_origin_policy()
+                .map_err(Box::<dyn Error>::from)?;
         }
         let mut seen_dbs = std::collections::BTreeSet::new();
         for name in &self.sqlite.databases {
             if !host_services::sqlite::is_valid_database_name(name) || !seen_dbs.insert(name) {
-                return Err(format!("invalid or duplicate capabilities.sqlite.databases entry: {name:?}").into());
+                return Err(format!(
+                    "invalid or duplicate capabilities.sqlite.databases entry: {name:?}"
+                )
+                .into());
             }
         }
         let mut seen_dirs = std::collections::BTreeSet::new();
         for grant in &self.files.directories {
             if !valid_file_directory_path(&grant.path) || !seen_dirs.insert(&grant.path) {
-                return Err(format!("invalid or duplicate capabilities.files.directories entry: {:?}", grant.path).into());
+                return Err(format!(
+                    "invalid or duplicate capabilities.files.directories entry: {:?}",
+                    grant.path
+                )
+                .into());
             }
         }
         let mut seen_system_dirs = std::collections::BTreeSet::new();
         for grant in &self.system_files.directories {
             if !valid_file_directory_path(&grant.path) || !seen_system_dirs.insert(&grant.path) {
-                return Err(format!("invalid or duplicate capabilities.systemFiles.directories entry: {:?}", grant.path).into());
+                return Err(format!(
+                    "invalid or duplicate capabilities.systemFiles.directories entry: {:?}",
+                    grant.path
+                )
+                .into());
             }
         }
         for (name, entries) in [
@@ -404,14 +482,47 @@ impl Capabilities {
             let mut seen = std::collections::BTreeSet::new();
             for entry in entries {
                 let valid = match name {
-                    "commands" => !entry.trim_matches(' ').is_empty() && !entry.chars().any(char::is_control),
+                    "commands" => {
+                        !entry.trim_matches(' ').is_empty() && !entry.chars().any(char::is_control)
+                    }
                     "namedSockets" => socket_name(entry),
                     _ => canonical_absolute(entry) || template(entry).is_some(),
                 };
                 if !valid || !seen.insert(entry) {
-                    return Err(
-                        format!("invalid or duplicate capabilities.{name} entry: {entry:?}").into(),
-                    );
+                    return Err(format!(
+                        "invalid or duplicate capabilities.{name} entry: {entry:?}"
+                    )
+                    .into());
+                }
+            }
+        }
+        for (field, recipients, allowed) in [
+            (
+                "unixSockets",
+                &self.descriptor_handoff.unix_sockets,
+                &self.unix_sockets,
+            ),
+            (
+                "namedSockets",
+                &self.descriptor_handoff.named_sockets,
+                &self.named_sockets,
+            ),
+            (
+                "commands",
+                &self.descriptor_handoff.commands,
+                &self.commands,
+            ),
+        ] {
+            let mut seen = std::collections::BTreeSet::new();
+            for entry in recipients {
+                if !seen.insert(entry)
+                    || !allowed.contains(entry)
+                    || (field == "commands"
+                        && host_services::command::validate_program(entry).is_err())
+                {
+                    return Err(format!(
+                        "invalid, duplicate, or unauthorized capabilities.descriptorHandoff.{field} entry: {entry:?}"
+                    ).into());
                 }
             }
         }
@@ -435,6 +546,9 @@ impl Capabilities {
         if !self.system_files.covers(&overlay.system_files) {
             return Err("overlay cannot grant capabilities.systemFiles".into());
         }
+        if !self.descriptor_handoff.covers(&overlay.descriptor_handoff) {
+            return Err("overlay cannot grant capabilities.descriptorHandoff".into());
+        }
         let merge_vec = |a: &[String], b: &[String]| -> Vec<String> {
             let mut set = std::collections::BTreeSet::new();
             set.extend(a.iter().cloned());
@@ -442,7 +556,12 @@ impl Capabilities {
             set.into_iter().collect()
         };
         let mut file_dirs = BTreeMap::new();
-        for grant in self.files.directories.iter().chain(&overlay.files.directories) {
+        for grant in self
+            .files
+            .directories
+            .iter()
+            .chain(&overlay.files.directories)
+        {
             let entry = file_dirs.entry(grant.path.clone()).or_insert(grant.mode);
             if matches!(grant.mode, host_services::files::FileMode::ReadWrite) {
                 *entry = host_services::files::FileMode::ReadWrite;
@@ -450,12 +569,22 @@ impl Capabilities {
         }
         let network = if overlay.network.is_empty() {
             self.network.clone()
-        } else if self.network.is_empty() && self.network.origin_rules.is_empty() && overlay.network.origin_rules.is_empty() {
+        } else if self.network.is_empty()
+            && self.network.origin_rules.is_empty()
+            && overlay.network.origin_rules.is_empty()
+        {
             overlay.network.clone()
         } else {
             let mut by_origin: BTreeMap<String, (bool, bool)> = BTreeMap::new();
-            for rule in self.network.to_origin_rules()?.into_iter().chain(overlay.network.to_origin_rules()?) {
-                let entry = by_origin.entry(rule.origin.canonical()).or_insert((false, false));
+            for rule in self
+                .network
+                .to_origin_rules()?
+                .into_iter()
+                .chain(overlay.network.to_origin_rules()?)
+            {
+                let entry = by_origin
+                    .entry(rule.origin.canonical())
+                    .or_insert((false, false));
                 entry.0 |= rule.allow_insecure_http;
                 entry.1 |= rule.allow_private_networks;
             }
@@ -463,10 +592,12 @@ impl Capabilities {
                 origins: Vec::new(),
                 origin_rules: by_origin
                     .into_iter()
-                    .map(|(origin, (allow_insecure_http, allow_private_networks))| NetworkOriginRule {
-                        origin,
-                        allow_insecure_http,
-                        allow_private_networks,
+                    .map(|(origin, (allow_insecure_http, allow_private_networks))| {
+                        NetworkOriginRule {
+                            origin,
+                            allow_insecure_http,
+                            allow_private_networks,
+                        }
                     })
                     .collect(),
                 allow_insecure_http: false,
@@ -480,6 +611,7 @@ impl Capabilities {
             unix_sockets: merge_vec(&self.unix_sockets, &overlay.unix_sockets),
             named_sockets: merge_vec(&self.named_sockets, &overlay.named_sockets),
             commands: merge_vec(&self.commands, &overlay.commands),
+            descriptor_handoff: self.descriptor_handoff.clone(),
             control_channel: self.control_channel || overlay.control_channel,
             single_instance: self.single_instance,
             clipboard: ClipboardCapabilities {
@@ -665,30 +797,58 @@ impl Package {
     pub fn load(path: &Path) -> Result<Self> {
         let directory = path.canonicalize()?;
         let status_path = if fs::symlink_metadata(path)?.file_type().is_symlink() {
-            Some(path.parent().unwrap_or(Path::new(".")).canonicalize()?.join(".zgui-native-status.json"))
-        } else if directory.parent().and_then(|parent| parent.file_name()).is_some_and(|name| name == ".zgui-generations") {
-            directory.parent().and_then(|parent| parent.parent()).map(|root| root.join(".zgui-native-status.json"))
-        } else { None };
-        if !directory.is_dir() { return Err("bundle root is not a directory".into()); }
+            Some(
+                path.parent()
+                    .unwrap_or(Path::new("."))
+                    .canonicalize()?
+                    .join(".zgui-native-status.json"),
+            )
+        } else if directory
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .is_some_and(|name| name == ".zgui-generations")
+        {
+            directory
+                .parent()
+                .and_then(|parent| parent.parent())
+                .map(|root| root.join(".zgui-native-status.json"))
+        } else {
+            None
+        };
+        if !directory.is_dir() {
+            return Err("bundle root is not a directory".into());
+        }
         let manifest: Manifest = serde_json::from_slice(&resource(&directory, "manifest.json")?)?;
-        if manifest.schema_version != SCHEMA_VERSION || manifest.host_api_version != HOST_API_VERSION {
+        if manifest.schema_version != SCHEMA_VERSION
+            || manifest.host_api_version != HOST_API_VERSION
+        {
             return Err("unsupported package schema or host API version".into());
         }
         if manifest.id.is_empty()
-            || manifest.id.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}') != manifest.id
+            || manifest
+                .id
+                .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+                != manifest.id
             || manifest.id.chars().any(char::is_control)
         {
-            return Err("package ID must be a non-empty, trimmed string without control characters".into());
+            return Err(
+                "package ID must be a non-empty, trimmed string without control characters".into(),
+            );
         }
         if let Some(window) = &manifest.window {
             window.validate()?;
         }
         manifest.capabilities.validate()?;
-        if manifest.style_system.name != "lightningcss" || manifest.style_system.profile != "lightningcss-v1"
-            || !valid_digest(&manifest.style_system.config_digest) {
+        if manifest.style_system.name != "lightningcss"
+            || manifest.style_system.profile != "lightningcss-v1"
+            || !valid_digest(&manifest.style_system.config_digest)
+        {
             return Err("unsupported style system/profile or invalid config digest".into());
         }
-        let is_bytecode = match (manifest.bytecode_format.as_deref(), manifest.quickjs_abi.as_deref()) {
+        let is_bytecode = match (
+            manifest.bytecode_format.as_deref(),
+            manifest.quickjs_abi.as_deref(),
+        ) {
             (None, None) => false,
             (Some(fmt), Some(abi)) => {
                 if fmt != js_runtime::BYTECODE_FORMAT {
@@ -714,7 +874,9 @@ impl Package {
             }
         };
         let module_ext = if is_bytecode { ".qjsb" } else { ".mjs" };
-        if !valid_digest(&manifest.build_id) { return Err("invalid package buildId".into()); }
+        if !valid_digest(&manifest.build_id) {
+            return Err("invalid package buildId".into());
+        }
         if manifest.chunks.len() > MAX_CHUNKS {
             return Err(format!("package exceeds maximum chunk count ({MAX_CHUNKS})").into());
         }
@@ -722,8 +884,14 @@ impl Package {
             return Err(format!("package exceeds maximum worker count ({MAX_WORKERS})").into());
         }
         let mut files = BTreeMap::new();
-        let chunk_resources = manifest.chunks.iter().flat_map(|chunk| [chunk.path.as_str(), chunk.source_map.as_str()]);
-        let worker_resources = manifest.workers.iter().flat_map(|worker| [worker.path.as_str(), worker.source_map.as_str()]);
+        let chunk_resources = manifest
+            .chunks
+            .iter()
+            .flat_map(|chunk| [chunk.path.as_str(), chunk.source_map.as_str()]);
+        let worker_resources = manifest
+            .workers
+            .iter()
+            .flat_map(|worker| [worker.path.as_str(), worker.source_map.as_str()]);
         for name in std::iter::once(manifest.entry.as_str())
             .chain(std::iter::once(manifest.source_map.as_str()))
             .chain(chunk_resources)
@@ -735,11 +903,21 @@ impl Package {
             if name == "manifest.json" || files.contains_key(name) {
                 return Err(format!("duplicate or reserved resource: {name}").into());
             }
-            let expected = manifest.artifact_digests.get(name).ok_or_else(|| format!("missing artifact digest: {name}"))?;
-            if !valid_digest(expected) { return Err(format!("invalid artifact digest: {name}").into()); }
+            let expected = manifest
+                .artifact_digests
+                .get(name)
+                .ok_or_else(|| format!("missing artifact digest: {name}"))?;
+            if !valid_digest(expected) {
+                return Err(format!("invalid artifact digest: {name}").into());
+            }
             let bytes = resource(&directory, name)?;
             let actual = digest(&bytes);
-            if &actual != expected { return Err(format!("artifact integrity mismatch for {name}: expected {expected}, got {actual}").into()); }
+            if &actual != expected {
+                return Err(format!(
+                    "artifact integrity mismatch for {name}: expected {expected}, got {actual}"
+                )
+                .into());
+            }
             files.insert(name.to_owned(), bytes);
         }
         if files.len() != manifest.artifact_digests.len() {
@@ -747,16 +925,35 @@ impl Package {
         }
         verify_inventory(&directory, &directory, &files)?;
         let mut identity = serde_json::to_value(&manifest)?;
-        identity.as_object_mut().ok_or("manifest must be an object")?.remove("buildId");
+        identity
+            .as_object_mut()
+            .ok_or("manifest must be an object")?
+            .remove("buildId");
         let actual = digest(&canonical_bytes(&identity)?);
-        if actual != manifest.build_id { return Err(format!("package integrity mismatch: expected {}, got {actual}", manifest.build_id).into()); }
+        if actual != manifest.build_id {
+            return Err(format!(
+                "package integrity mismatch: expected {}, got {actual}",
+                manifest.build_id
+            )
+            .into());
+        }
         let mut families = std::collections::BTreeSet::new();
         let mut font_bytes = 0;
-        if manifest.fonts.len() > 16 { return Err("package exceeds 16 font mappings".into()); }
+        if manifest.fonts.len() > 16 {
+            return Err("package exceeds 16 font mappings".into());
+        }
         for font in &manifest.fonts {
-            if font.family.trim().is_empty() || font.family.len() > 128 || font.family.chars().any(char::is_control)
-                || !families.insert(font.family.to_lowercase()) || !manifest.assets.contains(&font.path) {
-                return Err(format!("invalid, duplicate or undeclared font mapping: {}", font.family).into());
+            if font.family.trim().is_empty()
+                || font.family.len() > 128
+                || font.family.chars().any(char::is_control)
+                || !families.insert(font.family.to_lowercase())
+                || !manifest.assets.contains(&font.path)
+            {
+                return Err(format!(
+                    "invalid, duplicate or undeclared font mapping: {}",
+                    font.family
+                )
+                .into());
             }
             let bytes = &files[&font.path];
             font_bytes += bytes.len();
@@ -767,12 +964,19 @@ impl Package {
         let style_identity = serde_json::to_value(&manifest.style_system)?;
         {
             let name = "build-info.json";
-            let bytes = files.remove(name).ok_or_else(|| format!("missing metadata: {name}"))?;
+            let bytes = files
+                .remove(name)
+                .ok_or_else(|| format!("missing metadata: {name}"))?;
             let value: serde_json::Value = serde_json::from_slice(&bytes)?;
             drop(bytes);
-            if !value.is_object() { return Err(format!("{name} must be a JSON object").into()); }
+            if !value.is_object() {
+                return Err(format!("{name} must be a JSON object").into());
+            }
             if value.get("styleSystem") != Some(&style_identity) {
-                return Err(format!("{name} styleSystem identity is missing or differs from manifest").into());
+                return Err(format!(
+                    "{name} styleSystem identity is missing or differs from manifest"
+                )
+                .into());
             }
         }
         if !manifest.entry.ends_with(module_ext) {
@@ -792,13 +996,19 @@ impl Package {
         } else {
             EntryPayload::Source(Arc::from(String::from_utf8(entry_bytes)?))
         };
-        let map_bytes = files.remove(&manifest.source_map).ok_or("missing source map")?;
+        let map_bytes = files
+            .remove(&manifest.source_map)
+            .ok_or("missing source map")?;
         let source_map_digest = digest(&map_bytes);
         // The decoder defaults missing fields, accepting even `{}`; require a
         // recognized map document and validate its mappings eagerly, then drop
         // the decoded table until a diagnostic stack trace actually needs it.
         if !sourcemap::is_sourcemap_slice(&map_bytes) {
-            return Err(format!("invalid source map {}: unrecognized source map document", manifest.source_map).into());
+            return Err(format!(
+                "invalid source map {}: unrecognized source map document",
+                manifest.source_map
+            )
+            .into());
         }
         let validated_map = sourcemap::DecodedMap::from_reader(map_bytes.as_slice())
             .map_err(|error| format!("invalid source map {}: {error}", manifest.source_map))?;
@@ -807,9 +1017,15 @@ impl Package {
         let mut chunks = BTreeMap::new();
         for chunk in &manifest.chunks {
             if !chunk.path.ends_with(module_ext) || !chunk.source_map.ends_with(".map") {
-                return Err(format!("invalid chunk declaration: {} / {}", chunk.path, chunk.source_map).into());
+                return Err(format!(
+                    "invalid chunk declaration: {} / {}",
+                    chunk.path, chunk.source_map
+                )
+                .into());
             }
-            let chunk_bytes = files.remove(&chunk.path).ok_or_else(|| format!("missing chunk: {}", chunk.path))?;
+            let chunk_bytes = files
+                .remove(&chunk.path)
+                .ok_or_else(|| format!("missing chunk: {}", chunk.path))?;
             let chunk_digest = digest(&chunk_bytes);
             if is_bytecode {
                 if chunk_bytes.is_empty() {
@@ -820,10 +1036,16 @@ impl Package {
                 let _ = std::str::from_utf8(&chunk_bytes)?;
             }
             drop(chunk_bytes);
-            let chunk_map_bytes = files.remove(&chunk.source_map).ok_or_else(|| format!("missing chunk source map: {}", chunk.source_map))?;
+            let chunk_map_bytes = files
+                .remove(&chunk.source_map)
+                .ok_or_else(|| format!("missing chunk source map: {}", chunk.source_map))?;
             let chunk_map_digest = digest(&chunk_map_bytes);
             if !sourcemap::is_sourcemap_slice(&chunk_map_bytes) {
-                return Err(format!("invalid source map {}: unrecognized source map document", chunk.source_map).into());
+                return Err(format!(
+                    "invalid source map {}: unrecognized source map document",
+                    chunk.source_map
+                )
+                .into());
             }
             let validated = sourcemap::DecodedMap::from_reader(chunk_map_bytes.as_slice())
                 .map_err(|error| format!("invalid source map {}: {error}", chunk.source_map))?;
@@ -848,12 +1070,18 @@ impl Package {
                 || !worker.path.ends_with(module_ext)
                 || !worker.source_map.ends_with(".map")
             {
-                return Err(format!("invalid worker declaration: {} ({})", worker.name, worker.path).into());
+                return Err(format!(
+                    "invalid worker declaration: {} ({})",
+                    worker.name, worker.path
+                )
+                .into());
             }
             if workers.contains_key(&worker.name) {
                 return Err(format!("duplicate worker declaration: {}", worker.name).into());
             }
-            let worker_bytes = files.remove(&worker.path).ok_or_else(|| format!("missing worker: {}", worker.path))?;
+            let worker_bytes = files
+                .remove(&worker.path)
+                .ok_or_else(|| format!("missing worker: {}", worker.path))?;
             let worker_digest = digest(&worker_bytes);
             if is_bytecode {
                 if worker_bytes.is_empty() {
@@ -863,10 +1091,16 @@ impl Package {
                 let _ = std::str::from_utf8(&worker_bytes)?;
             }
             drop(worker_bytes);
-            let worker_map_bytes = files.remove(&worker.source_map).ok_or_else(|| format!("missing worker source map: {}", worker.source_map))?;
+            let worker_map_bytes = files
+                .remove(&worker.source_map)
+                .ok_or_else(|| format!("missing worker source map: {}", worker.source_map))?;
             let worker_map_digest = digest(&worker_map_bytes);
             if !sourcemap::is_sourcemap_slice(&worker_map_bytes) {
-                return Err(format!("invalid source map {}: unrecognized source map document", worker.source_map).into());
+                return Err(format!(
+                    "invalid source map {}: unrecognized source map document",
+                    worker.source_map
+                )
+                .into());
             }
             let validated = sourcemap::DecodedMap::from_reader(worker_map_bytes.as_slice())
                 .map_err(|error| format!("invalid source map {}: {error}", worker.source_map))?;
@@ -885,16 +1119,33 @@ impl Package {
                 },
             );
         }
-        let styles: Arc<[Stylesheet]> = manifest.styles.iter().map(|name| {
-            Ok(Stylesheet {
-                path: Arc::from(name.as_str()),
-                css: Arc::from(String::from_utf8(files.remove(name).ok_or("missing stylesheet")?)?),
+        let styles: Arc<[Stylesheet]> = manifest
+            .styles
+            .iter()
+            .map(|name| {
+                Ok(Stylesheet {
+                    path: Arc::from(name.as_str()),
+                    css: Arc::from(String::from_utf8(
+                        files.remove(name).ok_or("missing stylesheet")?,
+                    )?),
+                })
             })
-        }).collect::<Result<Vec<_>>>()?.into();
-        let generated_entry = directory.join(&manifest.entry).to_string_lossy().into_owned();
-        let assets = manifest.assets.iter().map(|name| {
-            (name.clone(), Arc::from(files.remove(name).expect("verified declared asset")))
-        }).collect();
+            .collect::<Result<Vec<_>>>()?
+            .into();
+        let generated_entry = directory
+            .join(&manifest.entry)
+            .to_string_lossy()
+            .into_owned();
+        let assets = manifest
+            .assets
+            .iter()
+            .map(|name| {
+                (
+                    name.clone(),
+                    Arc::from(files.remove(name).expect("verified declared asset")),
+                )
+            })
+            .collect();
         Ok(Self {
             directory,
             manifest,
@@ -953,14 +1204,18 @@ impl Package {
     /// Read and digest-verify a declared JSON metadata artifact (e.g., `build-info.json`)
     /// on demand so live desktop sessions never retain parsed trees.
     pub fn read_verified_json(&self, name: &str) -> Result<serde_json::Value> {
-        let expected = self.manifest.artifact_digests.get(name)
+        let expected = self
+            .manifest
+            .artifact_digests
+            .get(name)
             .ok_or_else(|| format!("undeclared package metadata resource: {name}"))?;
         let bytes = resource(&self.directory, name)?;
         let actual = digest(&bytes);
         if &actual != expected {
             return Err(format!(
                 "artifact integrity mismatch for {name}: expected {expected}, got {actual}"
-            ).into());
+            )
+            .into());
         }
         let value: serde_json::Value = serde_json::from_slice(&bytes)?;
         if !value.is_object() {
@@ -970,23 +1225,35 @@ impl Package {
     }
 
     fn decoded_source_map(&self) -> Option<&sourcemap::DecodedMap> {
-        self.source_map.get_or_init(|| {
-            let bytes = resource(&self.directory, &self.manifest.source_map).ok()?;
-            if digest(&bytes) != self.source_map_digest || !sourcemap::is_sourcemap_slice(&bytes) {
-                return None;
-            }
-            sourcemap::DecodedMap::from_reader(bytes.as_slice()).ok()
-        }).as_ref()
+        self.source_map
+            .get_or_init(|| {
+                let bytes = resource(&self.directory, &self.manifest.source_map).ok()?;
+                if digest(&bytes) != self.source_map_digest
+                    || !sourcemap::is_sourcemap_slice(&bytes)
+                {
+                    return None;
+                }
+                sourcemap::DecodedMap::from_reader(bytes.as_slice()).ok()
+            })
+            .as_ref()
     }
 
-    fn decoded_chunk_source_map<'a>(&'a self, chunk: &'a VerifiedChunk) -> Option<&'a sourcemap::DecodedMap> {
-        chunk.source_map.get_or_init(|| {
-            let bytes = resource(&self.directory, &chunk.source_map_path).ok()?;
-            if digest(&bytes) != chunk.source_map_digest || !sourcemap::is_sourcemap_slice(&bytes) {
-                return None;
-            }
-            sourcemap::DecodedMap::from_reader(bytes.as_slice()).ok()
-        }).as_ref()
+    fn decoded_chunk_source_map<'a>(
+        &'a self,
+        chunk: &'a VerifiedChunk,
+    ) -> Option<&'a sourcemap::DecodedMap> {
+        chunk
+            .source_map
+            .get_or_init(|| {
+                let bytes = resource(&self.directory, &chunk.source_map_path).ok()?;
+                if digest(&bytes) != chunk.source_map_digest
+                    || !sourcemap::is_sourcemap_slice(&bytes)
+                {
+                    return None;
+                }
+                sourcemap::DecodedMap::from_reader(bytes.as_slice()).ok()
+            })
+            .as_ref()
     }
 
     /// Build a closed-graph QuickJS module provider backed strictly by verified
@@ -1014,16 +1281,23 @@ impl Package {
         None
     }
 
-    fn resolve_sealed_import(&self, referrer: &str, specifier: &str) -> std::result::Result<String, String> {
+    fn resolve_sealed_import(
+        &self,
+        referrer: &str,
+        specifier: &str,
+    ) -> std::result::Result<String, String> {
         if !specifier.starts_with("./") && !specifier.starts_with("../") {
-            return Err(format!("non-relative module specifier is forbidden: {specifier:?}"));
+            return Err(format!(
+                "non-relative module specifier is forbidden: {specifier:?}"
+            ));
         }
         let base_rel = self
             .relative_module_path(referrer)
             .ok_or_else(|| format!("unknown module referrer: {referrer:?}"))?;
         let base_dir = base_rel.rsplit_once('/').map_or("", |(dir, _)| dir);
-        let normalized = normalize_posix_relative(base_dir, specifier)
-            .ok_or_else(|| format!("module specifier escapes sealed package root: {specifier:?}"))?;
+        let normalized = normalize_posix_relative(base_dir, specifier).ok_or_else(|| {
+            format!("module specifier escapes sealed package root: {specifier:?}")
+        })?;
         let mapped = if self.is_bytecode()
             && let Some(stem) = normalized.strip_suffix(".mjs")
         {
@@ -1034,10 +1308,16 @@ impl Package {
         if normalized == self.manifest.entry || mapped == self.manifest.entry {
             return Ok(self.generated_entry.clone());
         }
-        if let Some(chunk) = self.chunks.get(&normalized).or_else(|| self.chunks.get(&mapped)) {
+        if let Some(chunk) = self
+            .chunks
+            .get(&normalized)
+            .or_else(|| self.chunks.get(&mapped))
+        {
             return Ok(chunk.canonical_name.clone());
         }
-        Err(format!("module specifier is not in the sealed chunk graph: {specifier:?} -> {normalized:?}"))
+        Err(format!(
+            "module specifier is not in the sealed chunk graph: {specifier:?} -> {normalized:?}"
+        ))
     }
 
     fn load_sealed_module(
@@ -1046,7 +1326,9 @@ impl Package {
     ) -> std::result::Result<js_runtime::VerifiedModulePayload, String> {
         if canonical_name == self.generated_entry {
             return match self.read_verified_entry().map_err(|err| err.to_string())? {
-                EntryPayload::Source(src) => Ok(js_runtime::VerifiedModulePayload::Source(src.to_string())),
+                EntryPayload::Source(src) => {
+                    Ok(js_runtime::VerifiedModulePayload::Source(src.to_string()))
+                }
                 EntryPayload::Bytecode(bytes) => {
                     Ok(js_runtime::VerifiedModulePayload::Bytecode(bytes.to_vec()))
                 }
@@ -1057,7 +1339,8 @@ impl Package {
             .values()
             .find(|c| c.canonical_name == canonical_name)
             .ok_or_else(|| format!("undeclared sealed chunk: {canonical_name:?}"))?;
-        let bytes = resource(&self.directory, &chunk.relative_path).map_err(|err| err.to_string())?;
+        let bytes =
+            resource(&self.directory, &chunk.relative_path).map_err(|err| err.to_string())?;
         let actual = digest(&bytes);
         if actual != chunk.digest {
             return Err(format!(
@@ -1084,7 +1367,8 @@ impl Package {
             .workers
             .get(name)
             .ok_or_else(|| format!("undeclared compute worker: {name:?}"))?;
-        let bytes = resource(&self.directory, &worker.relative_path).map_err(|err| err.to_string())?;
+        let bytes =
+            resource(&self.directory, &worker.relative_path).map_err(|err| err.to_string())?;
         let actual = digest(&bytes);
         if actual != worker.digest {
             return Err(format!(
@@ -1107,13 +1391,16 @@ impl Package {
     }
 
     #[cfg(test)]
-    pub(crate) fn load_worker_source(&self, name: &str) -> std::result::Result<(String, String), String> {
+    pub(crate) fn load_worker_source(
+        &self,
+        name: &str,
+    ) -> std::result::Result<(String, String), String> {
         let (module_id, payload) = self.load_worker_payload(name)?;
         match payload {
             js_runtime::VerifiedModulePayload::Source(source) => Ok((module_id, source)),
-            js_runtime::VerifiedModulePayload::Bytecode(_) => {
-                Err(format!("worker {name:?} is compiled bytecode, not UTF-8 source"))
-            }
+            js_runtime::VerifiedModulePayload::Bytecode(_) => Err(format!(
+                "worker {name:?} is compiled bytecode, not UTF-8 source"
+            )),
         }
     }
 
@@ -1127,8 +1414,13 @@ impl Package {
     }
 
     pub(crate) fn record_acceptance(&self, record: &serde_json::Value) -> Result<()> {
-        let Some(path) = &self.status_path else { return Ok(()); };
-        let temporary = path.with_file_name(format!(".zgui-native-status.json.{}.tmp", std::process::id()));
+        let Some(path) = &self.status_path else {
+            return Ok(());
+        };
+        let temporary = path.with_file_name(format!(
+            ".zgui-native-status.json.{}.tmp",
+            std::process::id()
+        ));
         fs::write(&temporary, serde_json::to_vec(record)?)?;
         if let Err(error) = fs::rename(&temporary, path) {
             let _ = fs::remove_file(temporary);
@@ -1138,13 +1430,20 @@ impl Package {
     }
 
     pub(crate) fn image_assets(&self) -> impl Iterator<Item = (String, Arc<[u8]>)> + '_ {
-        self.assets.iter().map(|(name, bytes)| (name.clone(), Arc::clone(bytes)))
+        self.assets
+            .iter()
+            .map(|(name, bytes)| (name.clone(), Arc::clone(bytes)))
     }
 
     /// Remap this package's generated entry frames to one-based original locations.
     /// Messages, frame names, and frames without a matching source token are retained.
-    pub fn remap_diagnostic(&self, mut diagnostic: js_runtime::Diagnostic) -> js_runtime::Diagnostic {
-        let Some(stack) = &diagnostic.stack else { return diagnostic; };
+    pub fn remap_diagnostic(
+        &self,
+        mut diagnostic: js_runtime::Diagnostic,
+    ) -> js_runtime::Diagnostic {
+        let Some(stack) = &diagnostic.stack else {
+            return diagnostic;
+        };
         let mut remapped = None::<String>;
         let mut offset = 0;
         for frame in stack.split_inclusive('\n') {
@@ -1164,21 +1463,29 @@ impl Package {
                 ]
                 .into_iter()
                 .find(|&entry| {
-                    file.strip_suffix(entry).is_some_and(|prefix| prefix.ends_with(" ("))
+                    file.strip_suffix(entry)
+                        .is_some_and(|prefix| prefix.ends_with(" ("))
                 }) {
                     (entry.to_owned(), self.decoded_source_map()?)
                 } else {
-                    let (chunk, matched) = self.chunks.values().chain(self.workers.values()).find_map(|chunk| {
-                        let logical = logical_js_path(&chunk.relative_path);
-                        [
-                            chunk.canonical_name.as_str(),
-                            chunk.relative_path.as_str(),
-                            logical.as_str(),
-                        ]
-                        .into_iter()
-                        .find(|&candidate| file.strip_suffix(candidate).is_some_and(|prefix| prefix.ends_with(" (")))
-                        .map(|matched| (chunk, matched.to_owned()))
-                    })?;
+                    let (chunk, matched) = self
+                        .chunks
+                        .values()
+                        .chain(self.workers.values())
+                        .find_map(|chunk| {
+                            let logical = logical_js_path(&chunk.relative_path);
+                            [
+                                chunk.canonical_name.as_str(),
+                                chunk.relative_path.as_str(),
+                                logical.as_str(),
+                            ]
+                            .into_iter()
+                            .find(|&candidate| {
+                                file.strip_suffix(candidate)
+                                    .is_some_and(|prefix| prefix.ends_with(" ("))
+                            })
+                            .map(|matched| (chunk, matched.to_owned()))
+                        })?;
                     (matched, self.decoded_chunk_source_map(chunk)?)
                 };
                 let start = "    at ".len() + file.len() - matched_name.len();
@@ -1186,7 +1493,9 @@ impl Package {
                 let line = line.parse::<u32>().ok()?.checked_sub(1)?;
                 let column = column.parse::<u32>().ok()?.checked_sub(1)?;
                 let token = decoded_map.lookup_token(line, column)?;
-                if token.get_dst_line() != line { return None; }
+                if token.get_dst_line() != line {
+                    return None;
+                }
                 let source = token.get_source()?;
                 let original_line = token.get_src_line().checked_add(1)?;
                 let original_column = token.get_src_col().checked_add(1)?;
@@ -1199,7 +1508,8 @@ impl Package {
                     output
                 });
                 output.push_str(&frame[..start]);
-                write!(output, "{source}:{line}:{column}").expect("writing to a String cannot fail");
+                write!(output, "{source}:{line}:{column}")
+                    .expect("writing to a String cannot fail");
                 output.push_str(&frame[start + length..]);
             } else if let Some(output) = &mut remapped {
                 output.push_str(frame);
@@ -1207,7 +1517,9 @@ impl Package {
             offset += frame.len();
         }
         if let Some(stack) = remapped {
-            if diagnostic.generated_stack.is_none() { diagnostic.generated_stack = diagnostic.stack.take(); }
+            if diagnostic.generated_stack.is_none() {
+                diagnostic.generated_stack = diagnostic.stack.take();
+            }
             diagnostic.stack = Some(stack);
         }
         diagnostic
@@ -1223,7 +1535,10 @@ impl js_runtime::VerifiedModuleProvider for PackageModuleProvider {
         self.package.resolve_sealed_import(referrer, specifier)
     }
 
-    fn load(&self, canonical_name: &str) -> std::result::Result<js_runtime::VerifiedModulePayload, String> {
+    fn load(
+        &self,
+        canonical_name: &str,
+    ) -> std::result::Result<js_runtime::VerifiedModulePayload, String> {
         self.package.load_sealed_module(canonical_name)
     }
 }
@@ -1254,25 +1569,37 @@ fn valid_worker_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     (1..=64).contains(&bytes.len())
         && bytes[0].is_ascii_alphabetic()
-        && bytes[1..].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
 }
 
 fn valid_digest(value: &str) -> bool {
-    value.strip_prefix("sha256:").is_some_and(|hex| hex.len() == 64
-        && hex.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
 }
 
-fn digest(bytes: &[u8]) -> String { format!("sha256:{:x}", Sha256::digest(bytes)) }
+fn digest(bytes: &[u8]) -> String {
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
 
 fn canonical_bytes(value: &serde_json::Value) -> Result<Vec<u8>> {
     fn append(value: &serde_json::Value, bytes: &mut Vec<u8>) -> Result<()> {
         match value {
             serde_json::Value::Object(object) => {
                 let mut entries: Vec<_> = object.iter().collect();
-                entries.sort_unstable_by(|(left, _), (right, _)| left.encode_utf16().cmp(right.encode_utf16()));
+                entries.sort_unstable_by(|(left, _), (right, _)| {
+                    left.encode_utf16().cmp(right.encode_utf16())
+                });
                 bytes.push(b'{');
                 for (index, (key, value)) in entries.into_iter().enumerate() {
-                    if index != 0 { bytes.push(b','); }
+                    if index != 0 {
+                        bytes.push(b',');
+                    }
                     serde_json::to_writer(&mut *bytes, key)?;
                     bytes.push(b':');
                     append(value, bytes)?;
@@ -1282,7 +1609,9 @@ fn canonical_bytes(value: &serde_json::Value) -> Result<Vec<u8>> {
             serde_json::Value::Array(array) => {
                 bytes.push(b'[');
                 for (index, value) in array.iter().enumerate() {
-                    if index != 0 { bytes.push(b','); }
+                    if index != 0 {
+                        bytes.push(b',');
+                    }
                     append(value, bytes)?;
                 }
                 bytes.push(b']');
@@ -1296,7 +1625,11 @@ fn canonical_bytes(value: &serde_json::Value) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn verify_inventory(root: &Path, directory: &Path, files: &BTreeMap<String, Vec<u8>>) -> Result<()> {
+fn verify_inventory(
+    root: &Path,
+    directory: &Path,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
@@ -1304,24 +1637,39 @@ fn verify_inventory(root: &Path, directory: &Path, files: &BTreeMap<String, Vec<
         if kind.is_dir() {
             verify_inventory(root, &path, files)?;
         } else {
-            let relative = path.strip_prefix(root)?.to_str().ok_or("package resource path is not UTF-8")?.to_owned();
+            let relative = path
+                .strip_prefix(root)?
+                .to_str()
+                .ok_or("package resource path is not UTF-8")?
+                .to_owned();
             if !kind.is_file() || (relative != "manifest.json" && !files.contains_key(&relative)) {
-                return Err(format!("undeclared or non-regular package resource: {relative}").into());
+                return Err(
+                    format!("undeclared or non-regular package resource: {relative}").into(),
+                );
             }
         }
     }
     Ok(())
 }
 
-fn unique_digests<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<BTreeMap<String, String>, D::Error> {
+fn unique_digests<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, String>, D::Error> {
     struct Digests;
     impl<'de> serde::de::Visitor<'de> for Digests {
         type Value = BTreeMap<String, String>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("unique artifact digest entries") }
-        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> std::result::Result<Self::Value, M::Error> {
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("unique artifact digest entries")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
             let mut digests = BTreeMap::new();
             while let Some((name, digest)) = map.next_entry::<String, String>()? {
-                if digests.insert(name, digest).is_some() { return Err(serde::de::Error::custom("duplicate artifact digest")); }
+                if digests.insert(name, digest).is_some() {
+                    return Err(serde::de::Error::custom("duplicate artifact digest"));
+                }
             }
             Ok(digests)
         }
@@ -1331,7 +1679,9 @@ fn unique_digests<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::res
 
 fn resource(root: &Path, name: &str) -> Result<Vec<u8>> {
     bounded_fs::read_contained(root, name, MAX_RESOURCE_BYTES).map_err(|error| match error {
-        BoundedReadError::InvalidPath => format!("resource must be a canonical package-relative path: {name}").into(),
+        BoundedReadError::InvalidPath => {
+            format!("resource must be a canonical package-relative path: {name}").into()
+        }
         BoundedReadError::Symlink => format!("symlink resource rejected: {name}").into(),
         BoundedReadError::NotRegularFile | BoundedReadError::TooLarge { .. } => {
             format!("invalid or oversized resource: {name}").into()
@@ -1348,7 +1698,11 @@ mod tests {
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!("zgui-package-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            let dir = std::env::temp_dir().join(format!(
+                "zgui-package-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
             fs::create_dir(&dir).unwrap();
             Self(dir)
         }
@@ -1357,42 +1711,92 @@ mod tests {
             fs::write(self.0.join("app.mjs.map"), map).unwrap();
             let style_system = serde_json::json!({"name":"lightningcss","profile":"lightningcss-v1",
                 "configDigest":digest(b"test")});
-            let metadata = serde_json::to_vec(&serde_json::json!({"styleSystem":style_system})).unwrap();
+            let metadata =
+                serde_json::to_vec(&serde_json::json!({"styleSystem":style_system})).unwrap();
             fs::write(self.0.join("build-info.json"), &metadata).unwrap();
             let manifest = serde_json::json!({"schemaVersion":2,"id":"test","hostApiVersion":1,"entry":"app.mjs","sourceMap":"app.mjs.map","styles":[],"assets":[],"fonts":[],
                 "styleSystem":style_system,"artifactDigests":{}});
             self.save(manifest);
         }
         fn save(&self, mut manifest: serde_json::Value) {
-            let chunk_names = manifest.get("chunks").and_then(|v| v.as_array()).into_iter().flatten()
-                .flat_map(|c| [c["path"].as_str().unwrap().to_owned(), c["sourceMap"].as_str().unwrap().to_owned()]);
-            let worker_names = manifest.get("workers").and_then(|v| v.as_array()).into_iter().flatten()
-                .flat_map(|w| [w["path"].as_str().unwrap().to_owned(), w["sourceMap"].as_str().unwrap().to_owned()]);
-            let names: Vec<_> = ["entry", "sourceMap"].into_iter().map(|key| manifest[key].as_str().unwrap().to_owned())
-                .chain(["styles", "assets"].into_iter().flat_map(|key| manifest[key].as_array().unwrap().iter().map(|value| value.as_str().unwrap().to_owned())))
+            let chunk_names = manifest
+                .get("chunks")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .flat_map(|c| {
+                    [
+                        c["path"].as_str().unwrap().to_owned(),
+                        c["sourceMap"].as_str().unwrap().to_owned(),
+                    ]
+                });
+            let worker_names = manifest
+                .get("workers")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .flat_map(|w| {
+                    [
+                        w["path"].as_str().unwrap().to_owned(),
+                        w["sourceMap"].as_str().unwrap().to_owned(),
+                    ]
+                });
+            let names: Vec<_> = ["entry", "sourceMap"]
+                .into_iter()
+                .map(|key| manifest[key].as_str().unwrap().to_owned())
+                .chain(["styles", "assets"].into_iter().flat_map(|key| {
+                    manifest[key]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|value| value.as_str().unwrap().to_owned())
+                }))
                 .chain(chunk_names)
                 .chain(worker_names)
-                .chain(std::iter::once("build-info.json".into())).collect();
-            manifest["artifactDigests"] = names.into_iter().map(|name| {
-                let hash = digest(&fs::read(self.0.join(&name)).unwrap()); (name, serde_json::json!(hash))
-            }).collect::<serde_json::Map<_, _>>().into();
+                .chain(std::iter::once("build-info.json".into()))
+                .collect();
+            manifest["artifactDigests"] = names
+                .into_iter()
+                .map(|name| {
+                    let hash = digest(&fs::read(self.0.join(&name)).unwrap());
+                    (name, serde_json::json!(hash))
+                })
+                .collect::<serde_json::Map<_, _>>()
+                .into();
             manifest.as_object_mut().unwrap().remove("buildId");
             manifest["buildId"] = serde_json::json!(digest(&canonical_bytes(&manifest).unwrap()));
-            fs::write(self.0.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+            fs::write(
+                self.0.join("manifest.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
         }
     }
-    impl Drop for Fixture { fn drop(&mut self) { fs::remove_dir_all(&self.0).unwrap(); } }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
 
     #[test]
     fn capability_manifest_defaults_closed_and_binds_authority_to_build_id() {
         let fixture = Fixture::new();
-        fixture.publish(b"export {};", br#"{"version":3,"sources":[],"names":[],"mappings":""}"#);
+        fixture.publish(
+            b"export {};",
+            br#"{"version":3,"sources":[],"names":[],"mappings":""}"#,
+        );
         let old = Package::load(&fixture.0).unwrap();
         assert!(old.manifest.capabilities.is_empty());
-        assert!(serde_json::to_value(&old.manifest).unwrap().get("capabilities").is_none());
+        assert!(
+            serde_json::to_value(&old.manifest)
+                .unwrap()
+                .get("capabilities")
+                .is_none()
+        );
 
         let mut value = manifest(&fixture);
-        value["capabilities"] = serde_json::json!({"imagePrefixes":["/var/media"],"sessionLock":true});
+        value["capabilities"] =
+            serde_json::json!({"imagePrefixes":["/var/media"],"sessionLock":true});
         fixture.save(value);
         let loaded = Package::load(&fixture.0).unwrap();
         assert_eq!(loaded.manifest.capabilities.image_prefixes, ["/var/media"]);
@@ -1406,19 +1810,45 @@ mod tests {
             "namedSockets": ["niri"]
         });
         fixture.save(value.clone());
-        let portable = Package::load(&fixture.0).expect("portable manifest loads without host bindings");
-        assert_eq!(serde_json::to_value(&portable.manifest.capabilities).expect("serializable authority"), value["capabilities"], "templates remain sealed verbatim");
+        let portable =
+            Package::load(&fixture.0).expect("portable manifest loads without host bindings");
+        assert_eq!(
+            serde_json::to_value(&portable.manifest.capabilities).expect("serializable authority"),
+            value["capabilities"],
+            "templates remain sealed verbatim"
+        );
         value["capabilities"]["namedSockets"] = serde_json::json!(["other"]);
         let sealed = manifest(&fixture);
         value["buildId"] = sealed["buildId"].clone();
-        fs::write(fixture.0.join("manifest.json"), serde_json::to_vec(&value).expect("serialize tampered package")).expect("write tampered package");
-        assert!(Package::load(&fixture.0).err().expect("tampered name rejected").to_string().contains("package integrity mismatch"), "named sockets are sealed");
+        fs::write(
+            fixture.0.join("manifest.json"),
+            serde_json::to_vec(&value).expect("serialize tampered package"),
+        )
+        .expect("write tampered package");
+        assert!(
+            Package::load(&fixture.0)
+                .err()
+                .expect("tampered name rejected")
+                .to_string()
+                .contains("package integrity mismatch"),
+            "named sockets are sealed"
+        );
         fixture.save(sealed);
 
         let mut tampered = manifest(&fixture);
         tampered["capabilities"]["imagePrefixes"] = serde_json::json!(["/"]);
-        fs::write(fixture.0.join("manifest.json"), serde_json::to_vec(&tampered).unwrap()).unwrap();
-        assert!(Package::load(&fixture.0).err().unwrap().to_string().contains("package integrity mismatch"));
+        fs::write(
+            fixture.0.join("manifest.json"),
+            serde_json::to_vec(&tampered).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            Package::load(&fixture.0)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("package integrity mismatch")
+        );
 
         for invalid in [
             serde_json::json!({"imagePrefixes":["/var/../media"]}),
@@ -1442,14 +1872,35 @@ mod tests {
     #[test]
     fn rejects_mixed_metadata_identities_even_when_every_artifact_and_build_hash_is_valid() {
         let fixture = Fixture::new();
-        fixture.publish(b"export {};", br#"{"version":3,"sources":[],"names":[],"mappings":""}"#);
+        fixture.publish(
+            b"export {};",
+            br#"{"version":3,"sources":[],"names":[],"mappings":""}"#,
+        );
         let resource = "build-info.json";
         let original = fs::read(fixture.0.join(resource)).unwrap();
-        for identity in [None, Some(serde_json::json!({"name":"lightningcss","profile":"other","configDigest":digest(b"other")}))] {
-            let metadata = identity.map(|identity|serde_json::json!({"styleSystem":identity})).unwrap_or_else(||serde_json::json!({}));
-            fs::write(fixture.0.join(resource), serde_json::to_vec(&metadata).unwrap()).unwrap();
+        for identity in [
+            None,
+            Some(
+                serde_json::json!({"name":"lightningcss","profile":"other","configDigest":digest(b"other")}),
+            ),
+        ] {
+            let metadata = identity
+                .map(|identity| serde_json::json!({"styleSystem":identity}))
+                .unwrap_or_else(|| serde_json::json!({}));
+            fs::write(
+                fixture.0.join(resource),
+                serde_json::to_vec(&metadata).unwrap(),
+            )
+            .unwrap();
             fixture.save(manifest(&fixture));
-            assert!(Package::load(&fixture.0).err().unwrap().to_string().contains("styleSystem identity"), "accepted mixed {resource}");
+            assert!(
+                Package::load(&fixture.0)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("styleSystem identity"),
+                "accepted mixed {resource}"
+            );
         }
         fs::write(fixture.0.join(resource), &original).unwrap();
         fixture.save(manifest(&fixture));
@@ -1459,7 +1910,10 @@ mod tests {
     #[test]
     fn acceptance_status_is_shared_by_symlink_and_resolved_generation_loads() {
         let fixture = Fixture::new();
-        fixture.publish(b"export {};", br#"{"version":3,"sources":[],"names":[],"mappings":""}"#);
+        fixture.publish(
+            b"export {};",
+            br#"{"version":3,"sources":[],"names":[],"mappings":""}"#,
+        );
         let generation = fixture.0.join(".zgui-generations/candidate");
         fs::create_dir_all(&generation).unwrap();
         for name in ["app.mjs", "app.mjs.map", "build-info.json", "manifest.json"] {
@@ -1468,28 +1922,52 @@ mod tests {
         let dist = fixture.0.join("dist");
         std::os::unix::fs::symlink(&generation, &dist).unwrap();
         let linked = Package::load(&dist).unwrap();
-        linked.record_acceptance(&serde_json::json!({"status":"accepted","generation":1})).unwrap();
+        linked
+            .record_acceptance(&serde_json::json!({"status":"accepted","generation":1}))
+            .unwrap();
         let resolved = Package::load(&generation).unwrap();
-        resolved.record_acceptance(&serde_json::json!({"status":"accepted","generation":2})).unwrap();
-        let status: serde_json::Value = serde_json::from_slice(&fs::read(fixture.0.join(".zgui-native-status.json")).unwrap()).unwrap();
+        resolved
+            .record_acceptance(&serde_json::json!({"status":"accepted","generation":2}))
+            .unwrap();
+        let status: serde_json::Value =
+            serde_json::from_slice(&fs::read(fixture.0.join(".zgui-native-status.json")).unwrap())
+                .unwrap();
         assert_eq!(status["generation"], 2);
     }
 
     #[test]
     fn rejects_duplicate_artifact_digest_keys_instead_of_discarding_one() {
         let fixture = Fixture::new();
-        fixture.publish(b"export {};", br#"{"version":3,"sources":[],"names":[],"mappings":""}"#);
+        fixture.publish(
+            b"export {};",
+            br#"{"version":3,"sources":[],"names":[],"mappings":""}"#,
+        );
         let value = manifest(&fixture);
         let raw = String::from_utf8(serde_json::to_vec(&value).unwrap()).unwrap();
-        let duplicate = raw.replace("\"artifactDigests\":{", &format!("\"artifactDigests\":{{\"build-info.json\":{},", value["artifactDigests"]["build-info.json"]));
+        let duplicate = raw.replace(
+            "\"artifactDigests\":{",
+            &format!(
+                "\"artifactDigests\":{{\"build-info.json\":{},",
+                value["artifactDigests"]["build-info.json"]
+            ),
+        );
         fs::write(fixture.0.join("manifest.json"), duplicate).unwrap();
-        assert!(Package::load(&fixture.0).err().unwrap().to_string().contains("duplicate artifact digest"));
+        assert!(
+            Package::load(&fixture.0)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("duplicate artifact digest")
+        );
     }
 
     #[test]
     fn native_acceptance_is_atomic_and_separate_from_publication_identity() {
         let generation = Fixture::new();
-        generation.publish(b"export {};", br#"{"version":3,"sources":[],"names":[],"mappings":""}"#);
+        generation.publish(
+            b"export {};",
+            br#"{"version":3,"sources":[],"names":[],"mappings":""}"#,
+        );
         let publication = Fixture::new();
         std::os::unix::fs::symlink(&generation.0, publication.0.join("dist")).unwrap();
         fs::write(publication.0.join(".zgui-build-status.json"), b"published").unwrap();
@@ -1497,12 +1975,30 @@ mod tests {
         for status in ["accepted", "rejected"] {
             let record = serde_json::json!({"status":status,"candidate":{"buildId":package.manifest.build_id}});
             package.record_acceptance(&record).unwrap();
-            let saved: serde_json::Value = serde_json::from_slice(&fs::read(publication.0.join(".zgui-native-status.json")).unwrap()).unwrap();
+            let saved: serde_json::Value = serde_json::from_slice(
+                &fs::read(publication.0.join(".zgui-native-status.json")).unwrap(),
+            )
+            .unwrap();
             assert_eq!(saved, record);
         }
-        assert_eq!(fs::read(publication.0.join(".zgui-build-status.json")).unwrap(), b"published");
-        assert!(!fs::read_dir(&publication.0).unwrap().any(|entry|entry.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
-        assert_eq!(Package::load(&publication.0.join("dist")).unwrap().manifest.build_id, package.manifest.build_id);
+        assert_eq!(
+            fs::read(publication.0.join(".zgui-build-status.json")).unwrap(),
+            b"published"
+        );
+        assert!(!fs::read_dir(&publication.0).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
+        assert_eq!(
+            Package::load(&publication.0.join("dist"))
+                .unwrap()
+                .manifest
+                .build_id,
+            package.manifest.build_id
+        );
     }
 
     #[test]
@@ -1706,13 +2202,20 @@ mod tests {
     }
 
     fn write_manifest(fixture: &Fixture, value: &serde_json::Value) {
-        fs::write(fixture.0.join("manifest.json"), serde_json::to_vec(value).unwrap()).unwrap();
+        fs::write(
+            fixture.0.join("manifest.json"),
+            serde_json::to_vec(value).unwrap(),
+        )
+        .unwrap();
     }
 
     #[test]
     fn rejects_missing_wrong_and_undeclared_artifact_digests_and_metadata_tampering() {
         let fixture = Fixture::new();
-        fixture.publish(b"export {};", br#"{"version":3,"sources":[],"names":[],"mappings":""}"#);
+        fixture.publish(
+            b"export {};",
+            br#"{"version":3,"sources":[],"names":[],"mappings":""}"#,
+        );
         let original = manifest(&fixture);
         for (resource, mutation) in [
             ("app.mjs", serde_json::Value::Null),
@@ -1721,24 +2224,48 @@ mod tests {
             ("undeclared", serde_json::json!(digest(b"extra"))),
         ] {
             let mut value = original.clone();
-            if mutation.is_null() { value["artifactDigests"].as_object_mut().unwrap().remove(resource); }
-            else { value["artifactDigests"][resource] = mutation; }
+            if mutation.is_null() {
+                value["artifactDigests"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(resource);
+            } else {
+                value["artifactDigests"][resource] = mutation;
+            }
             write_manifest(&fixture, &value);
-            assert!(Package::load(&fixture.0).is_err(), "accepted altered digest declaration {resource}");
+            assert!(
+                Package::load(&fixture.0).is_err(),
+                "accepted altered digest declaration {resource}"
+            );
         }
         let mut value = original.clone();
         value["id"] = serde_json::json!("metadata changed without resealing");
         write_manifest(&fixture, &value);
-        assert!(Package::load(&fixture.0).err().unwrap().to_string().contains("package integrity mismatch"));
+        assert!(
+            Package::load(&fixture.0)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("package integrity mismatch")
+        );
         write_manifest(&fixture, &original);
         fs::write(fixture.0.join("ambient.txt"), b"not declared").unwrap();
-        assert!(Package::load(&fixture.0).err().unwrap().to_string().contains("undeclared"));
+        assert!(
+            Package::load(&fixture.0)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("undeclared")
+        );
     }
 
     #[test]
     fn preserves_sheet_order_and_requires_declared_font_assets() {
         let fixture = Fixture::new();
-        fixture.publish(b"export {};", br#"{"version":3,"sources":[],"names":[],"mappings":""}"#);
+        fixture.publish(
+            b"export {};",
+            br#"{"version":3,"sources":[],"names":[],"mappings":""}"#,
+        );
         fs::write(fixture.0.join("base.css"), b".base {color:red}").unwrap();
         fs::write(fixture.0.join("app.css"), b".app {color:blue}").unwrap();
         fs::write(fixture.0.join("font.ttf"), b"verified font bytes").unwrap();
@@ -1748,7 +2275,14 @@ mod tests {
         value["fonts"] = serde_json::json!([{"family":"App Sans","path":"font.ttf"}]);
         fixture.save(value.clone());
         let package = Package::load(&fixture.0).unwrap();
-        assert_eq!(package.styles.iter().map(|sheet| &*sheet.path).collect::<Vec<_>>(), ["base.css","app.css"]);
+        assert_eq!(
+            package
+                .styles
+                .iter()
+                .map(|sheet| &*sheet.path)
+                .collect::<Vec<_>>(),
+            ["base.css", "app.css"]
+        );
         assert_eq!(&*package.styles[0].css, ".base {color:red}");
         value["styles"] = serde_json::json!(["app.css", "base.css"]);
         fixture.save(value.clone());
@@ -1757,32 +2291,74 @@ mod tests {
         assert_eq!(&*reversed.styles[0].path, "app.css");
         value["fonts"][0]["path"] = serde_json::json!("app.css");
         fixture.save(value);
-        assert!(Package::load(&fixture.0).err().unwrap().to_string().contains("undeclared font"));
+        assert!(
+            Package::load(&fixture.0)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("undeclared font")
+        );
     }
 
     #[test]
     fn rejects_closed_manifest_violations_and_confined_paths() {
         let fixture = Fixture::new();
-        fixture.publish(b"export {};", br#"{"version":3,"sources":[],"names":[],"mappings":""}"#);
+        fixture.publish(
+            b"export {};",
+            br#"{"version":3,"sources":[],"names":[],"mappings":""}"#,
+        );
         let original = manifest(&fixture);
-        for id in ["", " test", "test\u{feff}", "test\nname", "test\u{009f}name"] {
+        for id in [
+            "",
+            " test",
+            "test\u{feff}",
+            "test\nname",
+            "test\u{009f}name",
+        ] {
             let mut value = original.clone();
             value["id"] = serde_json::json!(id);
             fixture.save(value);
-            let error = Package::load(&fixture.0).err().expect("invalid package ID rejected");
+            let error = Package::load(&fixture.0)
+                .err()
+                .expect("invalid package ID rejected");
             assert!(error.to_string().contains("package ID"), "{id:?}: {error}");
         }
-        for path in ["../outside", "/etc/passwd", "a/../app.mjs", "a//b", "a\\\\b"] {
+        for path in [
+            "../outside",
+            "/etc/passwd",
+            "a/../app.mjs",
+            "a//b",
+            "a\\\\b",
+        ] {
             let mut value = original.clone();
             value["entry"] = serde_json::json!(path);
             value["artifactDigests"][path] = serde_json::json!(digest(b"unused"));
             write_manifest(&fixture, &value);
-            assert!(Package::load(&fixture.0).err().unwrap().to_string().contains("package-relative"), "{path}");
+            assert!(
+                Package::load(&fixture.0)
+                    .err()
+                    .unwrap()
+                    .to_string()
+                    .contains("package-relative"),
+                "{path}"
+            );
         }
         for value in [
-            { let mut value = original.clone(); value["unknown"] = serde_json::json!(true); value },
-            { let mut value = original.clone(); value["styleSystem"]["profile"] = serde_json::json!("browser"); value },
-            { let mut value = original.clone(); value["styleSystem"]["configDigest"] = serde_json::json!("sha256:no"); value },
+            {
+                let mut value = original.clone();
+                value["unknown"] = serde_json::json!(true);
+                value
+            },
+            {
+                let mut value = original.clone();
+                value["styleSystem"]["profile"] = serde_json::json!("browser");
+                value
+            },
+            {
+                let mut value = original.clone();
+                value["styleSystem"]["configDigest"] = serde_json::json!("sha256:no");
+                value
+            },
         ] {
             write_manifest(&fixture, &value);
             assert!(Package::load(&fixture.0).is_err());
@@ -1792,27 +2368,53 @@ mod tests {
     #[test]
     fn canonical_identity_matches_javascript_utf16_key_order() {
         let value = serde_json::json!({"\u{e000}":[{"z":1,"a":2}],"\u{1f600}":"astral"});
-        assert_eq!(String::from_utf8(canonical_bytes(&value).unwrap()).unwrap(),
-            "{\"😀\":\"astral\",\"\u{e000}\":[{\"a\":2,\"z\":1}]}");
+        assert_eq!(
+            String::from_utf8(canonical_bytes(&value).unwrap()).unwrap(),
+            "{\"😀\":\"astral\",\"\u{e000}\":[{\"a\":2,\"z\":1}]}"
+        );
     }
 
     #[test]
     fn scoped_font_leases_preserve_successors_restore_profile_fonts_and_reject_malformed_bytes() {
         let fonts = zgui::app::Fonts::shipped_only();
-        let data: zgui::text::FontData = Arc::new(include_bytes!("../../../preview/fonts/NotoSans-Regular.ttf").as_slice());
-        let first = fonts.register_scoped(data.clone(), "Application Sans").unwrap();
-        let successor = fonts.register_scoped(data.clone(), "Application Sans").unwrap();
+        let data: zgui::text::FontData =
+            Arc::new(include_bytes!("../../../preview/fonts/NotoSans-Regular.ttf").as_slice());
+        let first = fonts
+            .register_scoped(data.clone(), "Application Sans")
+            .unwrap();
+        let successor = fonts
+            .register_scoped(data.clone(), "Application Sans")
+            .unwrap();
         drop(first);
-        assert!(fonts.contains_family("Application Sans"), "retirement withdrew the successor");
-        assert!(!fonts.contains_family("Application Snas"), "misspelled alias must not use fallback");
-        assert!(fonts.register_scoped(Arc::new(b"not a font"), "Application Sans").is_err());
-        assert!(fonts.contains_family("Application Sans"), "rejected registration damaged active font");
+        assert!(
+            fonts.contains_family("Application Sans"),
+            "retirement withdrew the successor"
+        );
+        assert!(
+            !fonts.contains_family("Application Snas"),
+            "misspelled alias must not use fallback"
+        );
+        assert!(
+            fonts
+                .register_scoped(Arc::new(b"not a font"), "Application Sans")
+                .is_err()
+        );
+        assert!(
+            fonts.contains_family("Application Sans"),
+            "rejected registration damaged active font"
+        );
         drop(successor);
-        assert!(!fonts.contains_family("Application Sans"), "last lease must unregister the alias");
+        assert!(
+            !fonts.contains_family("Application Sans"),
+            "last lease must unregister the alias"
+        );
         fonts.register(data.clone(), Some("Profile Sans")).unwrap();
         let temporary = fonts.register_scoped(data, "Profile Sans").unwrap();
         drop(temporary);
-        assert!(fonts.contains_family("Profile Sans"), "profile registration must survive package cleanup");
+        assert!(
+            fonts.contains_family("Profile Sans"),
+            "profile registration must survive package cleanup"
+        );
     }
     #[test]
     fn rejects_traversal_and_symlink_escape_before_reading() {
@@ -1825,21 +2427,45 @@ mod tests {
     #[test]
     fn verifies_complete_declared_content_before_loading() {
         let fixture = Fixture::new();
-        let source = b"export const hostApiVersion = 1; export function mount() { return () => {}; }";
+        let source =
+            b"export const hostApiVersion = 1; export function mount() { return () => {}; }";
         let map = br#"{"version":3,"sources":[],"names":[],"mappings":""}"#;
         fixture.publish(source, map);
         let package = Package::load(&fixture.0).unwrap();
         // Consuming the initial buffer releases retained JS source and reloads verified bytes on demand.
-        assert!(matches!(package.take_or_load_entry().unwrap(), EntryPayload::Source(s) if s.as_bytes() == source));
-        assert!(package.entry_payload.borrow().is_none(), "initial source buffer should be released after take");
-        assert!(matches!(package.take_or_load_entry().unwrap(), EntryPayload::Source(s) if s.as_bytes() == source));
-        assert!(package.entry_payload.borrow().is_none(), "reloaded retry source should not be retained permanently");
+        assert!(
+            matches!(package.take_or_load_entry().unwrap(), EntryPayload::Source(s) if s.as_bytes() == source)
+        );
+        assert!(
+            package.entry_payload.borrow().is_none(),
+            "initial source buffer should be released after take"
+        );
+        assert!(
+            matches!(package.take_or_load_entry().unwrap(), EntryPayload::Source(s) if s.as_bytes() == source)
+        );
+        assert!(
+            package.entry_payload.borrow().is_none(),
+            "reloaded retry source should not be retained permanently"
+        );
         assert!(package.read_verified_json("build-info.json").is_ok());
         fs::write(fixture.0.join("app.mjs"), b"tampered").unwrap();
-        assert!(package.take_or_load_entry().err().unwrap().to_string().contains("integrity mismatch"));
+        assert!(
+            package
+                .take_or_load_entry()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("integrity mismatch")
+        );
         fs::write(fixture.0.join("app.mjs"), source).unwrap();
         fs::write(fixture.0.join("app.mjs.map"), b"modified").unwrap();
-        assert!(Package::load(&fixture.0).err().unwrap().to_string().contains("integrity mismatch"));
+        assert!(
+            Package::load(&fixture.0)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("integrity mismatch")
+        );
     }
 
     #[test]
@@ -1850,25 +2476,39 @@ mod tests {
         fixture.publish(source, map);
         let payload = b"verified image or text bytes";
         fs::write(fixture.0.join("asset.bin"), payload).unwrap();
-        let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(fixture.0.join("manifest.json")).unwrap()).unwrap();
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(fixture.0.join("manifest.json")).unwrap()).unwrap();
         manifest["assets"] = serde_json::json!(["asset.bin"]);
         fixture.save(manifest);
         let package = Package::load(&fixture.0).unwrap();
         assert_eq!(package.asset_bytes("asset.bin"), Some(payload.as_slice()));
-        for name in ["ambient.bin", "app.mjs", "app.mjs.map", "manifest.json", "../asset.bin"] {
+        for name in [
+            "ambient.bin",
+            "app.mjs",
+            "app.mjs.map",
+            "manifest.json",
+            "../asset.bin",
+        ] {
             assert_eq!(package.asset_bytes(name), None);
         }
         fs::write(fixture.0.join("asset.bin"), b"replaced after verification").unwrap();
         assert_eq!(package.asset_bytes("asset.bin"), Some(payload.as_slice()));
         let retained = package.image_assets().next().unwrap().1;
         assert_eq!(retained.as_ref(), payload);
-        assert!(Package::load(&fixture.0).is_err(), "a new load still verifies the changed bytes");
+        assert!(
+            Package::load(&fixture.0).is_err(),
+            "a new load still verifies the changed bytes"
+        );
     }
 
     #[test]
     fn rejects_malformed_integrity_verified_source_maps() {
         let fixture = Fixture::new();
-        for map in [b"not JSON".as_slice(), b"{}", br#"{"version":3,"sources":["main.tsx"],"names":[],"mappings":"!"}"#] {
+        for map in [
+            b"not JSON".as_slice(),
+            b"{}",
+            br#"{"version":3,"sources":["main.tsx"],"names":[],"mappings":"!"}"#,
+        ] {
             fixture.publish(b"export {};", map);
             let error = Package::load(&fixture.0).err().unwrap().to_string();
             assert!(error.contains("invalid source map app.mjs.map"), "{error}");
@@ -1878,7 +2518,8 @@ mod tests {
     #[test]
     fn sealed_chunk_graph_verifies_digests_blocks_escapes_and_remaps_lazy_stacks() {
         let fixture = Fixture::new();
-        let entry_source = b"export const hostApiVersion = 1; export function mount() { return () => {}; }";
+        let entry_source =
+            b"export const hostApiVersion = 1; export function mount() { return () => {}; }";
         let empty_map = br#"{"version":3,"sources":[],"names":[],"mappings":""}"#;
         fixture.publish(entry_source, empty_map);
 
@@ -1888,7 +2529,8 @@ mod tests {
         fs::write(fixture.0.join("chunks/lazy-1.mjs"), chunk_source).unwrap();
         fs::write(fixture.0.join("chunks/lazy-1.mjs.map"), chunk_map).unwrap();
 
-        let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(fixture.0.join("manifest.json")).unwrap()).unwrap();
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(fixture.0.join("manifest.json")).unwrap()).unwrap();
         manifest["chunks"] = serde_json::json!([{
             "path": "chunks/lazy-1.mjs",
             "sourceMap": "chunks/lazy-1.mjs.map",
@@ -1898,13 +2540,29 @@ mod tests {
         let package = Rc::new(Package::load(&fixture.0).expect("multi-chunk package loads"));
         let provider = package.module_provider();
 
-        let resolved = provider.resolve(package.generated_entry(), "./chunks/lazy-1.mjs").expect("resolve");
+        let resolved = provider
+            .resolve(package.generated_entry(), "./chunks/lazy-1.mjs")
+            .expect("resolve");
         assert!(resolved.ends_with("chunks/lazy-1.mjs"));
-        assert!(matches!(provider.load(&resolved).expect("load chunk"), js_runtime::VerifiedModulePayload::Source(s) if s.as_bytes() == chunk_source));
+        assert!(
+            matches!(provider.load(&resolved).expect("load chunk"), js_runtime::VerifiedModulePayload::Source(s) if s.as_bytes() == chunk_source)
+        );
 
-        assert!(provider.resolve(package.generated_entry(), "../outside.mjs").is_err());
-        assert!(provider.resolve(package.generated_entry(), "node:fs").is_err());
-        assert!(provider.resolve(package.generated_entry(), "./chunks/other.mjs").is_err());
+        assert!(
+            provider
+                .resolve(package.generated_entry(), "../outside.mjs")
+                .is_err()
+        );
+        assert!(
+            provider
+                .resolve(package.generated_entry(), "node:fs")
+                .is_err()
+        );
+        assert!(
+            provider
+                .resolve(package.generated_entry(), "./chunks/other.mjs")
+                .is_err()
+        );
 
         let remapped = package.remap_diagnostic(js_runtime::Diagnostic {
             kind: js_runtime::DiagnosticKind::Exception,
@@ -1913,27 +2571,53 @@ mod tests {
             stack: Some(format!("    at boom ({resolved}:1:1)\n")),
             generated_stack: None,
         });
-        assert!(remapped.stack.as_deref().unwrap_or("").contains("src/lazy.tsx:1:1"), "{:?}", remapped.stack);
+        assert!(
+            remapped
+                .stack
+                .as_deref()
+                .unwrap_or("")
+                .contains("src/lazy.tsx:1:1"),
+            "{:?}",
+            remapped.stack
+        );
 
-        fs::write(fixture.0.join("chunks/lazy-1.mjs"), b"export const hacked = 1;").unwrap();
-        assert!(provider.load(&resolved).unwrap_err().contains("integrity mismatch"));
-        assert!(Package::load(&fixture.0).err().unwrap().to_string().contains("integrity mismatch"));
+        fs::write(
+            fixture.0.join("chunks/lazy-1.mjs"),
+            b"export const hacked = 1;",
+        )
+        .unwrap();
+        assert!(
+            provider
+                .load(&resolved)
+                .unwrap_err()
+                .contains("integrity mismatch")
+        );
+        assert!(
+            Package::load(&fixture.0)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("integrity mismatch")
+        );
     }
 
     #[test]
     fn sealed_workers_verify_digests_and_remap_stacks() {
         let fixture = Fixture::new();
-        let entry_source = b"export const hostApiVersion = 1; export function mount() { return () => {}; }";
+        let entry_source =
+            b"export const hostApiVersion = 1; export function mount() { return () => {}; }";
         let empty_map = br#"{"version":3,"sources":[],"names":[],"mappings":""}"#;
         fixture.publish(entry_source, empty_map);
 
         fs::create_dir_all(fixture.0.join("workers")).unwrap();
         let worker_source = b"export function onMessage(x) { postMessage(x); }\n";
-        let worker_map = br#"{"version":3,"sources":["src/workers/compute.ts"],"names":[],"mappings":"AAAA"}"#;
+        let worker_map =
+            br#"{"version":3,"sources":["src/workers/compute.ts"],"names":[],"mappings":"AAAA"}"#;
         fs::write(fixture.0.join("workers/compute.mjs"), worker_source).unwrap();
         fs::write(fixture.0.join("workers/compute.mjs.map"), worker_map).unwrap();
 
-        let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(fixture.0.join("manifest.json")).unwrap()).unwrap();
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(fixture.0.join("manifest.json")).unwrap()).unwrap();
         manifest["workers"] = serde_json::json!([{
             "name": "compute",
             "path": "workers/compute.mjs",
@@ -1945,7 +2629,12 @@ mod tests {
         let (canonical, loaded) = package.load_worker_source("compute").expect("load worker");
         assert!(canonical.ends_with("workers/compute.mjs"));
         assert_eq!(loaded.as_bytes(), worker_source);
-        assert!(package.load_worker_source("undeclared").unwrap_err().contains("undeclared"));
+        assert!(
+            package
+                .load_worker_source("undeclared")
+                .unwrap_err()
+                .contains("undeclared")
+        );
 
         let remapped = package.remap_diagnostic(js_runtime::Diagnostic {
             kind: js_runtime::DiagnosticKind::Exception,
@@ -1954,11 +2643,34 @@ mod tests {
             stack: Some(format!("    at onMessage ({canonical}:1:1)\n")),
             generated_stack: None,
         });
-        assert!(remapped.stack.as_deref().unwrap_or("").contains("src/workers/compute.ts:1:1"), "{:?}", remapped.stack);
+        assert!(
+            remapped
+                .stack
+                .as_deref()
+                .unwrap_or("")
+                .contains("src/workers/compute.ts:1:1"),
+            "{:?}",
+            remapped.stack
+        );
 
-        fs::write(fixture.0.join("workers/compute.mjs"), b"export const tampered = true;").unwrap();
-        assert!(package.load_worker_source("compute").unwrap_err().contains("integrity mismatch"));
-        assert!(Package::load(&fixture.0).err().unwrap().to_string().contains("integrity mismatch"));
+        fs::write(
+            fixture.0.join("workers/compute.mjs"),
+            b"export const tampered = true;",
+        )
+        .unwrap();
+        assert!(
+            package
+                .load_worker_source("compute")
+                .unwrap_err()
+                .contains("integrity mismatch")
+        );
+        assert!(
+            Package::load(&fixture.0)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("integrity mismatch")
+        );
     }
 
     #[test]
@@ -1975,12 +2687,20 @@ mod tests {
         builder.into_sourcemap().to_writer(&mut map).unwrap();
         fixture.publish(source.as_bytes(), &map);
         let package = Package::load(&fixture.0).unwrap();
-        assert!(package.source_map.get().is_none(), "source map must stay unloaded until an entry frame remaps");
+        assert!(
+            package.source_map.get().is_none(),
+            "source map must stay unloaded until an entry frame remaps"
+        );
         let mut engine = js_runtime::JsRuntime::new(Default::default()).unwrap();
-        let foreign = engine.evaluate_script(
-            "function foreign() { return new Error('foreign').stack; }\nforeign();",
-        ).unwrap();
-        assert!(foreign.contains("    at foreign (eval_script:1:"), "{foreign}");
+        let foreign = engine
+            .evaluate_script(
+                "function foreign() { return new Error('foreign').stack; }\nforeign();",
+            )
+            .unwrap();
+        assert!(
+            foreign.contains("    at foreign (eval_script:1:"),
+            "{foreign}"
+        );
         let plain = js_runtime::Diagnostic {
             kind: js_runtime::DiagnosticKind::Engine,
             phase: "test",
@@ -1989,15 +2709,28 @@ mod tests {
             generated_stack: None,
         };
         assert_eq!(package.remap_diagnostic(plain.clone()), plain);
-        assert!(package.source_map.get().is_none(), "unrelated stack must not decode source map");
-        let no_stack = js_runtime::Diagnostic { stack: None, ..plain.clone() };
+        assert!(
+            package.source_map.get().is_none(),
+            "unrelated stack must not decode source map"
+        );
+        let no_stack = js_runtime::Diagnostic {
+            stack: None,
+            ..plain.clone()
+        };
         assert_eq!(package.remap_diagnostic(no_stack.clone()), no_stack);
-        let entry = package.directory.join(&package.manifest.entry).to_string_lossy().into_owned();
+        let entry = package
+            .directory
+            .join(&package.manifest.entry)
+            .to_string_lossy()
+            .into_owned();
         for name in [&*entry, "app.mjs"] {
             let mut diagnostic = engine.run_smoke_module(name, source).unwrap_err();
-            assert_eq!(diagnostic.stack.as_deref(), Some(format!(
-                "    at fail ({name}:2:13)\n    at runSmoke ({name}:5:10)\n",
-            ).as_str()));
+            assert_eq!(
+                diagnostic.stack.as_deref(),
+                Some(
+                    format!("    at fail ({name}:2:13)\n    at runSmoke ({name}:5:10)\n",).as_str()
+                )
+            );
             let unrelated = concat!(
                 "    at helper (foreign/app.mjs:2:13)\n",
                 "    at invalid (app.mjs:0:13)\n",
@@ -2010,15 +2743,21 @@ mod tests {
             diagnostic.stack.as_mut().unwrap().push_str(unrelated);
             let original = diagnostic.clone();
             let mapped = package.remap_diagnostic(diagnostic);
-            assert!(package.source_map.get().is_some(), "matching frame should lazily decode source map");
+            assert!(
+                package.source_map.get().is_some(),
+                "matching frame should lazily decode source map"
+            );
             assert_eq!(mapped.message, original.message);
             assert_eq!(mapped.kind, original.kind);
             assert_eq!(mapped.phase, original.phase);
             assert_eq!(mapped.generated_stack, original.stack);
             assert_eq!(package.remap_diagnostic(mapped.clone()), mapped);
-            assert_eq!(mapped.stack.unwrap(), format!(
-                "    at fail (src/Counter.tsx:42:8)\n    at runSmoke (src/Counter.tsx:52:4)\n{foreign}{unrelated}",
-            ));
+            assert_eq!(
+                mapped.stack.unwrap(),
+                format!(
+                    "    at fail (src/Counter.tsx:42:8)\n    at runSmoke (src/Counter.tsx:52:4)\n{foreign}{unrelated}",
+                )
+            );
         }
         // A fresh package refuses to lazily load a source map tampered on disk after load.
         let tampered_package = Package::load(&fixture.0).unwrap();
@@ -2034,9 +2773,12 @@ mod tests {
         let chunk_source = "export const chunkValue = 'bc-chunk-ok';\n";
         let worker_source = "export function onMessage(x) { postMessage(x); }\n";
 
-        let entry_bc = js_runtime::compile_module_bytecode("app.mjs", entry_source).expect("compile entry");
-        let chunk_bc = js_runtime::compile_module_bytecode("chunks/lazy.mjs", chunk_source).expect("compile chunk");
-        let worker_bc = js_runtime::compile_module_bytecode("workers/calc.mjs", worker_source).expect("compile worker");
+        let entry_bc =
+            js_runtime::compile_module_bytecode("app.mjs", entry_source).expect("compile entry");
+        let chunk_bc = js_runtime::compile_module_bytecode("chunks/lazy.mjs", chunk_source)
+            .expect("compile chunk");
+        let worker_bc = js_runtime::compile_module_bytecode("workers/calc.mjs", worker_source)
+            .expect("compile worker");
 
         let mut builder = sourcemap::SourceMapBuilder::new(Some("app.mjs"));
         builder.add(1, 0, 19, 0, Some("src/Main.tsx"), None, false);
@@ -2077,12 +2819,20 @@ mod tests {
             .resolve_sealed_import("app.mjs", "./chunks/lazy.mjs")
             .expect("resolve logical .mjs chunk import to sealed .qjsb");
         assert!(resolved_chunk.ends_with("chunks/lazy.qjsb"));
-        let loaded_chunk = pkg.load_sealed_module(&resolved_chunk).expect("load chunk bytecode");
-        assert!(matches!(loaded_chunk, js_runtime::VerifiedModulePayload::Bytecode(b) if b == chunk_bc));
+        let loaded_chunk = pkg
+            .load_sealed_module(&resolved_chunk)
+            .expect("load chunk bytecode");
+        assert!(
+            matches!(loaded_chunk, js_runtime::VerifiedModulePayload::Bytecode(b) if b == chunk_bc)
+        );
 
-        let (worker_id, worker_payload) = pkg.load_worker_payload("calc").expect("load worker bytecode");
+        let (worker_id, worker_payload) = pkg
+            .load_worker_payload("calc")
+            .expect("load worker bytecode");
         assert_eq!(worker_id, "workers/calc.mjs");
-        assert!(matches!(worker_payload, js_runtime::VerifiedModulePayload::Bytecode(b) if b == worker_bc));
+        assert!(
+            matches!(worker_payload, js_runtime::VerifiedModulePayload::Bytecode(b) if b == worker_bc)
+        );
 
         // Execute bytecode entry and confirm sidecar source map remaps stack trace cleanly.
         let mut engine = js_runtime::JsRuntime::new(Default::default()).unwrap();
@@ -2090,7 +2840,9 @@ mod tests {
         let EntryPayload::Bytecode(loaded_entry) = pkg.take_or_load_entry().expect("entry") else {
             panic!("expected bytecode entry");
         };
-        engine.load_bytecode_module(&loaded_entry).expect("eval bytecode");
+        engine
+            .load_bytecode_module(&loaded_entry)
+            .expect("eval bytecode");
         let err = engine
             .with_module(|_ctx, m| {
                 let fail: rquickjs::Function = m.get("fail")?;
@@ -2099,7 +2851,11 @@ mod tests {
             .expect_err("fail throws");
         let remapped = pkg.remap_diagnostic(err);
         assert!(
-            remapped.stack.as_deref().unwrap_or("").contains("src/Main.tsx:20:"),
+            remapped
+                .stack
+                .as_deref()
+                .unwrap_or("")
+                .contains("src/Main.tsx:20:"),
             "expected remapped stack from bytecode: {:?}",
             remapped.stack
         );
@@ -2109,7 +2865,10 @@ mod tests {
         bad_abi["quickjsAbi"] = serde_json::json!("qjs-ng-incompatible-abi");
         fixture.save(bad_abi);
         let abi_err = Package::load(&fixture.0).err().unwrap().to_string();
-        assert!(abi_err.contains("incompatible quickjsAbi"), "unexpected abi error: {abi_err}");
+        assert!(
+            abi_err.contains("incompatible quickjsAbi"),
+            "unexpected abi error: {abi_err}"
+        );
 
         // Restore valid manifest, then tamper .qjsb bytes -> fail closed on digest mismatch.
         fixture.save(manifest);
@@ -2117,7 +2876,10 @@ mod tests {
         corrupted[0] ^= 0xff;
         fs::write(fixture.0.join("app.qjsb"), &corrupted).unwrap();
         let tamper_err = Package::load(&fixture.0).err().unwrap().to_string();
-        assert!(tamper_err.contains("integrity mismatch"), "unexpected tamper error: {tamper_err}");
+        assert!(
+            tamper_err.contains("integrity mismatch"),
+            "unexpected tamper error: {tamper_err}"
+        );
     }
 
     #[test]
@@ -2135,6 +2897,7 @@ mod tests {
             "unixSockets",
             "namedSockets",
             "commands",
+            "descriptorHandoff",
             "controlChannel",
             "singleInstance",
             "clipboard",
@@ -2143,13 +2906,24 @@ mod tests {
             "systemFiles",
             "network",
         ] {
-            assert!(schema_caps.contains_key(key), "schema missing capability {key}");
+            assert!(
+                schema_caps.contains_key(key),
+                "schema missing capability {key}"
+            );
         }
         let net_props = schema_caps["network"]["properties"]
             .as_object()
             .expect("schema network.properties object");
-        for key in ["origins", "originRules", "allowInsecureHttp", "allowPrivateNetworks"] {
-            assert!(net_props.contains_key(key), "schema missing network property {key}");
+        for key in [
+            "origins",
+            "originRules",
+            "allowInsecureHttp",
+            "allowPrivateNetworks",
+        ] {
+            assert!(
+                net_props.contains_key(key),
+                "schema missing network property {key}"
+            );
         }
 
         // Round-trip a fully populated Manifest through serde JSON and verify all top-level and capability keys exist in schema.
@@ -2161,11 +2935,21 @@ mod tests {
             source_map: "app.mjs.map".into(),
             bytecode_format: Some("qjs-bytecode-v1".into()),
             quickjs_abi: Some(js_runtime::quickjs_abi_tag()),
-            chunks: vec![ChunkEntry { path: "chunks/lazy.mjs".into(), source_map: "chunks/lazy.mjs.map".into() }],
-            workers: vec![WorkerEntry { name: "bg".into(), path: "workers/bg.mjs".into(), source_map: "workers/bg.mjs.map".into() }],
+            chunks: vec![ChunkEntry {
+                path: "chunks/lazy.mjs".into(),
+                source_map: "chunks/lazy.mjs.map".into(),
+            }],
+            workers: vec![WorkerEntry {
+                name: "bg".into(),
+                path: "workers/bg.mjs".into(),
+                source_map: "workers/bg.mjs.map".into(),
+            }],
             styles: vec!["styles/app.css".into()],
             assets: vec!["assets/icon.png".into()],
-            fonts: vec![Font { family: "Inter".into(), path: "assets/inter.ttf".into() }],
+            fonts: vec![Font {
+                family: "Inter".into(),
+                path: "assets/inter.ttf".into(),
+            }],
             window: Some(WindowConfig {
                 title: Some("Schema Parity".into()),
                 width: Some(800),
@@ -2181,10 +2965,17 @@ mod tests {
                 unix_sockets: vec!["$XDG_RUNTIME_DIR/test.sock".into()],
                 named_sockets: vec!["bus".into()],
                 commands: vec!["echo".into()],
+                descriptor_handoff: DescriptorHandoffCapabilities {
+                    unix_sockets: vec!["$XDG_RUNTIME_DIR/test.sock".into()],
+                    named_sockets: vec!["bus".into()],
+                    commands: vec!["echo".into()],
+                },
                 control_channel: true,
                 single_instance: true,
                 clipboard: ClipboardCapabilities { read: true },
-                sqlite: SqliteCapabilities { databases: vec!["main_db".into()] },
+                sqlite: SqliteCapabilities {
+                    databases: vec!["main_db".into()],
+                },
                 files: FilesCapabilities {
                     directories: vec![FileDirectoryGrant {
                         path: "$XDG_DATA_HOME/app".into(),
@@ -2217,17 +3008,29 @@ mod tests {
                 profile: "lightningcss-v1".into(),
                 config_digest: format!("sha256:{}", "0".repeat(64)),
             },
-            artifact_digests: BTreeMap::from([("build-info.json".into(), format!("sha256:{}", "1".repeat(64)))]),
+            artifact_digests: BTreeMap::from([(
+                "build-info.json".into(),
+                format!("sha256:{}", "1".repeat(64)),
+            )]),
             build_id: format!("sha256:{}", "2".repeat(64)),
         };
-        sample.capabilities.validate().expect("sample capabilities validate");
+        sample
+            .capabilities
+            .validate()
+            .expect("sample capabilities validate");
         let encoded = serde_json::to_value(&sample).expect("serialize manifest");
         let top_props = schema["properties"].as_object().unwrap();
         for key in encoded.as_object().unwrap().keys() {
-            assert!(top_props.contains_key(key), "schema missing top-level property {key}");
+            assert!(
+                top_props.contains_key(key),
+                "schema missing top-level property {key}"
+            );
         }
         for key in encoded["capabilities"].as_object().unwrap().keys() {
-            assert!(schema_caps.contains_key(key), "schema missing encoded capability {key}");
+            assert!(
+                schema_caps.contains_key(key),
+                "schema missing encoded capability {key}"
+            );
         }
     }
 
@@ -2250,7 +3053,9 @@ mod tests {
                 }],
                 ..Default::default()
             },
-            sqlite: SqliteCapabilities { databases: vec!["ext_db".into()] },
+            sqlite: SqliteCapabilities {
+                databases: vec!["ext_db".into()],
+            },
             ..Default::default()
         };
         let merged = base.merge_overlay(&overlay).expect("merge succeeds");
@@ -2258,15 +3063,25 @@ mod tests {
         assert!(!merged.network.allow_insecure_http);
         assert!(!merged.network.allow_private_networks);
         let policy = merged.network.to_origin_policy().expect("policy");
-        let public = host_services::network::Origin::parse_manifest_entry("https://public.example.com").unwrap();
-        let local = host_services::network::Origin::parse_manifest_entry("http://127.0.0.1:8080").unwrap();
+        let public =
+            host_services::network::Origin::parse_manifest_entry("https://public.example.com")
+                .unwrap();
+        let local =
+            host_services::network::Origin::parse_manifest_entry("http://127.0.0.1:8080").unwrap();
         assert!(!policy.allows_insecure_http(&public));
         assert!(!policy.allows_private_networks(&public));
         assert!(policy.allows_insecure_http(&local));
         assert!(policy.allows_private_networks(&local));
 
-        let escalated = Capabilities { session_lock: true, ..Default::default() };
-        assert!(base.merge_overlay(&escalated).unwrap_err().contains("sessionLock"));
+        let escalated = Capabilities {
+            session_lock: true,
+            ..Default::default()
+        };
+        assert!(
+            base.merge_overlay(&escalated)
+                .unwrap_err()
+                .contains("sessionLock")
+        );
     }
 
     #[test]
@@ -2285,7 +3100,40 @@ mod tests {
             serde_json::json!({ "directories": [{"path": "$HOME", "mode": "readwrite"}] }),
             serde_json::json!({ "directories": [{"path": "/", "mode": "read"}] }),
         ] {
-            assert!(base.merge_overlay(&decode(escalation)).unwrap_err().contains("systemFiles"));
+            assert!(
+                base.merge_overlay(&decode(escalation))
+                    .unwrap_err()
+                    .contains("systemFiles")
+            );
+        }
+    }
+
+    #[test]
+    fn descriptor_handoff_requires_matching_base_recipients_and_cannot_be_added_by_overlay() {
+        use serde_json::json;
+        let decode = |value| serde_json::from_value::<Capabilities>(value).unwrap();
+        let allowed = decode(json!({
+            "unixSockets":["$XDG_RUNTIME_DIR/peer.sock"], "namedSockets":["media"], "commands":["/usr/bin/cat"],
+            "descriptorHandoff":{"unixSockets":["$XDG_RUNTIME_DIR/peer.sock"],"namedSockets":["media"],"commands":["/usr/bin/cat"]}
+        }));
+        allowed.validate().unwrap();
+        assert_eq!(allowed.merge_overlay(&allowed).unwrap(), allowed);
+        assert!(
+            Capabilities::default()
+                .merge_overlay(&allowed)
+                .unwrap_err()
+                .contains("descriptorHandoff")
+        );
+        for value in [
+            json!({"descriptorHandoff":{"namedSockets":["media"]}}),
+            json!({"namedSockets":["media"],"descriptorHandoff":{"namedSockets":["media","media"]}}),
+            json!({"commands":["./local"],"descriptorHandoff":{"commands":["./local"]}}),
+            json!({"unixSockets":["/run//peer.sock"],"descriptorHandoff":{"unixSockets":["/run//peer.sock"]}}),
+        ] {
+            assert!(
+                decode(value.clone()).validate().is_err(),
+                "accepted {value}"
+            );
         }
     }
 }

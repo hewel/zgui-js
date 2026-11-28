@@ -118,7 +118,7 @@ pub use crate::error::AppError;
 pub use crate::frame_callbacks::FrameCallbacks;
 pub use crate::grab::{ClearedGuard, FocusGrab};
 pub use crate::host::RuntimeHost;
-pub use crate::images::{LoadedPixels, Loading, SourceLoader, set_source_loader};
+pub use crate::images::{LoadedPixels, Loading, SourceLoader, probe_dynamic_image, set_source_loader};
 pub use crate::lock::{LockError, LockHandle, SessionLock};
 pub use crate::monitors::{try_use_monitors, use_monitors};
 pub use crate::probe::{CompletedFrame, FramePhaseTimings, FrameProbe};

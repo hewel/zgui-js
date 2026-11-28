@@ -16,8 +16,8 @@ use host_services::{
         WatchEvent, atomic_write_bytes,
         grants::{
             GrantKind, WorkspaceGrantCeiling, clear_grants, list_grants, persist_grant,
-            resolve_grant_store_path,
-            restore_workspace_grant, revoke_grant, revoke_workspace_grant,
+            resolve_grant_store_path, restore_workspace_grant, revoke_grant,
+            revoke_workspace_grant,
         },
         mkdir_scoped,
         portal::{PortalDialogKind, run_file_chooser},
@@ -36,7 +36,10 @@ use rquickjs::{
 };
 
 use super::{Mode, Work, data_property, owner, service_error};
-use crate::{assets::{AssetSource, fixture::FixtureRuntime}, package::Package};
+use crate::{
+    assets::{AssetSource, fixture::FixtureRuntime},
+    package::Package,
+};
 
 const MAX_FILE_HANDLES: usize = 256;
 const MAX_FS_WATCHERS: usize = 32;
@@ -184,11 +187,7 @@ impl FilesState {
                     .map(|p| p.manifest.id.clone())
                     .unwrap_or_else(|| "zgui-app".to_owned());
                 let (tx, rx) = mpsc::sync_channel(512);
-                FilesBackend::Live {
-                    app_id,
-                    tx,
-                    rx,
-                }
+                FilesBackend::Live { app_id, tx, rx }
             }
         };
         Self {
@@ -304,23 +303,33 @@ impl Work {
         let weak = Rc::downgrade(self);
         services.prop(
             "openFileDialog",
-            data_property(Func::from(move |ctx: Ctx<'js>, options: Opt<Value<'js>>| {
-                owner(&weak, &ctx)?.start_dialog(&ctx, PortalDialogKind::OpenFile, options.0)
-            })),
+            data_property(Func::from(
+                move |ctx: Ctx<'js>, options: Opt<Value<'js>>| {
+                    owner(&weak, &ctx)?.start_dialog(&ctx, PortalDialogKind::OpenFile, options.0)
+                },
+            )),
         )?;
         let weak = Rc::downgrade(self);
         services.prop(
             "saveFileDialog",
-            data_property(Func::from(move |ctx: Ctx<'js>, options: Opt<Value<'js>>| {
-                owner(&weak, &ctx)?.start_dialog(&ctx, PortalDialogKind::SaveFile, options.0)
-            })),
+            data_property(Func::from(
+                move |ctx: Ctx<'js>, options: Opt<Value<'js>>| {
+                    owner(&weak, &ctx)?.start_dialog(&ctx, PortalDialogKind::SaveFile, options.0)
+                },
+            )),
         )?;
         let weak = Rc::downgrade(self);
         services.prop(
             "openDirectoryDialog",
-            data_property(Func::from(move |ctx: Ctx<'js>, options: Opt<Value<'js>>| {
-                owner(&weak, &ctx)?.start_dialog(&ctx, PortalDialogKind::OpenDirectory, options.0)
-            })),
+            data_property(Func::from(
+                move |ctx: Ctx<'js>, options: Opt<Value<'js>>| {
+                    owner(&weak, &ctx)?.start_dialog(
+                        &ctx,
+                        PortalDialogKind::OpenDirectory,
+                        options.0,
+                    )
+                },
+            )),
         )?;
         let weak = Rc::downgrade(self);
         services.prop(
@@ -443,7 +452,11 @@ impl Work {
         Ok((op_id, object))
     }
 
-    fn push_preview_completion(&self, op_id: u64, result: Result<FileCompletionValue, ServiceError>) {
+    fn push_preview_completion(
+        &self,
+        op_id: u64,
+        result: Result<FileCompletionValue, ServiceError>,
+    ) {
         if let FilesBackend::Preview { queue, .. } = &self.files.backend {
             queue
                 .borrow_mut()
@@ -464,7 +477,10 @@ impl Work {
                 .name("zgui-file-io".to_owned())
                 .spawn(move || {
                     let result = work();
-                    if tx_worker.send(FileEvent::Completion { op_id, result }).is_ok() {
+                    if tx_worker
+                        .send(FileEvent::Completion { op_id, result })
+                        .is_ok()
+                    {
                         wake_worker();
                     }
                 });
@@ -566,9 +582,9 @@ impl Work {
             ))?;
         let resolved_path = match &self.files.backend {
             FilesBackend::Preview { vfs, .. } => {
-                let resolved = grant.path.to_str().ok_or_else(|| throw_file_error(
-                    ctx, "InvalidPath", "fixture directory path must be UTF-8",
-                ))?;
+                let resolved = grant.path.to_str().ok_or_else(|| {
+                    throw_file_error(ctx, "InvalidPath", "fixture directory path must be UTF-8")
+                })?;
                 vfs.borrow()
                     .stat(resolved)
                     .and_then(|s| {
@@ -615,8 +631,9 @@ impl Work {
             FilesBackend::Preview { vfs, .. } => path
                 .to_str()
                 .is_some_and(|path| vfs.borrow().stat(path).is_ok_and(|stat| stat.is_dir)),
-            FilesBackend::Live { .. } => std::fs::symlink_metadata(path)
-                .is_ok_and(|metadata| metadata.is_dir()),
+            FilesBackend::Live { .. } => {
+                std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+            }
         }
     }
 
@@ -654,7 +671,9 @@ impl Work {
         }
         // A Move must never acknowledge a partial list: the source can discard its data
         // after receiving the compositor's successful finish.
-        if represented == 0 || (action == zgui::platform::DragAction::Move && represented != paths.len()) {
+        if represented == 0
+            || (action == zgui::platform::DragAction::Move && represented != paths.len())
+        {
             return Ok(None);
         }
         let files = Array::new(ctx.clone())?;
@@ -668,14 +687,12 @@ impl Work {
             array.set(*index, self.register_handle(ctx, handle)?)?;
             *index += 1;
         }
-        let system_entries = Array::new(ctx.clone())?;
-        for (index, (root, relative)) in system.into_iter().enumerate() {
-            let entry = Object::new(ctx.clone())?;
-            entry.prop("dir", data_property(self.system_handle(ctx, root)?))?;
-            entry.prop("relativePath", data_property(relative))?;
-            system_entries.set(index, entry)?;
-        }
-        Ok(Some(DroppedEntries { files, directories, system_entries }))
+        let system_entries = self.system_entries(ctx, system)?;
+        Ok(Some(DroppedEntries {
+            files,
+            directories,
+            system_entries,
+        }))
     }
 
     fn dropped_workspace_handle(
@@ -706,16 +723,66 @@ impl Work {
                 (path.to_str()?.to_owned(), kind)
             }
         };
-        Some(OpenHandle { kind, path, mode: FileMode::Read, dropped: true })
+        Some(OpenHandle {
+            kind,
+            path,
+            mode: FileMode::Read,
+            dropped: true,
+        })
     }
 
-    pub(super) fn dropped_directory_path(&self, ctx: &Ctx<'_>, handle: Value<'_>) -> rquickjs::Result<String> {
+    pub(super) fn dropped_directory_path(
+        &self,
+        ctx: &Ctx<'_>,
+        handle: Value<'_>,
+    ) -> rquickjs::Result<String> {
         let id = self.extract_brand(ctx, handle, Some(HandleKind::Dir))?;
         let handle = self.lookup_handle(ctx, id)?;
         if !handle.dropped {
-            return Err(throw_file_error(ctx, "E_CAPABILITY", "directory handle did not originate from an accepted external drop"));
+            return Err(throw_file_error(
+                ctx,
+                "E_CAPABILITY",
+                "directory handle did not originate from an accepted external drop",
+            ));
         }
         Ok(handle.path)
+    }
+
+    pub(super) fn workspace_descriptor_id(
+        &self,
+        ctx: &Ctx<'_>,
+        value: &Value<'_>,
+    ) -> rquickjs::Result<Option<u64>> {
+        if Class::<FileHandleBrand>::from_value(value).is_err() {
+            return Ok(None);
+        }
+        self.extract_brand(ctx, value.clone(), Some(HandleKind::File))
+            .map(Some)
+    }
+
+    pub(super) fn workspace_descriptor(
+        &self,
+        ctx: &Ctx<'_>,
+        id: u64,
+    ) -> rquickjs::Result<super::system_files::DescriptorInput> {
+        use super::system_files::DescriptorInput;
+        let handle = self.lookup_handle(ctx, id)?;
+        let result = if let Some(vfs) = self.preview_workspace_files() {
+            vfs.borrow().stat(&handle.path).and_then(|stat| {
+                if stat.is_file {
+                    Ok(DescriptorInput::Fixture(PathBuf::from(handle.path)))
+                } else {
+                    Err(ServiceError {
+                        code: "InvalidPath",
+                        message: "expected a regular file".into(),
+                    })
+                }
+            })
+        } else {
+            host_services::system_files::open_workspace_regular_input(Path::new(&handle.path))
+                .map(DescriptorInput::Live)
+        };
+        result.map_err(|error| throw_file_error(ctx, error.code, &error.message))
     }
 
     pub(super) fn preview_workspace_files(&self) -> Option<&RefCell<PreviewFs>> {
@@ -746,18 +813,17 @@ impl Work {
             .filter(|s| !s.is_empty())
             .unwrap_or("/")
             .to_owned();
-        self.files.handles.borrow_mut().insert(handle_id, handle);
-
-        let obj = Object::new(ctx.clone())?;
-        let brand = Class::instance(
+        let obj = Class::instance(
             ctx.clone(),
             FileHandleBrand {
                 id: handle_id,
                 generation: self.generation,
                 kind,
             },
-        )?;
-        obj.set("__brand", brand)?;
+        )?
+        .into_js(ctx)?
+        .into_object()
+        .expect("native file handle class is an object");
         obj.prop(
             "kind",
             data_property(match kind {
@@ -896,6 +962,7 @@ impl Work {
                 )?;
             }
         }
+        self.files.handles.borrow_mut().insert(handle_id, handle);
         Ok(obj)
     }
 
@@ -914,11 +981,7 @@ impl Work {
         value: Value<'_>,
         expected_kind: Option<HandleKind>,
     ) -> rquickjs::Result<u64> {
-        let obj = value
-            .into_object()
-            .ok_or_else(|| Exception::throw_type(ctx, "expected a live FileHandle or DirHandle"))?;
-        let brand_val: Value = obj.get("__brand")?;
-        let Ok(brand) = Class::<FileHandleBrand>::from_value(&brand_val) else {
+        let Ok(brand) = Class::<FileHandleBrand>::from_value(&value) else {
             return Err(Exception::throw_type(
                 ctx,
                 "invalid or forged file handle object",
@@ -935,10 +998,7 @@ impl Work {
         if let Some(kind) = expected_kind
             && b.kind != kind
         {
-            return Err(Exception::throw_type(
-                ctx,
-                "expected a DirHandle for this operation",
-            ));
+            return Err(Exception::throw_type(ctx, "unexpected file handle kind"));
         }
         Ok(b.id)
     }
@@ -968,7 +1028,8 @@ impl Work {
                             });
                         }
                     };
-                    vfs.read_text(&target, max_bytes).map(FileCompletionValue::Text)
+                    vfs.read_text(&target, max_bytes)
+                        .map(FileCompletionValue::Text)
                 })();
                 self.push_preview_completion(op_id, res);
             }
@@ -1018,7 +1079,8 @@ impl Work {
                             });
                         }
                     };
-                    vfs.read_bytes(&target, max_bytes).map(FileCompletionValue::Bytes)
+                    vfs.read_bytes(&target, max_bytes)
+                        .map(FileCompletionValue::Bytes)
                 })();
                 self.push_preview_completion(op_id, res);
             }
@@ -1333,7 +1395,10 @@ impl Work {
         let handle_id = self.extract_brand(ctx, handle_val, None)?;
         let handle = self.lookup_handle(ctx, handle_id)?;
         let (op_id, req) = self.create_file_request(ctx)?;
-        let admission = self.files.grant_ceiling.authorize(handle.kind.into(), handle.mode);
+        let admission = self
+            .files
+            .grant_ceiling
+            .authorize(handle.kind.into(), handle.mode);
         match &self.files.backend {
             FilesBackend::Preview { vfs, fixture, .. } => {
                 let result = fixture.files_call(self.generation, "persistHandle", || {
@@ -1350,7 +1415,11 @@ impl Work {
                     admission?;
                     let store = resolve_grant_store_path(&app_id)?;
                     let rec = persist_grant(
-                        &store, &app_id, handle.kind, Path::new(&handle.path), handle.mode,
+                        &store,
+                        &app_id,
+                        handle.kind,
+                        Path::new(&handle.path),
+                        handle.mode,
                     )?;
                     Ok(FileCompletionValue::BookmarkToken(rec.token))
                 });
@@ -1372,9 +1441,14 @@ impl Work {
                 let result = fixture.files_call(self.generation, "restoreBookmark", || {
                     let vfs = vfs.borrow();
                     let rec = vfs.restore_workspace_grant(&token, ceiling)?;
-                    let kind = rec.kind.workspace_kind().expect("authorized workspace kind");
+                    let kind = rec
+                        .kind
+                        .workspace_kind()
+                        .expect("authorized workspace kind");
                     Ok(FileCompletionValue::Handle(Some(OpenHandle {
-                        kind, path: rec.scope.path.clone(), mode: rec.mode,
+                        kind,
+                        path: rec.scope.path.clone(),
+                        mode: rec.mode,
                         dropped: false,
                     })))
                 });
@@ -1387,7 +1461,10 @@ impl Work {
                     let rec = restore_workspace_grant(&store, &token, ceiling)?;
                     let canonical = std::fs::canonicalize(&rec.scope.path)?;
                     Ok(FileCompletionValue::Handle(Some(OpenHandle {
-                        kind: rec.kind.workspace_kind().expect("authorized workspace kind"),
+                        kind: rec
+                            .kind
+                            .workspace_kind()
+                            .expect("authorized workspace kind"),
                         path: canonical.to_string_lossy().into_owned(),
                         mode: rec.mode,
                         dropped: false,
@@ -1399,7 +1476,9 @@ impl Work {
     }
 
     fn list_file_grants<'js>(
-        self: &Rc<Self>, ctx: &Ctx<'js>, inventory: GrantInventory,
+        self: &Rc<Self>,
+        ctx: &Ctx<'js>,
+        inventory: GrantInventory,
     ) -> rquickjs::Result<Object<'js>> {
         let (op_id, req) = self.create_file_request(ctx)?;
         match &self.files.backend {
@@ -1409,15 +1488,20 @@ impl Work {
                     GrantInventory::All => "listGrants",
                 };
                 let result = fixture.files_call(self.generation, method, || {
-                    let grants = vfs.borrow().list_grants().iter().filter_map(|record| {
-                        Some(GrantInfo {
-                            kind: inventory.kind_label(record.kind)?,
-                            token: record.token.clone(),
-                            label: record.label.clone(),
-                            mode: record.mode,
-                            created_ms: record.created_ms,
+                    let grants = vfs
+                        .borrow()
+                        .list_grants()
+                        .iter()
+                        .filter_map(|record| {
+                            Some(GrantInfo {
+                                kind: inventory.kind_label(record.kind)?,
+                                token: record.token.clone(),
+                                label: record.label.clone(),
+                                mode: record.mode,
+                                created_ms: record.created_ms,
+                            })
                         })
-                    }).collect();
+                        .collect();
                     Ok(FileCompletionValue::Grants(grants))
                 });
                 self.push_preview_completion(op_id, result);
@@ -1426,15 +1510,18 @@ impl Work {
                 let app_id = app_id.clone();
                 self.spawn_live_op(op_id, move || {
                     let store = resolve_grant_store_path(&app_id)?;
-                    let grants = list_grants(&store)?.into_iter().filter_map(|record| {
-                        Some(GrantInfo {
-                            kind: inventory.kind_label(record.kind)?,
-                            token: record.token,
-                            label: record.label,
-                            mode: record.mode,
-                            created_ms: record.created_ms,
+                    let grants = list_grants(&store)?
+                        .into_iter()
+                        .filter_map(|record| {
+                            Some(GrantInfo {
+                                kind: inventory.kind_label(record.kind)?,
+                                token: record.token,
+                                label: record.label,
+                                mode: record.mode,
+                                created_ms: record.created_ms,
+                            })
                         })
-                    }).collect();
+                        .collect();
                     Ok(FileCompletionValue::Grants(grants))
                 });
             }
@@ -1473,17 +1560,15 @@ impl Work {
                     match inventory {
                         GrantInventory::Bookmarks => revoke_workspace_grant(&store, &token),
                         GrantInventory::All => revoke_grant(&store, &token),
-                    }.map(FileCompletionValue::Bool)
+                    }
+                    .map(FileCompletionValue::Bool)
                 });
             }
         }
         Ok(req)
     }
 
-    fn clear_file_grants<'js>(
-        self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-    ) -> rquickjs::Result<Object<'js>> {
+    fn clear_file_grants<'js>(self: &Rc<Self>, ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
         let (op_id, request) = self.create_file_request(ctx)?;
         match &self.files.backend {
             FilesBackend::Preview { vfs, fixture, .. } => {
@@ -1495,7 +1580,8 @@ impl Work {
             FilesBackend::Live { app_id, .. } => {
                 let app_id = app_id.clone();
                 self.spawn_live_op(op_id, move || {
-                    clear_grants(&resolve_grant_store_path(&app_id)?).map(FileCompletionValue::Count)
+                    clear_grants(&resolve_grant_store_path(&app_id)?)
+                        .map(FileCompletionValue::Count)
                 });
             }
         }
@@ -1567,10 +1653,11 @@ impl Work {
         let Some(pending) = self.files.pending.borrow_mut().remove(&op_id) else {
             return Ok(());
         };
-        pending
-            .reject
-            .restore(ctx)?
-            .call::<_, ()>((service_error(ctx, "Cancelled", "file operation cancelled")?,))
+        pending.reject.restore(ctx)?.call::<_, ()>((service_error(
+            ctx,
+            "Cancelled",
+            "file operation cancelled",
+        )?,))
     }
 
     pub(crate) fn settle_file_event<'js>(
@@ -1752,9 +1839,9 @@ pub(super) fn parse_dialog_options(
     let read_only = if ro_val.is_undefined() {
         false
     } else {
-        ro_val
-            .as_bool()
-            .ok_or_else(|| Exception::throw_type(ctx, "dialog options.readOnly must be a boolean"))?
+        ro_val.as_bool().ok_or_else(|| {
+            Exception::throw_type(ctx, "dialog options.readOnly must be a boolean")
+        })?
     };
     let filters_val: Value = obj.get("filters")?;
     if !filters_val.is_undefined() {
@@ -1786,7 +1873,7 @@ pub(super) fn parse_dialog_options(
     Ok((opts, read_only))
 }
 
-fn parse_watch_options(ctx: &Ctx<'_>, val: Value<'_>) -> rquickjs::Result<(bool, u64)> {
+pub(super) fn parse_watch_options(ctx: &Ctx<'_>, val: Value<'_>) -> rquickjs::Result<(bool, u64)> {
     if val.is_undefined() || val.is_null() {
         return Ok((false, DEFAULT_WATCH_DEBOUNCE_MS));
     }
@@ -1853,10 +1940,7 @@ fn dir_entries_to_js<'js>(ctx: &Ctx<'js>, entries: Vec<DirEntry>) -> rquickjs::R
     Ok(arr)
 }
 
-fn grants_to_js<'js>(
-    ctx: &Ctx<'js>,
-    records: Vec<GrantInfo>,
-) -> rquickjs::Result<Array<'js>> {
+fn grants_to_js<'js>(ctx: &Ctx<'js>, records: Vec<GrantInfo>) -> rquickjs::Result<Array<'js>> {
     let arr = Array::new(ctx.clone())?;
     for (idx, rec) in records.into_iter().enumerate() {
         let obj = Object::new(ctx.clone())?;
@@ -1870,7 +1954,10 @@ fn grants_to_js<'js>(
     Ok(arr)
 }
 
-fn watch_events_to_js<'js>(ctx: &Ctx<'js>, events: Vec<WatchEvent>) -> rquickjs::Result<Array<'js>> {
+fn watch_events_to_js<'js>(
+    ctx: &Ctx<'js>,
+    events: Vec<WatchEvent>,
+) -> rquickjs::Result<Array<'js>> {
     let arr = Array::new(ctx.clone())?;
     for (idx, ev) in events.into_iter().enumerate() {
         let obj = Object::new(ctx.clone())?;

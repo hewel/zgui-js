@@ -7,6 +7,14 @@ packages version in lockstep using [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Hand off scoped file descriptors to explicitly allowlisted Unix socket peers and child
+  processes. Treat command-line file operands and copy/cut clipboard selections as scoped
+  system entries, without granting write access to uncovered paths.
+- Add bounded system file reads, image registration, Freedesktop thumbnail publication,
+  non-recursive directory watches, and same-directory batch rename with recovery reports.
+
 ### Fixed
 
 - Avoid Solid development-mode strict-read warnings when passing reactive JSX spread props to

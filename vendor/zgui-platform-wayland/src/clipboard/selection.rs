@@ -95,6 +95,7 @@ struct Primary {
 struct Held {
     /// What was put there.
     data: ClipboardData,
+    files: Option<super::files::Encoded>,
     /// Whether clipboard managers should exclude this selection from history.
     secret: bool,
     /// The source serving it, kept alive for as long as the selection is owned.
@@ -119,6 +120,13 @@ pub struct Pending {
     kind: ClipboardKind,
     /// Which representation was requested.
     format: ClipboardFormat,
+    files: Option<FileTransfer>,
+}
+
+#[derive(Debug)]
+enum FileTransfer {
+    Gnome,
+    Uris { kde: Option<ReadPipe> },
 }
 
 impl Pending {
@@ -127,6 +135,20 @@ impl Pending {
         self,
         patience: std::time::Duration,
     ) -> Result<ClipboardData, ClipboardError> {
+        if let Some(files) = self.files {
+            let deadline = std::time::Instant::now() + patience;
+            let bytes = pipe::read_bounded(self.reader, deadline, super::files::MAX_BYTES)?;
+            let gnome = matches!(files, FileTransfer::Gnome);
+            let kde = match files {
+                FileTransfer::Uris { kde: Some(pipe) } => pipe::read_bounded(
+                    pipe,
+                    deadline,
+                    (super::files::MAX_BYTES - bytes.len()).min(64),
+                )?,
+                _ => Vec::new(),
+            };
+            return super::files::decode(&bytes, gnome, &kde);
+        }
         finish(self.kind, self.format, pipe::read(self.reader, patience))
     }
 
@@ -135,13 +157,11 @@ impl Pending {
     /// A thread rather than a source on the loop, because the wait is on another process and the
     /// point of this backend is that the loop's own thread never waits on one.
     pub fn answer_on_a_thread(self, selections: Arc<Selections>, serial: ClipboardSerial) {
-        let kind = self.kind;
-        let format = self.format;
         let answering = Arc::clone(&selections);
         let started = std::thread::Builder::new()
             .name("zgui-clipboard".to_owned())
             .spawn(move || {
-                let answer = finish(kind, format, pipe::read(self.reader, pipe::PATIENCE));
+                let answer = self.answer_now(pipe::PATIENCE);
                 answering.answer(serial, answer);
             });
         if let Err(error) = started {
@@ -268,7 +288,12 @@ impl Selections {
     ///
     /// On a thread, because the destination is another process and a destination that stops
     /// reading would otherwise hold the loop for as long as it liked.
-    pub(crate) fn serve(&self, source: &WlDataSource, requested_mime: &str, destination: WritePipe) {
+    pub(crate) fn serve(
+        &self,
+        source: &WlDataSource,
+        requested_mime: &str,
+        destination: WritePipe,
+    ) {
         let payload = {
             let inner = self.lock();
             if let Some(drag) = inner
@@ -283,7 +308,7 @@ impl Selections {
             } else {
                 inner.held.iter().flatten().find_map(|held| {
                     matches!(&held.source, Source::Standard(owned) if owned.inner() == source)
-                        .then(|| payload_for_mime(&held.data, held.secret, requested_mime))
+                        .then(|| held.payload(requested_mime))
                         .flatten()
                 })
             }
@@ -300,7 +325,7 @@ impl Selections {
     ) {
         let payload = self.lock().held.iter().flatten().find_map(|held| {
             matches!(&held.source, Source::Primary(owned) if owned.inner() == source)
-                .then(|| payload_for_mime(&held.data, held.secret, requested_mime))
+                .then(|| held.payload(requested_mime))
                 .flatten()
         });
         serve_bytes(payload, destination);
@@ -318,6 +343,7 @@ impl Selections {
             ClipboardFormat::Image => mime::best_image(offered),
             _ => None,
         };
+        let mut files = None;
         let reader = match kind {
             ClipboardKind::Primary => {
                 let primary = inner
@@ -343,12 +369,41 @@ impl Selections {
                     .data()
                     .selection_offer()
                     .ok_or(ClipboardError::Empty(kind))?;
-                let wanted = offer
-                    .with_mime_types(select_mime)
-                    .ok_or(ClipboardError::UnavailableFormat(format))?;
-                offer
-                    .receive(wanted)
-                    .map_err(|error| ClipboardError::Backend(error.to_string()))?
+                if format == ClipboardFormat::FileSelection {
+                    // Negotiate and request both representations on this exact offer proxy.
+                    // A selection change must never pair new clipboard intent with old URIs.
+                    let (gnome, wanted, kde) = offer.with_mime_types(|offered| {
+                        if let Some(gnome) = mime::offered_as(offered, mime::GNOME_FILES) {
+                            return (true, Some(gnome.to_owned()), None);
+                        }
+                        (
+                            false,
+                            mime::offered_as(offered, mime::URI_LIST).map(str::to_owned),
+                            mime::offered_as(offered, mime::KDE_CUT).map(str::to_owned),
+                        )
+                    });
+                    let receive = |wanted| {
+                        offer
+                            .receive(wanted)
+                            .map_err(|error| ClipboardError::Backend(error.to_string()))
+                    };
+                    let reader = receive(wanted.ok_or(ClipboardError::UnavailableFormat(format))?)?;
+                    files = Some(if gnome {
+                        FileTransfer::Gnome
+                    } else {
+                        FileTransfer::Uris {
+                            kde: kde.map(receive).transpose()?,
+                        }
+                    });
+                    reader
+                } else {
+                    let wanted = offer
+                        .with_mime_types(select_mime)
+                        .ok_or(ClipboardError::UnavailableFormat(format))?;
+                    offer
+                        .receive(wanted)
+                        .map_err(|error| ClipboardError::Backend(error.to_string()))?
+                }
             }
         };
         // The request has to reach the compositor before anything waits on the pipe, and the loop
@@ -360,6 +415,7 @@ impl Selections {
             reader,
             kind,
             format,
+            files,
         })
     }
 
@@ -370,6 +426,15 @@ impl Selections {
         data: Option<ClipboardData>,
         options: ClipboardWriteOptions,
     ) -> Result<(), ClipboardError> {
+        let files = match &data {
+            Some(ClipboardData::FileSelection { paths, cut }) => {
+                if kind != ClipboardKind::Standard {
+                    return Err(ClipboardError::UnsupportedKind(kind));
+                }
+                Some(super::files::Encoded::new(paths, *cut)?)
+            }
+            _ => None,
+        };
         let mut inner = self.lock();
         let serial = inner.serial.ok_or_else(|| {
             // A compositor grants a selection only against a serial from something the user did.
@@ -411,6 +476,7 @@ impl Selections {
                 source.set_selection(&primary.device, serial);
                 Some(Held {
                     data,
+                    files,
                     secret,
                     source: Source::Primary(source),
                 })
@@ -424,6 +490,7 @@ impl Selections {
                 source.set_selection(&standard.device, serial);
                 Some(Held {
                     data,
+                    files,
                     secret,
                     source: Source::Standard(source),
                 })
@@ -470,7 +537,9 @@ impl Selections {
             DragActions::CopyMove => DndAction::Copy | DndAction::Move,
             _ => return Err(Unsupported),
         };
-        let source = standard.manager.create_drag_and_drop_source(&qh, mimes, actions);
+        let source = standard
+            .manager
+            .create_drag_and_drop_source(&qh, mimes, actions);
         source.start_drag(&standard.device, origin, None, serial);
         inner.outbound_drag = Some(ActiveOutboundDrag {
             surface,
@@ -517,7 +586,6 @@ impl Selections {
         }
     }
 
-
     /// Takes ownership of the active drag only when an event names its Wayland object.
     fn take_outbound_drag(&self, source: &WlDataSource) -> Option<ActiveOutboundDrag> {
         let mut inner = self.lock();
@@ -525,11 +593,18 @@ impl Selections {
             .outbound_drag
             .as_ref()
             .is_some_and(|drag| drag.source.inner() == source);
-        if matches { inner.outbound_drag.take() } else { None }
+        if matches {
+            inner.outbound_drag.take()
+        } else {
+            None
+        }
     }
 
     /// Completes and destroys the active outbound drag on `dnd_finished`.
-    pub(crate) fn outbound_drag_finished(&self, source: &WlDataSource) -> Option<(SurfaceId, DragAction)> {
+    pub(crate) fn outbound_drag_finished(
+        &self,
+        source: &WlDataSource,
+    ) -> Option<(SurfaceId, DragAction)> {
         let drag = self.take_outbound_drag(source)?;
         Some((drag.surface, drag.selected_action))
     }
@@ -547,11 +622,19 @@ impl Selections {
     }
 }
 
+impl Held {
+    fn payload(&self, requested_mime: &str) -> Option<Vec<u8>> {
+        payload_for_mime(&self.data, self.secret, requested_mime)
+            .or_else(|| self.files.as_ref()?.payload(requested_mime))
+    }
+}
+
 /// MIME types advertised when claiming a selection.
 fn offered_mimes(data: &ClipboardData, secret: bool) -> Vec<&'static str> {
     let mut mimes = match data {
         ClipboardData::Text(_) => mime::OFFERED.to_vec(),
         ClipboardData::Image { .. } => mime::OFFERED_IMAGE.to_vec(),
+        ClipboardData::FileSelection { .. } => mime::OFFERED_FILES.to_vec(),
         _ => Vec::new(),
     };
     if secret {
@@ -624,7 +707,11 @@ mod tests {
     #[test]
     fn an_empty_transfer_is_an_empty_clipboard_rather_than_a_failure() {
         assert_eq!(
-            finish(ClipboardKind::Standard, ClipboardFormat::Text, Ok(Vec::new())),
+            finish(
+                ClipboardKind::Standard,
+                ClipboardFormat::Text,
+                Ok(Vec::new())
+            ),
             Err(ClipboardError::Empty(ClipboardKind::Standard))
         );
     }
@@ -678,6 +765,19 @@ mod tests {
             Some([0x89, b'P', b'N', b'G'].as_slice())
         );
         assert_eq!(payload_for_mime(&png, true, "text/plain"), None);
+        let files = ClipboardData::FileSelection {
+            paths: vec!["/example".into()],
+            cut: true,
+        };
+        assert_eq!(
+            offered_mimes(&files, true),
+            vec![
+                mime::URI_LIST,
+                mime::GNOME_FILES,
+                mime::KDE_CUT,
+                mime::PASSWORD_HINT,
+            ]
+        );
     }
 
     #[test]

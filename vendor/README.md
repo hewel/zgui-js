@@ -498,6 +498,16 @@ Regression gate:
 
     bun run test:vendor zgui-platform-wayland && bun run test:vendor zgui-platform-headless && bun run test:vendor zgui-runtime
 
+## Wayland file-selection clipboard
+
+`zgui-platform` keeps `FileList` intact and adds `FileSelection` with a cut intent bit. Both in-memory clipboards already dispatch by exact `ClipboardData::format()` and preserve the new variant independently of `FileList`.
+
+`zgui-platform-wayland` advertises the URI list, GNOME copy/cut list, and KDE cut marker on one standard selection source (plus the history-exclusion hint when requested). Reads prefer GNOME and otherwise pair the KDE marker with URIs only from the same offer. Clipboard reads reuse the byte-preserving drag URI decoder but reject malformed selections rather than permitting a partial cut. Transfers are bounded to 4 MiB and 4,096 paths.
+
+Regression gate: `vendor/zgui-platform/src/clipboard/data.rs`, `vendor/zgui-platform-headless/src/clipboard.rs`, and `vendor/zgui-platform-wayland/src/clipboard/{files,selection}.rs` are covered by the registered `--lib` suites:
+
+    bun run test:vendor zgui-platform && bun run test:vendor zgui-platform-headless && bun run test:vendor zgui-platform-wayland
+
 ## Hit-tested drag-and-drop and Wayland offer-slot isolation
 
 `zgui-platform-wayland` replaces the single shared `Option<Vec<PathBuf>>` drag-read slot in `input::dnd::Drag` (`DragTracker<O>`) with a bounded queue of `ReadCompletion` items tagged by `OfferKey { offer_id, generation }`. Delayed pipe completions from a superseded or source-cancelled offer are strictly discarded instead of contaminating a newer offer (even when the compositor reuses a protocol ID), and `unescape` decodes percent-encoded `file://` URIs as UTF-8 bytes.
@@ -615,3 +625,10 @@ and that redemption creates no token objects.
 `zgui-paint` fits external frame extents and composes them with rounded and ancestor clips without entering the image atlas. The runtime embed hook retires its renderer bindings when a mount region is replaced. The frame probe in [`zgui-runtime/src/probe.rs`](zgui-runtime/src/probe.rs) exposes style-pass and relayout counters so [`tests/preview/frame-stream.test.mjs`](../tests/preview/frame-stream.test.mjs) can verify that same-size frame updates paint new pixels without rerunning the cascade or layout.
 
 The public renderer import and readback gate is [`vendor/zgui-render-wgpu/tests/dmabuf_import.rs`](zgui-render-wgpu/tests/dmabuf_import.rs) (`bun run test:vendor zgui-render-wgpu`).
+
+## Scoped system image registration
+
+`zgui-runtime` exposes a header probe for dynamic image bytes so the host can reject
+unsupported input before publishing an image handle. It uses the renderer's own raster
+header reader and bounded SVG parser without decoding pixels or consulting external files.
+The `zgui-host` system-file bridge test covers invalid input and image publication.

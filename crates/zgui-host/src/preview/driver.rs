@@ -272,6 +272,7 @@ impl Driver {
         capabilities.clipboard_formats = vec![
             zgui::platform::ClipboardFormat::Text,
             zgui::platform::ClipboardFormat::Image,
+            zgui::platform::ClipboardFormat::FileSelection,
         ];
         let platform = Headless::new().with_capabilities(capabilities)
             .with_blur_capabilities(profile.profile.background_blur, profile.profile.blur_shapes);
@@ -284,6 +285,15 @@ impl Driver {
                 let _ = platform.memory_clipboard().write(
                     ClipboardKind::Standard,
                     ClipboardData::Image { media_type: "image/png".into(), bytes },
+                    opts,
+                );
+            } else if let Some(files) = &clip.file_selection {
+                let _ = platform.memory_clipboard().write(
+                    ClipboardKind::Standard,
+                    ClipboardData::FileSelection {
+                        paths: files.paths.clone(),
+                        cut: files.cut,
+                    },
                     opts,
                 );
             }
@@ -848,6 +858,12 @@ impl Driver {
                             "excludeFromHistory": options.is_some_and(|o| o.exclude_from_history),
                         })
                     }
+                    Some(ClipboardData::FileSelection { paths, cut }) => json!({
+                        "format": "fileSelection",
+                        "paths": paths,
+                        "action": if cut { "cut" } else { "copy" },
+                        "excludeFromHistory": options.is_some_and(|o| o.exclude_from_history),
+                    }),
                     _ => json!({
                         "format": "empty",
                         "excludeFromHistory": options.is_some_and(|o| o.exclude_from_history),

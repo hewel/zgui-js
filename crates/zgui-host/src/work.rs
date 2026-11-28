@@ -1134,7 +1134,7 @@ impl Work {
             pending.cancelled.store(true, Ordering::Release);
         }
         self.clipboard.clear();
-        self.system_files.stop();
+        self.system_files.stop(self);
         self.workers.stop_all();
         self.provider.stop();
     }

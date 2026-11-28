@@ -208,6 +208,83 @@ test("reduced motion validates jumps but keeps following the target without requ
   assert.equal(clock.frames.size, 0);
 });
 
+test("per-spring motion exemption covers controls, live resets, and sibling isolation", async t => {
+  const h = createHost({ strictStyles: true, reducedMotion: true });
+  const mod = await moduleFor(
+    t,
+    `
+    import { createSignal, createSpring, renderApp, setReducedMotion } from "@hewel/zgui";
+    const [target, setTarget] = createSignal(10);
+    const [exempt, setExempt] = createSignal(true);
+    export { setTarget, setExempt };
+    export let spring, sibling;
+    export function mount(root) {
+      return renderApp(() => {
+        setReducedMotion(true);
+        spring = createSpring(target, { initial: 0, ignoreReducedMotion: exempt });
+        sibling = createSpring(target, { initial: 0 });
+        return <box />;
+      }, root);
+    }
+  `,
+  );
+  globalThis.__zgui = h.host;
+  let dispose;
+  t.after(() => {
+    try {
+      dispose?.();
+    } finally {
+      delete globalThis.__zgui;
+    }
+  });
+  const clock = createClock(t, h);
+  dispose = mod.mount(h.makeNode("root"));
+  const { spring, sibling } = mod;
+  assert.equal(spring(), 0);
+  assert.equal(spring.settled(), false);
+  assert.equal(sibling(), 10);
+  assert.equal(sibling.settled(), true);
+  clock.advance(16);
+  clock.frame();
+  assert.ok(spring() > 0 && spring() < 10);
+  h.runTurn(() => {
+    spring.jump(4);
+    assert.equal(spring(), 4);
+    spring.impulse(100);
+    spring.configure({ ignoreReducedMotion: false });
+    assert.equal(spring(), 10);
+    assert.equal(spring.settled(), true);
+    assert.equal(clock.frames.size, 0);
+    spring.impulse(100);
+    spring.jump(0);
+    spring.configure({ ignoreReducedMotion: true });
+    assert.equal(spring(), 10);
+    assert.equal(spring.settled(), true);
+    assert.equal(clock.frames.size, 0);
+    spring.impulse(100);
+    assert.equal(spring.settled(), false);
+  });
+  clock.advance(16);
+  clock.frame();
+  assert.ok(spring() > 10);
+  h.runTurn(() => mod.setTarget(20));
+  assert.equal(sibling(), 20);
+  assert.equal(sibling.settled(), true);
+  h.runTurn(() => {
+    mod.setExempt(false);
+    spring.configure({ ignoreReducedMotion: undefined });
+  });
+  assert.equal(spring(), 20);
+  assert.equal(spring.settled(), true);
+  assert.equal(clock.frames.size, 0);
+  h.runTurn(() => mod.setExempt(true));
+  assert.equal(spring(), 20);
+  assert.equal(spring.settled(), true);
+  h.runTurn(() => mod.setTarget(30));
+  assert.equal(spring.settled(), false);
+  assert.equal(sibling(), 30);
+});
+
 test("disposing the owner cancels the pending frame and detaches the target", async t => {
   const { clock, value, setTarget, runTurn, tick, dispose } = await mounted(t);
   setTarget(100);

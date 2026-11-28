@@ -1,18 +1,28 @@
 //! Bounded Unix stream clients which exchange only owned data with their caller.
+//!
+//! An outbound handoff on [`Framing::Length`] is `[u32 BE payload length]`
+//! followed by `[0x03][version: u8 = 1][fd_count: u8][fd_count role bytes][UTF-8 JSON]`.
+//! Roles are ordered with the descriptors: `1` is a regular input, `2` an archive
+//! destination directory. The outer length includes all bytes after the length field.
+//! Receive `SCM_RIGHTS` with `recvmsg` at byte zero of the outer length field;
+//! the descriptors are sent once even when the rest of the frame arrives in pieces.
 
 use crate::{
     ServiceError,
     frame_stream::{self, FrameBudget, FrameStream, Modifiers, protocol},
     worker::{Publisher, UNWATCHED, Worker, pollfd},
 };
-use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, recvmsg};
+use rustix::net::{
+    RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
+    SendAncillaryMessage, SendFlags, recvmsg, sendmsg, sockopt,
+};
 use std::{
     collections::VecDeque,
     fmt, fs,
     io::{self, IoSlice, IoSliceMut, Write},
     mem,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
         unix::{
             ffi::OsStrExt,
             fs::{FileTypeExt, OpenOptionsExt},
@@ -30,6 +40,19 @@ const MAX_SENDS: usize = 32;
 const TEXT_KIND: u8 = 0x00;
 const IMAGE_KIND: u8 = 0x01;
 const STREAM_KIND: u8 = 0x02;
+/// Length frame kind for host-to-peer descriptor transfers.
+pub const HANDOFF_KIND: u8 = 0x03;
+/// Maximum number of handoff descriptors waiting for transfer on one socket.
+pub const MAX_INFLIGHT_HANDOFF_FDS: usize = 32;
+const HANDOFF_VERSION: u8 = 1;
+
+/// Host-authored descriptor role, encoded in the handoff envelope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum HandoffDescriptorRole {
+    RegularInput = 1,
+    ArchiveDestinationDir = 2,
+}
 
 /// Delimits messages on a Unix stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,8 +119,9 @@ impl fmt::Debug for Socket {
 
 #[derive(Default)]
 struct Outgoing {
-    queue: VecDeque<String>,
+    queue: VecDeque<Frame>,
     bytes: usize,
+    handoff_fds: usize,
     closed: bool,
 }
 
@@ -203,6 +227,45 @@ impl Socket {
     /// `Busy` if the bounded queue cannot accept the message.
     pub fn send(&self, message: &str) -> Result<(), ServiceError> {
         self.framing.validate_send(message)?;
+        self.enqueue(message.len(), 0, || {
+            Frame::new(message.to_owned(), self.framing, TEXT_KIND)
+        })
+    }
+
+    /// Queues a host-authorized descriptor transfer to the connected same-UID peer.
+    ///
+    /// Takes ownership even on rejection. Framing/size/admission errors are returned
+    /// here; I/O and peer credential failures arrive as [`Event::Close`].
+    pub fn send_handoff(
+        &self,
+        header_json: String,
+        descriptors: Vec<(OwnedFd, HandoffDescriptorRole)>,
+    ) -> Result<(), ServiceError> {
+        if self.framing != Framing::Length || descriptors.is_empty() {
+            return Err(ServiceError::new(
+                "InvalidMessage",
+                "descriptor handoff requires length framing and at least one descriptor",
+            ));
+        }
+        let count = descriptors.len();
+        if count > MAX_INFLIGHT_HANDOFF_FDS {
+            return Err(too_large());
+        }
+        let bytes = header_json.len().saturating_add(count + 2);
+        if bytes > MAX_MESSAGE_BYTES {
+            return Err(too_large());
+        }
+        serde_json::from_str::<serde::de::IgnoredAny>(&header_json)
+            .map_err(|_| ServiceError::new("InvalidMessage", "handoff header is not valid JSON"))?;
+        self.enqueue(bytes, count, || Frame::handoff(header_json, descriptors))
+    }
+
+    fn enqueue(
+        &self,
+        bytes: usize,
+        handoff_fds: usize,
+        frame: impl FnOnce() -> Result<Frame, ServiceError>,
+    ) -> Result<(), ServiceError> {
         let mut outgoing = self
             .outgoing
             .lock()
@@ -210,11 +273,15 @@ impl Socket {
         if outgoing.closed || !self.worker.active() {
             return Err(ServiceError::new("Closed", "Unix socket is closed"));
         }
-        if outgoing.queue.len() == MAX_SENDS || message.len() > MAX_MESSAGE_BYTES - outgoing.bytes {
+        if outgoing.queue.len() == MAX_SENDS
+            || bytes > MAX_MESSAGE_BYTES - outgoing.bytes
+            || handoff_fds > MAX_INFLIGHT_HANDOFF_FDS - outgoing.handoff_fds
+        {
             return Err(ServiceError::new("Busy", "Unix socket send queue is full"));
         }
-        outgoing.bytes += message.len();
-        outgoing.queue.push_back(message.to_owned());
+        outgoing.queue.push_back(frame()?);
+        outgoing.bytes += bytes;
+        outgoing.handoff_fds += handoff_fds;
         drop(outgoing);
         self.worker.signal();
         Ok(())
@@ -360,6 +427,7 @@ fn serve(
         .map(|frames| Frame::new(frames.hello(), framing, STREAM_KIND))
         .transpose()?;
     let mut flush_deadline = None;
+    let mut peer_verified = false;
     while !publisher.stopped() {
         let retiring = frames.is_some_and(|frames| frames.retiring());
         if retiring {
@@ -430,14 +498,43 @@ fn serve(
             let mut outgoing = outgoing
                 .lock()
                 .expect("outgoing lock is not held during I/O");
-            if let Some(message) = outgoing.queue.pop_front() {
-                outgoing.bytes -= message.len();
-                drop(outgoing);
-                outgoing_frame = Some(Frame::new(message, framing, TEXT_KIND)?);
+            if let Some(frame) = outgoing.queue.pop_front() {
+                outgoing.bytes -= frame.queued_bytes();
+                outgoing_frame = Some(frame);
             }
         }
+        if retiring
+            && outgoing_frame
+                .as_ref()
+                .is_some_and(|frame| !frame.descriptors.is_empty())
+        {
+            outgoing_frame = None;
+        }
         if let Some(frame) = outgoing_frame.as_mut() {
-            match frame.write(stream, framing) {
+            let fds = frame.descriptors.len();
+            if fds != 0 && !peer_verified {
+                // SAFETY: geteuid takes no arguments and does not access Rust memory.
+                if sockopt::socket_peercred(stream)
+                    .map_err(io::Error::from)?
+                    .uid
+                    .as_raw()
+                    != unsafe { libc::geteuid() }
+                {
+                    return Err(ServiceError::new(
+                        "PermissionDenied",
+                        "descriptor handoff requires a same-UID Unix peer",
+                    ));
+                }
+                peer_verified = true;
+            }
+            let written = frame.write(stream, framing);
+            if fds != 0 && frame.descriptors.is_empty() {
+                outgoing
+                    .lock()
+                    .expect("outgoing lock is not held during I/O")
+                    .handoff_fds -= fds;
+            }
+            match written {
                 Ok(true) => {
                     outgoing_frame = None;
                     progressed = true;
@@ -519,13 +616,15 @@ fn receive(stream: &UnixStream, buffer: &mut [u8]) -> io::Result<(usize, Vec<Own
 
 struct Frame {
     message: String,
-    header: [u8; 5],
+    header: [u8; 7 + MAX_INFLIGHT_HANDOFF_FDS],
+    header_len: usize,
+    descriptors: Vec<(OwnedFd, HandoffDescriptorRole)>,
     offset: usize,
 }
 
 impl Frame {
     fn new(message: String, framing: Framing, kind: u8) -> Result<Self, ServiceError> {
-        let mut header = [0; 5];
+        let mut header = [0; 7 + MAX_INFLIGHT_HANDOFF_FDS];
         if framing == Framing::Length {
             let length = u32::try_from(message.len() + 1).map_err(|_| too_large())?;
             header[..4].copy_from_slice(&length.to_be_bytes());
@@ -534,16 +633,66 @@ impl Frame {
         Ok(Self {
             message,
             header,
+            header_len: if framing == Framing::Length { 5 } else { 0 },
+            descriptors: Vec::new(),
             offset: 0,
         })
+    }
+
+    fn handoff(
+        message: String,
+        descriptors: Vec<(OwnedFd, HandoffDescriptorRole)>,
+    ) -> Result<Self, ServiceError> {
+        let mut frame = Self::new(message, Framing::Length, HANDOFF_KIND)?;
+        let count = descriptors.len();
+        frame.header_len = 7 + count;
+        let length = u32::try_from(frame.message.len() + 3 + count).map_err(|_| too_large())?;
+        frame.header[..4].copy_from_slice(&length.to_be_bytes());
+        frame.header[5] = HANDOFF_VERSION;
+        frame.header[6] = count as u8;
+        for (byte, (_, role)) in frame.header[7..frame.header_len]
+            .iter_mut()
+            .zip(&descriptors)
+        {
+            *byte = *role as u8;
+        }
+        frame.descriptors = descriptors;
+        Ok(frame)
+    }
+
+    fn queued_bytes(&self) -> usize {
+        self.message.len() + self.header_len.saturating_sub(5)
     }
 
     fn write(&mut self, mut stream: &UnixStream, framing: Framing) -> io::Result<bool> {
         let (first, second): (&[u8], &[u8]) = match framing {
             Framing::Line => (self.message.as_bytes(), b"\n"),
-            Framing::Length => (&self.header, self.message.as_bytes()),
+            Framing::Length => (&self.header[..self.header_len], self.message.as_bytes()),
         };
-        let written = if self.offset < first.len() {
+        let written = if self.offset == 0 && !self.descriptors.is_empty() {
+            let mut rights = [stream.as_fd(); MAX_INFLIGHT_HANDOFF_FDS];
+            for (slot, (fd, _)) in rights.iter_mut().zip(&self.descriptors) {
+                *slot = fd.as_fd();
+            }
+            let mut storage = [mem::MaybeUninit::uninit();
+                rustix::cmsg_space!(ScmRights(MAX_INFLIGHT_HANDOFF_FDS))];
+            let mut control = SendAncillaryBuffer::new(&mut storage);
+            if !control.push(SendAncillaryMessage::ScmRights(
+                &rights[..self.descriptors.len()],
+            )) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            let sent = sendmsg(
+                stream,
+                &[IoSlice::new(first), IoSlice::new(second)],
+                &mut control,
+                SendFlags::NOSIGNAL,
+            )?;
+            if sent != 0 {
+                self.descriptors.clear();
+            }
+            sent
+        } else if self.offset < first.len() {
             stream.write_vectored(&[IoSlice::new(&first[self.offset..]), IoSlice::new(second)])?
         } else {
             stream.write(&second[self.offset - first.len()..])?
@@ -755,6 +904,176 @@ mod tests {
                 Err(error) => panic!("test listener failed to accept: {error}"),
             }
         }
+    }
+
+    #[test]
+    fn handoff_delivers_roles_and_rights_once_between_text_frames() {
+        use HandoffDescriptorRole::{ArchiveDestinationDir, RegularInput};
+        let dir = TempDir::new();
+        let path = dir.join("peer.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (wake, _inbox) = waiter();
+        let client = Socket::connect(path, Framing::Length, wake).unwrap();
+        let peer = accept(&listener);
+        peer.set_read_timeout(Some(DEADLINE)).unwrap();
+        let input = dir.join("input");
+        fs::write(&input, b"contents").unwrap();
+        let root = fs::File::open(input.parent().unwrap()).unwrap();
+        let json = format!("{{\"payload\":\"{}\"}}", "x".repeat(2 * 1024 * 1024));
+        client.send("before").unwrap();
+        client
+            .send_handoff(
+                json.clone(),
+                vec![
+                    (fs::File::open(&input).unwrap().into(), RegularInput),
+                    (root.into(), ArchiveDestinationDir),
+                ],
+            )
+            .unwrap();
+        client.send("after").unwrap();
+
+        let mut before = [0; 11];
+        (&peer).read_exact(&mut before).unwrap();
+        assert_eq!(&before, b"\0\0\0\x07\0before");
+        let mut header = [0; 9];
+        let (bytes, rights) = receive(&peer, &mut header[..1]).unwrap();
+        assert_eq!(bytes, 1);
+        let [file, directory]: [OwnedFd; 2] =
+            rights.try_into().expect("two rights on the first byte");
+        let mut contents = String::new();
+        fs::File::from(file).read_to_string(&mut contents).unwrap();
+        assert_eq!(contents, "contents");
+        assert!(fs::File::from(directory).metadata().unwrap().is_dir());
+        let mut filled = 1;
+        while filled < header.len() {
+            let (n, rights) = receive(&peer, &mut header[filled..]).unwrap();
+            assert!(
+                n > 0 && rights.is_empty(),
+                "roles are not new ancillary sends"
+            );
+            filled += n;
+        }
+        assert_eq!(
+            u32::from_be_bytes(header[..4].try_into().unwrap()) as usize,
+            json.len() + 5
+        );
+        assert_eq!(&header[4..], &[0x03, 1, 2, 1, 2]);
+        let mut offset = 0;
+        let mut chunk = [0; 4096];
+        while offset < json.len() {
+            let count = (json.len() - offset).min(chunk.len());
+            let (n, rights) = receive(&peer, &mut chunk[..count]).unwrap();
+            assert!(
+                n > 0 && rights.is_empty(),
+                "continued writes never resend rights"
+            );
+            assert_eq!(&chunk[..n], &json.as_bytes()[offset..offset + n]);
+            offset += n;
+        }
+        let mut after = [0; 10];
+        (&peer).read_exact(&mut after).unwrap();
+        assert_eq!(&after, b"\0\0\0\x06\0after");
+    }
+
+    #[test]
+    fn handoff_retains_rights_on_would_block_and_sends_only_one_control_message_after_retry() {
+        let (writer, reader) = UnixStream::pair().unwrap();
+        writer.set_nonblocking(true).unwrap();
+        sockopt::set_socket_send_buffer_size(&writer, 4096).unwrap();
+        let mut padding = 0;
+        while let Ok(n) = (&writer).write(&[0; 4096]) {
+            assert!(n > 0);
+            padding += n;
+        }
+        let fd = fs::File::open("/dev/null").unwrap();
+        let mut frame = Frame::handoff(
+            format!("\"{}\"", "x".repeat(128 * 1024)),
+            vec![(fd.into(), HandoffDescriptorRole::RegularInput)],
+        )
+        .unwrap();
+        assert_eq!(
+            frame.write(&writer, Framing::Length).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let mut bytes = vec![0; padding];
+        (&reader).read_exact(&mut bytes).unwrap();
+        assert!(
+            !frame.write(&writer, Framing::Length).unwrap(),
+            "the first successful send must be short"
+        );
+        let (n, rights) = receive(&reader, &mut bytes).unwrap();
+        assert!(n > 0);
+        assert_eq!(rights.len(), 1, "the retried write retained the descriptor");
+        assert!(!frame.write(&writer, Framing::Length).unwrap());
+        let (n, rights) = receive(&reader, &mut bytes).unwrap();
+        assert!(
+            n > 0 && rights.is_empty(),
+            "positive short send transferred the descriptor exactly once"
+        );
+    }
+
+    #[test]
+    fn handoff_queue_releases_every_descriptor_on_disconnect_and_rejects_line_framing() {
+        let dir = TempDir::new();
+        let path = dir.join("peer.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (wake, inbox) = waiter();
+        let line = Socket::connect(path.clone(), Framing::Line, wake.clone()).unwrap();
+        let (fd, mut check) = UnixStream::pair().unwrap();
+        check.set_read_timeout(Some(DEADLINE)).unwrap();
+        assert_eq!(
+            line.send_handoff(
+                "{}".into(),
+                vec![(fd.into(), HandoffDescriptorRole::RegularInput)]
+            )
+            .unwrap_err()
+            .code,
+            "InvalidMessage"
+        );
+        assert_eq!(
+            check.read(&mut [0]).unwrap(),
+            0,
+            "rejection released the handoff descriptor"
+        );
+        drop(accept(&listener));
+        line.close().unwrap();
+
+        let socket = Socket::connect(path, Framing::Length, wake).unwrap();
+        let peer = accept(&listener);
+        peer.set_read_timeout(Some(DEADLINE)).unwrap();
+        socket.send(&"x".repeat(MAX_MESSAGE_BYTES)).unwrap();
+        (&peer).read_exact(&mut [0; 5]).unwrap();
+        let (fd, mut check) = UnixStream::pair().unwrap();
+        check.set_read_timeout(Some(DEADLINE)).unwrap();
+        let descriptors = (0..MAX_INFLIGHT_HANDOFF_FDS)
+            .map(|_| {
+                (
+                    fd.try_clone().unwrap().into(),
+                    HandoffDescriptorRole::RegularInput,
+                )
+            })
+            .collect();
+        socket.send_handoff("{}".into(), descriptors).unwrap();
+        assert_eq!(
+            socket
+                .send_handoff(
+                    "{}".into(),
+                    vec![(fd.into(), HandoffDescriptorRole::RegularInput)]
+                )
+                .unwrap_err()
+                .code,
+            "Busy"
+        );
+        drop(peer);
+        assert!(matches!(
+            observe(&inbox, || socket.try_recv()),
+            Event::Close(_)
+        ));
+        assert_eq!(
+            check.read(&mut [0]).unwrap(),
+            0,
+            "worker closed all queued duplicates"
+        );
     }
 
     #[test]

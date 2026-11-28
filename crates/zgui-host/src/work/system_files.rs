@@ -5,6 +5,7 @@ mod worker;
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, VecDeque},
+    os::fd::OwnedFd,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -18,7 +19,7 @@ use std::{
 use host_services::{
     ServiceError,
     files::{
-        FileMode,
+        FileMode, MAX_READ_BYTES,
         grants::{
             GrantKind, authorize_system_grant, persist_grant, resolve_grant_store_path,
             restore_system_grant,
@@ -26,18 +27,22 @@ use host_services::{
         portal::{PortalDialogKind, run_file_chooser},
     },
     system_files::{
-        self as fs, ConflictResolution, EntryRef, Job, JobResult, PreviewSystemFiles, ReadOptions,
-        Root, Scope, SortBy, SortDirection, ThumbnailSize, Trash, Volume,
+        self as fs, ConflictResolution, DescriptorRole, EntryRef, Job, JobResult,
+        PreviewSystemFiles, ReadOptions, RenameItem, Root, Scope, SortBy, SortDirection,
+        SystemDirectoryWatcher, ThumbnailSize, Trash, Volume,
     },
 };
 use rquickjs::{
-    Array, Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Persistent, Value,
+    Array, Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Persistent, TypedArray,
+    Value,
     class::Trace,
     function::{Func, Opt, This},
 };
 use serde::Serialize;
 
-use super::files::{parse_dialog_options, read_bounded_utf8, throw_file_error};
+use super::files::{
+    parse_dialog_options, parse_watch_options, read_bounded_utf8, throw_file_error,
+};
 use super::{
     ImageLease, MAX_DIRECT_BYTES_PER_SESSION, MAX_DIRECT_IMAGE_BYTES, MAX_DIRECT_IMAGES, Mode,
     Work, data_property, owner, service_error,
@@ -56,6 +61,23 @@ const MAX_WATCHERS: usize = 16;
 const MAX_ENTRIES_PER_JOB: u32 = 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_EXTERNAL_TOKENS: usize = 32;
+const DEFAULT_SYSTEM_BYTE_READ: usize = 4 * 1024 * 1024;
+const MAX_CLIPBOARD_ENTRIES: u32 = 4096;
+
+pub(super) enum DescriptorInput {
+    Live(OwnedFd),
+    Fixture(PathBuf),
+}
+
+pub(super) enum DescriptorSource {
+    Workspace(u64),
+    System(SystemEntry),
+}
+
+pub(super) struct SystemEntry {
+    id: u64,
+    path: String,
+}
 
 #[derive(Trace, JsLifetime)]
 #[rquickjs::class]
@@ -69,6 +91,8 @@ struct SystemDirBrand {
 pub(crate) enum Completed {
     Void,
     Json(Vec<u8>),
+    Text(String),
+    Bytes(Vec<u8>),
     Directory(Option<Root>),
     Image(Option<Arc<[u8]>>),
     External {
@@ -105,6 +129,15 @@ struct Pending {
     on_conflict: Option<Persistent<Function<'static>>>,
     control: Arc<Control>,
     job: bool,
+    image_reservation: Option<ImageLease>,
+}
+
+type JobCallbacks<'js> = (Option<Function<'js>>, Option<Function<'js>>);
+
+struct DirectoryWatch {
+    directory: u64,
+    callback: Persistent<Function<'static>>,
+    watcher: SystemDirectoryWatcher,
 }
 
 struct Watch {
@@ -133,6 +166,7 @@ pub(super) struct SystemFilesState {
     pending: RefCell<BTreeMap<u64, Pending>>,
     external_tokens: RefCell<VecDeque<String>>,
     watches: RefCell<BTreeMap<u64, Watch>>,
+    directory_watches: RefCell<BTreeMap<u64, DirectoryWatch>>,
     workers: RefCell<Vec<Background>>,
     next: Cell<u64>,
     tx: SyncSender<Event>,
@@ -159,6 +193,7 @@ impl SystemFilesState {
             roots: RefCell::default(),
             pending: RefCell::default(),
             watches: RefCell::default(),
+            directory_watches: RefCell::default(),
             workers: RefCell::default(),
             next: Cell::new(1),
             external_tokens: RefCell::default(),
@@ -192,6 +227,10 @@ impl SystemFilesState {
             Some(fs) => fs.reopen(&path, mode),
             None => Root::reopen(path, mode),
         }
+    }
+
+    pub(super) fn allows_read(&self) -> bool {
+        self.capabilities.read
     }
 
     pub(super) fn locate_drop(&self, path: &Path) -> Option<(PathBuf, fs::EntryKind)> {
@@ -299,7 +338,7 @@ impl SystemFilesState {
         if !self.ready.borrow().is_empty() {
             return true;
         }
-        if let Ok(event) = self.rx.try_recv() {
+        if let Some(event) = self.poll_event() {
             self.ready.borrow_mut().push_back(event);
             return true;
         }
@@ -310,19 +349,56 @@ impl SystemFilesState {
         self.ready
             .borrow_mut()
             .pop_front()
-            .or_else(|| self.rx.try_recv().ok())
+            .or_else(|| self.poll_event())
     }
 
-    pub(super) fn stop(&self) {
-        for pending in self.pending.borrow_mut().values() {
+    fn poll_event(&self) -> Option<Event> {
+        self.rx.try_recv().ok().or_else(|| {
+            self.directory_watches
+                .borrow()
+                .iter()
+                .find_map(|(&id, watch)| {
+                    watch
+                        .watcher
+                        .try_recv()
+                        .map(|batch| Event::Directory(id, batch))
+                })
+        })
+    }
+
+    fn watch_count(&self) -> usize {
+        self.directory_watches.borrow().len()
+            + self.watches.borrow().len().max(
+                self.workers
+                    .borrow()
+                    .iter()
+                    .filter(|worker| !worker.job)
+                    .count(),
+            )
+    }
+
+    fn close_root(&self, id: u64) {
+        self.roots.borrow_mut().remove(&id);
+        self.directory_watches
+            .borrow_mut()
+            .retain(|_, watch| watch.directory != id);
+    }
+
+    pub(super) fn stop(&self, work: &Work) {
+        for pending in std::mem::take(&mut *self.pending.borrow_mut()).into_values() {
             pending.control.cancel();
+            if let Some(lease) = pending.image_reservation {
+                lease.release(work);
+            }
         }
-        self.pending.borrow_mut().clear();
         if let Some(worker) = self.preview_worker.get() {
             worker.stop();
         }
         for watch in self.watches.borrow().values() {
             watch.control.cancel();
+        }
+        for watch in self.directory_watches.borrow().values() {
+            watch.watcher.stop();
         }
     }
 
@@ -337,7 +413,6 @@ impl SystemFilesState {
 
     pub(super) fn counts(&self) -> Counts {
         self.reap();
-        let workers = self.workers.borrow();
         Counts {
             handles: self.roots.borrow().len(),
             jobs: self.job_count(),
@@ -347,8 +422,7 @@ impl SystemFilesState {
                 .values()
                 .filter(|request| request.control.waiting())
                 .count(),
-            watchers: (workers.iter().filter(|worker| !worker.job).count())
-                .max(self.watches.borrow().len()),
+            watchers: self.watch_count(),
         }
     }
 
@@ -376,6 +450,7 @@ impl SystemFilesState {
         self.external_tokens.borrow_mut().clear();
         self.roots.borrow_mut().clear();
         self.watches.borrow_mut().clear();
+        self.directory_watches.borrow_mut().clear();
         self.ready.borrow_mut().clear();
         while self.rx.try_recv().is_ok() {}
     }
@@ -508,6 +583,50 @@ impl Work {
         )?;
         let weak = Rc::downgrade(self);
         services.prop(
+            "readSystemFileText",
+            data_property(Func::from(
+                move |ctx: Ctx<'js>, entry: Object<'js>, opt: Opt<Option<Object<'js>>>| {
+                    owner(&weak, &ctx)?.system_file_text(&ctx, entry, opt.0.flatten())
+                },
+            )),
+        )?;
+        let weak = Rc::downgrade(self);
+        services.prop(
+            "readSystemFileBytes",
+            data_property(Func::from(
+                move |ctx: Ctx<'js>, entry: Object<'js>, opt: Opt<Option<Object<'js>>>| {
+                    owner(&weak, &ctx)?.system_file_bytes(&ctx, entry, opt.0.flatten())
+                },
+            )),
+        )?;
+        let weak = Rc::downgrade(self);
+        services.prop(
+            "registerSystemImage",
+            data_property(Func::from(move |ctx: Ctx<'js>, entry: Object<'js>| {
+                owner(&weak, &ctx)?.register_system_image(&ctx, entry)
+            })),
+        )?;
+        let weak = Rc::downgrade(self);
+        services.prop(
+            "saveCachedThumbnail",
+            data_property(Func::from(move |ctx: Ctx<'js>, options: Object<'js>| {
+                owner(&weak, &ctx)?.save_system_thumbnail(&ctx, options)
+            })),
+        )?;
+        let weak = Rc::downgrade(self);
+        services.prop(
+            "watchSystemDirectory",
+            data_property(Func::from(
+                move |ctx: Ctx<'js>,
+                      dir: Value<'js>,
+                      options: Value<'js>,
+                      callback: Function<'js>| {
+                    owner(&weak, &ctx)?.watch_system_directory(&ctx, dir, options, callback)
+                },
+            )),
+        )?;
+        let weak = Rc::downgrade(self);
+        services.prop(
             "loadCachedThumbnail",
             data_property(Func::from(move |ctx: Ctx<'js>, options: Object<'js>| {
                 owner(&weak, &ctx)?.cached_system_thumbnail(&ctx, options)
@@ -538,6 +657,9 @@ impl Work {
                 let Some(pending) = self.system_files.pending.borrow_mut().remove(&id) else {
                     return Ok(());
                 };
+                if let Some(lease) = pending.image_reservation {
+                    lease.release(self);
+                }
                 match result.and_then(|value| {
                     if pending.control.cancelled() && !pending.job {
                         Err(cancelled())
@@ -641,6 +763,22 @@ impl Work {
                 }
                 Ok(())
             }
+            Event::Directory(id, batch) => {
+                let callback = {
+                    let mut watches = self.system_files.directory_watches.borrow_mut();
+                    if batch.invalidated {
+                        watches.remove(&id).map(|watch| watch.callback)
+                    } else {
+                        watches.get(&id).map(|watch| watch.callback.clone())
+                    }
+                };
+                if let Some(callback) = callback {
+                    callback
+                        .restore(ctx)?
+                        .call::<_, ()>((serialize(ctx, &batch)?,))?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -652,6 +790,10 @@ impl Work {
         match value {
             Completed::Void => ().into_js(ctx),
             Completed::Json(bytes) => ctx.json_parse(bytes),
+            Completed::Text(text) => text.into_js(ctx),
+            Completed::Bytes(bytes) => {
+                TypedArray::new(ctx.clone(), bytes).map(|array| array.into_value())
+            }
             Completed::Directory(Some(root)) => {
                 self.system_handle(ctx, root).map(Object::into_value)
             }
@@ -690,7 +832,7 @@ impl Work {
     fn system_request<'js>(
         self: &Rc<Self>,
         ctx: &Ctx<'js>,
-        callbacks: Option<Object<'js>>,
+        callbacks: Option<JobCallbacks<'js>>,
         job: bool,
     ) -> rquickjs::Result<(u64, Arc<Control>, Object<'js>)> {
         self.require_creation(ctx)?;
@@ -702,14 +844,7 @@ impl Work {
                 "too many concurrent system files requests",
             ));
         }
-        let (on_progress, on_conflict) = if let Some(opts) = callbacks {
-            (
-                opts.get::<_, Option<Function>>("onProgress")?,
-                opts.get::<_, Option<Function>>("onConflict")?,
-            )
-        } else {
-            (None, None)
-        };
+        let (on_progress, on_conflict) = callbacks.unwrap_or_default();
         let id = state.id();
         let control = Arc::new(Control::default());
         let (promise, resolve, reject) = ctx.promise()?;
@@ -727,6 +862,9 @@ impl Work {
                         }
                     } else if let Some(pending) = requests.borrow_mut().remove(&id) {
                         pending.control.cancel();
+                        if let Some(lease) = pending.image_reservation {
+                            lease.release(&work);
+                        }
                         pending.reject.restore(&ctx)?.call::<_, ()>((service_error(
                             &ctx,
                             "Cancelled",
@@ -746,6 +884,7 @@ impl Work {
                 on_conflict: on_conflict.map(|cb| Persistent::save(ctx, cb)),
                 control: control.clone(),
                 job,
+                image_reservation: None,
             },
         );
         Ok((id, control, request))
@@ -819,17 +958,16 @@ impl Work {
             .file_name()
             .unwrap_or(root.path().as_os_str())
             .to_string_lossy();
-        let handle = Object::new(ctx.clone())?;
-        handle.prop(
-            "__brand",
-            data_property(Class::instance(
-                ctx.clone(),
-                SystemDirBrand {
-                    id,
-                    generation: self.generation,
-                },
-            )?),
-        )?;
+        let handle = Class::instance(
+            ctx.clone(),
+            SystemDirBrand {
+                id,
+                generation: self.generation,
+            },
+        )?
+        .into_js(ctx)?
+        .into_object()
+        .expect("native system directory class is an object");
         handle.prop("kind", data_property("system-dir"))?;
         handle.prop("name", data_property(name.as_ref()))?;
         handle.prop("mode", data_property(root.mode().as_str()))?;
@@ -838,7 +976,7 @@ impl Work {
             "close",
             data_property(Func::from(move || {
                 if let Some(work) = weak.upgrade() {
-                    work.system_files.roots.borrow_mut().remove(&id);
+                    work.system_files.close_root(id);
                 }
             })),
         )?;
@@ -895,11 +1033,7 @@ impl Work {
     }
 
     fn system_handle_id(&self, ctx: &Ctx<'_>, value: Value<'_>) -> rquickjs::Result<u64> {
-        let obj = value
-            .into_object()
-            .ok_or_else(|| Exception::throw_type(ctx, "expected a SystemDirHandle"))?;
-        let brand: Value = obj.get("__brand")?;
-        let brand = Class::<SystemDirBrand>::from_value(&brand)
+        let brand = Class::<SystemDirBrand>::from_value(&value)
             .map_err(|_| Exception::throw_type(ctx, "invalid or forged SystemDirHandle"))?;
         let brand = brand.borrow();
         if brand.generation != self.generation {
@@ -912,6 +1046,162 @@ impl Work {
         Ok(brand.id)
     }
 
+    fn parse_system_entry(
+        &self,
+        ctx: &Ctx<'_>,
+        value: &Object<'_>,
+    ) -> rquickjs::Result<SystemEntry> {
+        let path = read_relative(ctx, value.get("relativePath")?)?;
+        let id = self.system_handle_id(ctx, value.get("dir")?)?;
+        Ok(SystemEntry { id, path })
+    }
+
+    fn scoped_entry(
+        &self,
+        ctx: &Ctx<'_>,
+        entry: SystemEntry,
+        mode: FileMode,
+        roots: &Arc<Vec<Root>>,
+    ) -> rquickjs::Result<EntryRef> {
+        let scope = self
+            .system_files
+            .scope(ctx, entry.id, mode, roots.clone())?;
+        Ok(EntryRef::new(scope, entry.path))
+    }
+
+    pub(super) fn parse_descriptor_source(
+        &self,
+        ctx: &Ctx<'_>,
+        value: Value<'_>,
+        role: DescriptorRole,
+    ) -> rquickjs::Result<DescriptorSource> {
+        if role == DescriptorRole::RegularInput
+            && let Some(id) = self.workspace_descriptor_id(ctx, &value)?
+        {
+            return Ok(DescriptorSource::Workspace(id));
+        }
+        let entry = value
+            .into_object()
+            .ok_or_else(|| Exception::throw_type(ctx, "expected a descriptor source handle"))?;
+        self.parse_system_entry(ctx, &entry)
+            .map(DescriptorSource::System)
+    }
+
+    pub(super) fn descriptors(
+        &self,
+        ctx: &Ctx<'_>,
+        specs: Vec<(DescriptorSource, DescriptorRole)>,
+    ) -> rquickjs::Result<Vec<(DescriptorInput, DescriptorRole)>> {
+        self.require_creation(ctx)?;
+        let state = &self.system_files;
+        let roots = OnceCell::new();
+        specs
+            .into_iter()
+            .map(|(source, role)| {
+                let input = match source {
+                    DescriptorSource::Workspace(id) => self.workspace_descriptor(ctx, id)?,
+                    DescriptorSource::System(entry) => {
+                        let mode = match role {
+                            DescriptorRole::RegularInput => FileMode::Read,
+                            DescriptorRole::ArchiveDestinationDir => FileMode::ReadWrite,
+                        };
+                        let entry = self.scoped_entry(
+                            ctx,
+                            entry,
+                            mode,
+                            roots.get_or_init(|| Arc::new(state.active_roots())),
+                        )?;
+                        let input = if let Some(preview) = state.preview() {
+                            preview
+                                .descriptor_path(&entry, role)
+                                .map(DescriptorInput::Fixture)
+                        } else {
+                            match role {
+                                DescriptorRole::RegularInput => {
+                                    entry.scope.open_regular_input(&entry.relative_path)
+                                }
+                                DescriptorRole::ArchiveDestinationDir => entry
+                                    .scope
+                                    .open_archive_destination_dir(&entry.relative_path),
+                            }
+                            .map(DescriptorInput::Live)
+                        };
+                        input.map_err(|error| throw(ctx, error))?
+                    }
+                };
+                Ok((input, role))
+            })
+            .collect()
+    }
+
+    pub(super) fn system_entries<'js>(
+        self: &Rc<Self>,
+        ctx: &Ctx<'js>,
+        roots: Vec<(Root, String)>,
+    ) -> rquickjs::Result<Array<'js>> {
+        let entries = Array::new(ctx.clone())?;
+        for (index, (root, relative)) in (0_u32..).zip(roots) {
+            let entry = Object::new(ctx.clone())?;
+            entry.prop("dir", data_property(self.system_handle(ctx, root)?))?;
+            entry.prop("relativePath", data_property(relative))?;
+            entries.as_object().prop(index, data_property(entry))?;
+        }
+        Ok(entries)
+    }
+
+    pub(super) fn redeem_system_paths<'js>(
+        self: &Rc<Self>,
+        ctx: &Ctx<'js>,
+        paths: &[PathBuf],
+    ) -> rquickjs::Result<Array<'js>> {
+        let state = &self.system_files;
+        let mut roots = Vec::new();
+        if state.allows_read() {
+            let slots = state.dropped_root_slots();
+            for path in paths {
+                if let Some((path, kind)) = state.locate_drop(path)
+                    && let Some(root) = state.dropped_root(path, kind)
+                {
+                    if roots.len() == slots {
+                        return Err(throw_file_error(
+                            ctx,
+                            "E_LIMIT",
+                            "too many open system directories",
+                        ));
+                    }
+                    roots.push(root);
+                }
+            }
+        }
+        self.system_entries(ctx, roots)
+    }
+
+    pub(super) fn clipboard_system_paths<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        entries: Array<'js>,
+        mode: FileMode,
+    ) -> rquickjs::Result<Vec<PathBuf>> {
+        let state = &self.system_files;
+        state.require_mode(ctx, mode)?;
+        let entries = parse_array(ctx, &entries, 1, MAX_CLIPBOARD_ENTRIES, |entry: Object| {
+            self.parse_system_entry(ctx, &entry)
+        })?;
+        self.require_creation(ctx)?;
+        let roots = Arc::new(state.active_roots());
+        entries
+            .into_iter()
+            .map(|entry| {
+                let entry = self.scoped_entry(ctx, entry, mode, &roots)?;
+                match state.preview() {
+                    Some(fs) => fs.selection_path(&entry, mode),
+                    None => entry.scope.selection_path(&entry.relative_path, mode),
+                }
+                .map_err(|error| throw(ctx, error))
+            })
+            .collect()
+    }
+
     fn entry_ref(
         &self,
         ctx: &Ctx<'_>,
@@ -919,10 +1209,7 @@ impl Work {
         mode: FileMode,
         roots: &Arc<Vec<Root>>,
     ) -> rquickjs::Result<EntryRef> {
-        let relative = read_relative(ctx, value.get("relativePath")?)?;
-        let id = self.system_handle_id(ctx, value.get("dir")?)?;
-        let scope = self.system_files.scope(ctx, id, mode, roots.clone())?;
-        Ok(EntryRef::new(scope, relative))
+        self.scoped_entry(ctx, self.parse_system_entry(ctx, value)?, mode, roots)
     }
 
     fn open_system_directory<'js>(
@@ -1111,6 +1398,11 @@ impl Work {
                 "too many active file jobs",
             ));
         }
+        let callbacks = callbacks
+            .map(|options| {
+                Ok::<_, rquickjs::Error>((options.get("onProgress")?, options.get("onConflict")?))
+            })
+            .transpose()?;
         let roots = Arc::new(state.active_roots());
         let entry = |key| self.entry_ref(ctx, &spec.get::<_, Object>(key)?, write, &roots);
         let entries = |key, mode| {
@@ -1153,6 +1445,28 @@ impl Work {
                 entry: entry("entry")?,
                 mode: spec.get("mode")?,
             },
+            "rename" => {
+                let items = bounded_array(ctx, &spec.get("items")?, |item: Object| {
+                    Ok(RenameItem {
+                        source_name: read_bounded_utf8(
+                            ctx,
+                            item.get("sourceName")?,
+                            1024,
+                            "rename source name",
+                        )?,
+                        destination_name: read_bounded_utf8(
+                            ctx,
+                            item.get("destinationName")?,
+                            1024,
+                            "rename destination name",
+                        )?,
+                    })
+                })?;
+                Job::Rename {
+                    directory: entry("directory")?,
+                    items,
+                }
+            }
             _ => {
                 return Err(Exception::throw_type(
                     ctx,
@@ -1219,6 +1533,7 @@ impl Work {
             .and_then(|result| match result {
                 JobResult::Done => Ok(Completed::Void),
                 JobResult::Trash(entries) => json(&entries),
+                JobResult::Rename(report) => json(&report),
             });
             if tx.send(Event::Done(id, result)).is_ok() {
                 wake();
@@ -1244,15 +1559,7 @@ impl Work {
         let state = &self.system_files;
         require(ctx, state.capabilities.volumes, "volumes")?;
         state.reap();
-        if state.watches.borrow().len() >= MAX_WATCHERS
-            || state
-                .workers
-                .borrow()
-                .iter()
-                .filter(|worker| !worker.job)
-                .count()
-                >= MAX_WATCHERS
-        {
+        if state.watch_count() >= MAX_WATCHERS {
             return Err(throw_file_error(ctx, "E_LIMIT", "too many volume watches"));
         }
         let id = state.id();
@@ -1316,25 +1623,191 @@ impl Work {
         Ok(stop)
     }
 
+    fn watch_system_directory<'js>(
+        self: &Rc<Self>,
+        ctx: &Ctx<'js>,
+        dir: Value<'js>,
+        options: Value<'js>,
+        callback: Function<'js>,
+    ) -> rquickjs::Result<Function<'js>> {
+        let (recursive, debounce) = parse_watch_options(ctx, options)?;
+        if recursive {
+            return Err(Exception::throw_type(
+                ctx,
+                "system directory watches are non-recursive",
+            ));
+        }
+        self.require_creation(ctx)?;
+        let directory = self.system_handle_id(ctx, dir)?;
+        let state = &self.system_files;
+        if state.watch_count() >= MAX_WATCHERS {
+            return Err(throw_file_error(ctx, "E_LIMIT", "too many system watches"));
+        }
+        let scope = state.scope(
+            ctx,
+            directory,
+            FileMode::Read,
+            Arc::new(state.active_roots()),
+        )?;
+        let id = state.id();
+        let weak = Rc::downgrade(self);
+        let stop = Function::new(ctx.clone(), move || {
+            if let Some(work) = weak.upgrade() {
+                work.system_files.directory_watches.borrow_mut().remove(&id);
+            }
+        })?;
+        let watcher = match state.preview() {
+            Some(fs) => fs.watch_directory(
+                &EntryRef::new(scope, String::new()),
+                debounce,
+                self.wake.clone(),
+            ),
+            None => SystemDirectoryWatcher::start(&scope, "", debounce, self.wake.clone()),
+        }
+        .map_err(|error| throw(ctx, error))?;
+        state.directory_watches.borrow_mut().insert(
+            id,
+            DirectoryWatch {
+                directory,
+                callback: Persistent::save(ctx, callback),
+                watcher,
+            },
+        );
+        Ok(stop)
+    }
+
+    fn readable_system_entry(
+        &self,
+        ctx: &Ctx<'_>,
+        entry: &Object<'_>,
+    ) -> rquickjs::Result<EntryRef> {
+        let entry = self.parse_system_entry(ctx, entry)?;
+        self.require_creation(ctx)?;
+        self.scoped_entry(
+            ctx,
+            entry,
+            FileMode::Read,
+            &Arc::new(self.system_files.active_roots()),
+        )
+    }
+
+    fn system_file_text<'js>(
+        self: &Rc<Self>,
+        ctx: &Ctx<'js>,
+        entry: Object<'js>,
+        options: Option<Object<'js>>,
+    ) -> rquickjs::Result<Object<'js>> {
+        let max = read_integer(
+            ctx,
+            options.as_ref(),
+            "maxBytes",
+            MAX_READ_BYTES as u64,
+            MAX_READ_BYTES as u64,
+        )? as usize;
+        let entry = self.readable_system_entry(ctx, &entry)?;
+        self.system_read(ctx, move |preview| {
+            let text = match preview {
+                Some(fs) => fs.read_file_text(&entry, max),
+                None => entry.scope.read_file_text(&entry.relative_path, max),
+            }?;
+            Ok(Completed::Text(text))
+        })
+    }
+
+    fn system_file_bytes<'js>(
+        self: &Rc<Self>,
+        ctx: &Ctx<'js>,
+        entry: Object<'js>,
+        options: Option<Object<'js>>,
+    ) -> rquickjs::Result<Object<'js>> {
+        let offset = read_integer(ctx, options.as_ref(), "offset", 0, (1 << 53) - 1)?;
+        let max = read_integer(
+            ctx,
+            options.as_ref(),
+            "maxBytes",
+            DEFAULT_SYSTEM_BYTE_READ as u64,
+            MAX_READ_BYTES as u64,
+        )? as usize;
+        let entry = self.readable_system_entry(ctx, &entry)?;
+        self.system_read(ctx, move |preview| {
+            read_bytes(preview, &entry, offset, max).map(Completed::Bytes)
+        })
+    }
+
+    fn register_system_image<'js>(
+        self: &Rc<Self>,
+        ctx: &Ctx<'js>,
+        entry: Object<'js>,
+    ) -> rquickjs::Result<Object<'js>> {
+        let entry = self.readable_system_entry(ctx, &entry)?;
+        let budget = self.direct_images.get();
+        if budget.handles >= MAX_DIRECT_IMAGES
+            || MAX_DIRECT_IMAGE_BYTES > MAX_DIRECT_BYTES_PER_SESSION - budget.bytes
+        {
+            return Err(Exception::throw_range(
+                ctx,
+                "session direct image budget exceeded",
+            ));
+        }
+        let (id, control, request) = self.system_request(ctx, None, false)?;
+        let reservation = ImageLease::Direct(MAX_DIRECT_IMAGE_BYTES);
+        reservation.charge(self);
+        self.system_files
+            .pending
+            .borrow_mut()
+            .get_mut(&id)
+            .expect("just admitted system image request")
+            .image_reservation = Some(reservation);
+        self.dispatch_system_read(id, control, move |preview| {
+            let bytes = read_bytes(preview, &entry, 0, MAX_DIRECT_IMAGE_BYTES as usize + 1)?;
+            if bytes.len() > MAX_DIRECT_IMAGE_BYTES as usize {
+                return Err(fault("TooLarge", "system image exceeds 8 MiB"));
+            }
+            if !zgui::runtime::probe_dynamic_image(&bytes) {
+                return Err(fault(
+                    "UnsupportedFormat",
+                    "invalid or unsupported image header",
+                ));
+            }
+            Ok(Completed::Image(Some(Arc::from(bytes))))
+        });
+        Ok(request)
+    }
+
+    fn save_system_thumbnail<'js>(
+        self: &Rc<Self>,
+        ctx: &Ctx<'js>,
+        options: Object<'js>,
+    ) -> rquickjs::Result<Object<'js>> {
+        require(ctx, self.system_files.capabilities.thumbnails, "thumbnails")?;
+        let size = thumbnail_size(ctx, &options)?;
+        let source = options.get("png")?;
+        let entry = self.parse_system_entry(ctx, &options)?;
+        let bytes = self.image_source_bytes(ctx, source)?;
+        self.require_creation(ctx)?;
+        let entry = self.scoped_entry(
+            ctx,
+            entry,
+            FileMode::Read,
+            &Arc::new(self.system_files.active_roots()),
+        )?;
+        self.system_read(ctx, move |preview| {
+            match preview {
+                Some(fs) => fs.save_cached_thumbnail(&entry, size, &bytes),
+                None => fs::save_cached_thumbnail(&entry.scope, &entry.relative_path, size, &bytes),
+            }?;
+            Ok(Completed::Void)
+        })
+    }
+
     fn cached_system_thumbnail<'js>(
         self: &Rc<Self>,
         ctx: &Ctx<'js>,
         options: Object<'js>,
     ) -> rquickjs::Result<Object<'js>> {
         require(ctx, self.system_files.capabilities.thumbnails, "thumbnails")?;
-        let entry = self.entry_ref(
-            ctx,
-            &options,
-            FileMode::Read,
-            &Arc::new(self.system_files.active_roots()),
-        )?;
-        let size = match options.get::<_, Option<String>>("size")?.as_deref() {
-            None | Some("normal") => ThumbnailSize::Normal,
-            Some("large") => ThumbnailSize::Large,
-            Some("x-large") => ThumbnailSize::XLarge,
-            Some("xx-large") => ThumbnailSize::XxLarge,
-            _ => return Err(Exception::throw_type(ctx, "invalid thumbnail size")),
-        };
+        let size = thumbnail_size(ctx, &options)?;
+        let entry = self.readable_system_entry(ctx, &options)?;
         self.system_read(ctx, move |preview| {
             let bytes = match preview {
                 Some(fs) => fs.thumbnail(&entry, size)?,
@@ -1471,6 +1944,56 @@ enum External {
     Entry(EntryRef),
 }
 
+fn read_bytes(
+    preview: Option<&PreviewSystemFiles>,
+    entry: &EntryRef,
+    offset: u64,
+    max: usize,
+) -> Result<Vec<u8>, ServiceError> {
+    match preview {
+        Some(fs) => fs.read_file_bytes(entry, offset, max),
+        None => entry
+            .scope
+            .read_file_bytes(&entry.relative_path, offset, max),
+    }
+}
+
+fn read_integer(
+    ctx: &Ctx<'_>,
+    options: Option<&Object<'_>>,
+    name: &str,
+    default: u64,
+    max: u64,
+) -> rquickjs::Result<u64> {
+    let Some(value) = options
+        .map(|options| options.get::<_, Value>(name))
+        .transpose()?
+        .filter(|value| !value.is_undefined())
+    else {
+        return Ok(default);
+    };
+    let number = value
+        .as_number()
+        .ok_or_else(|| Exception::throw_type(ctx, "expected an integer option"))?;
+    if !(0.0..=max as f64).contains(&number) || number.fract() != 0.0 {
+        return Err(Exception::throw_range(
+            ctx,
+            &format!("{name} must be an integer between 0 and {max}"),
+        ));
+    }
+    Ok(number as u64)
+}
+
+fn thumbnail_size(ctx: &Ctx<'_>, options: &Object<'_>) -> rquickjs::Result<ThumbnailSize> {
+    match options.get::<_, Option<String>>("size")?.as_deref() {
+        None | Some("normal") => Ok(ThumbnailSize::Normal),
+        Some("large") => Ok(ThumbnailSize::Large),
+        Some("x-large") => Ok(ThumbnailSize::XLarge),
+        Some("xx-large") => Ok(ThumbnailSize::XxLarge),
+        _ => Err(Exception::throw_type(ctx, "invalid thumbnail size")),
+    }
+}
+
 fn follow(
     preview: Option<&PreviewSystemFiles>,
     entry: &EntryRef,
@@ -1497,16 +2020,29 @@ fn read_relative(ctx: &Ctx<'_>, value: Option<Value<'_>>) -> rquickjs::Result<St
 fn bounded_array<'js, T, R>(
     ctx: &Ctx<'js>,
     array: &Array<'js>,
+    item: impl FnMut(T) -> rquickjs::Result<R>,
+) -> rquickjs::Result<Vec<R>>
+where
+    T: rquickjs::FromJs<'js>,
+{
+    parse_array(ctx, array, 1, MAX_ENTRIES_PER_JOB, item)
+}
+
+pub(super) fn parse_array<'js, T, R>(
+    ctx: &Ctx<'js>,
+    array: &Array<'js>,
+    min: u32,
+    max: u32,
     mut item: impl FnMut(T) -> rquickjs::Result<R>,
 ) -> rquickjs::Result<Vec<R>>
 where
     T: rquickjs::FromJs<'js>,
 {
     let count: u32 = array.as_object().get("length")?;
-    if !(1..=MAX_ENTRIES_PER_JOB).contains(&count) {
+    if !(min..=max).contains(&count) {
         return Err(Exception::throw_range(
             ctx,
-            "system file operations require 1..=1024 entries",
+            &format!("expected {min}..={max} entries"),
         ));
     }
     (0..count as usize)

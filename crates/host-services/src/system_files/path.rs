@@ -1,11 +1,14 @@
 use std::sync::Arc;
 use std::{
     ffi::{CString, OsStr, OsString},
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
     io,
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::ffi::{OsStrExt, OsStringExt},
+        unix::{
+            ffi::{OsStrExt, OsStringExt},
+            fs::OpenOptionsExt,
+        },
     },
     path::{Component, Path, PathBuf},
 };
@@ -250,9 +253,78 @@ impl Scope {
             }
             return Ok((path, file));
         }
-        let path = self.canonical_inside(&path, access)?;
-        let file = pin(&path, flags).map_err(path_error)?;
-        Ok((path, file))
+        let root = self.root.path();
+        let relative = path
+            .strip_prefix(root)
+            .expect("lexical path is rooted in the grant");
+        let mut file = pin(root, libc::O_PATH | libc::O_DIRECTORY).map_err(path_error)?;
+        let mut canonical = fs::read_link(fd_path(&file)).map_err(map_io_error)?;
+        if canonical != root {
+            return Err(ServiceError::new(
+                "E_PATH_ESCAPE",
+                "authorized directory changed during resolution",
+            ));
+        }
+        for part in relative.components() {
+            let name = part.as_os_str();
+            let no_magic = libc::RESOLVE_NO_MAGICLINKS;
+            file = open_resolved(
+                file.as_raw_fd(),
+                name,
+                libc::O_PATH,
+                libc::RESOLVE_BENEATH | no_magic,
+            )
+            .or_else(|error| {
+                if error.raw_os_error() == Some(libc::EXDEV) {
+                    // An ordinary link may leave the current directory. Pin
+                    // its destination before checking the active root set.
+                    open_resolved(file.as_raw_fd(), name, libc::O_PATH, no_magic)
+                } else {
+                    Err(error)
+                }
+            })
+            .map_err(path_error)?;
+            canonical = fs::read_link(fd_path(&file)).map_err(map_io_error)?;
+            self.authorize(&canonical, access)?;
+        }
+        if flags & libc::O_DIRECTORY != 0 && !file.metadata().map_err(map_io_error)?.is_dir() {
+            return Err(ServiceError::new("InvalidPath", "expected a directory"));
+        }
+        if flags & libc::O_PATH == 0 {
+            file = OpenOptions::new()
+                .read(true)
+                .custom_flags(flags)
+                .open(fd_path(&file))
+                .map_err(map_io_error)?;
+        }
+        Ok((canonical, file))
+    }
+
+    /// Resolve a clipboard name while preserving its final symlink, if any.
+    pub fn selection_path(&self, relative: &str, mode: FileMode) -> Result<PathBuf, ServiceError> {
+        let access = if mode.can_write() {
+            Access::Write
+        } else {
+            Access::Read
+        };
+        if relative.is_empty() {
+            self.require_listable()?;
+            return Ok(self
+                .follow_with(relative, access, libc::O_PATH | libc::O_DIRECTORY)?
+                .0);
+        }
+        let leaf = self.leaf(relative, access)?;
+        let kind = EntryKind::of(&fs::symlink_metadata(leaf.at()).map_err(map_io_error)?);
+        self.check_leaf_kind(kind)?;
+        let parent = fs::read_link(fd_path(&leaf.parent)).map_err(map_io_error)?;
+        if self.root.is_entry_only() {
+            if parent != self.root.path() {
+                return Err(entry_only_denied());
+            }
+        } else {
+            self.authorize(&parent, access)?;
+        }
+        Ok(parent.join(leaf.name))
     }
 
     pub(super) fn canonical_inside(
@@ -395,16 +467,25 @@ pub(super) fn fd_path(fd: &File) -> PathBuf {
 // Re-open canonical paths without following replacements of any ancestor.
 // This also rejects magic links and fails closed on Linux without openat2.
 pub(super) fn pin(path: &Path, flags: i32) -> io::Result<File> {
-    let name = CString::new(path.as_os_str().as_bytes())?;
+    open_resolved(
+        libc::AT_FDCWD,
+        path.as_os_str(),
+        flags,
+        libc::RESOLVE_NO_SYMLINKS,
+    )
+}
+
+fn open_resolved(dir: i32, path: &OsStr, flags: i32, resolve: u64) -> io::Result<File> {
+    let name = CString::new(path.as_bytes())?;
     // SAFETY: open_how contains only integer request fields; zero is valid for all of them.
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = (flags | libc::O_CLOEXEC) as u64;
-    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    how.resolve = resolve;
     // SAFETY: a NUL-terminated path and initialized open_how live through the syscall.
     let fd = unsafe {
         libc::syscall(
             libc::SYS_openat2,
-            libc::AT_FDCWD,
+            dir,
             name.as_ptr(),
             &how,
             size_of_val(&how),

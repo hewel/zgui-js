@@ -54,6 +54,7 @@ use zgui_paint::ContentCache;
 use crate::replaced::IntrinsicTable;
 
 mod input;
+pub use input::probe_dynamic_image;
 mod paint;
 mod policy;
 mod tasks;

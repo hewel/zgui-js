@@ -53,6 +53,9 @@ _Avoid_: Runtime permission, user grant
 **Grant**: A user-authorized, application-scoped authority persisted by the host for a specific external resource within the bounds of the package's capabilities.
 _Avoid_: Capability, ambient permission
 
+**Descriptor handoff**: A host-authorized transfer of a scoped open file or directory description from a session's live handle to an explicitly permitted local peer or child process at transfer time, without returning ambient filesystem paths to JavaScript or revoking already-delivered descriptors on handle close.
+_Avoid_: Path token, raw path forwarding
+
 **Activation**: An external invocation delivered to an application's single-instance session—at cold start or while already running—carrying launch arguments, working context, and focus handoff.
 
 **Image handle**: A session-scoped opaque reference to host-held image bytes outside the JavaScript heap.

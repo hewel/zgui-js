@@ -35,6 +35,15 @@ pub(super) enum Input {
     Denied(io::Error),
 }
 
+/// Check a dynamic image's raster header or bounded SVG tree without decoding pixels.
+#[must_use]
+pub fn probe_dynamic_image(bytes: &[u8]) -> bool {
+    match svg_tree(bytes, Limits::default(), None) {
+        Some(tree) => tree.is_ok(),
+        None => zgui_image::probe(bytes).is_ok(),
+    }
+}
+
 impl Input {
     pub(super) fn probe(
         self,

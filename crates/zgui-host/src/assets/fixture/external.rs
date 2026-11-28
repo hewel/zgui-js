@@ -9,10 +9,15 @@ use crate::{
     package::Package,
     schema::{deserialize_object, object_struct},
 };
-use host_services::{command, control, unix_socket};
+use host_services::{
+    command, control,
+    system_files::{DescriptorRole, valid_preview_path},
+    unix_socket,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 
 const MAX_SCRIPT_ITEMS: usize = 1024;
 
@@ -21,9 +26,36 @@ object_struct! {
     pub(super) struct SocketScript {
         path: String,
         framing: Framing,
-        send: Vec<String>,
+        send: Vec<SocketSend>,
         events: Vec<SocketStep>,
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+enum SocketSend {
+    Text(String),
+    Handoff(DescriptorHandoff),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct DescriptorHandoff {
+    pub header_json: String,
+    pub descriptors: Vec<LogicalDescriptor>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct LogicalDescriptor {
+    pub role: DescriptorRole,
+    pub logical_path: PathBuf,
+}
+
+#[derive(Clone, Copy)]
+enum Outbound<'a> {
+    Text(&'a str),
+    Handoff(&'a DescriptorHandoff),
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -86,6 +118,8 @@ object_struct! {
     pub(super) struct CommandScript {
         program: String,
         args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fds: Vec<PathBuf>,
         mode: CommandMode,
         events: Vec<CommandStep>,
     }
@@ -257,8 +291,32 @@ impl SocketScript {
         if self.send.len() > MAX_SCRIPT_ITEMS || self.events.len() > MAX_SCRIPT_ITEMS {
             return Err("fixture socket script exceeds 1024 sends or events".into());
         }
-        if self.framing == Framing::Line && self.send.iter().any(|message| message.contains('\n')) {
-            return Err("fixture line socket send cannot contain a newline".into());
+        for send in &self.send {
+            match send {
+                SocketSend::Text(message)
+                    if self.framing == Framing::Line && message.contains('\n') =>
+                {
+                    return Err("fixture line socket send cannot contain a newline".into());
+                }
+                SocketSend::Handoff(handoff) => {
+                    let count = handoff.descriptors.len();
+                    if self.framing != Framing::Length
+                        || !(1..=unix_socket::MAX_INFLIGHT_HANDOFF_FDS).contains(&count)
+                        || handoff.header_json.len() + count + 2 > unix_socket::MAX_MESSAGE_BYTES
+                        || serde_json::from_str::<serde::de::IgnoredAny>(&handoff.header_json)
+                            .is_err()
+                        || handoff.descriptors.iter().any(|descriptor| {
+                            !descriptor
+                                .logical_path
+                                .to_str()
+                                .is_some_and(valid_preview_path)
+                        })
+                    {
+                        return Err("invalid fixture socket descriptor handoff".into());
+                    }
+                }
+                _ => {}
+            }
         }
         if !self.events.iter().map(SocketStep::time).is_sorted() {
             return Err("fixture socket events must be ordered by atMs".into());
@@ -305,6 +363,14 @@ impl CommandScript {
             return Err(
                 "fixture command must name an executable and use NUL-free arguments".into(),
             );
+        }
+        if self.fds.len() > command::MAX_INPUT_FDS
+            || self
+                .fds
+                .iter()
+                .any(|path| !path.to_str().is_some_and(valid_preview_path))
+        {
+            return Err("fixture command fds must contain at most 16 absolute file paths".into());
         }
         if self.events.len() > MAX_SCRIPT_ITEMS
             || !self.events.iter().map(CommandStep::time).is_sorted()
@@ -547,6 +613,18 @@ impl FixtureRuntime {
     /// # Errors
     /// Fails the fixture when the socket or exact outbound frame is not scripted.
     pub(crate) fn socket_send(&self, id: u64, message: &str) -> Result<(), ContractFailure> {
+        self.socket_outbound(id, Outbound::Text(message))
+    }
+
+    pub(crate) fn socket_handoff(
+        &self,
+        id: u64,
+        handoff: &DescriptorHandoff,
+    ) -> Result<(), ContractFailure> {
+        self.socket_outbound(id, Outbound::Handoff(handoff))
+    }
+
+    fn socket_outbound(&self, id: u64, outbound: Outbound<'_>) -> Result<(), ContractFailure> {
         let mut state = self.state.borrow_mut();
         if let Some(error) = &state.failure {
             return Err(error.clone());
@@ -562,12 +640,20 @@ impl FixtureRuntime {
             );
         };
         let request = self.external_id(&mut state)?;
-        self.admit(&mut state, "sockets", "send", request, generation)?;
-        self.record(
-            &mut state,
-            "arguments",
-            json!({"requestId":request,"socketId":id,"message":message}),
-        );
+        let (method, args) = match outbound {
+            Outbound::Text(message) => (
+                "send",
+                json!({"requestId":request,"socketId":id,"message":message}),
+            ),
+            Outbound::Handoff(handoff) => (
+                "sendDescriptorHandoff",
+                json!({
+                    "requestId":request,"socketId":id,"headerJson":handoff.header_json,"descriptors":handoff.descriptors
+                }),
+            ),
+        };
+        self.admit(&mut state, "sockets", method, request, generation)?;
+        self.record(&mut state, "arguments", args);
         let total_scripts = self
             .definition
             .services
@@ -582,11 +668,16 @@ impl FixtureRuntime {
             .and_then(|scripts| scripts.get(script));
         let total_sends = socket_script.map_or(0, |s| s.send.len());
         let expected = socket_script.and_then(|s| s.send.get(next_send));
-        if expected.map(String::as_str) != Some(message) {
+        let matches = match (expected, outbound) {
+            (Some(SocketSend::Text(expected)), Outbound::Text(actual)) => expected == actual,
+            (Some(SocketSend::Handoff(expected)), Outbound::Handoff(actual)) => expected == actual,
+            _ => false,
+        };
+        if !matches {
             return Err(self.external_failure(
                 &mut state,
                 format!(
-                    "fixture socket {id} (script #{}/{total_scripts}, send #{}/{total_sends}) expected send {expected:?}, received {message:?}",
+                    "fixture socket {id} (script #{}/{total_scripts}, send #{}/{total_sends}) did not match {method}",
                     script + 1,
                     next_send + 1
                 ),
@@ -609,6 +700,7 @@ impl FixtureRuntime {
         program: &str,
         args: &[String],
         mode: command::Mode,
+        fds: &[PathBuf],
     ) -> Result<(), ContractFailure> {
         let mut state = self.state.borrow_mut();
         self.admit(&mut state, "commands", "spawnCommand", id, generation)?;
@@ -616,7 +708,11 @@ impl FixtureRuntime {
         self.record(
             &mut state,
             "arguments",
-            json!({"requestId":id,"program":program,"args":args,"mode":mode}),
+            if fds.is_empty() {
+                json!({"requestId":id,"program":program,"args":args,"mode":mode})
+            } else {
+                json!({"requestId":id,"program":program,"args":args,"mode":mode,"fds":fds})
+            },
         );
         let Some(scripts) = &self.definition.services.commands else {
             return Err(self.record_failure(
@@ -637,15 +733,20 @@ impl FixtureRuntime {
                 ),
             ));
         };
-        if script.program != program || script.args != args || script.mode != mode {
+        if script.program != program
+            || script.args != args
+            || script.mode != mode
+            || script.fds != fds
+        {
             return Err(self.external_failure(
                 &mut state,
                 format!(
-                    "command script #{}/{total_commands} expected {:?} {:?} ({:?}), received {program:?} {args:?} ({mode:?})",
+                    "command script #{}/{total_commands} expected {:?} {:?} ({:?}, fds {:?}), received {program:?} {args:?} ({mode:?}, fds {fds:?})",
                     cmd_index + 1,
                     script.program,
                     script.args,
-                    script.mode
+                    script.mode,
+                    script.fds,
                 ),
             ));
         }

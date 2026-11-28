@@ -108,6 +108,27 @@
           "default": [],
           "items": { "type": "string", "pattern": "^(?=.*[^ ])[^\\u0000-\\u001f\\u007f-\\u009f]+$" }
         },
+        "descriptorHandoff": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Base-package ceiling. Each recipient must also occur in the corresponding endpoint or command declaration.",
+          "properties": {
+            "unixSockets": { "$ref": "#/$defs/hostPaths" },
+            "namedSockets": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/socketName" }
+            },
+            "commands": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^(?!\\.{1,2}(?![\\s\\S]))(?=[^\\u0000-\\u001f\\u007f-\\u009f]*[^ \\u0000-\\u001f\\u007f-\\u009f])(?:/[^\\u0000-\\u001f\\u007f-\\u009f]*|[^/\\u0000-\\u001f\\u007f-\\u009f]+)(?![\\s\\S])"
+              }
+            }
+          }
+        },
         "controlChannel": { "type": "boolean", "default": false },
         "singleInstance": { "type": "boolean", "default": false },
         "clipboard": {

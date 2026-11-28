@@ -25,6 +25,16 @@ pub const OFFERED_IMAGE: [&str; 1] = [PNG];
 /// Convention used by Linux clipboard managers (KDE Klipper, CopyQ, cliphist, etc.) to skip history.
 pub const PASSWORD_HINT: &str = "x-kde-passwordManagerHint";
 
+pub(super) const GNOME_FILES: &str = "x-special/gnome-copied-files";
+pub(super) const KDE_CUT: &str = "application/x-kde-cutselection";
+pub(super) const OFFERED_FILES: [&str; 3] = [URI_LIST, GNOME_FILES, KDE_CUT];
+
+pub(super) fn offered_as<'a>(offered: &'a [String], wanted: &str) -> Option<&'a str> {
+    offered
+        .iter()
+        .find(|has| has.eq_ignore_ascii_case(wanted))
+        .map(String::as_str)
+}
 /// The media type for a list of files being dragged.
 pub const URI_LIST: &str = "text/uri-list";
 
@@ -71,11 +81,11 @@ pub fn has_files(offered: &[String]) -> bool {
 }
 
 /// Whether this backend can answer a request for `format` at all.
-///
-/// Plain text and PNG images cross this boundary; markup and file lists on the clipboard are
-/// refused with `UnsupportedFormat` so callers never mistake them for an empty clipboard.
 pub const fn is_supported(format: ClipboardFormat) -> bool {
-    matches!(format, ClipboardFormat::Text | ClipboardFormat::Image)
+    matches!(
+        format,
+        ClipboardFormat::Text | ClipboardFormat::Image | ClipboardFormat::FileSelection
+    )
 }
 
 #[cfg(test)]
@@ -132,10 +142,17 @@ mod tests {
     fn text_and_png_images_cross_the_clipboard_boundary() {
         assert!(is_supported(ClipboardFormat::Text));
         assert!(is_supported(ClipboardFormat::Image));
+        assert!(is_supported(ClipboardFormat::FileSelection));
         assert!(!is_supported(ClipboardFormat::Html));
         assert!(!is_supported(ClipboardFormat::FileList));
-        assert_eq!(super::best_image(&offered(&["text/plain", "image/png"])).as_deref(), Some("image/png"));
-        assert_eq!(super::best_image(&offered(&["IMAGE/PNG"])).as_deref(), Some("IMAGE/PNG"));
+        assert_eq!(
+            super::best_image(&offered(&["text/plain", "image/png"])).as_deref(),
+            Some("image/png")
+        );
+        assert_eq!(
+            super::best_image(&offered(&["IMAGE/PNG"])).as_deref(),
+            Some("IMAGE/PNG")
+        );
         assert_eq!(super::best_image(&offered(&["image/jpeg"])), None);
     }
 }

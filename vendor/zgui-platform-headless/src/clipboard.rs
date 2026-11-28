@@ -255,6 +255,29 @@ mod tests {
     }
 
     #[test]
+    fn file_selection_round_trips_cut_without_aliasing_the_legacy_file_list() {
+        let clipboard = MemoryClipboard::default();
+        let kind = ClipboardKind::Standard;
+        let data = ClipboardData::FileSelection {
+            paths: vec!["/file".into()],
+            cut: true,
+        };
+        clipboard
+            .write(kind, data.clone(), ClipboardWriteOptions::default())
+            .unwrap();
+        assert_eq!(
+            clipboard.read_blocking(kind, ClipboardFormat::FileSelection),
+            Ok(data)
+        );
+        assert_eq!(
+            clipboard.read_blocking(kind, ClipboardFormat::FileList),
+            Err(zgui_platform::ClipboardError::UnavailableFormat(
+                ClipboardFormat::FileList
+            )),
+        );
+    }
+
+    #[test]
     fn records_write_options_and_supports_image_roundtrip() {
         let clipboard = MemoryClipboard::default();
         let png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];

@@ -1,16 +1,19 @@
 //! Session-owned external endpoints and their bounded Bridge-turn deliveries.
+use super::files::throw_file_error;
+use super::system_files::{DescriptorInput, parse_array};
 use super::{ImageLease, Mode, Work, data_property, endpoint_value, owner, service_error};
 use crate::{
     assets::{
         AssetError, AssetSource,
-        fixture::{ExternalDelivery, FixtureRuntime},
+        fixture::{DescriptorHandoff, ExternalDelivery, FixtureRuntime, LogicalDescriptor},
     },
     package::Package,
 };
 use host_services::{
     ServiceError, command,
     control::{Inbound, MAX_REPLY_BYTES},
-    unix_socket::{self, Framing},
+    system_files::DescriptorRole,
+    unix_socket::{self, Framing, HandoffDescriptorRole},
 };
 use rquickjs::{
     Array, Ctx, Exception, Function, Object, Persistent, Value,
@@ -58,6 +61,7 @@ enum Registration {
     Socket {
         endpoint: Endpoint<unix_socket::Socket>,
         framing: Framing,
+        can_handoff: bool,
         message: Callback,
         image: Option<Callback>,
         frame_stream: Option<Callback>,
@@ -546,6 +550,15 @@ impl Work {
                 owner(&weak, &ctx)?.send_socket(&ctx, id, message)
             })),
         )?;
+        let weak = Rc::downgrade(self);
+        object.prop(
+            "sendDescriptorHandoff",
+            data_property(Func::from(
+                move |ctx: Ctx<'js>, header: Value<'js>, specs: Array<'js>| {
+                    owner(&weak, &ctx)?.send_descriptor_handoff(&ctx, id, header, specs)
+                },
+            )),
+        )?;
         object.prop("close", data_property(self.zero_arg_handle(ctx, id)?))?;
         let endpoint = if let Some(fixture) = &self.external.fixture {
             fixture
@@ -582,6 +595,7 @@ impl Work {
             Registration::Socket {
                 endpoint,
                 framing,
+                can_handoff: self.resolved.allows_descriptor_socket(path),
                 message,
                 image,
                 frame_stream,
@@ -614,6 +628,130 @@ impl Work {
                         .map_err(|error| self.asset_error(ctx, AssetError::Contract(error)))?;
                 }
                 Ok(())
+            }
+        }
+    }
+
+    fn send_descriptor_handoff<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        id: u64,
+        header: Value<'js>,
+        specs: Array<'js>,
+    ) -> rquickjs::Result<()> {
+        self.require_external(ctx)?;
+        let header = self.bounded_text(
+            ctx,
+            header,
+            unix_socket::MAX_MESSAGE_BYTES,
+            "handoff JSON header",
+        )?;
+        let header_json = self.read_text(ctx, &header)?;
+        let specs = parse_array(
+            ctx,
+            &specs,
+            1,
+            unix_socket::MAX_INFLIGHT_HANDOFF_FDS as u32,
+            |spec: Object| {
+                let role = self.bounded_text(ctx, spec.get("role")?, 19, "descriptor role")?;
+                let role = match self.read_text(ctx, &role)? {
+                    "regular-input" => DescriptorRole::RegularInput,
+                    "archive-destination" => DescriptorRole::ArchiveDestinationDir,
+                    _ => {
+                        return Err(Exception::throw_type(
+                            ctx,
+                            "invalid handoff descriptor role",
+                        ));
+                    }
+                };
+                Ok((
+                    self.parse_descriptor_source(ctx, spec.get("source")?, role)?,
+                    role,
+                ))
+            },
+        )?;
+        let registrations = self.external.registrations.borrow();
+        let Some(Registration::Socket {
+            endpoint,
+            framing,
+            can_handoff,
+            ..
+        }) = registrations.get(&id)
+        else {
+            return Err(throw_file_error(ctx, "Closed", "Unix socket is closed"));
+        };
+        if !can_handoff {
+            return Err(throw_file_error(
+                ctx,
+                "E_CAPABILITY",
+                "socket is not a descriptor handoff recipient",
+            ));
+        }
+        if *framing != Framing::Length {
+            return Err(throw_file_error(
+                ctx,
+                "InvalidMessage",
+                "descriptor handoff requires length framing",
+            ));
+        }
+        if header_json.len() + specs.len() + 2 > unix_socket::MAX_MESSAGE_BYTES {
+            return Err(throw_file_error(
+                ctx,
+                "TooLarge",
+                "descriptor handoff header exceeds the frame limit",
+            ));
+        }
+        let descriptors = self.descriptors(ctx, specs)?;
+        match endpoint {
+            Endpoint::Live(socket) => {
+                let descriptors = descriptors
+                    .into_iter()
+                    .map(|(input, role)| {
+                        let DescriptorInput::Live(fd) = input else {
+                            unreachable!("live descriptor admission")
+                        };
+                        let role = match role {
+                            DescriptorRole::RegularInput => HandoffDescriptorRole::RegularInput,
+                            DescriptorRole::ArchiveDestinationDir => {
+                                HandoffDescriptorRole::ArchiveDestinationDir
+                            }
+                        };
+                        (fd, role)
+                    })
+                    .collect();
+                socket
+                    .send_handoff(header_json.to_owned(), descriptors)
+                    .map_err(|error| thrown(ctx, &error))
+            }
+            Endpoint::Fixture => {
+                if serde_json::from_str::<serde::de::IgnoredAny>(header_json).is_err() {
+                    return Err(throw_file_error(
+                        ctx,
+                        "InvalidMessage",
+                        "handoff header is not valid JSON",
+                    ));
+                }
+                let descriptors = descriptors
+                    .into_iter()
+                    .map(|(input, role)| {
+                        let DescriptorInput::Fixture(logical_path) = input else {
+                            unreachable!("fixture descriptor admission")
+                        };
+                        LogicalDescriptor { role, logical_path }
+                    })
+                    .collect();
+                self.external
+                    .fixture
+                    .as_ref()
+                    .expect("fixture socket runtime")
+                    .socket_handoff(
+                        id,
+                        &DescriptorHandoff {
+                            header_json: header_json.to_owned(),
+                            descriptors,
+                        },
+                    )
+                    .map_err(|error| self.asset_error(ctx, AssetError::Contract(error)))
             }
         }
     }
@@ -734,16 +872,16 @@ impl Work {
         let object = Object::new(ctx.clone())?;
         let cancel = self.zero_arg_handle(ctx, id)?;
         object.prop("cancel", data_property(cancel.clone()))?;
-        let (mode, callbacks) = match settings.filter(|_| streaming) {
+        let (mode, callbacks) = match settings.as_ref().filter(|_| streaming) {
             Some(options) => {
                 object.prop("kill", data_property(cancel))?;
                 (
                     command::Mode::Stream,
                     CommandCallbacks::Streaming {
-                        stdout: self.optional_callback(ctx, &options, "onStdout")?,
-                        stderr: self.optional_callback(ctx, &options, "onStderr")?,
-                        exit: self.optional_callback(ctx, &options, "onExit")?,
-                        error: self.optional_callback(ctx, &options, "onError")?,
+                        stdout: self.optional_callback(ctx, options, "onStdout")?,
+                        stderr: self.optional_callback(ctx, options, "onStderr")?,
+                        exit: self.optional_callback(ctx, options, "onExit")?,
+                        error: self.optional_callback(ctx, options, "onError")?,
                     },
                 )
             }
@@ -759,6 +897,34 @@ impl Work {
                 )
             }
         };
+        let mut specs = Vec::new();
+        if let Some(settings) = settings {
+            let fds: Value = settings.get("fds")?;
+            if !fds.is_undefined() {
+                let fds = fds
+                    .into_array()
+                    .ok_or_else(|| Exception::throw_type(ctx, "command fds must be an array"))?;
+                specs = parse_array(ctx, &fds, 0, command::MAX_INPUT_FDS as u32, |value| {
+                    let role = DescriptorRole::RegularInput;
+                    Ok((self.parse_descriptor_source(ctx, value, role)?, role))
+                })?;
+            }
+        }
+        if !specs.is_empty()
+            && !self
+                .external
+                .capabilities
+                .descriptor_handoff
+                .commands
+                .iter()
+                .any(|allowed| allowed == program)
+        {
+            return Err(throw_file_error(
+                ctx,
+                "E_CAPABILITY",
+                "program is not a descriptor handoff recipient",
+            ));
+        }
         // Option access can execute user code; admit only after it has returned.
         if self
             .external
@@ -775,15 +941,40 @@ impl Work {
                 "command registration limit reached",
             ));
         }
+        let descriptors = self.descriptors(ctx, specs)?;
         let endpoint = if let Some(fixture) = &self.external.fixture {
+            let paths: Vec<_> = descriptors
+                .into_iter()
+                .map(|(input, _)| {
+                    let DescriptorInput::Fixture(path) = input else {
+                        unreachable!("fixture command admission")
+                    };
+                    path
+                })
+                .collect();
             fixture
-                .spawn_command(self.generation, id, program, &args, mode)
+                .spawn_command(self.generation, id, program, &args, mode, &paths)
                 .map_err(|error| self.asset_error(ctx, AssetError::Contract(error)))?;
             Endpoint::Fixture
         } else {
+            let fds = descriptors
+                .into_iter()
+                .map(|(input, _)| {
+                    let DescriptorInput::Live(fd) = input else {
+                        unreachable!("live command admission")
+                    };
+                    fd
+                })
+                .collect();
             Endpoint::Live(
-                command::Process::spawn(program.to_owned(), args, mode, self.wake.clone())
-                    .map_err(|error| thrown(ctx, &error.into()))?,
+                command::Process::spawn_with_fds(
+                    program.to_owned(),
+                    args,
+                    fds,
+                    mode,
+                    self.wake.clone(),
+                )
+                .map_err(|error| thrown(ctx, &error.into()))?,
             )
         };
         self.external.registrations.borrow_mut().insert(

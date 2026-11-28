@@ -95,7 +95,8 @@ pub struct DialogOptions {
 }
 
 /// Kind of coalesced directory watcher change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
 pub enum WatchEventKind {
     Create,
     Modify,
@@ -118,7 +119,8 @@ impl WatchEventKind {
 }
 
 /// One coalesced directory change event relative to the watched `DirHandle`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(deny_unknown_fields)]
 pub struct WatchEvent {
     pub path: String,
     pub kind: WatchEventKind,
@@ -269,11 +271,16 @@ pub fn read_file_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Service
     let file = File::open(path).map_err(map_io_error)?;
     let meta = file.metadata().map_err(map_io_error)?;
     if !meta.is_file() {
-        return Err(ServiceError::new("InvalidPath", "target is not a regular file"));
+        return Err(ServiceError::new(
+            "InvalidPath",
+            "target is not a regular file",
+        ));
     }
     let limit = u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1);
     let mut bytes = Vec::new();
-    file.take(limit).read_to_end(&mut bytes).map_err(map_io_error)?;
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(map_io_error)?;
     if bytes.len() > cap {
         return Err(ServiceError::new(
             "TooLarge",
@@ -306,7 +313,10 @@ pub fn atomic_write_bytes(
         .parent()
         .ok_or_else(|| ServiceError::new("InvalidPath", "target file has no parent directory"))?;
     if !parent.is_dir() {
-        return Err(ServiceError::new("NotFound", "parent directory does not exist"));
+        return Err(ServiceError::new(
+            "NotFound",
+            "parent directory does not exist",
+        ));
     }
     let pid = std::process::id();
     let mut tmp_path = PathBuf::new();
@@ -330,7 +340,10 @@ pub fn atomic_write_bytes(
         }
     }
     let mut file = file.ok_or_else(|| {
-        ServiceError::new("Io", "failed to create unique temporary file for atomic write")
+        ServiceError::new(
+            "Io",
+            "failed to create unique temporary file for atomic write",
+        )
     })?;
 
     let write_res = (|| -> io::Result<()> {
@@ -374,7 +387,10 @@ pub fn stat_path(path: &Path) -> Result<FileStat, ServiceError> {
 }
 
 /// Lists directory entries sorted deterministically by name, capped at `MAX_DIR_ENTRIES`.
-pub fn read_dir_entries(root_canonical: &Path, dir_path: &Path) -> Result<Vec<DirEntry>, ServiceError> {
+pub fn read_dir_entries(
+    root_canonical: &Path,
+    dir_path: &Path,
+) -> Result<Vec<DirEntry>, ServiceError> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(dir_path).map_err(map_io_error)? {
         if entries.len() >= MAX_DIR_ENTRIES {
@@ -544,7 +560,10 @@ mod tests {
 
     fn fresh_temp_dir(label: &str) -> PathBuf {
         let id = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("zgui-files-test-{label}-{}-{id}", std::process::id()));
+        let dir = env::temp_dir().join(format!(
+            "zgui-files-test-{label}-{}-{id}",
+            std::process::id()
+        ));
         fs::create_dir_all(&dir).expect("create temp test dir");
         dir.canonicalize().expect("canonical temp dir")
     }

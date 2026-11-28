@@ -591,6 +591,7 @@ fn unmatched_commands_control_replies_and_missing_handlers_fail_the_fixture() {
             "fixture-command",
             &["y".into(), "x".into()],
             Mode::Buffered,
+            &[],
         )
         .expect_err("argument order is part of an exact command script");
     assert_eq!(
