@@ -42,7 +42,7 @@ function makeKeyEvent(key, opts = {}) {
 }
 
 const VIRTUAL_FOCUS_FIXTURE = `
-import { Show, createEffect, createSignal, renderApp } from "@hewel/zgui";
+import { Show, createEffect, createSignal, onCleanup, renderApp } from "@hewel/zgui";
 import type { NativeKeyEvent, NativeNode } from "@hewel/zgui";
 import { createVirtualFocus } from "@hewel/zgui/primitives";
 import type { VirtualFocusController, VirtualFocusHorizontalKeys } from "@hewel/zgui/primitives";
@@ -128,6 +128,12 @@ export function mountController(
     };
 
     const isMounted = (id: string) => mountedIds().includes(id);
+    function Row(props: { id: string }) {
+      const id = props.id;
+      let unregister: (() => void) | undefined;
+      onCleanup(() => unregister?.());
+      return <control testId={"row:" + id} ref={el => { unregister = vf.register(id, el); }} />;
+    }
 
     return (
       <column>
@@ -138,16 +144,16 @@ export function mountController(
           onKeyDown={(e: NativeKeyEvent) => vf.onKeyDown(e)}
         />
         <Show when={isMounted("a")}>
-          <control testId="row:a" ref={el => { vf.register("a", el); }} />
+          <Row id="a" />
         </Show>
         <Show when={isMounted("b")}>
-          <control testId="row:b" ref={el => { vf.register("b", el); }} />
+          <Row id="b" />
         </Show>
         <Show when={isMounted("c")}>
-          <control testId="row:c" ref={el => { vf.register("c", el); }} />
+          <Row id="c" />
         </Show>
         <Show when={isMounted("d")}>
-          <control testId="row:d" ref={el => { vf.register("d", el); }} />
+          <Row id="d" />
         </Show>
       </column>
     );
@@ -159,7 +165,7 @@ export function mountController(
 
 async function mountCase(t, config) {
   const harness = createHost();
-  const mod = await moduleFor(t, VIRTUAL_FOCUS_FIXTURE);
+  const mod = await moduleFor(t, VIRTUAL_FOCUS_FIXTURE, { development: true });
   let dispose;
   t.after(() => {
     try {
@@ -208,6 +214,16 @@ test("createVirtualFocus 1D navigation updates activeId before onReveal, resolve
   const mountedC = ctx.vf.activeNode();
   assert.ok(mountedC, "activeNode must resolve once row 'c' registers");
   assert.equal(ctx.getInputNode().props.get("ariaActiveDescendant"), mountedC);
+
+  ctx.setMountedIds([]);
+  ctx.harness.flush();
+  assert.equal(ctx.vf.activeNode(), null);
+  assert.equal(ctx.getInputNode().props.get("ariaActiveDescendant"), undefined);
+  assert.equal(ctx.vf.activeId(), "c");
+  ctx.setMountedIds(["c"]);
+  ctx.harness.flush();
+  assert.notEqual(ctx.vf.activeNode(), mountedC);
+  assert.equal(ctx.vf.activeNode(), ctx.harness.byTestId("row:c"));
 
   // Overlapping remount: new node mounts for "c" BEFORE old row unmounts; old cleanup must NOT clobber new node!
   const newerMount = ctx.mountExtraNode("c");

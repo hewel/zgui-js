@@ -46,7 +46,8 @@ export interface RetainedPresenceController<T> extends PresenceController {
 
 export interface OverlayNodeRef {
   readonly node: Accessor<NativeNode | null>;
-  ref(value: NativeNode): void;
+  /** JSX-safe setter. Use the returned disposer if the binding can outlive the node. */
+  readonly ref: (value: NativeNode) => () => void;
 }
 
 export interface OverlayState {
@@ -118,6 +119,7 @@ function createPresenceLifecycle(
   };
   const completeExit = () => {
     cancel();
+    surface = undefined;
     setMounted(false);
     options?.onExitComplete?.();
   };
@@ -197,11 +199,6 @@ function createPresenceLifecycle(
     state: (): "open" | "closed" => (present() ? "open" : "closed"),
     ref(node: NativeNode) {
       surface = node;
-      if (getOwner()) {
-        onCleanup(() => {
-          if (surface === node) surface = undefined;
-        });
-      }
     },
     onEnd(event: NativeAnimationEvent | NativeTransitionEvent) {
       if (
@@ -292,11 +289,12 @@ export function createRetainedPresence<T>(
 
 function reference(): OverlayNodeRef {
   const [node, setNode] = createSignal<NativeNode | null>(null, { ownedWrite: true });
+  if (getOwner()) onCleanup(() => setNode(null));
   return {
     node,
     ref(value: NativeNode) {
       setNode(value);
-      onCleanup(() => setNode(current => (current === value ? null : current)));
+      return () => setNode(current => (current === value ? null : current));
     },
   };
 }

@@ -80,7 +80,7 @@ export function DropdownMenuTrigger(props: DropdownMenuTriggerProps = {}): Nativ
       },
     ),
   );
-  state?.trigger.ref(node);
+  if (state) onCleanup(state.trigger.ref(node));
   return node;
 }
 

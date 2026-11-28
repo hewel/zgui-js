@@ -3,10 +3,10 @@ import {
   Show,
   createEffect,
   createSignal,
-  onSettled,
   registerDismissLayer,
   renderApp,
   trapFocus,
+  untrack,
 } from "@hewel/zgui";
 import type { NativeChild, NativeDismissReason, NativeNode } from "@hewel/zgui";
 import { Button, ThemeProvider } from "@hewel/zgui/components";
@@ -23,26 +23,24 @@ function Surface(props: {
   unhandled: () => void;
   children?: NativeChild;
 }) {
-  let node!: NativeNode;
-  onSettled(() => {
-    const options = () => ({
-      layer: "modal" as const,
-      exclude: props.exclude,
-      dismissOnOutsidePress: !props.locked,
-      dismissOnEscape: !props.locked,
-      leaving: props.leaving ?? false,
-    });
-    const lease = registerDismissLayer(node, props.dismiss, options());
-    createEffect(options, next => {
-      lease.update(next);
-    });
-    trapFocus(node);
+  const [node, setNode] = createSignal<NativeNode | null>(null);
+  const options = () => ({
+    layer: "modal" as const,
+    exclude: props.exclude,
+    dismissOnOutsidePress: !props.locked,
+    dismissOnEscape: !props.locked,
+    leaving: props.leaving ?? false,
   });
+  const lease = registerDismissLayer(
+    node,
+    untrack(() => props.dismiss),
+    options(),
+  );
+  createEffect(options, next => lease.update(next));
+  trapFocus(node);
   return (
     <column
-      ref={value => {
-        node = value;
-      }}
+      ref={setNode}
       testId={props.name}
       onKeyDown={event => {
         if (event.key === "Escape") props.unhandled();

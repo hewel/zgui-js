@@ -1803,12 +1803,12 @@ export function createClock(t, harness) {
   return { timers, frames, frame, advance, settle };
 }
 
-export async function moduleFor(t, source) {
+export async function moduleFor(t, source, { development = false } = {}) {
   const directory = await mkdtemp(path.join(os.tmpdir(), "zgui-components-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const entry = path.join(directory, "main.tsx");
   await writeFile(entry, source);
-  const result = await bundle(entry, { appDirectory: directory, hostEntry: false });
+  const result = await bundle(entry, { appDirectory: directory, hostEntry: false, development });
   for (const [name, bytes] of result.files) await writeFile(path.join(directory, name), bytes);
   return import(pathToFileURL(path.join(directory, "app.mjs")).href);
 }

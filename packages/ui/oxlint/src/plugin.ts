@@ -1,6 +1,7 @@
 import {
   calleeHelperName,
   commentLines,
+  enclosingCallbackArgument,
   enclosingRefCallback,
   findObjectGetterInSpread,
   getAllComments,
@@ -46,23 +47,32 @@ const OWNER_CLEANUP_HELPERS = new Set([
   "onActivation",
   "loadImageAsset",
   "loadImageBytes",
-  "registerImageAsset",
-  "registerImageBytes",
-  "readTextAsset",
+  "loadSystemImage",
+  "loadTextAsset",
   "useBeforeLeave",
   "bindControlNavigation",
   "onCloseRequest",
   "useWindowState",
   "clipboardReadText",
   "clipboardReadImage",
+  "clipboardReadSystemEntries",
   "openDatabase",
   "openKvStore",
   "openAuthorizedDirectory",
+  "openSystemDirectory",
+  "openSystemDirectoryDialog",
+  "openDroppedSystemDirectory",
+  "restoreSystemGrant",
   "watchDirectory",
+  "watchSystemDirectory",
+  "watchVolumes",
+  "startOutboundSystemDrag",
   "httpRequest",
   "openEventStream",
   "connectWebSocket",
   "spawnWorker",
+  "createHostQuery",
+  "createKvState",
 ]);
 
 const RUNTIME_SERVICE_APIS = new Set([
@@ -93,6 +103,17 @@ const RUNTIME_SERVICE_APIS = new Set([
   "readClipboardImage",
   "clipboardReadImage",
   "writeClipboardImage",
+  "readClipboardSystemEntries",
+  "clipboardReadSystemEntries",
+  "writeClipboardSystemEntries",
+  "readSystemFileText",
+  "readSystemFileBytes",
+  "registerSystemImage",
+  "loadSystemImage",
+  "saveCachedThumbnail",
+  "watchSystemDirectory",
+  "startFileJob",
+  "startRenameJob",
   "openDatabase",
   "openKvStore",
   "openFileDialog",
@@ -305,8 +326,44 @@ const rules: Record<string, OxlintRule> = {
           if (!enclosingRefCallback(node)) return;
           context.report({
             node,
-            message: `Do not call owner-scoped helper ${name}() inside a JSX ref callback; Solid 2.0.1 dev mode throws [CLEANUP_IN_FORBIDDEN_SCOPE]. Store the node in a signal (const [node, setNode] = createSignal<NativeNode | null>(null)), pass ref={setNode}, and call ${name}(node, ...) or wire it inside createEffect in the component body.`,
+            message: `Do not call owner-scoped helper ${name}() inside a JSX ref callback; Solid 2.0.1 dev mode throws [CLEANUP_IN_FORBIDDEN_SCOPE]. Register it in the component body. For node-bound helpers, store the node in a signal (const [node, setNode] = createSignal<NativeNode | null>(null)), pass ref={setNode}, and use the accessor or a createEffect with a returned disposer.`,
           });
+        },
+      };
+    },
+  },
+
+  "no-cleanup-in-forbidden-scope": {
+    meta: {
+      type: "problem",
+      docs: {
+        description: "Disallow Solid owner cleanup in callbacks that cannot register it",
+      },
+      schema: [],
+    },
+    create(context) {
+      return {
+        CallExpression(node) {
+          const name = calleeHelperName(node.callee);
+          if (!name || !OWNER_CLEANUP_HELPERS.has(name)) return;
+          const scope = enclosingCallbackArgument(node);
+          if (!scope) return;
+          const helper = calleeHelperName(scope.call.callee);
+          if (scope.index === 0 && (helper === "onSettled" || helper === "createTrackedEffect")) {
+            context.report({
+              node,
+              message: `Do not call ${name}() inside ${helper}(); Solid 2.0 dev mode throws [CLEANUP_IN_FORBIDDEN_SCOPE]. Register owner-scoped subscriptions in the component body or return an explicit cleanup function without calling onCleanup().`,
+            });
+          } else if (
+            name === "onCleanup" &&
+            scope.index === 1 &&
+            (helper === "createEffect" || helper === "createRenderEffect")
+          ) {
+            context.report({
+              node,
+              message: `Do not call onCleanup() inside the ${helper}() apply callback; Solid 2.0 runs apply with getOwner() === null [NO_OWNER_CLEANUP]. Return a cleanup function from apply instead.`,
+            });
+          }
         },
       };
     },

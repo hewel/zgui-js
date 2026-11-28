@@ -787,7 +787,7 @@ export function MenuSubTriggerPrimitive(props: MenuSubTriggerPrimitiveProps = {}
       },
     },
   );
-  state?.trigger.ref(node);
+  if (state) onCleanup(state.trigger.ref(node));
   observeGeometry(node, "viewport", viewport => {
     scale = viewport.scale;
   });
@@ -842,7 +842,7 @@ function createMenuSurfaceNode(
         "onKeyDown",
       );
   const node = createElement("box");
-  state?.content.ref(node);
+  if (state) onCleanup(state.content.ref(node));
   let alive = true;
   if (sub) {
     const focusFirst = () => roving.focusFirst();

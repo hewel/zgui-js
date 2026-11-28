@@ -169,7 +169,7 @@ function mountOverlay(
             );
             const context = state!;
             const surface = createElement("box");
-            context.content.ref(surface);
+            onCleanup(context.content.ref(surface));
             presence.ref(surface);
             if (config.trap) trapFocus(surface, config.focusTrap);
             createDismissLayer(
@@ -346,7 +346,7 @@ export function overlayTrigger(popup: "dialog" | "menu", props: ButtonProps = {}
       },
     ),
   );
-  context?.trigger.ref(node);
+  if (context) onCleanup(context.trigger.ref(node));
   return node;
 }
 
@@ -379,7 +379,7 @@ function overlayLabel(
       },
     }),
   );
-  context?.[kind].ref(node);
+  if (context) onCleanup(context[kind].ref(node));
   return node;
 }
 

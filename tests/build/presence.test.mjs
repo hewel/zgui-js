@@ -74,6 +74,56 @@ async function mounted(t) {
   };
 }
 
+test("PopoverTrigger accepts reactive JSX spread props without Solid dev-mode strict reads", async t => {
+  const mod = await moduleFor(
+    t,
+    `
+    import { createSignal, renderApp } from "@hewel/zgui";
+    import type { NativeNode } from "@hewel/zgui";
+    import { Popover, PopoverTrigger } from "@hewel/zgui/components";
+
+    const [expanded, setExpanded] = createSignal<boolean | undefined>(undefined);
+    export { setExpanded };
+    const spreadProps = () => ({ testId: "trigger", expanded: expanded(), children: "Toggle" });
+
+    export function mount(root: NativeNode) {
+      return renderApp(() => (
+        <Popover>
+          <PopoverTrigger {...spreadProps()} />
+        </Popover>
+      ), root);
+    }
+  `,
+    { development: true },
+  );
+  const harness = createHost();
+  const diagnostics = [];
+  t.mock.method(console, "warn", (...args) => {
+    const message = args.map(String).join(" ");
+    if (message.includes("STRICT_READ_UNTRACKED")) diagnostics.push(message);
+  });
+  globalThis.__zgui = harness.host;
+  let dispose;
+  t.after(() => {
+    try {
+      if (dispose) harness.runTurn(dispose);
+    } finally {
+      delete globalThis.__zgui;
+    }
+  });
+
+  dispose = harness.runTurn(() => mod.mount(harness.makeNode("root")));
+  const trigger = harness.byTestId("trigger");
+  assert.ok(trigger);
+  assert.equal(textOf(trigger), "Toggle");
+  assert.equal(trigger.props.get("expanded"), false);
+  harness.runTurn(() => mod.setExpanded(true));
+  assert.equal(trigger.props.get("expanded"), true);
+  harness.runTurn(() => mod.setExpanded(undefined));
+  assert.equal(trigger.props.get("expanded"), false);
+  assert.deepEqual(diagnostics, []);
+});
+
 test("presence mounts on open, defers its exit check past a styled frame and removes an idle surface", async t => {
   const { clock, queries, mod, surface, state, counter, event, harness } = await mounted(t);
   assert.equal(surface(), undefined);
@@ -89,6 +139,7 @@ test("presence mounts on open, defers its exit check past a styled frame and rem
   const first = surface();
   assert.equal(state(), "closed");
   assert.equal(clock.frames.size, 1);
+  assert.equal(harness.byTestId("trigger").props.get("ariaControls"), first);
   assert.equal(clock.timers.size, 1, "only the deadline timer is queued before the styled frame");
   assert.equal(queries.length, 0);
   event(first, "onAnimationEnd");
@@ -102,6 +153,7 @@ test("presence mounts on open, defers its exit check past a styled frame and rem
   assert.equal(queries.length, 0);
   clock.advance(0);
   assert.equal(surface(), undefined);
+  assert.equal(harness.byTestId("trigger").props.has("ariaControls"), false);
   assert.equal(clock.frames.size, 0);
   assert.equal(clock.timers.size, 0);
   assert.equal(queries.length, 1);
@@ -618,25 +670,31 @@ test("createRetainedPresence does not unmount prematurely on stale close-turn se
     `
     import { Show, createSignal, renderApp } from "@hewel/zgui";
     import type { NativeNode } from "@hewel/zgui";
-    import { createRetainedPresence } from "@hewel/zgui/primitives";
-    import type { RetainedPresenceController } from "@hewel/zgui/primitives";
+    import { createOverlayState, createRetainedPresence } from "@hewel/zgui/primitives";
+    import type { OverlayState, RetainedPresenceController } from "@hewel/zgui/primitives";
 
     const [item, setItem] = createSignal<string | null>("ready");
     const [settled, setSettled] = createSignal(true);
     export { setItem, setSettled };
     export let rp!: RetainedPresenceController<string>;
+    export let overlay!: OverlayState;
 
     export function mount(root: NativeNode) {
       return renderApp(() => {
         rp = createRetainedPresence(item, { settled });
+        overlay = createOverlayState();
         return (
-          <Show when={rp.mounted()}>
-            <box testId="stale-gate-surface" ref={rp.ref} onAnimationEnd={rp.onEnd} />
-          </Show>
+          <column>
+            <control testId="headless-trigger" ref={overlay.trigger.ref} />
+            <Show when={rp.mounted()}>
+              <box testId="stale-gate-surface" ref={rp.ref} onAnimationEnd={rp.onEnd} />
+            </Show>
+          </column>
         );
       }, root);
     }
   `,
+    { development: true },
   );
   globalThis.__zgui = harness.host;
   let dispose;
@@ -648,6 +706,7 @@ test("createRetainedPresence does not unmount prematurely on stale close-turn se
     }
   });
   dispose = mod.mount(harness.makeNode("root"));
+  assert.equal(mod.overlay.trigger.node(), harness.byTestId("headless-trigger"));
 
   // Close while settled() is still true on the close turn (stale from previous target).
   harness.runTurn(() => mod.setItem(null));
@@ -685,4 +744,8 @@ test("createRetainedPresence does not unmount prematurely on stale close-turn se
   mod.rp.onEnd({ target: replacement });
   assert.equal(mod.rp.mounted(), false);
   assert.equal(mod.rp.value(), undefined);
+
+  dispose();
+  dispose = undefined;
+  assert.equal(mod.overlay.trigger.node(), null);
 });

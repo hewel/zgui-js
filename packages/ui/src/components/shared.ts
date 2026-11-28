@@ -1,4 +1,4 @@
-import { $PROXY } from "#solid";
+import { $PROXY, untrack } from "#solid";
 import type { Context } from "#solid";
 import {
   createElement,
@@ -26,34 +26,37 @@ export function classes(...values: readonly (string | null | undefined | false)[
 }
 
 export function withDefaults<D extends object, P extends object>(defaults: D, props: P): D {
-  const defaultRecord = defaults as Record<string, unknown>;
-  const propRecord = props as Record<string, unknown>;
-  const defaultKeys = Object.keys(defaultRecord);
-  let hasOverlap = false;
-  for (const key of defaultKeys) {
-    if (key in propRecord) {
-      hasOverlap = true;
-      break;
+  // JSX spread proxies can read reactive sources even for presence checks.
+  return untrack(() => {
+    const defaultRecord = defaults as Record<string, unknown>;
+    const propRecord = props as Record<string, unknown>;
+    const defaultKeys = Object.keys(defaultRecord);
+    let hasOverlap = false;
+    for (const key of defaultKeys) {
+      if (key in propRecord) {
+        hasOverlap = true;
+        break;
+      }
     }
-  }
-  if (!hasOverlap) return defaults;
-  const resolved: Record<string, unknown> = {};
-  for (const key of defaultKeys) {
-    if (key in propRecord) {
-      Object.defineProperty(resolved, key, {
-        enumerable: true,
-        configurable: true,
-        get() {
-          const value = propRecord[key];
-          return value === undefined ? defaultRecord[key] : value;
-        },
-      });
-    } else {
-      const desc = Object.getOwnPropertyDescriptor(defaultRecord, key);
-      if (desc) Object.defineProperty(resolved, key, desc);
+    if (!hasOverlap) return defaults;
+    const resolved: Record<string, unknown> = {};
+    for (const key of defaultKeys) {
+      if (key in propRecord) {
+        Object.defineProperty(resolved, key, {
+          enumerable: true,
+          configurable: true,
+          get() {
+            const value = propRecord[key];
+            return value === undefined ? defaultRecord[key] : value;
+          },
+        });
+      } else {
+        const desc = Object.getOwnPropertyDescriptor(defaultRecord, key);
+        if (desc) Object.defineProperty(resolved, key, desc);
+      }
     }
-  }
-  return resolved as D;
+    return resolved as D;
+  });
 }
 
 export function useStylesheet(sheet: Stylesheet): void {

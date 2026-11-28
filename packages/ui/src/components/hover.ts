@@ -213,7 +213,7 @@ export function hoverTrigger(
       },
     ),
   );
-  state?.trigger.ref(node);
+  if (state) onCleanup(state.trigger.ref(node));
   return node;
 }
 

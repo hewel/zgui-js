@@ -260,7 +260,9 @@ the native node limit. Mutating a snapshot does not affect native geometry or
 later snapshots.
 
 ```tsx
-<box ref={node => observeGeometry(node, "borderSize", size => setWidth(size.width))} />
+const [node, setNode] = createSignal<NativeNode | null>(null);
+observeGeometry(node, "borderSize", size => setWidth(size.width));
+return <box ref={setNode} />;
 ```
 
 `isAnimating(node)` reads the native runtime's latest animation snapshot —
@@ -855,8 +857,8 @@ for `NativeStyle`, Stylo fast paths, and frame-damage rules.
 Two Oxlint presets ship with `@hewel/zgui`:
 
 - `@hewel/zgui/oxlint/recommended` — enables `zgui/*` architectural & styling
-  boundaries (`zgui/no-static-component-stylesheet`, `zgui/no-solid-web-imports`,
-  etc.) plus Solid 2.0 reactivity rules from `eslint-plugin-solid` (`0.20.1` via
+  boundaries (including cleanup restrictions in JSX refs and Solid callbacks)
+  plus Solid 2.0 reactivity rules from `eslint-plugin-solid` (`0.20.1` via
   `@hewel/zgui`'s optional peer dependency and compiled `dist/oxlint/solid.js`).
 - `@hewel/zgui/oxlint/strict` — extends `recommended` and adds
   `zgui/prefer-stylesheet`, flagging static inline styles and finite static

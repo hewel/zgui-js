@@ -4,6 +4,7 @@ import {
   createMemo,
   createSignal,
   omit,
+  onCleanup,
   untrack,
   useContext,
 } from "#solid";
@@ -704,7 +705,7 @@ export function CommandPalette(props: CommandPaletteProps = {}): NativeChild {
         };
 
         const itemNode = createElement("control");
-        virtualFocus.register(initial.command.id, itemNode);
+        onCleanup(virtualFocus.register(initial.command.id, itemNode));
         spread(
           itemNode,
           {

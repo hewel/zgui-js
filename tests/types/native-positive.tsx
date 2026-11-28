@@ -713,11 +713,12 @@ export function mount(root: NativeNode): () => void {
       const timer = setTimeout(() => console.info("timer"), 1);
       const frame = requestAnimationFrame(timestamp => console.debug(timestamp));
       queueMicrotask(() => console.warn("microtask"));
-      onCleanup(() => {
+      return () => {
         clearTimeout(timer);
         cancelAnimationFrame(frame);
-      });
+      };
     });
+    onCleanup(() => {});
     return [children, <vector {...vectorProps} svg='<svg viewBox="0 0 8 8"/>' canvas={scene} />];
   }, root);
 }

@@ -123,7 +123,7 @@ export function ContextMenuTrigger(props: ContextMenuTriggerProps = {}): NativeN
       return { left: `${current.x}px`, top: `${current.y}px` };
     },
   });
-  state?.trigger.ref(anchor);
+  if (state) onCleanup(state.trigger.ref(anchor));
   append(area, anchor);
   slot(
     area,

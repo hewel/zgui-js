@@ -32,8 +32,9 @@ export interface VirtualFocusController {
   readonly activeNode: Accessor<NativeNode | null>;
   readonly setActive: (id: string | null) => void;
   /**
-   * Registers a mounted node for `id` within the current Solid owner.
-   * Owner cleanup removes only the matching `(id, node)` binding (never clobbering a newer mount or clearing `activeId`).
+   * Binds a mounted node to `id` and returns an explicit unregister function.
+   * Safe in JSX refs. Register the disposer in component setup, not in the ref callback.
+   * Unregistering never clears a replacement node or changes `activeId`.
    */
   readonly register: (id: string, node: NativeNode) => () => void;
   readonly onKeyDown: (event: NativeKeyEvent) => void;
@@ -195,7 +196,7 @@ export function createVirtualFocus<T>(options: VirtualFocusOptions<T>): VirtualF
       setMountVersion(v => v + 1);
     }
     let disposed = false;
-    const unregister = () => {
+    return () => {
       if (disposed) return;
       disposed = true;
       if (mountedNodes.get(id) === node) {
@@ -203,10 +204,6 @@ export function createVirtualFocus<T>(options: VirtualFocusOptions<T>): VirtualF
         setMountVersion(v => v + 1);
       }
     };
-    if (getOwner()) {
-      onCleanup(unregister);
-    }
-    return unregister;
   };
 
   const commitMove = (entry: IndexedEntry<T>, nextDesiredCol: number | null): void => {

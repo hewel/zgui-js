@@ -207,7 +207,7 @@ export function MenubarTrigger(props: MenubarTriggerProps = {}): NativeNode {
   const node = createElement("control");
   const disabled = () => !!props.disabled;
   const item = bar?.roving.register(node, disabled);
-  state?.trigger.ref(node);
+  if (state) onCleanup(state.trigger.ref(node));
   let alive = true;
   onCleanup(() => {
     alive = false;

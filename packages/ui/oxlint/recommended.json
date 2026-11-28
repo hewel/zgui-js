@@ -35,6 +35,7 @@
     "zgui/no-unthemed-primitives-with-components": "error",
     "zgui/no-internal-package-imports": "error",
     "zgui/no-cleanup-in-ref": "error",
+    "zgui/no-cleanup-in-forbidden-scope": "error",
     "zgui/no-top-level-service-call": "error",
     "zgui/no-solid-web-imports": "error",
     "zgui/no-lint-suppression": "error",

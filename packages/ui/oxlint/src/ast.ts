@@ -65,15 +65,27 @@ export function isIife(fnNode: FunctionNode): boolean {
   return current?.type === "CallExpression" && current.callee === fnNode;
 }
 
-export function enclosingRefCallback(node: AstNode): FunctionNode | null {
-  let fn: FunctionNode | null = null;
+function enclosingNonIifeFunction(node: AstNode): FunctionNode | null {
   for (let cur = parentOf(node); cur; cur = parentOf(cur)) {
-    if (isFunctionNode(cur)) {
-      if (isIife(cur)) continue;
-      fn = cur;
-      break;
-    }
+    if (isFunctionNode(cur) && !isIife(cur)) return cur;
   }
+  return null;
+}
+
+export function enclosingCallbackArgument(
+  node: AstNode,
+): { call: CallExpressionNode; index: number } | null {
+  const fn = enclosingNonIifeFunction(node);
+  if (!fn) return null;
+  let call = parentOf(fn);
+  while (call && unwrapExpr(call) === fn) call = parentOf(call);
+  if (call?.type !== "CallExpression") return null;
+  const index = call.arguments.findIndex(arg => unwrapExpr(arg) === fn);
+  return index === -1 ? null : { call, index };
+}
+
+export function enclosingRefCallback(node: AstNode): FunctionNode | null {
+  const fn = enclosingNonIifeFunction(node);
   if (!fn) return null;
   for (let cur = parentOf(fn); cur; cur = parentOf(cur)) {
     if (cur.type === "JSXAttribute") {

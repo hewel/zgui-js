@@ -1,5 +1,5 @@
 import { createRenderer } from "@solidjs/universal";
-import { $PROXY, createRoot, flush as solidFlush, resetErrorHalt } from "#solid";
+import { $PROXY, createRoot, flush as solidFlush, resetErrorHalt, untrack } from "#solid";
 import type {
   Accessor,
   Component,
@@ -178,7 +178,7 @@ export function spread(
     if ($PROXY in props) {
       if (!skipChildren) {
         renderer.spread(node, props, true);
-        if ("children" in props) {
+        if (untrack(() => "children" in props)) {
           renderer.insert(node, () => (props as { children?: NativeChild }).children);
         }
         return;
@@ -254,11 +254,13 @@ export function mergeProps<T extends readonly object[]>(...sources: T): MergeSou
   let c0 = 0,
     c1 = 0,
     c2 = 0;
-  for (const item of list) {
-    if ("__zguiClass" in item) c0 += 1;
-    if ("__zguiStyle" in item) c1 += 1;
-    if ("__zguiInvariantStyle" in item) c2 += 1;
-  }
+  untrack(() => {
+    for (const item of list) {
+      if ("__zguiClass" in item) c0 += 1;
+      if ("__zguiStyle" in item) c1 += 1;
+      if ("__zguiInvariantStyle" in item) c2 += 1;
+    }
+  });
   if (c0 <= 1 && c1 <= 1 && c2 <= 1)
     return renderer.mergeProps(...list) as unknown as MergeSources<T>;
   const originals = [...list];

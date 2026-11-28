@@ -7,6 +7,11 @@ packages version in lockstep using [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Avoid Solid development-mode strict-read warnings when passing reactive JSX spread props to
+  `PopoverTrigger`, while keeping prop overrides and defaults reactive.
+
 ## [0.1.4] - 2026-11-28
 
 ### Added

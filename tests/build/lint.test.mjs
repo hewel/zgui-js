@@ -35,8 +35,8 @@ async function runOxlint(args) {
   }
 }
 
-// Repository-wide oxlint is enforced directly by `bun run lint` in `bun run check` and CI;
-// this test file verifies custom rule diagnostics, standalone downstream presets, and oxfmt.
+// Repository-wide oxlint is enforced by `bun run lint`; these tests also cover
+// custom rule diagnostics, standalone downstream presets, and oxfmt.
 const negativeCases = [
   {
     name: "zgui/no-direct-bridge",
@@ -144,9 +144,9 @@ const negativeCases = [
     guidance: /ref=\{setNode\}/,
   },
   {
-    name: "zgui/no-cleanup-in-ref (registerImageAsset in ref arrow)",
-    file: "register-image-in-ref.tsx",
-    code: 'import { registerImageAsset } from "@hewel/zgui-services";\nexport const V = () => <box ref={() => registerImageAsset("hero.png")} />;\n',
+    name: "zgui/no-cleanup-in-ref (loadImageAsset in ref arrow)",
+    file: "load-image-in-ref.tsx",
+    code: 'import { loadImageAsset } from "@hewel/zgui-services";\nexport const V = () => <box ref={() => loadImageAsset("hero.png")} />;\n',
     expected: /zgui\(no-cleanup-in-ref\)/,
     guidance: /ref=\{setNode\}/,
   },
@@ -298,6 +298,82 @@ test("oxlint rules reject architectural violations with actionable teaching mess
   }
 });
 
+const forbiddenCleanupRule = "zgui(no-cleanup-in-forbidden-scope)";
+
+test("oxlint distinguishes tracked cleanup failures from ownerless effect apply callbacks", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-cleanup-lint-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "cleanup.tsx");
+  const source = `import { createEffect, createInterval, onCleanup, onSettled } from "@hewel/zgui";
+import { createRenderEffect, createRoot, createTrackedEffect } from "#solid";
+import { openSystemDirectory, readTextAsset, registerImageAsset, watchSystemDirectory, watchVolumes } from "@hewel/zgui-services";
+
+export function setup() {
+  onSettled(() => {
+    watchVolumes(() => {});
+    createRoot(dispose => {
+      onCleanup(() => {});
+      return dispose;
+    });
+    const later = () => watchVolumes(() => {});
+    void <control onClick={later} onPointerDown={() => { watchVolumes(() => {}); }} />;
+    void readTextAsset("notes.txt");
+    registerImageAsset("hero.png").release();
+  });
+  createTrackedEffect((() => {
+    (() => { openSystemDirectory("/media"); })();
+    return () => {};
+  }) as () => () => void);
+  createEffect(() => 1, () => {
+    onCleanup(() => {});
+    createRoot(dispose => {
+      onCleanup(() => {});
+      return dispose;
+    });
+    return createInterval(() => {}, 100);
+  });
+  createRenderEffect(() => openSystemDirectory("/media"), directory => {
+    onCleanup(() => {});
+    return watchSystemDirectory(directory, undefined, () => {});
+  });
+}
+`;
+  await writeFile(file, source);
+  const { status, output } = await runOxlint(["--format=json", file]);
+  const { diagnostics } = JSON.parse(output);
+  assert.notEqual(status, 0);
+  const messages = diagnostics
+    .filter(diagnostic => diagnostic.code === forbiddenCleanupRule)
+    .sort((a, b) => a.labels[0].span.line - b.labels[0].span.line);
+  assert.deepEqual(
+    messages.map(diagnostic => diagnostic.labels[0].span.line),
+    [7, 18, 22, 30],
+  );
+  assert.match(
+    messages[0].message,
+    /watchVolumes\(\) inside onSettled\(\).*CLEANUP_IN_FORBIDDEN_SCOPE/,
+  );
+  assert.match(
+    messages[1].message,
+    /openSystemDirectory\(\) inside createTrackedEffect\(\).*component body/,
+  );
+  assert.match(messages[2].message, /createEffect\(\) apply.*NO_OWNER_CLEANUP/);
+  assert.match(
+    messages[3].message,
+    /createRenderEffect\(\) apply.*Return a cleanup function from apply/,
+  );
+});
+
+test("oxlint reports no forbidden cleanup calls in workspace packages and apps", async () => {
+  const { output } = await runOxlint(["--format=json", "packages", "apps"]);
+  const { diagnostics, number_of_files: files } = JSON.parse(output);
+  assert.ok(files > 0, output);
+  assert.deepEqual(
+    diagnostics.filter(diagnostic => diagnostic.code === forbiddenCleanupRule),
+    [],
+  );
+});
+
 test("exported @hewel/zgui/oxlint/recommended preset works standalone for downstream consumer apps", async t => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-consumer-lint-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -360,10 +436,12 @@ export function mount(root: NativeNode) {
   );
   const goodResult = await execFileAsync(
     process.execPath,
-    [oxlintBin, "--deny-warnings", "-c", consumerConfig, goodFile],
+    [oxlintBin, "--deny-warnings", "--format=json", "-c", consumerConfig, goodFile],
     { cwd: dir, encoding: "utf8" },
   );
-  assert.ok(goodResult.stdout.includes("Found 0 warnings and 0 errors"), goodResult.stdout);
+  const { diagnostics, number_of_files: files } = JSON.parse(goodResult.stdout);
+  assert.deepEqual(diagnostics, []);
+  assert.equal(files, 1);
 
   // Negative fixture: ref cleanup + top-level service + solid-js/web import + getter spread + Solid 2.0 violations caught by preset.
   const badFile = path.join(dir, "bad.tsx");
@@ -371,8 +449,8 @@ export function mount(root: NativeNode) {
     badFile,
     `import { createSignal } from "solid-js";
 import { createStore, observeGeometry } from "@hewel/zgui";
-import { spawnCommand } from "@hewel/zgui-services";
-export const early = spawnCommand("/usr/bin/uname", ["-a"]);
+import { readClipboardSystemEntries } from "@hewel/zgui-services";
+export const early = readClipboardSystemEntries();
 export const badSpread = { ...(true ? { get x() { return 1; } } : {}) };
 export const View = () => {
   const [x, setX] = createSignal(0);
@@ -498,10 +576,12 @@ export function GoodView(props: {
   );
   const goodResult = await execFileAsync(
     process.execPath,
-    [oxlintBin, "--deny-warnings", "-c", strictConfig, goodFile],
+    [oxlintBin, "--deny-warnings", "--format=json", "-c", strictConfig, goodFile],
     { cwd: dir, encoding: "utf8" },
   );
-  assert.ok(goodResult.stdout.includes("Found 0 warnings and 0 errors"), goodResult.stdout);
+  const { diagnostics, number_of_files: files } = JSON.parse(goodResult.stdout);
+  assert.deepEqual(diagnostics, []);
+  assert.equal(files, 1);
 
   // Negative cases: each strict violation triggers prefer-stylesheet or no-static-component-stylesheet.
   const strictNegativeCases = [
@@ -548,7 +628,7 @@ export const V = () => (
 );
 `,
       expected: /zgui\(prefer-stylesheet\)/,
-      guidance: /Found 0 warnings and 3 errors/,
+      count: 3,
     },
     {
       name: "mixed object reports static ordinary and --zgui-* properties only",
@@ -593,7 +673,8 @@ export const V = () => (
     }
     assert.notEqual(status, 0, `${item.name} should fail strict lint`);
     assert.match(output, item.expected, item.name);
-    assert.match(output, item.guidance, item.name);
+    if (item.guidance) assert.match(output, item.guidance, item.name);
+    if (item.count) assert.equal(output.match(/zgui\(prefer-stylesheet\)/g)?.length, item.count);
   }
 });
 

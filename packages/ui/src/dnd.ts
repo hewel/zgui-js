@@ -3,6 +3,7 @@ import type { NativeNode } from "./native-node.js";
 
 export type { NativeNode } from "./native-node.js";
 export type {
+  DroppedFileHandle,
   DroppedSystemEntry,
   ReadSystemDirOptions,
   SystemDirHandle,
