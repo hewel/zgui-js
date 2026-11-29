@@ -233,6 +233,10 @@ pub fn worker(args: impl Iterator<Item=String>) -> supervisor::Report {
         let sink=Rc::new(RefCell::new(Output::attach_worker(options.common.out.as_deref().expect("required output"),declared.limits.max_output_bytes,parent)?));
         output=Some(sink.clone());
         let profile=profile::load(&options.common.profile,&options.common.overrides)?;
+        ledger.set_heap_budgets(
+            profile.profile.limits.max_js_heap_used_bytes,
+            profile.profile.limits.max_js_heap_post_dispose_bytes,
+        );
         let fixture=fixture::load(&options.fixture)?;
         let scenario=scenario::load(&options.scenario,super::RUN_CAPABILITIES,profile.profile.clock.is_virtual())?;
         validate_steps(&scenario.scenario, &profile.profile)?;

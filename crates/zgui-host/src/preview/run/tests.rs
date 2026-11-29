@@ -170,6 +170,54 @@ fn ledger_teardown_fault_cannot_replace_an_application_cause() {
 }
 
 #[test]
+fn heap_gates_report_peak_and_teardown_failures_without_replacing_a_step_fault() {
+    use crate::session::RuntimeTelemetry;
+
+    for (max_peak, max_post, earlier_fault, code, exit, clean) in [
+        (512_000, 300_000, false, None, 0, true),
+        (511_999, 300_000, false, Some("E_MEMORY_BUDGET"), 5, true),
+        (512_000, 299_999, false, Some("E_TEARDOWN"), 8, false),
+        (511_999, 299_999, false, Some("E_MEMORY_BUDGET"), 5, false),
+        (511_999, 299_999, true, Some("E_ASSERTION"), 4, false),
+    ] {
+        let directory = Directory::new();
+        let output = Rc::new(RefCell::new(Output::create(&directory.0, 1024 * 1024).unwrap()));
+        let mut ledger = RunLedger::new(Instant::now());
+        ledger.set_heap_budgets(Some(max_peak), Some(max_post));
+        if earlier_fault {
+            let mut driver = Scripted { executed: Vec::new(), failure_step: Some("broken".into()) };
+            assert!(ledger.execute(&[assert_step("broken")], &mut driver, &output).is_err());
+        }
+        ledger.observations(1, 0, Some(RuntimeTelemetry {
+            js_heap_bytes: 512_000,
+            js_heap_post_dispose_bytes: 300_000,
+            js_memory_limit_bytes: 67_108_864,
+            ..RuntimeTelemetry::default()
+        }), Value::Null);
+        ledger.cleanup(json!({"verified":true,"clean":true}), None, Some(&output));
+        let result = ledger.finish(Some(&output), None);
+        assert_eq!(result["firstError"]["code"].as_str(), code);
+        assert_eq!(result["exitCode"], exit);
+        assert_eq!(result["teardown"]["clean"], clean);
+        if code == Some("E_MEMORY_BUDGET") {
+            assert_eq!(result["firstError"]["details"], json!({
+                "jsHeapBytes":512_000,"maxJsHeapUsedBytes":511_999,"jsMemoryLimitBytes":67_108_864
+            }));
+        }
+        if !clean {
+            let diagnostics = std::fs::read_to_string(directory.0.join("diagnostics.jsonl")).unwrap();
+            assert!(diagnostics.lines().any(|line| {
+                let row: Value = serde_json::from_str(line).unwrap();
+                row["stage"] == "teardown" && row["error"]["code"] == "E_TEARDOWN"
+                    && row["error"]["details"] == json!({
+                        "jsHeapPostDisposeBytes":300_000,"maxJsHeapPostDisposeBytes":299_999
+                    })
+            }), "{diagnostics}");
+        }
+    }
+}
+
+#[test]
 fn ledger_exhausted_output_keeps_the_earliest_cause_and_exit_8() {
     let directory=Directory::new();
     // The budget admits the ownership claim but fails every later publication.

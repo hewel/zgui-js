@@ -10,6 +10,7 @@
 - **Styling**: Plain CSS + Lightning CSS Modules (`*.module.css`). StyleX and Babel are removed. Never use `composes` or `dashedIdents` in CSS Modules. Always import `./*.module.css` as a default object and join classes with `cx()`.
 - **Capabilities & Security**: All host I/O (files, Unix sockets, commands, HTTP/SSE/WS origins, clipboard, SQLite, workers, shell surfaces) is capability-gated in `package.json` under `zgui.capabilities` and sealed into `manifest.json` with SHA-256 `artifactDigests`. Base packages may declare sibling `zgui.resourceProfile?: "standard" | "extended"` (`"standard"` default: `64 MiB` UI heap / `1 MiB` stack / `64 MiB` worker pool; `"extended"`: `256 MiB` UI heap / `2 MiB` stack / `256 MiB` worker pool; extension overlays cannot escalate it).
 - **Host-Owned Overlays & Preview**: Dev reload banners and visual inspector overlays are Rust-owned (`host-dev-*` stylesheets), never active outside dev mode, and strictly forbidden on `SessionLockSurface`.
+- **Memory guardrails (ADR-0013)**: Lint rejects discarded ownerless handles, oversized inline payloads, and unbounded reactive array appends. Builds cap bundled JSON and budget JS module sizes by resource profile. CLI build and package run windowless `zgui-host preflight` when a compatible host is available. Dev watch reports 75%/85% JS heap watermarks; preview profiles can enforce `limits.maxJsHeapUsedBytes` and `limits.maxJsHeapPostDisposeBytes`.
 - **Linux/Wayland DevShell**: On Nix-only hosts, enter `shell.nix` once per session so `pkg-config`, native libraries, and Mesa `VK_DRIVER_FILES` match; on standard Linux distros with native dev packages installed, run `cargo` and `bun` directly.
 
 ## CLI (`@hewel/zgui-cli` -> `zgui-js`)
@@ -18,9 +19,9 @@ Install `@hewel/zgui-cli` (or scaffold with `bun create zgui-js`). The binary na
 
 - `zgui-js init [DIR] [--template desktop-app|wayland-shell] [--name NAME] [--force]` — Scaffold a new app.
 - `zgui-js dev [DIR] [--dev-inspect PATH] [--strict-typecheck] [--pure-shell] [--headless] [--scale N] [--width N] [--height N] [--title TEXT] [--max-js-heap-bytes N] [--max-js-stack-bytes N] [--exit-after-ms N] [-- APP_ARGS...]` — Build, watch, and run `zgui-host`, preserving the caller's working directory and forwarding arguments after `--`.
-- `zgui-js build [DIR] [--watch] [--bytecode] [--capabilities-file FILE]` — Type-check and emit an immutable, SHA-256 sealed `dist/` bundle (optional QuickJS `.qjsb` bytecode via `--bytecode`).
+- `zgui-js build [DIR] [--watch] [--bytecode] [--preflight] [--capabilities-file FILE]` — Type-check and emit an immutable, SHA-256 sealed `dist/` bundle. `--bytecode` emits QuickJS `.qjsb`; `--preflight` requires a compatible host and fails the build if windowless verification fails.
 - `zgui-js typecheck [DIR] [--project FILE] [--include GLOB] [--types-only]` — Sync `*.module.css.d.ts` declarations and run `tsrs --noEmit`.
-- `zgui-js preview [DIR] [--watch] [--profile F] [--fixture F] [--scenario F] [--out DIR]` — Headless Vulkan/Stylo offscreen capture & scenario assertions.
+- `zgui-js preview [DIR] [--watch] [--profile F] [--fixture F] [--scenario F] [--out DIR] [--max-js-heap-used-bytes N] [--max-js-heap-post-dispose-bytes N]` — Headless Vulkan/Stylo offscreen capture & scenario assertions; optional peak and post-disposal JS heap budgets override the profile limits.
 - `zgui-js package [DIR] --out DIR [--bytecode] [--desktop-entry] [--pure-shell] [--headless]` — Assemble a self-contained runnable Linux app directory.
 - `zgui-js doctor [--json] [--host-root DIR] [--host-executable PATH]` — Verify Bun, `zgui-host` ABI, Wayland, Vulkan, portal, `tsrs`, and `oxlint`.
 - `zgui-js inspect [--ui] [--socket PATH] [--op tree|profile | pick]` — Query the `0600` `--dev-inspect` socket (`--op tree` / `--op profile`), toggle the native visual picker (`pick` or `Ctrl+Shift+I`), or open the self-hosted Inspector window (`--ui`).

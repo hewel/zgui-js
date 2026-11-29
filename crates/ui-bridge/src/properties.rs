@@ -337,6 +337,7 @@ impl Mutation {
                 Ok(Self::Role(role))
             }
             custom if CustomPropertyName::parse(custom).is_some() => Ok(Self::Custom(custom.to_owned(), style_value(ctx, custom, value)?)),
+            "data-zgui-source" => Ok(Self::Attribute("data-zgui-source", string(value)?)),
             data if data.starts_with("data-") => {
                 let suffix = &data[5..];
                 let valid = !suffix.is_empty() && suffix.bytes().all(|byte|

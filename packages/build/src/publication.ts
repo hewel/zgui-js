@@ -70,6 +70,7 @@ export async function activatePublication(
 export async function publishGeneration(
   appDirectory: string,
   files: ReadonlyMap<string, Uint8Array>,
+  options?: { verify?: (packageDirectory: string) => Promise<void> },
 ): Promise<string> {
   const generations = path.join(appDirectory, ".zgui-generations");
   await mkdir(generations, { recursive: true });
@@ -86,6 +87,7 @@ export async function publishGeneration(
       await writeFile(destination, bytes, { flag: "wx" });
     }
     await rename(staging, generation);
+    await options?.verify?.(generation);
     const dist = await activatePublication(appDirectory, generation);
     published = true;
     return dist;

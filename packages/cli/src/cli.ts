@@ -8,7 +8,7 @@ import {
   syncCssModuleTypes,
   watchApplication,
   type PreviewApplicationOptions,
-  type ResolvedApplication,
+  type WatchApplicationOptions,
 } from "@hewel/zgui-build";
 import { buildSmoke, resolveSmokeTsconfigPath, typecheckProject } from "@hewel/zgui-build/internal";
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -32,8 +32,9 @@ Commands:
 
 Application defaults to the current directory (counter at the repository root).
 Relative file and directory flags are resolved from the current working directory.
-  build --watch          Watch packages without starting a host
+  build --watch          Watch packages without launching the app
   build --bytecode       Compile entry, chunks, and workers to QuickJS bytecode (.qjsb)
+  build --preflight      Require windowless package preflight by zgui-host
   typecheck [DIR] [--project FILE] [--include GLOB] [--types-only]
   --capabilities-file F   Merge capability declarations into build, dev, preview, or package
   --host-root DIR        Build the host from this Cargo checkout and run it there
@@ -53,6 +54,8 @@ Relative file and directory flags are resolved from the current working director
   dev --strict-typecheck Gate dev publication on tsrs before reloading
   preview --watch        Re-run offscreen scenarios on changes, without a desktop host
   preview --profile F --fixture F --scenario F --out NEW_DIRECTORY
+  preview --max-js-heap-used-bytes N          Limit peak JS heap usage
+  preview --max-js-heap-post-dispose-bytes N  Limit JS heap retained after disposal
   package --out DIR [--bytecode] [--desktop-entry] [--pure-shell] [--headless]
   doctor [--json] [--host-root DIR] [--host-executable PATH]
   inspect [--ui] [--host-root DIR] [--host-executable PATH] [--] <zgui-host inspect args...>
@@ -60,7 +63,13 @@ Relative file and directory flags are resolved from the current working director
 
 type PreviewOptions = Pick<
   PreviewApplicationOptions,
-  "watch" | "profile" | "fixture" | "scenario" | "out"
+  | "watch"
+  | "profile"
+  | "fixture"
+  | "scenario"
+  | "out"
+  | "maxJsHeapUsedBytes"
+  | "maxJsHeapPostDisposeBytes"
 >;
 
 type HostOptions = Pick<PreviewApplicationOptions, "hostRoot" | "hostExecutable">;
@@ -83,6 +92,7 @@ type Command =
       selector?: string;
       watch: boolean;
       bytecode: boolean;
+      preflight: boolean;
       capabilitiesFile?: string;
     } & HostOptions)
   | ({
@@ -256,6 +266,7 @@ function parse(args: string[]): Command {
     ...(command === "doctor" || command === "smoke" ? [] : ["--app", "--capabilities-file"]),
     ...(command === "build" || command === "preview" ? ["--watch"] : []),
     ...(command === "build" || command === "package" ? ["--bytecode"] : []),
+    ...(command === "build" ? ["--preflight"] : []),
     ...(command === "build" ||
     command === "dev" ||
     command === "preview" ||
@@ -280,12 +291,22 @@ function parse(args: string[]): Command {
           "--strict-typecheck",
         ]
       : []),
-    ...(command === "preview" ? ["--profile", "--fixture", "--scenario", "--out"] : []),
+    ...(command === "preview"
+      ? [
+          "--profile",
+          "--fixture",
+          "--scenario",
+          "--out",
+          "--max-js-heap-used-bytes",
+          "--max-js-heap-post-dispose-bytes",
+        ]
+      : []),
     ...(command === "package" ? ["--out", "--desktop-entry", "--pure-shell", "--headless"] : []),
   ]);
   const booleanFlags = new Set([
     "--watch",
     "--bytecode",
+    "--preflight",
     "--pure-shell",
     "--headless",
     "--desktop-entry",
@@ -337,6 +358,15 @@ function parse(args: string[]): Command {
   if (maxJsStackBytes !== undefined && !/^[1-9][0-9]*$/.test(maxJsStackBytes)) {
     throw new Error("--max-js-stack-bytes requires a positive integer");
   }
+  const heapBudget = (flag: string): number | undefined => {
+    const raw = value(flag);
+    if (raw === undefined) return undefined;
+    const bytes = Number(raw);
+    if (!/^[1-9][0-9]*$/.test(raw) || bytes < 262144 || bytes > 1073741824) {
+      throw new Error(`${flag} requires an integer between 262144 and 1073741824`);
+    }
+    return bytes;
+  };
   for (const dim of ["--width", "--height"] as const) {
     const raw = value(dim);
     if (raw !== undefined) {
@@ -378,6 +408,7 @@ function parse(args: string[]): Command {
         ...host,
         watch: flags.has("--watch"),
         bytecode: flags.has("--bytecode"),
+        preflight: flags.has("--preflight"),
       };
     case "dev":
       return {
@@ -410,6 +441,8 @@ function parse(args: string[]): Command {
         fixture: pathValue("--fixture"),
         scenario: pathValue("--scenario"),
         out: pathValue("--out"),
+        maxJsHeapUsedBytes: heapBudget("--max-js-heap-used-bytes"),
+        maxJsHeapPostDisposeBytes: heapBudget("--max-js-heap-post-dispose-bytes"),
       };
     case "package":
       return {
@@ -426,8 +459,8 @@ function parse(args: string[]): Command {
   }
 }
 
-async function watchBuild(application: ResolvedApplication & { capabilitiesFile?: string }) {
-  const watcher = watchApplication(application.app, application);
+async function watchBuild(app: string, options: WatchApplicationOptions) {
+  const watcher = watchApplication(app, options);
   let closing: Promise<void> | undefined;
   const stop = () => {
     closing ??= watcher.close().finally(() => {
@@ -650,16 +683,18 @@ export async function runCli(rawArgs: readonly string[]): Promise<number> {
     });
     return packaged;
   }
+  const preflight = selected.preflight ? true : "auto";
   if (selected.watch) {
     if (selected.bytecode) {
       throw new Error("zgui-js build --watch cannot be combined with --bytecode");
     }
-    await watchBuild(application);
+    await watchBuild(application.app, { ...application, ...host, preflight });
     return 0;
   }
   const { dist, manifest } = await buildApplication(application.app, {
     ...application,
     bytecode: selected.bytecode,
+    preflight,
     ...host,
   });
   console.log(`Published ${dist} ${manifest.buildId}`);

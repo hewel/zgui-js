@@ -108,6 +108,7 @@ test("llms.txt covers every @hewel/zgui/components, @hewel/zgui/primitives, @hew
   ]) {
     assert.match(llms, new RegExp(`\`zgui-js ${cmd}\\b`), `llms.txt must document zgui-js ${cmd}`);
   }
+  assert.match(llms, /^- `zgui-js build [^`]*\[--preflight\][^`]*`/m);
   assert.match(
     llms,
     /--op tree\|profile/,

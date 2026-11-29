@@ -82,6 +82,23 @@ impl Default for FixtureDefinition {
     }
 }
 
+impl FixtureDefinition {
+    /// Resolve declared templates without consulting the build machine's environment.
+    pub(crate) fn package_preflight() -> Self {
+        Self {
+            runtime_environment: Some(RuntimeEnvironment {
+                xdg_runtime_dir: Some("/preflight/runtime".into()),
+                home_dir: Some("/preflight/home".into()),
+                xdg_data_home: Some("/preflight/data".into()),
+                xdg_documents_dir: None,
+                wayland_display: Some("wayland-preflight".into()),
+                named_sockets: BTreeMap::new(),
+            }),
+            ..Self::default()
+        }
+    }
+}
+
 object_struct! {
     /// Lexical runtime values used instead of host environment and directories.
     #[serde(rename_all = "camelCase", deny_unknown_fields)]

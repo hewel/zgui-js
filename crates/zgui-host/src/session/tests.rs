@@ -2116,3 +2116,39 @@ fn resource_profile_tiers_govern_session_heap_stack_worker_caps_reload_and_overr
     );
     let _ = raised.retire();
 }
+
+#[test]
+fn residual_heap_is_logged_once_and_only_in_dev() {
+    const CHILD: &str = "ZGUI_TEST_DEV_RESIDUAL_HEAP";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "session::tests::residual_heap_is_logged_once_and_only_in_dev", "--nocapture"])
+            .env(CHILD, "1")
+            .output().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{}\n{stderr}", String::from_utf8_lossy(&result.stdout));
+        let warnings: Vec<_> = stderr.lines().filter(|line| line.starts_with("dev-memory-leak-warning:")).collect();
+        assert_eq!(warnings.len(), 1, "{stderr}");
+        assert!(warnings[0].contains("generation=43") && warnings[0].contains("limit_bytes=67108864"), "{stderr}");
+        return;
+    }
+    let fixture = Fixture::new(r#"
+        export const hostApiVersion = 1;
+        export function mount() {
+            globalThis.retained = new Uint8Array(20 * 1024 * 1024);
+            return () => {};
+        }
+    "#, "");
+    for (generation, dev) in [(42, false), (43, true)] {
+        let native = Native::new();
+        let session = Session::prepare(
+            native.region.clone(), SessionModule::package(fixture.package()), generation,
+            native.waker.clone(), SurfaceId::new(7),
+            SessionPolicy::live(native.executor.clone()).with_dev_state(dev),
+        ).unwrap();
+        session.mount().unwrap();
+        let telemetry = session.retire().telemetry.unwrap();
+        assert!(telemetry.js_heap_post_dispose_bytes > 16 * 1024 * 1024);
+        session.retire();
+    }
+}

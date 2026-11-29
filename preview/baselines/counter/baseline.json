@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "run": "run",
-  "artifactsDigest": "sha256:dbfc6df0cc754eee6657edb67c81f18e9b423aff3a3e8ba3c7c9912a43fd3612",
+  "artifactsDigest": "sha256:7cfb9393270b97c9b48cd879f77a4428a9fe7f04d5a48f5abb77b81143e7d24f",
   "policyDigest": "sha256:618dc201dcc2cc976d3b0ff41d440eca02b71b68c79b01d10814734b044bbeb9",
   "review": {
     "by": "coding-assistant",
-    "at": "2026-11-29T10:10:19Z",
-    "summary": "ADR-0012 resource profile & telemetry reseal (jsMemoryLimitBytes). Verified initial.png (51a9fcdd04...) and after-increment.png (420d80053e...) are byte-for-byte identical to the previously reviewed captures.",
+    "at": "2026-11-29T11:52:10Z",
+    "summary": "ADR-0013 compile-time & dev-time memory guardrails reseal (sourceTreeDigest). Verified initial.png (51a9fcdd04...) and after-increment.png (420d80053e...) are byte-for-byte identical to the previously reviewed captures.",
     "buildId": "sha256:0e17b680a55ec6ed39d8bb3ee9f34ea22dccdac6f11b1d3f2168087c738ee909",
     "captures": [
       {

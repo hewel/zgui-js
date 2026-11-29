@@ -33,6 +33,9 @@ Native applications and repeatable previews of their behavior.
 **Package publication**: An immutable candidate package and its build-attempt status exposed by the builder before a host evaluates it.
 _Avoid_: Generation (reserved for session incarnations), native acceptance
 
+**Package preflight**: A windowless verification of a sealed package's stylesheets, font declarations, module graph, top-level evaluation, and worker initialization within its declared resource profile before any surface is mounted.
+_Avoid_: Smoke run, native acceptance
+
 **Native acceptance**: The outcome of preflighting and mounting one published package for a mount region. Publication alone does not make a candidate accepted or replace the last successful application.
 
 **Stylesheet revision**: The identity of the stylesheet-set state consumed by a native document. Class and inline-declaration changes retain this identity; applied stylesheet installation, replacement, and removal change it.

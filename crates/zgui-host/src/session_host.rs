@@ -21,11 +21,11 @@ use zgui::{
 use crate::{
     assets::MAX_SAFE_ID,
     bytecode_cache::BytecodeCache,
-    dev_banner,
+    dev_banner::{self, BannerSeverity, DevBanner},
     extensions::{bridge::OverlayFailureInfo, manifest::FailedOverlayMeta},
     fallback,
     session::{
-        ResourceCounts, Result as SessionResult, Session, SessionError, SessionModule,
+        DevWarning, ResourceCounts, Result as SessionResult, Session, SessionError, SessionModule,
         SessionPolicy,
     },
 };
@@ -473,6 +473,34 @@ struct Recovery {
     view: fallback::Fallback,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BannerKind {
+    BuildOrReloadError,
+    SoftWarning(BannerSeverity),
+}
+
+impl BannerKind {
+    fn severity(self) -> BannerSeverity {
+        match self {
+            Self::BuildOrReloadError => BannerSeverity::Error,
+            Self::SoftWarning(severity) => severity,
+        }
+    }
+
+    fn priority(self) -> u8 {
+        match self {
+            Self::BuildOrReloadError => 2,
+            Self::SoftWarning(BannerSeverity::Error) => 1,
+            Self::SoftWarning(BannerSeverity::Warning) => 0,
+        }
+    }
+}
+
+struct DisplayedBanner {
+    kind: BannerKind,
+    view: DevBanner,
+}
+
 /// Owns sessions, mount regions, fallbacks, the generation counter and the
 /// last successfully mounted package for every attached native document.
 pub(crate) struct SessionHost {
@@ -481,7 +509,7 @@ pub(crate) struct SessionHost {
     sessions: HashMap<DocumentId, Rc<Session>>,
     fallbacks: HashMap<DocumentId, Recovery>,
     dev_banner_enabled: bool,
-    dev_banners: HashMap<DocumentId, dev_banner::DevBanner>,
+    dev_banners: HashMap<DocumentId, DisplayedBanner>,
     generation: u64,
     module: SessionModule,
     last_good: Option<SessionModule>,
@@ -634,9 +662,6 @@ impl SessionHost {
     pub(crate) fn set_dev_banner_enabled(&mut self, enabled: bool) {
         self.dev_banner_enabled = enabled;
         if !enabled {
-            for banner in self.dev_banners.values_mut() {
-                banner.clear();
-            }
             self.dev_banners.clear();
         }
     }
@@ -647,31 +672,44 @@ impl SessionHost {
         title: &str,
         detail: &str,
     ) {
-        if !self.dev_banner_enabled
-            || self.shell_windows.has_active_lock()
-            || surface
-                .session_lock_support()
-                .is_some_and(SessionLockState::is_retained)
+        if let Some(region) = self.regions.get(&document).cloned() {
+            self.set_dev_banner(surface, region, BannerKind::BuildOrReloadError, title, detail);
+        }
+    }
+
+    fn show_dev_warning(
+        &mut self,
+        surface: &impl SessionSurface,
+        region: MountRegion,
+        DevWarning { severity, title, detail }: DevWarning,
+    ) {
+        self.set_dev_banner(surface, region, BannerKind::SoftWarning(severity), title, &detail);
+    }
+
+    fn set_dev_banner(
+        &mut self,
+        surface: &impl SessionSurface,
+        region: MountRegion,
+        kind: BannerKind,
+        title: &str,
+        detail: &str,
+    ) {
+        let document = region.document;
+        if !self.dev_banner_enabled || self.is_session_locked(surface.session_lock_support()) {
+            self.remove_dev_banner(surface, document);
+            return;
+        }
+        if let Some(existing) = self.dev_banners.get(&document)
+            && existing.view.is_visible()
+            && (existing.kind.priority() > kind.priority()
+                || (existing.kind == kind && existing.view.signature() == dev_banner::banner_signature(title, detail)))
         {
-            self.clear_dev_banner(surface, document);
             return;
         }
-        let Some(region) = self.regions.get(&document).cloned() else {
-            return;
-        };
-        let signature = dev_banner::banner_signature(title, detail);
-        if self
-            .dev_banners
-            .get(&document)
-            .is_some_and(|existing| existing.is_visible() && existing.signature() == signature)
-        {
-            return;
-        }
-        if let Some(mut old) = self.dev_banners.remove(&document) {
-            old.clear();
-        }
-        let next = dev_banner::DevBanner::new(region, title, detail);
-        self.dev_banners.insert(document, next);
+        // Drop the old banner before installing the new document stylesheet.
+        self.dev_banners.remove(&document);
+        let view = DevBanner::new(region, kind.severity(), title, detail);
+        self.dev_banners.insert(document, DisplayedBanner { kind, view });
         surface.request_frame(document);
     }
     pub(crate) fn clear_dev_banner(
@@ -679,16 +717,37 @@ impl SessionHost {
         surface: &mut impl SessionSurface,
         document: DocumentId,
     ) {
-        if let Some(mut banner) = self.dev_banners.remove(&document) {
-            banner.clear();
+        if self.dev_banners.get(&document).is_some_and(|banner| banner.kind == BannerKind::BuildOrReloadError) {
+            self.remove_dev_banner(surface, document);
+        }
+    }
+
+    fn remove_dev_banner(&mut self, surface: &impl SessionSurface, document: DocumentId) {
+        if self.dev_banners.remove(&document).is_some() {
             surface.request_frame(document);
         }
     }
+
+    fn clear_locked_dev_banners(&mut self, surface: &impl SessionSurface) {
+        if !self.dev_banners.is_empty() && self.is_session_locked(surface.session_lock_support()) {
+            for document in self.dev_banners.keys().copied() {
+                surface.request_frame(document);
+            }
+            self.dev_banners.clear();
+        }
+    }
+
+    fn drain_session_dev_warning(&mut self, surface: &impl SessionSurface, session: &Session) {
+        if self.dev_banner_enabled && let Some((region, warning)) = session.take_dev_warning() {
+            self.show_dev_warning(surface, region, warning);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn has_dev_banner(&self, document: DocumentId) -> bool {
         self.dev_banners
             .get(&document)
-            .is_some_and(dev_banner::DevBanner::is_visible)
+            .is_some_and(|banner| banner.view.is_visible())
     }
     /// The module a fresh mount region attaches, or the last mounted one.
     pub(crate) fn module(&self) -> &SessionModule {
@@ -1136,13 +1195,7 @@ impl SessionHost {
             }
             present
         });
-        self.dev_banners.retain(|document, banner| {
-            let present = surface.surface(*document).is_some();
-            if !present {
-                banner.clear();
-            }
-            present
-        });
+        self.dev_banners.retain(|document, _| surface.surface(*document).is_some());
         self.regions
             .retain(|document, _| surface.surface(*document).is_some());
         Ok(())
@@ -1200,28 +1253,32 @@ impl SessionHost {
         surface: &mut impl SessionSurface,
         retry: Rc<dyn Fn(DocumentId, u64)>,
     ) -> SessionResult<()> {
+        self.clear_locked_dev_banners(surface);
         let mut faults = Vec::new();
+        let mut warnings = Vec::new();
         for (&document, session) in &self.sessions {
             if let Err(error) = surface.validate_fonts(session) {
                 faults.push((document, session.generation, error));
                 continue;
             }
             match session.checkpoint() {
-                Ok(true) => {
+                Ok(worked) => {
                     if let Err(error) = session.reconcile_inert_drags() {
                         faults.push((document, session.generation, error));
                         continue;
                     }
-                    session.request_frames(|document| surface.request_frame(document));
-                }
-                Ok(false) => {
-                    if let Err(error) = session.reconcile_inert_drags() {
-                        faults.push((document, session.generation, error));
-                        continue;
+                    if worked {
+                        session.request_frames(|document| surface.request_frame(document));
+                    }
+                    if self.dev_banner_enabled && let Some(warning) = session.take_dev_warning() {
+                        warnings.push(warning);
                     }
                 }
                 Err(error) => faults.push((document, session.generation, error)),
             }
+        }
+        for (region, warning) in warnings {
+            self.show_dev_warning(surface, region, warning);
         }
         for (document, generation, error) in faults {
             eprintln!("session-fault: generation={generation} {error}");
@@ -1295,9 +1352,7 @@ impl SessionHost {
         if let Some(mut recovery) = self.fallbacks.remove(&document) {
             recovery.view.clear();
         }
-        if let Some(mut banner) = self.dev_banners.remove(&document) {
-            banner.clear();
-        }
+        self.dev_banners.remove(&document);
         self.regions.remove(&document);
         let session = self.sessions.remove(&document)?;
         let _ = session.retire();
@@ -1320,9 +1375,6 @@ impl SessionHost {
         }
         for recovery in self.fallbacks.values_mut() {
             recovery.view.clear();
-        }
-        for banner in self.dev_banners.values_mut() {
-            banner.clear();
         }
         self.sessions.clear();
         self.pure_session = None;
@@ -1420,8 +1472,7 @@ impl SessionHost {
         if self.policy.dev_state_enabled()
             && let Some(prev_session) = &previous
             && !self.fallbacks.contains_key(&document)
-            && !lock_state.is_some_and(SessionLockState::is_retained)
-            && !self.shell_windows.has_active_lock()
+            && !self.is_session_locked(lock_state)
             && self.overlay.observation.is_none()
             && !self.overlay.is_rollback_mount
             && let Some(prev_pkg) = prev_session.active_package()
@@ -1432,6 +1483,7 @@ impl SessionHost {
                 Ok(()) => {
                     self.module = module.clone();
                     self.last_good = Some(module);
+                    self.clear_dev_banner(surface, document);
                     prev_session.request_frames(|doc| surface.request_frame(doc));
                     return ReloadOutcome::Mounted {
                         generation: prev_session.generation,
@@ -1461,8 +1513,7 @@ impl SessionHost {
         // Candidate evaluation owns no native children or stylesheet and cannot
         // create work. Rejection must leave the active session untouched.
         let hydrated = if self.policy.dev_state_enabled()
-            && !lock_state.is_some_and(SessionLockState::is_retained)
-            && !self.shell_windows.has_active_lock()
+            && !self.is_session_locked(lock_state)
         {
             previous
                 .as_ref()
@@ -1620,6 +1671,8 @@ impl SessionHost {
         if module.as_package().is_some() {
             self.last_good = Some(module);
         }
+        self.remove_dev_banner(surface, document);
+        self.drain_session_dev_warning(surface, &candidate);
         self.sessions.insert(document, candidate);
         surface.request_frame(document);
         ReloadOutcome::Mounted {

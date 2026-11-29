@@ -112,8 +112,7 @@ impl SessionHost {
         }
         let Some(generation) = Self::allocate_generation(&mut self.generation) else { return ReloadOutcome::Rejected("session generation exhausted".into()); };
         let hydrated = if self.policy.dev_state_enabled()
-            && !lock_state.is_some_and(SessionLockState::is_retained)
-            && !self.shell_windows.has_active_lock()
+            && !self.is_session_locked(lock_state)
         {
             self.pure_session.as_ref().and_then(|prev| prev.capture_dev_state(module))
         } else {
@@ -148,7 +147,7 @@ impl SessionHost {
         let mut handoff = None;
         let predecessor_leak = self.pure_session.take().and_then(|previous| {
             previous.invoke_before_commit();
-            if capture_handoff && !lock_state.is_some_and(SessionLockState::is_retained) && !self.shell_windows.has_active_lock() {
+            if capture_handoff && !self.is_session_locked(lock_state) {
                 handoff = previous.capture_session_handoff();
             }
             let report = self.shell_windows.retire(&previous, |token, id| close_native_surface(runtime, cx, token, id));
@@ -170,6 +169,9 @@ impl SessionHost {
         }
         self.module = module.clone();
         self.last_good = Some(module.clone());
+        let surface = RuntimeSurface::new(runtime, cx, images);
+        self.dev_banners.retain(|document, _| surface.surface(*document).is_some());
+        self.drain_session_dev_warning(&surface, &candidate);
         self.pure_session = Some(candidate);
         ReloadOutcome::Mounted { generation, predecessor_leak, css_only: false }
     }
@@ -250,6 +252,9 @@ impl SessionHost {
             surface.validate_fonts(session)?;
             worked |= session.checkpoint()?;
         }
+        self.dev_banners.retain(|document, _| surface.surface(*document).is_some());
+        self.clear_locked_dev_banners(&surface);
+        self.drain_session_dev_warning(&surface, session);
         if worked { session.request_frames(|document| surface.request_frame(document)); }
         // A checkpoint can close an existing lock UI or enqueue a child
         // mount. Let that structural work succeed before performing commands.

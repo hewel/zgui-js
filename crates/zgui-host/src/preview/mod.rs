@@ -101,6 +101,8 @@ fn doctor_options(mut args: impl Iterator<Item = String>) -> Result<DoctorOption
             "--timeout-ms" => overrides.timeout_ms = Some(value.parse().map_err(|_| invalid())?),
             "--max-js-heap-bytes" => overrides.max_js_heap_bytes = Some(value.parse().map_err(|_| invalid())?),
             "--max-js-stack-bytes" => overrides.max_js_stack_bytes = Some(value.parse().map_err(|_| invalid())?),
+            "--max-js-heap-used-bytes" => overrides.max_js_heap_used_bytes = Some(value.parse().map_err(|_| invalid())?),
+            "--max-js-heap-post-dispose-bytes" => overrides.max_js_heap_post_dispose_bytes = Some(value.parse().map_err(|_| invalid())?),
             "--format" if value == "json" => {}
             _ => return Err(Error::new("E_SCHEMA", 2, format!("unsupported option: {arg}"))),
         }

@@ -14,6 +14,11 @@ import {
   type OxlintPlugin,
   type OxlintRule,
 } from "./ast.js";
+import {
+  noOversizedInlineLiteral,
+  noUnboundedEffectAppend,
+  noUnownedDisposableCall,
+} from "./memory.js";
 import { buildScopeIndex, resolveBinding, type ScopeIndex } from "./scope.js";
 import {
   classifyStyleAttribute,
@@ -368,6 +373,10 @@ const rules: Record<string, OxlintRule> = {
       };
     },
   },
+
+  "no-unowned-disposable-call": noUnownedDisposableCall,
+  "no-oversized-inline-literal": noOversizedInlineLiteral,
+  "no-unbounded-effect-append": noUnboundedEffectAppend,
 
   "no-top-level-service-call": {
     meta: {

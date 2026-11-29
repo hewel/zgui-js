@@ -88,6 +88,8 @@ pub(super) struct RunLedger {
     frames:u64,
     generation:u64,
     telemetry:Option<RuntimeTelemetry>,
+    max_js_heap_used_bytes: Option<usize>,
+    max_js_heap_post_dispose_bytes: Option<usize>,
 }
 
 impl RunLedger {
@@ -96,7 +98,8 @@ impl RunLedger {
             timing_deterministic:false,steps:Vec::new(),diagnostics:Vec::new(),captures:0,latest:None,
             assertions_passed:0,assertions_failed:0,cause_write_failed:false,
             failure:None,original_error:None,failure_evidence:json!({"available":false}),
-            teardown:json!({"verified":true,"clean":true,"sessionCreated":false}),frames:0,generation:1,telemetry:None }
+            teardown:json!({"verified":true,"clean":true,"sessionCreated":false}),frames:0,generation:1,telemetry:None,
+            max_js_heap_used_bytes:None,max_js_heap_post_dispose_bytes:None }
     }
 
     /// Build identity is tracked as soon as it is loaded, even when a later
@@ -111,6 +114,11 @@ impl RunLedger {
     pub fn has_failed(&self)->bool { self.failure.is_some() }
     pub fn frames(&self)->u64 { self.frames }
     pub fn evidence_missing(&self)->bool { self.failure_evidence["available"]!=true }
+
+    pub fn set_heap_budgets(&mut self, max_used: Option<usize>, max_post_dispose: Option<usize>) {
+        self.max_js_heap_used_bytes = max_used;
+        self.max_js_heap_post_dispose_bytes = max_post_dispose;
+    }
 
     fn cause_summary(&self,fault:&Fault)->Value {
         json!({"code":fault.error.code,"message":fault.error.message.chars().take(768).collect::<String>(),
@@ -207,9 +215,44 @@ impl RunLedger {
     /// it never replaces a recorded application cause.
     pub fn cleanup(&mut self,teardown:Value,fault:Option<Fault>,output:Option<&SharedOutput>) {
         self.teardown=teardown;
+        if let Some(telemetry) = self.telemetry
+            && self.failure.is_none()
+            && let Some(max_used) = self.max_js_heap_used_bytes
+            && telemetry.js_heap_bytes > max_used as u64
+        {
+            let heap = telemetry.js_heap_bytes;
+            let error = Error::new("E_MEMORY_BUDGET", 5, format!(
+                "QuickJS peak heap ({heap} bytes) exceeded maxJsHeapUsedBytes ({max_used} bytes)"
+            )).with_details(json!({
+                "jsHeapBytes": heap, "maxJsHeapUsedBytes": max_used,
+                "jsMemoryLimitBytes": telemetry.js_memory_limit_bytes
+            }));
+            self.enter("memory-budget");
+            self.fail(error.into(), output);
+        }
         if let Some(fault)=fault {
-            self.diagnostics.push(json!({"stage":"teardown","error":fault.error,"diagnostic":fault.diagnostic}));
-            if self.failure.is_none() { self.enter("teardown"); self.fail(fault,output); }
+            self.teardown_fault(fault, output);
+        }
+        if let Some(telemetry) = self.telemetry
+            && let Some(max_post) = self.max_js_heap_post_dispose_bytes
+            && telemetry.js_heap_post_dispose_bytes > max_post as u64
+        {
+            let heap = telemetry.js_heap_post_dispose_bytes;
+            let error = Error::new("E_TEARDOWN", 8, format!(
+                "QuickJS post-dispose heap ({heap} bytes) exceeded maxJsHeapPostDisposeBytes ({max_post} bytes)"
+            )).with_details(json!({
+                "jsHeapPostDisposeBytes": heap, "maxJsHeapPostDisposeBytes": max_post
+            }));
+            self.teardown["clean"] = json!(false);
+            self.teardown_fault(error.into(), output);
+        }
+    }
+
+    fn teardown_fault(&mut self, fault: Fault, output: Option<&SharedOutput>) {
+        self.diagnostics.push(json!({"stage":"teardown","error":fault.error,"diagnostic":fault.diagnostic}));
+        if self.failure.is_none() {
+            self.enter("teardown");
+            self.fail(fault, output);
         }
     }
 

@@ -65,7 +65,7 @@ struct PreviewHost {
     last_reload: Option<crate::session_host::ReloadOutcome>,
     fault: Option<Fault>,
     retired: Option<SessionRetirement>,
-    retired_telemetry: Option<RuntimeTelemetry>,
+    retired_telemetry: Rc<Cell<Option<RuntimeTelemetry>>>,
 }
 impl PreviewHost {
     fn session(&self) -> Option<&Rc<Session>> { self.host.sessions().next() }
@@ -154,7 +154,6 @@ impl AppHandler for PreviewHost {
             if let Some(fault) = evaluate_retirement(Some(&report)) {
                 self.fail(cx, fault);
             }
-            self.retired_telemetry = RuntimeTelemetry::merge(self.retired_telemetry, report.telemetry);
             self.retired = Some(report);
         }
         self.host.stop(&mut RuntimeSurface::new(&mut self.native, cx, ImageChoice::PackageOnly));
@@ -365,9 +364,11 @@ impl Driver {
         // Native surface shutdown and telemetry share the enclosing window, not the JS entry's budget.
         let teardown_budget = step_budget.min(Duration::from_secs(1)).max(limits.cleanup_timeout);
         let shell_opacity = if surface.opaque { SurfaceOpacity::Opaque } else { SurfaceOpacity::Transparent };
+        let retired_telemetry = Rc::new(Cell::new(None));
         let mut session_policy = SessionPolicy::preview(limits, deadline.clone(), environment.clone(), fixtures.clone())
             .with_reduced_motion(profile.profile.reduced_motion)
             .with_dev_state(dev_state)
+            .with_preview_telemetry(Rc::clone(&retired_telemetry), profile.profile.limits.max_js_heap_used_bytes.is_some())
             .with_capture_registry(Some(observers.capture_registry()));
         if let Some(heap_bytes) = profile.profile.limits.max_js_heap_bytes {
             session_policy = session_policy.with_memory_limit_bytes(heap_bytes);
@@ -400,7 +401,7 @@ impl Driver {
             last_reload: None,
             fault: None,
             retired: None,
-            retired_telemetry: None,
+            retired_telemetry,
         })?;
         let mut driver = Self { pipeline,observers,shell_geometry:BTreeMap::new(),deadline,run_deadline,teardown_budget,step_start_frame:Cell::new(0),limits:profile.profile.limits.clone(),
             dimensions:(profile.physical_width,profile.physical_height),surface:surface.clone(),
@@ -911,10 +912,7 @@ impl Driver {
         }
         self.fixtures.dispose();
         let report = self.pipeline.app().session().map(|session| session.retire());
-        let telemetry = RuntimeTelemetry::merge(
-            self.pipeline.app().retired_telemetry,
-            report.as_ref().and_then(|report| report.telemetry),
-        );
+        let telemetry = self.pipeline.app().retired_telemetry.get();
         let report = report.as_ref().or(self.pipeline.app().retired.as_ref());
         let counts = report.map(|report| report.counts.clone()).unwrap_or_default();
         let fault = evaluate_retirement(report);
@@ -1207,5 +1205,50 @@ mod tests {
         assert!(main_sequence > named_sequence);
         assert_eq!(tree["checkpointSequence"], main_sequence);
         assert!(tree["nodes"].as_array().unwrap().iter().any(|node| node["text"] == "updated main"));
+    }
+
+    #[test]
+    fn finish_includes_peak_and_residual_heap_from_a_replaced_generation() {
+        use super::{pipeline::MemorySink, super::scenario::ReloadExpect};
+        use crate::test_package::Fixture;
+
+        let _driver_guard = lock_headless_driver();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../preview/profiles/functional.json");
+        let profile = profile::load(&path, &profile::Overrides {
+            width: Some(64),
+            height: Some(64),
+            max_js_heap_used_bytes: Some(2 * 1024 * 1024),
+            ..profile::Overrides::default()
+        }).unwrap();
+        let app = Fixture::new(r#"
+            export const hostApiVersion = 1;
+            export function mount() {
+                setTimeout(() => { globalThis.retained = new Uint8Array(4 * 1024 * 1024); }, 10);
+                setTimeout(() => { globalThis.retained = new Uint8Array(1 * 1024 * 1024); }, 20);
+                return () => {};
+            }
+        "#, "");
+        let replacement = Fixture::new(
+            "export const hostApiVersion = 1; export function mount() { return () => {}; }", "",
+        );
+        let mut driver = Driver::with_sink(
+            &profile, app.package(), FixtureDefinition::default(), MemorySink::new().boxed(),
+            run_deadline_for(&profile), stylesheet(&profile),
+        ).unwrap();
+        driver.begin_step(1, None);
+        driver.advance(10).unwrap();
+        driver.begin_step(2, None);
+        driver.advance(10).unwrap();
+        driver.begin_step(3, None);
+        let reloaded = driver.lifecycle_reload(
+            replacement.package().directory.to_str(), ReloadExpect::Accepted,
+        ).unwrap();
+        assert_eq!(reloaded["generation"], 2);
+        let (_, fault, telemetry) = driver.finish();
+        assert!(fault.is_none(), "{fault:?}");
+        let telemetry = telemetry.unwrap();
+        assert!(telemetry.js_heap_bytes >= 4 * 1024 * 1024, "{telemetry:?}");
+        assert!((1024 * 1024..2 * 1024 * 1024).contains(&telemetry.js_heap_post_dispose_bytes), "{telemetry:?}");
     }
 }

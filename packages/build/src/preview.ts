@@ -25,6 +25,9 @@ export async function previewApplication(
     signal,
     onOutput,
     bytecode = false,
+    preflight,
+    maxJsHeapUsedBytes,
+    maxJsHeapPostDisposeBytes,
     ...buildOptions
   }: PreviewApplicationOptions = {},
 ): Promise<number> {
@@ -41,12 +44,17 @@ export async function previewApplication(
     "--out",
     output,
   ];
+  if (maxJsHeapUsedBytes !== undefined)
+    args.push("--max-js-heap-used-bytes", String(maxJsHeapUsedBytes));
+  if (maxJsHeapPostDisposeBytes !== undefined)
+    args.push("--max-js-heap-post-dispose-bytes", String(maxJsHeapPostDisposeBytes));
   onOutput?.(output);
   if (watch)
     return devApplication(app, {
       ...buildOptions,
       root,
       appDirectory,
+      preflight,
       ...(explicitHostRoot === undefined ? {} : { hostRoot: explicitHostRoot }),
       hostExecutable,
       mode: "preview",
@@ -58,7 +66,7 @@ export async function previewApplication(
     resolveHost,
   } = await buildWithResolvedHost(
     app,
-    { ...buildOptions, root, appDirectory, bytecode },
+    { ...buildOptions, root, appDirectory, bytecode, preflight },
     { hostRoot: explicitHostRoot, hostExecutable, signal },
   );
   const host = await resolveHost();

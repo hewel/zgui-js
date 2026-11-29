@@ -57,12 +57,19 @@ export function isFunctionNode(node: AstNode): node is FunctionNode {
   );
 }
 
+export function enclosingFunction(node: AstNode): FunctionNode | null {
+  for (let cur = parentOf(node); cur; cur = parentOf(cur)) {
+    if (isFunctionNode(cur)) return cur;
+  }
+  return null;
+}
+
 export function isIife(fnNode: FunctionNode): boolean {
   let current = parentOf(fnNode);
-  while (current && current.type === "ParenthesizedExpression") {
+  while (current && unwrapExpr(current) === fnNode) {
     current = parentOf(current);
   }
-  return current?.type === "CallExpression" && current.callee === fnNode;
+  return current?.type === "CallExpression" && unwrapExpr(current.callee) === fnNode;
 }
 
 function enclosingNonIifeFunction(node: AstNode): FunctionNode | null {
@@ -74,14 +81,14 @@ function enclosingNonIifeFunction(node: AstNode): FunctionNode | null {
 
 export function enclosingCallbackArgument(
   node: AstNode,
-): { call: CallExpressionNode; index: number } | null {
+): { call: CallExpressionNode; index: number; fn: FunctionNode } | null {
   const fn = enclosingNonIifeFunction(node);
   if (!fn) return null;
   let call = parentOf(fn);
   while (call && unwrapExpr(call) === fn) call = parentOf(call);
   if (call?.type !== "CallExpression") return null;
   const index = call.arguments.findIndex(arg => unwrapExpr(arg) === fn);
-  return index === -1 ? null : { call, index };
+  return index === -1 ? null : { call, index, fn };
 }
 
 export function enclosingRefCallback(node: AstNode): FunctionNode | null {

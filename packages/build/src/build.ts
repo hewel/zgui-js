@@ -15,7 +15,12 @@ import path from "node:path";
 import { compileBundle, compileWorkerBundle, type CompilationResult } from "./compiler.ts";
 import { typecheckProject } from "./typecheck.ts";
 import { canonicalJson, sha256, moduleIdentity } from "./identity.ts";
-import { compileModuleBytecode, resolveNativeHost } from "./host.ts";
+import {
+  compileModuleBytecode,
+  NativeHostUnavailableError,
+  preflightBundle,
+  resolveNativeHost,
+} from "./host.ts";
 import { publishGeneration, resourcePath } from "./publication.ts";
 import { readManifestPolicy } from "./manifest-policy.ts";
 import { syncCssModuleTypes, validateStylesheet } from "./css.ts";
@@ -275,6 +280,7 @@ export async function buildApplication(
     appDirectory = path.join(root, "apps/examples", app),
     development = false,
     bytecode = false,
+    preflight,
     hostRoot,
     hostExecutable,
     hostSearchFrom,
@@ -285,7 +291,14 @@ export async function buildApplication(
   {
     signal,
     nativeHost,
-  }: { signal?: AbortSignal | undefined; nativeHost?: ResolvedNativeHost | undefined } = {},
+    resolveHost,
+    onPreflightPassed,
+  }: {
+    signal?: AbortSignal | undefined;
+    nativeHost?: ResolvedNativeHost | undefined;
+    resolveHost?: ((allowCargoBuild: boolean) => Promise<ResolvedNativeHost>) | undefined;
+    onPreflightPassed?: ((packageDirectory: string) => void) | undefined;
+  } = {},
 ): Promise<PublishedApplication> {
   signal?.throwIfAborted();
   if (!/^[a-z][a-z0-9-]*$/.test(app)) throw new Error(`Invalid application name: ${app}`);
@@ -307,10 +320,13 @@ export async function buildApplication(
     appDirectory,
     development,
     bytecode,
+    preflight,
     hostRoot,
     hostExecutable,
     hostSearchFrom,
     nativeHost,
+    resolveHost,
+    onPreflightPassed,
     signal,
     extraCapabilities,
     capabilitiesFile,
@@ -326,22 +342,32 @@ export async function buildWithResolvedHost(
     signal,
   }: Pick<ResolveNativeHostOptions, "hostRoot" | "hostExecutable" | "signal">,
 ) {
-  let host: Promise<ResolvedNativeHost> | undefined;
-  const resolveHost = () =>
-    (host ??= resolveNativeHost({
+  let host: ResolvedNativeHost | undefined;
+  const resolveHost = async (allowCargoBuild = true) =>
+    (host ??= await resolveNativeHost({
       hostExecutable,
       hostRoot,
       root: options.root,
       cwd: options.appDirectory,
       searchFrom: options.hostSearchFrom,
+      allowCargoBuild,
       signal,
     }));
+  let preflightedDirectory: string | undefined;
   // Bytecode needs the compiler early; packaging validates the manifest before resolving a runtime-only host.
-  const application = await buildApplication(app, options, {
-    signal,
-    nativeHost: options.bytecode ? await resolveHost() : undefined,
-  });
-  return { application, resolveHost };
+  const application = await buildApplication(
+    app,
+    { ...options, hostRoot, hostExecutable },
+    {
+      signal,
+      nativeHost: options.bytecode ? await resolveHost() : undefined,
+      resolveHost,
+      onPreflightPassed: packageDirectory => {
+        preflightedDirectory = packageDirectory;
+      },
+    },
+  );
+  return { application, resolveHost, preflightedDirectory };
 }
 
 export async function publishApplication(
@@ -353,10 +379,13 @@ export async function publishApplication(
     signal,
     development = false,
     bytecode = false,
+    preflight = false,
     hostRoot,
     hostExecutable,
     hostSearchFrom,
     nativeHost,
+    resolveHost: resolveProvidedHost,
+    onPreflightPassed,
     extraCapabilities,
     capabilitiesFile,
   }: BuildApplicationOptions & {
@@ -364,6 +393,8 @@ export async function publishApplication(
     appDirectory: string;
     signal?: AbortSignal | undefined;
     nativeHost?: ResolvedNativeHost | undefined;
+    resolveHost?: ((allowCargoBuild: boolean) => Promise<ResolvedNativeHost>) | undefined;
+    onPreflightPassed?: ((packageDirectory: string) => void) | undefined;
   },
 ): Promise<PublishedApplication> {
   signal?.throwIfAborted();
@@ -408,32 +439,60 @@ export async function publishApplication(
     }
     workers.push({ name: compiled.name, path: compiled.path, sourceMap: compiled.sourceMap });
   }
+  const chunks = result.graph.chunks
+    .map(chunk => chunk.fileName)
+    .filter(fileName => fileName !== "app.mjs")
+    .sort()
+    .map(chunkPath => ({ path: chunkPath, sourceMap: `${chunkPath}.map` }));
+  const modulePaths = [
+    "app.mjs",
+    ...chunks.map(chunk => chunk.path),
+    ...workers.map(worker => worker.path),
+  ];
+  const profile = resourceProfile ?? "standard";
+  const warningMiB = profile === "extended" ? 6 : 2;
+  const limitMiB = profile === "extended" ? 16 : 6;
+  const mib = 1024 * 1024;
+  for (const modulePath of modulePaths) {
+    const module = files.get(modulePath);
+    if (!module) throw new Error(`Missing compiled JS module: ${modulePath}`);
+    const bytes = module.byteLength;
+    if (bytes > limitMiB * mib) {
+      const profileAdvice =
+        profile === "standard" ? ' or select "resourceProfile": "extended"' : "";
+      throw new Error(
+        `${modulePath} (${bytes} bytes) exceeds the ${profile} resource profile limit of ${limitMiB} MiB. QuickJS parse/AST memory can be several times the module source size. Split the code, move static data to assets/${profileAdvice}.`,
+      );
+    }
+    if (bytes > warningMiB * mib) {
+      const message = `${modulePath} (${bytes} bytes) exceeds the ${profile} resource profile warning threshold of ${warningMiB} MiB. QuickJS parse/AST memory can be several times the module source size.`;
+      console.warn(message);
+    }
+  }
   files.set(
     "build-info.json",
     Buffer.from(
       JSON.stringify(await buildInfo(root, result, { appDirectory, development }), null, 2) + "\n",
     ),
   );
-  const chunks = result.graph.chunks
-    .map(chunk => chunk.fileName)
-    .filter(fileName => fileName !== "app.mjs")
-    .sort()
-    .map(chunkPath => ({ path: chunkPath, sourceMap: `${chunkPath}.map` }));
   let entryPath = "app.mjs";
   let bytecodeMeta: { bytecodeFormat: "qjs-bytecode-v1"; quickjsAbi: string } | undefined;
   let finalChunks = chunks;
   let finalWorkers = workers;
+  let resolvedHost = nativeHost;
+  const resolveHost = (allowCargoBuild: boolean) =>
+    resolveProvidedHost?.(allowCargoBuild) ??
+    resolveNativeHost({
+      hostExecutable,
+      hostRoot,
+      root,
+      cwd: appDirectory,
+      searchFrom: hostSearchFrom,
+      allowCargoBuild,
+      signal,
+    });
   if (bytecode) {
-    const host =
-      nativeHost ??
-      (await resolveNativeHost({
-        hostExecutable,
-        hostRoot,
-        root,
-        cwd: appDirectory,
-        searchFrom: hostSearchFrom,
-        signal,
-      }));
+    const host = (resolvedHost ??= await resolveHost(true));
     const bytecodeFormat = host.abi?.bytecodeFormat;
     const quickjsAbi = host.abi?.quickjsAbi;
     if (bytecodeFormat !== "qjs-bytecode-v1" || !quickjsAbi) {
@@ -451,11 +510,6 @@ export async function publishApplication(
       };
       const sourceDir = path.join(tempDir, "src");
       const outDir = path.join(tempDir, "out");
-      const modulePaths = [
-        "app.mjs",
-        ...chunks.map(chunk => chunk.path),
-        ...workers.map(worker => worker.path),
-      ];
       for (const jsPath of modulePaths) {
         const jsBytes = files.get(jsPath);
         if (!jsBytes) throw new Error(`Missing compiled JS module for bytecode: ${jsPath}`);
@@ -525,6 +579,27 @@ export async function publishApplication(
   signal?.throwIfAborted();
   files.set("manifest.json", Buffer.from(JSON.stringify(manifest, null, 2) + "\n"));
   signal?.throwIfAborted();
-  const dist = await publishGeneration(appDirectory, files);
+  const dist = await publishGeneration(
+    appDirectory,
+    files,
+    preflight === false
+      ? undefined
+      : {
+          async verify(packageDirectory) {
+            if (!resolvedHost) {
+              try {
+                resolvedHost = await resolveHost(preflight === true);
+              } catch (error) {
+                if (preflight === true || !(error instanceof NativeHostUnavailableError))
+                  throw error;
+              }
+            }
+            if (resolvedHost && (preflight === true || resolvedHost.abi?.preflight === true)) {
+              await preflightBundle(resolvedHost, packageDirectory, { signal });
+              onPreflightPassed?.(packageDirectory);
+            }
+          },
+        },
+  );
   return { dist, manifest };
 }

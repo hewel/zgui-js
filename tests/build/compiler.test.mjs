@@ -17,13 +17,13 @@ import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
 import {
-  buildApplication,
   bundle,
   contentDigest,
   publishApplication,
   publishGeneration,
   workspaceRoot,
 } from "../../packages/build/src/build.ts";
+import { buildApplication } from "../../packages/build/src/index.ts";
 import { validateModule } from "../../packages/build/src/validate.ts";
 import { rebuildQueue, watchApplication } from "../../packages/build/src/watch.ts";
 import { typecheckProject, typecheckProjectAsync } from "../../packages/build/src/typecheck.ts";
@@ -73,6 +73,91 @@ async function fixture(t) {
 }
 
 const entry = "export const hostApiVersion = 1; export function mount(root) { return () => {}; }";
+
+test("app and worker bundles reject JSON sources over 128 KiB and accept the exact byte limit", async t => {
+  const directory = await fixture(t);
+  const main = path.join(directory, "src/main.tsx");
+  const worker = path.join(directory, "src/worker.mjs");
+  const payload = path.join(directory, "src/payload.json");
+  const build = () => buildApplication("fixture", { appDirectory: directory });
+  const tsconfig = path.join(directory, "tsconfig.json");
+  const config = JSON.parse(await readFile(tsconfig, "utf8"));
+  config.compilerOptions.resolveJsonModule = true;
+  await writeFile(tsconfig, JSON.stringify(config));
+  const jsonImport = 'import payload from "./payload.json"; export { payload };';
+  await writeFile(main, `${validEntry}\n${jsonImport}`);
+  const atLimit = `"${"é".repeat(65535)}"`;
+  await writeFile(payload, `${atLimit}\n`);
+  const guidance = /payload\.json.*128 KiB.*assets\/.*@hewel\/zgui-services/s;
+  await assert.rejects(build(), guidance);
+
+  await writeFile(main, validEntry);
+  await writeFile(worker, jsonImport);
+  await writeFile(
+    path.join(directory, "package.json"),
+    JSON.stringify({ zgui: { workers: { compute: "src/worker.mjs" } } }),
+  );
+  await assert.rejects(build(), guidance);
+  await writeFile(payload, atLimit);
+  const { dist, manifest } = await build();
+  const compiled = await import(pathToFileURL(path.join(dist, manifest.workers[0].path)));
+  assert.equal(compiled.payload.length, 65535);
+});
+
+test("published app, lazy, and worker modules use the selected profile's byte budget before bytecode", async t => {
+  const directory = await fixture(t);
+  const appDirectory = directory;
+  const packageFile = path.join(directory, "package.json");
+  const main = path.join(directory, "src/main.tsx");
+  const large = path.join(directory, "src/large.mjs");
+  const warnings = [];
+  t.mock.method(console, "warn", message => warnings.push(message));
+  const build = options =>
+    buildApplication("fixture", {
+      appDirectory,
+      ...options,
+    });
+  const setProfile = resourceProfile =>
+    writeFile(
+      packageFile,
+      JSON.stringify({ zgui: { resourceProfile, workers: { compute: "src/worker.mjs" } } }),
+    );
+  const writePayload = (file, mib) =>
+    writeFile(file, `export const payload = "${"é".repeat(mib * 512 * 1024)}";`);
+  await writeFile(path.join(directory, "src/large.d.mts"), "export const payload: string;");
+  await writeFile(main, `${validEntry}\nexport { payload } from "./large.mjs";`);
+  await writePayload(large, 2);
+  await build();
+  assert.equal(warnings.length, 1);
+  assert.match(warnings.pop(), /app\.mjs.*standard.*2 MiB/i);
+
+  await writePayload(large, 6);
+  await assert.rejects(
+    build({ bytecode: true, hostExecutable: path.join(directory, "not-a-host") }),
+    /app\.mjs.*standard.*6 MiB.*QuickJS.*assets\/.*extended/is,
+  );
+  assert.deepEqual(warnings, []);
+
+  await writeFile(main, `${validEntry}\nexport const load = () => import("./large.mjs");`);
+  await writePayload(path.join(directory, "src/worker.mjs"), 2);
+  await writePayload(large, 2);
+  await setProfile("standard");
+  const { manifest } = await build();
+  assert.ok(warnings.some(message => message.includes(manifest.chunks[0].path)));
+  assert.ok(warnings.some(message => message.includes(manifest.workers[0].path)));
+  assert.equal(warnings.length, 2);
+  warnings.length = 0;
+
+  await setProfile("extended");
+  await writePayload(large, 6);
+  const extended = await build();
+  assert.equal(extended.manifest.resourceProfile, "extended");
+  assert.equal(warnings.length, 1);
+  assert.match(warnings.pop(), /extended.*6 MiB/i);
+
+  await writePayload(path.join(directory, "src/worker.mjs"), 16);
+  await assert.rejects(build(), /workers\/compute\.mjs.*extended.*16 MiB.*QuickJS/is);
+});
 
 test("local TypeScript CLI checks project paths literally, never emits, and preserves diagnostics", async t => {
   const directory = await mkdtemp(path.join(workspaceRoot, "tests/build/.fixture-cli ; "));

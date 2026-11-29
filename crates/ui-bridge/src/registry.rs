@@ -1,6 +1,6 @@
 //! Opaque node identity, synchronous topology, and turn-boundary reclamation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use zgui::view::{DocumentId, DomHandle, ElementName, NodeId, OverlayLayer};
@@ -104,13 +104,68 @@ impl std::error::Error for BridgeError {}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Root,
-    Element,
+    Box,
+    Row,
+    Column,
+    Stack,
+    TextElement,
+    Label,
+    Scroll,
+    Control,
     Field,
     Editor,
     Text,
     Image,
     Vector,
     Portal,
+}
+
+impl Kind {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Root => "mount root",
+            Self::Box | Self::Portal => "box",
+            Self::Row => "row",
+            Self::Column => "column",
+            Self::Stack => "stack",
+            Self::Text | Self::TextElement => "text",
+            Self::Label => "label",
+            Self::Scroll => "scroll",
+            Self::Control => "control",
+            Self::Field => "field",
+            Self::Editor => "editor",
+            Self::Image => "image",
+            Self::Vector => "vector",
+        }
+    }
+
+    fn category(self) -> &'static str {
+        match self {
+            Self::Root => "root",
+            Self::Field | Self::Editor | Self::Image | Self::Vector | Self::Text => self.tag(),
+            Self::Portal => "portal",
+            Self::Box | Self::Row | Self::Column | Self::Stack | Self::TextElement
+            | Self::Label | Self::Scroll | Self::Control => "element",
+        }
+    }
+}
+
+const LARGE_CHILD_COUNT: usize = 501;
+
+/// An attached element with more than 500 direct children in a settled bridge turn.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct LargeChildrenWarning {
+    pub parent_tag: &'static str,
+    pub child_count: usize,
+    pub source: Option<String>,
+}
+
+#[derive(Default)]
+struct LargeChildrenWatch {
+    parents: HashSet<u64>,
+    sources: HashMap<u64, String>,
+    topology_changed: bool,
 }
 
 struct PortalRecord {
@@ -124,6 +179,7 @@ struct Record {
     parent: Option<u64>,
     first: Option<u64>,
     last: Option<u64>,
+    child_count: usize,
     previous: Option<u64>,
     next: Option<u64>,
     pending_detach: bool,
@@ -138,6 +194,7 @@ impl Record {
             parent: None,
             first: None,
             last: None,
+            child_count: 0,
             previous: None,
             next: None,
             pending_detach: false,
@@ -165,6 +222,7 @@ pub struct NodeRegistry {
     metadata_revision: u64,
     portals: BTreeMap<u64, PortalRecord>,
     portal_parking: Option<NodeId>,
+    large_children: Option<Box<LargeChildrenWatch>>,
 }
 
 impl NodeRegistry {
@@ -198,6 +256,7 @@ impl NodeRegistry {
             metadata_revision: 0,
             portals: BTreeMap::new(),
             portal_parking: None,
+            large_children: None,
         }
     }
 
@@ -233,16 +292,7 @@ impl NodeRegistry {
                     parent: record.parent,
                     native: record.native,
                     test_id: record.test_id.clone(),
-                    kind: match record.kind {
-                        Kind::Root => "root",
-                        Kind::Element => "element",
-                        Kind::Field => "field",
-                        Kind::Editor => "editor",
-                        Kind::Image => "image",
-                        Kind::Vector => "vector",
-                        Kind::Text => "text",
-                        Kind::Portal => "portal",
-                    },
+                    kind: record.kind.category(),
                 });
                 if let Some(child) = record.first {
                     current = Some(child);
@@ -276,6 +326,53 @@ impl NodeRegistry {
             self.metadata_revision += 1;
         }
         Ok(())
+    }
+
+    pub(crate) fn enable_large_children_warnings(&mut self) {
+        assert!(self.live_count() == 0, "enable child diagnostics before creating bridge nodes");
+        self.large_children = Some(Box::default());
+    }
+
+    pub(crate) fn disable_large_children_warnings(&mut self) {
+        self.large_children = None;
+    }
+
+    pub(crate) fn record_dev_source(&mut self, token: u64, source: Option<String>) {
+        if let Some(watch) = &mut self.large_children {
+            if let Some(source) = source {
+                watch.sources.insert(token, source);
+            } else {
+                watch.sources.remove(&token);
+            }
+        }
+    }
+
+    pub(crate) fn large_children_warning(&mut self) -> Option<LargeChildrenWarning> {
+        let watch = self.large_children.as_mut()?;
+        if !std::mem::take(&mut watch.topology_changed) {
+            return None;
+        }
+        // A subtree can be built detached and attached later without another
+        // insertion at the large parent. Only inspect threshold candidates.
+        let watch = self.large_children.as_ref()?;
+        let parent = watch.parents.iter().copied().filter(|&token| self.attached(token)).min()?;
+        let record = &self.records[&parent];
+        let sources = &mut self.large_children.as_mut()?.sources;
+        let source = sources.remove(&parent).or_else(|| {
+            let mut child = record.first;
+            while let Some(token) = child {
+                if let Some(source) = sources.remove(&token) {
+                    return Some(source);
+                }
+                child = self.records[&token].next;
+            }
+            None
+        });
+        Some(LargeChildrenWarning {
+            parent_tag: record.kind.tag(),
+            child_count: record.child_count,
+            source,
+        })
     }
 
     pub(crate) fn dom_handle(&self) -> DomHandle { self.dom.clone() }
@@ -318,7 +415,14 @@ impl NodeRegistry {
             "editor" => Kind::Editor,
             "image" => Kind::Image,
             "vector" => Kind::Vector,
-            "box" | "row" | "column" | "stack" | "text" | "label" | "scroll" | "control" => Kind::Element,
+            "box" => Kind::Box,
+            "row" => Kind::Row,
+            "column" => Kind::Column,
+            "stack" => Kind::Stack,
+            "text" => Kind::TextElement,
+            "label" => Kind::Label,
+            "scroll" => Kind::Scroll,
+            "control" => Kind::Control,
             _ => return Err(BridgeError::UnsupportedTag(tag.to_owned())),
         };
         let native = self.dom.create_element(ElementName::new(tag));
@@ -451,6 +555,14 @@ impl NodeRegistry {
         } else {
             self.records.get_mut(&parent.token).unwrap().last = Some(node.token);
         }
+        if let Some(watch) = &mut self.large_children {
+            let count = &mut self.records.get_mut(&parent.token).unwrap().child_count;
+            *count += 1;
+            if *count == LARGE_CHILD_COUNT {
+                watch.parents.insert(parent.token);
+            }
+            watch.topology_changed = true;
+        }
         let record = self.records.get_mut(&node.token).unwrap();
         record.parent = Some(parent.token);
         record.previous = previous;
@@ -505,19 +617,9 @@ impl NodeRegistry {
         node: Handle,
     ) -> Result<(NodeId, &'static str, Option<String>, bool), BridgeError> {
         let record = self.validate(node)?;
-        let kind = match record.kind {
-            Kind::Root => "root",
-            Kind::Element => "element",
-            Kind::Field => "field",
-            Kind::Editor => "editor",
-            Kind::Image => "image",
-            Kind::Vector => "vector",
-            Kind::Text => "text",
-            Kind::Portal => "portal",
-        };
         Ok((
             record.native,
-            kind,
+            record.kind.category(),
             record.test_id.clone(),
             self.attached(node.token),
         ))
@@ -634,6 +736,7 @@ impl NodeRegistry {
         self.native_tokens.clear();
         self.portals.clear();
         self.pending.clear();
+        self.disable_large_children_warnings();
         self.turn_active = false;
         self.disposed = true;
         handles
@@ -716,6 +819,13 @@ impl NodeRegistry {
             } else {
                 self.records.get_mut(&parent).unwrap().last = previous;
             }
+            if let Some(watch) = &mut self.large_children {
+                let count = &mut self.records.get_mut(&parent).unwrap().child_count;
+                if *count == LARGE_CHILD_COUNT {
+                    watch.parents.remove(&parent);
+                }
+                *count -= 1;
+            }
         }
         let record = self.records.get_mut(&token).unwrap();
         record.parent = None;
@@ -769,6 +879,13 @@ impl NodeRegistry {
         // The output doubles as a work queue, avoiding recursion on deep trees.
         while index < invalidated.len() {
             let record = self.records.remove(&invalidated[index].token).unwrap();
+            if let Some(watch) = &mut self.large_children {
+                let token = invalidated[index].token;
+                if record.child_count >= LARGE_CHILD_COUNT {
+                    watch.parents.remove(&token);
+                }
+                watch.sources.remove(&token);
+            }
             if self.portals.remove(&invalidated[index].token).is_some() {
                 self.dom.detach(record.native);
             }

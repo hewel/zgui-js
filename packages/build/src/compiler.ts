@@ -1,6 +1,6 @@
 import path from "node:path";
 import { realpathSync } from "node:fs";
-import { realpath } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import {
   transform as solidTransform,
   type TransformOptions as SolidTransformOptions,
@@ -81,6 +81,25 @@ const GENERATED_STYLE_FILE =
   /(?:^|[\\/])components[\\/]generated[\\/][A-Za-z0-9]+Style\.[cm]?[jt]s$/;
 
 const JSX_SOURCE_FILE = /\.[cm]?[jt]sx$/i;
+
+const MAX_JSON_BYTES = 128 * 1024;
+const jsonBudgetPlugin: Plugin = {
+  name: "zgui-json-size-budget",
+  load: {
+    filter: { id: /\.json$/i },
+    async handler(id) {
+      if (!path.isAbsolute(id)) return null;
+      const { size } = await stat(id);
+      if (size > MAX_JSON_BYTES) {
+        this.addWatchFile(id);
+        throw new Error(
+          `JSON module ${id} is ${size} bytes and exceeds 128 KiB. Move large JSON data to assets/ and read or stream it via @hewel/zgui-services.`,
+        );
+      }
+      return null;
+    },
+  },
+};
 
 function computeLineStarts(source: string): number[] {
   const starts = [0];
@@ -277,6 +296,7 @@ function compilerOptions(
       warn(warning);
     },
     plugins: [
+      jsonBudgetPlugin,
       {
         name: "lightningcss-solid-universal-typescript",
         resolveId(source) {
@@ -575,6 +595,7 @@ export async function compileWorkerBundle(
       warn(warning);
     },
     plugins: [
+      jsonBudgetPlugin,
       {
         name: "zgui-compute-worker",
         resolveId(source) {

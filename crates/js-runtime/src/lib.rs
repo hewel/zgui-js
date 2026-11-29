@@ -580,6 +580,8 @@ pub struct JsRuntime {
     limits: RuntimeLimits,
     enclosing_deadline: Option<Rc<Cell<Instant>>>,
     max_entry_duration: Cell<Duration>,
+    track_peak_memory: bool,
+    peak_memory_usage_bytes: Cell<u64>,
     last_clamped_gc_threshold: Cell<Option<usize>>,
 }
 
@@ -666,6 +668,8 @@ impl JsRuntime {
             limits,
             enclosing_deadline: None,
             max_entry_duration: Cell::new(Duration::ZERO),
+            track_peak_memory: false,
+            peak_memory_usage_bytes: Cell::new(0),
             last_clamped_gc_threshold: Cell::new(initial_clamped),
         })
     }
@@ -762,6 +766,23 @@ impl JsRuntime {
         self.runtime.memory_usage().memory_used_size.max(0) as u64
     }
 
+    /// Samples heap occupancy after each executed entry while enabled.
+    pub fn set_track_peak_memory(&mut self, enabled: bool) {
+        self.track_peak_memory = enabled;
+    }
+
+    /// Highest heap sample taken while tracking, or zero before the first sample.
+    pub fn peak_memory_usage_bytes(&self) -> u64 {
+        self.peak_memory_usage_bytes.get()
+    }
+
+    fn sample_peak_memory(&self) {
+        if self.track_peak_memory {
+            self.peak_memory_usage_bytes
+                .set(self.peak_memory_usage_bytes.get().max(self.memory_usage_bytes()));
+        }
+    }
+
     fn record_entry_duration(&self, started: Instant) {
         let elapsed = started.elapsed();
         if elapsed > self.max_entry_duration.get() {
@@ -786,6 +807,9 @@ impl JsRuntime {
                 .with(|ctx| self.capture_error(&ctx, "pending job", rquickjs::Error::Exception))
         });
         self.record_entry_duration(started);
+        if matches!(result, Ok(true) | Err(_)) {
+            self.sample_peak_memory();
+        }
         self.clamp_gc_threshold();
         result
     }
@@ -995,7 +1019,8 @@ impl JsRuntime {
         }
         self.interrupt.interrupted.set(false);
         self.interrupt.deadline.set(Some(compile_end));
-        let (namespace, promise) = {
+        let mut evaluated = false;
+        let result = {
             let _guard = EntryGuard(&self.interrupt);
             self.update_stack_top();
             self.context.with(|ctx| {
@@ -1017,6 +1042,7 @@ impl JsRuntime {
                     ));
                 }
                 self.interrupt.deadline.set(Some(eval_end));
+                evaluated = true;
                 let started = Instant::now();
                 let result = (|| -> rquickjs::Result<_> {
                     let (module, promise) = module.eval()?;
@@ -1041,8 +1067,12 @@ impl JsRuntime {
                     ));
                 }
                 result
-            })?
+            })
         };
+        if evaluated {
+            self.sample_peak_memory();
+        }
+        let (namespace, promise) = result?;
         self.clamp_gc_threshold();
         loop {
             let settled = self.enter("module settlement", bootstrap_end, |ctx| {
@@ -1173,6 +1203,7 @@ impl JsRuntime {
         let result = self.context
             .with(|ctx| f(ctx.clone()).map_err(|error| self.capture_error(&ctx, phase, error)));
         self.record_entry_duration(started);
+        self.sample_peak_memory();
         self.clamp_gc_threshold();
         result
     }

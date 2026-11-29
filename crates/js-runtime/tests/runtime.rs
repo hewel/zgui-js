@@ -648,6 +648,31 @@ fn runtime_reports_heap_usage_stack_limit_and_max_entry_duration() {
 }
 
 #[test]
+fn tracked_heap_keeps_a_job_peak_without_sampling_empty_queue_checks() {
+    const ALLOCATION: u64 = 4 * 1024 * 1024;
+    let mut runtime = JsRuntime::new(RuntimeLimits::default()).unwrap();
+    runtime.evaluate_script("globalThis.before = new Uint8Array(8 * 1024 * 1024); 'ready'").unwrap();
+    runtime.set_track_peak_memory(true);
+    let budget = Duration::from_millis(100);
+    assert!(!runtime.execute_job(budget).unwrap());
+    assert_eq!(runtime.peak_memory_usage_bytes(), 0);
+
+    runtime.evaluate_script(r#"
+        before = null;
+        queueMicrotask(() => {
+            globalThis.retained = new Uint8Array(4 * 1024 * 1024);
+            queueMicrotask(() => { retained = null; });
+        });
+        'scheduled'
+    "#).unwrap();
+    assert!(runtime.peak_memory_usage_bytes() < ALLOCATION);
+    assert!(runtime.execute_job(budget).unwrap());
+    assert!(runtime.execute_job(budget).unwrap());
+    assert!(runtime.memory_usage_bytes() < ALLOCATION);
+    assert!(runtime.peak_memory_usage_bytes() >= ALLOCATION);
+}
+
+#[test]
 fn module_evaluation_interrupts_under_entry_timeout() {
     let mut runtime = JsRuntime::new(RuntimeLimits {
         entry_timeout: Duration::from_millis(5),

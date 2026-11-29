@@ -142,6 +142,7 @@ export interface BuildApplicationOptions {
   appDirectory?: string;
   development?: boolean;
   bytecode?: boolean;
+  preflight?: boolean | "auto" | undefined;
   hostRoot?: string;
   hostExecutable?: string;
   hostSearchFrom?: readonly string[] | undefined;
@@ -196,6 +197,8 @@ export interface PreviewApplicationOptions extends Omit<
   fixture?: string;
   scenario?: string;
   out?: string;
+  maxJsHeapUsedBytes?: number | undefined;
+  maxJsHeapPostDisposeBytes?: number | undefined;
   onOutput?: (directory: string) => void;
 }
 
@@ -220,6 +223,7 @@ export interface NativeHostAbi {
   bytecodeFormat?: string | undefined;
   quickjsAbi?: string | undefined;
   styleProfile?: string | undefined;
+  preflight?: boolean | undefined;
 }
 
 export interface ResolveNativeHostOptions {

@@ -16,6 +16,7 @@ type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 const MAX_RESOURCE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CHUNKS: usize = 256;
 const MAX_WORKERS: usize = 32;
+pub(crate) const PREFLIGHT_CHUNK_MODULE: &str = "<package-preflight>";
 
 crate::schema::object_struct! {
 /// One sealed lazy/shared JS chunk and its paired source map.
@@ -1365,6 +1366,19 @@ impl Package {
         })
     }
 
+    /// Declaring these static imports resolves every chunk in the current
+    /// context, reusing modules already loaded by entry evaluation.
+    pub(crate) fn chunk_preflight_source(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut source = String::new();
+        for chunk in &self.manifest.chunks {
+            let specifier = serde_json::Value::String(format!("./{}", chunk.path));
+            writeln!(source, "import {specifier};").expect("write to String");
+        }
+        source
+    }
+
     fn relative_module_path<'a>(&'a self, referrer: &'a str) -> Option<&'a str> {
         if referrer == self.generated_entry
             || referrer == self.manifest.entry
@@ -1392,10 +1406,14 @@ impl Package {
                 "non-relative module specifier is forbidden: {specifier:?}"
             ));
         }
-        let base_rel = self
-            .relative_module_path(referrer)
-            .ok_or_else(|| format!("unknown module referrer: {referrer:?}"))?;
-        let base_dir = base_rel.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let base_dir = if referrer == PREFLIGHT_CHUNK_MODULE {
+            ""
+        } else {
+            let base_rel = self
+                .relative_module_path(referrer)
+                .ok_or_else(|| format!("unknown module referrer: {referrer:?}"))?;
+            base_rel.rsplit_once('/').map_or("", |(dir, _)| dir)
+        };
         let normalized = normalize_posix_relative(base_dir, specifier).ok_or_else(|| {
             format!("module specifier escapes sealed package root: {specifier:?}")
         })?;
@@ -1548,49 +1566,40 @@ impl Package {
         let mut remapped = None::<String>;
         let mut offset = 0;
         for frame in stack.split_inclusive('\n') {
-            // QuickJS-NG emits `    at name (file:line:column)\n`, including
-            // `<anonymous>` for module evaluation. Parse from the right because
-            // package paths and function names may themselves contain colons.
+            // QuickJS emits named and bare frames. Parse the numeric fields
+            // from the right because package paths may contain colons.
             let location = (|| {
-                let body = frame.strip_suffix('\n').unwrap_or(frame);
-                let body = body.strip_prefix("    at ")?.strip_suffix(')')?;
+                let body = frame.strip_suffix('\n').unwrap_or(frame).strip_prefix("    at ")?;
+                let named = body.ends_with(')');
+                let body = body.strip_suffix(')').unwrap_or(body);
                 let (file_line, column) = body.rsplit_once(':')?;
                 let (file, line) = file_line.rsplit_once(':')?;
-                let entry_logical = logical_js_path(&self.manifest.entry);
-                let (matched_name, decoded_map) = if let Some(entry) = [
+                let match_prefix = |name: &str| {
+                    file.strip_suffix(name)
+                        .filter(|prefix| if named { prefix.ends_with(" (") } else { prefix.is_empty() })
+                        .map(str::len)
+                };
+                let entry_logical = self.is_bytecode().then(|| logical_js_path(&self.manifest.entry));
+                let (prefix_len, decoded_map) = if let Some(prefix) = [
                     self.generated_entry.as_str(),
                     self.manifest.entry.as_str(),
-                    entry_logical.as_str(),
+                    entry_logical.as_deref().unwrap_or(&self.manifest.entry),
                 ]
                 .into_iter()
-                .find(|&entry| {
-                    file.strip_suffix(entry)
-                        .is_some_and(|prefix| prefix.ends_with(" ("))
-                }) {
-                    (entry.to_owned(), self.decoded_source_map()?)
+                .find_map(match_prefix) {
+                    (prefix, self.decoded_source_map()?)
                 } else {
-                    let (chunk, matched) = self
-                        .chunks
-                        .values()
-                        .chain(self.workers.values())
-                        .find_map(|chunk| {
-                            let logical = logical_js_path(&chunk.relative_path);
-                            [
-                                chunk.canonical_name.as_str(),
-                                chunk.relative_path.as_str(),
-                                logical.as_str(),
-                            ]
-                            .into_iter()
-                            .find(|&candidate| {
-                                file.strip_suffix(candidate)
-                                    .is_some_and(|prefix| prefix.ends_with(" ("))
-                            })
-                            .map(|matched| (chunk, matched.to_owned()))
-                        })?;
-                    (matched, self.decoded_chunk_source_map(chunk)?)
+                    let (chunk, prefix) = self.chunks.values().chain(self.workers.values()).find_map(|chunk| {
+                        match_prefix(&chunk.canonical_name)
+                            .or_else(|| match_prefix(&chunk.relative_path))
+                            .or_else(|| self.is_bytecode().then(|| logical_js_path(&chunk.relative_path))
+                                .and_then(|logical| match_prefix(&logical)))
+                            .map(|prefix| (chunk, prefix))
+                    })?;
+                    (prefix, self.decoded_chunk_source_map(chunk)?)
                 };
-                let start = "    at ".len() + file.len() - matched_name.len();
-                let length = matched_name.len() + line.len() + column.len() + 2;
+                let start = "    at ".len() + prefix_len;
+                let length = body.len() - prefix_len;
                 let line = line.parse::<u32>().ok()?.checked_sub(1)?;
                 let column = column.parse::<u32>().ok()?.checked_sub(1)?;
                 let token = decoded_map.lookup_token(line, column)?;

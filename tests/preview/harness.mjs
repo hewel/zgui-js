@@ -164,12 +164,15 @@ export async function runPreview({
   out,
   profile = defaultProfile,
   fixture = emptyFixture,
+  hostExecutable = nativeHostBinary,
   width,
   height,
   scale,
   theme,
   timeoutMs,
   maxJsHeapBytes,
+  maxJsHeapUsedBytes,
+  maxJsHeapPostDisposeBytes,
   maxJsStackBytes,
   stderrPath,
   expectedAssertions,
@@ -198,6 +201,10 @@ export async function runPreview({
   if (theme !== undefined) args.push("--theme", theme);
   if (timeoutMs !== undefined) args.push("--timeout-ms", String(timeoutMs));
   if (maxJsHeapBytes !== undefined) args.push("--max-js-heap-bytes", String(maxJsHeapBytes));
+  if (maxJsHeapUsedBytes !== undefined)
+    args.push("--max-js-heap-used-bytes", String(maxJsHeapUsedBytes));
+  if (maxJsHeapPostDisposeBytes !== undefined)
+    args.push("--max-js-heap-post-dispose-bytes", String(maxJsHeapPostDisposeBytes));
   if (maxJsStackBytes !== undefined) args.push("--max-js-stack-bytes", String(maxJsStackBytes));
 
   if (!allowFailure) {
@@ -208,7 +215,7 @@ export async function runPreview({
       throw new Error(`Preview input preflight failed before zgui-host launch: ${error.message}`);
     }
   }
-  const proc = spawnSync(nativeHostBinary, args, {
+  const proc = spawnSync(hostExecutable, args, {
     cwd: workspaceRoot,
     encoding: "utf8",
     env: env ? { ...process.env, ...env } : undefined,

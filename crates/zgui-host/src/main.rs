@@ -22,6 +22,7 @@ mod invocation;
 mod native_tests;
 mod offscreen_capture;
 mod package;
+mod preflight;
 mod preview;
 #[cfg(test)]
 mod reload_tests;
@@ -254,16 +255,13 @@ impl Application {
         if let Some(document) = replacement.document {
             self.reconcile_harness(cx);
             let mut surface = RuntimeSurface::new(&mut self.native, cx, ImageChoice::Live);
-            match &replacement.outcome {
-                ReloadOutcome::Mounted { .. } => self.host.clear_dev_banner(&mut surface, document),
-                ReloadOutcome::Rejected(error) | ReloadOutcome::Fallback(error) => {
-                    self.host.show_dev_banner(
-                        &mut surface,
-                        document,
-                        "Reload rejected",
-                        &error.to_string(),
-                    );
-                }
+            if let ReloadOutcome::Rejected(error) | ReloadOutcome::Fallback(error) = &replacement.outcome {
+                self.host.show_dev_banner(
+                    &mut surface,
+                    document,
+                    "Reload rejected",
+                    &error.to_string(),
+                );
             }
         }
         Some(replacement.outcome)
@@ -755,6 +753,7 @@ Usage: zgui-host [OPTIONS] [-- APP_ARGS...]
        zgui-host msg <APP_ID> [ARGS...]
        zgui-host inspect --socket <PATH> [--op snapshot|tree|profile] [--surface <NAME>]
        zgui-host compile-bytecode --input <JS> --output <QJSB> [--module-name <NAME>]
+       zgui-host preflight --bundle <DIR>
 
 Options:
   -h, --help                   Show this help message and exit
@@ -804,6 +803,7 @@ fn format_version(json_mode: bool) -> String {
             "bytecodeFormat": js_runtime::BYTECODE_FORMAT,
             "quickjsAbi": js_runtime::quickjs_abi_tag(),
             "styleProfile": "lightningcss-v1",
+            "preflight": true,
         })
         .to_string()
     } else {
@@ -911,6 +911,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Some("compile-bytecode") => {
             return run_compile_bytecode(&std::env::args().skip(2).collect::<Vec<_>>());
+        }
+        Some("preflight") => {
+            if let Err(error) = preflight::command(std::env::args_os().skip(2)) {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+            return Ok(());
         }
         _ => {}
     }
@@ -1367,6 +1374,7 @@ mod version_tests {
         assert_eq!(parsed["hostApiVersion"], 1);
         assert_eq!(parsed["schemaVersion"], 2);
         assert_eq!(parsed["styleProfile"], "lightningcss-v1");
+        assert_eq!(parsed["preflight"], true);
         assert!(parsed["platform"].as_str().is_some_and(|p| p.contains('-')));
     }
 }

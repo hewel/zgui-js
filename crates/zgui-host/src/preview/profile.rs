@@ -33,6 +33,8 @@ pub(crate) struct Overrides {
     pub timeout_ms: Option<u64>,
     pub max_js_heap_bytes: Option<usize>,
     pub max_js_stack_bytes: Option<usize>,
+    pub max_js_heap_used_bytes: Option<usize>,
+    pub max_js_heap_post_dispose_bytes: Option<usize>,
 }
 
 pub(crate) struct LoadedProfile {
@@ -136,10 +138,19 @@ pub(crate) struct Limits {
     pub max_frames_per_step: u32,
     pub max_virtual_duration_ms: u64,
     pub max_output_bytes: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "present_integer", skip_serializing_if = "Option::is_none")]
     pub max_js_heap_bytes: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "present_integer", skip_serializing_if = "Option::is_none")]
     pub max_js_stack_bytes: Option<usize>,
+    #[serde(default, deserialize_with = "present_integer", skip_serializing_if = "Option::is_none")]
+    pub max_js_heap_used_bytes: Option<usize>,
+    #[serde(default, deserialize_with = "present_integer", skip_serializing_if = "Option::is_none")]
+    pub max_js_heap_post_dispose_bytes: Option<usize>,
+}
+
+// Omission uses serde's default; a field that's present must be an integer.
+fn present_integer<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<usize>, D::Error> {
+    usize::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -174,6 +185,8 @@ pub(crate) fn read_profile(path: &Path, overrides: &Overrides) -> Result<(PathBu
     if let Some(timeout) = overrides.timeout_ms { profile.limits.max_run_wall_ms = timeout; }
     if let Some(heap_bytes) = overrides.max_js_heap_bytes { profile.limits.max_js_heap_bytes = Some(heap_bytes); }
     if let Some(stack_bytes) = overrides.max_js_stack_bytes { profile.limits.max_js_stack_bytes = Some(stack_bytes); }
+    if let Some(bytes) = overrides.max_js_heap_used_bytes { profile.limits.max_js_heap_used_bytes = Some(bytes); }
+    if let Some(bytes) = overrides.max_js_heap_post_dispose_bytes { profile.limits.max_js_heap_post_dispose_bytes = Some(bytes); }
     validate(&profile)?;
     Ok((profile_path, profile))
 }
@@ -292,6 +305,12 @@ fn validate(profile: &Profile) -> Result<(u32, u32)> {
     }
     if let Some(stack_bytes) = limits.max_js_stack_bytes {
         in_range(stack_bytes as u64, 32_768, 16_777_216, "limits.maxJsStackBytes")?;
+    }
+    if let Some(bytes) = limits.max_js_heap_used_bytes {
+        in_range(bytes as u64, 262_144, 1_073_741_824, "limits.maxJsHeapUsedBytes")?;
+    }
+    if let Some(bytes) = limits.max_js_heap_post_dispose_bytes {
+        in_range(bytes as u64, 262_144, 1_073_741_824, "limits.maxJsHeapPostDisposeBytes")?;
     }
     if let Clock::Virtual { epoch_ms, start_us } = profile.clock {
         in_range(epoch_ms, 0, MAX_EPOCH_MS, "clock.epochMs")?;
@@ -477,6 +496,49 @@ mod tests {
     impl Drop for TempDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
     #[test]
+    fn heap_budgets_resolve_into_the_profile_and_validate_both_bounds() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/profiles/wall-static.json");
+        let baseline = load(&path, &Overrides::default()).unwrap();
+        let options = super::super::doctor_options([
+            "--profile", path.to_str().unwrap(),
+            "--max-js-heap-used-bytes", "262144",
+            "--max-js-heap-post-dispose-bytes", "1073741824",
+        ].into_iter().map(str::to_owned)).unwrap();
+        let resolved = load(&path, &options.overrides).unwrap();
+        assert_eq!(resolved.resolved_json["limits"]["maxJsHeapUsedBytes"], 262_144);
+        assert_eq!(resolved.resolved_json["limits"]["maxJsHeapPostDisposeBytes"], 1_073_741_824);
+        assert_ne!(resolved.digest, baseline.digest);
+
+        let directory = TempDir::new();
+        let declaration = directory.0.join("profile.json");
+        for field in ["maxJsHeapUsedBytes", "maxJsHeapPostDisposeBytes"] {
+            assert!(baseline.resolved_json["limits"].get(field).is_none());
+            for invalid in [262_143, 1_073_741_825] {
+                let mut json = baseline.resolved_json.clone();
+                json["limits"][field] = serde_json::json!(invalid);
+                fs::write(&declaration, serde_json::to_vec(&json).unwrap()).unwrap();
+                let error = read_profile(&declaration, &options.overrides).unwrap_err();
+                assert!(error.message.contains(&format!("limits.{field}")), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn optional_integer_memory_limits_reject_explicit_null() {
+        let directory = TempDir::new();
+        let declaration = directory.0.join("profile.json");
+        let mut profile = serde_json::to_value(default_profile()).unwrap();
+        for field in ["maxJsHeapBytes", "maxJsStackBytes", "maxJsHeapUsedBytes", "maxJsHeapPostDisposeBytes"] {
+            assert!(profile["limits"].as_object_mut().unwrap().insert(field.into(), Value::Null).is_none());
+            fs::write(&declaration, serde_json::to_vec(&profile).unwrap()).unwrap();
+            let error = read_profile(&declaration, &Overrides::default()).unwrap_err();
+            assert_eq!((error.code, error.exit_code), ("E_PROFILE", 2), "{field}: {error}");
+            assert!(error.message.contains("invalid type: null"), "{field}: {error}");
+            profile["limits"].as_object_mut().unwrap().remove(field);
+        }
+    }
+
+    #[test]
     fn clock_variants_are_closed_and_require_exact_integer_times() {
         for invalid in [
             r#"{"mode":"wall","epochMs":0}"#,
@@ -555,7 +617,7 @@ mod tests {
     fn overrides_and_font_order_change_canonical_evidence_digest() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/profiles/wall-static.json");
         let baseline = load(&path, &Overrides::default()).unwrap();
-        let changed = load(&path, &Overrides { width: Some(801), height: Some(601), scale: Some(1.0), theme: Some("light".into()), timeout_ms: Some(1234), max_js_heap_bytes: Some(134_217_728), max_js_stack_bytes: None }).unwrap();
+        let changed = load(&path, &Overrides { width: Some(801), height: Some(601), scale: Some(1.0), theme: Some("light".into()), timeout_ms: Some(1234), max_js_heap_bytes: Some(134_217_728), ..Overrides::default() }).unwrap();
         assert_eq!((changed.physical_width, changed.physical_height), (801, 601));
         assert_eq!(changed.resolved_json["surface"]["width"], 801);
         assert_eq!(changed.resolved_json["theme"], "light");

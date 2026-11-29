@@ -4253,7 +4253,7 @@
   "host": {
     "profile": "debug",
     "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
-    "sourceTreeDigest": "sha256:aec82840f825d766bd9efda88e9c0397ac18ed77a2b0dfb7dd4cd3821295d89e",
+    "sourceTreeDigest": "sha256:e5b3cc92409150840fae581f4c8d7c580f56e3ba3169db49791e95f117d35fa0",
     "sourceTreeScope": "workspace Rust sources, manifests, lockfiles and local native patches; includes test sources",
     "target": "x86_64-unknown-linux-gnu",
     "version": "0.1.4"

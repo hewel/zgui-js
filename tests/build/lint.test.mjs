@@ -298,6 +298,304 @@ test("oxlint rules reject architectural violations with actionable teaching mess
   }
 });
 
+async function lintMemoryFixture(t, rule, source) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-memory-lint-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "memory.tsx");
+  await writeFile(file, source);
+  const { output } = await runOxlint(["--format=json", file]);
+  const { diagnostics } = JSON.parse(output);
+  assert.ok(
+    diagnostics.every(diagnostic => diagnostic.code),
+    output,
+  );
+  return diagnostics
+    .filter(diagnostic => diagnostic.code === `zgui(${rule})`)
+    .sort((a, b) => a.labels[0].span.line - b.labels[0].span.line);
+}
+
+test("oxlint caps individual static payloads in UTF-8 bytes and array slots", async t => {
+  const atLimit = "é".repeat(65536);
+  const tooMany = "0,".repeat(2000) + "0";
+  const messages = await lintMemoryFixture(
+    t,
+    "no-oversized-inline-literal",
+    [
+      `export const largeString = "${atLimit}x";`,
+      `export const largeTemplate = \`${atLimit}x\`;`,
+      `export const largeArray = [${tooMany}];`,
+      `export const fitsString = "${atLimit}";`,
+      `export const fitsTemplate = \`${atLimit}\`;`,
+      `export const fitsArray = [${"0,".repeat(2000)}];`,
+      `export const interpolated = (x: string) => \`${atLimit}x\${x}\`;`,
+      `export const rawTemplate = String.raw\`${atLimit}\\unicode\`;`,
+    ].join("\n"),
+  );
+  assert.deepEqual(
+    messages.map(diagnostic => diagnostic.labels[0].span.line),
+    [1, 2, 3, 8],
+  );
+  for (const { message, severity } of messages) {
+    assert.equal(severity, "error");
+    assert.match(message, /assets\/.*@hewel\/zgui-services/);
+  }
+});
+
+test("oxlint rejects discarding imported disposables only in known ownerless scopes", async t => {
+  const messages = await lintMemoryFixture(
+    t,
+    "no-unowned-disposable-call",
+    `import { createEffect as effect, observeGeometry } from "@hewel/zgui";
+import * as solid from "#solid";
+import { openDatabase as open, watchDirectory } from "@hewel/zgui-services";
+import * as services from "@hewel/zgui-services";
+
+export function setup() {
+  observeGeometry();
+  effect(() => 1, () => { observeGeometry(); });
+  solid.createRenderEffect(() => 1, async () => { await open(); });
+  effect(() => 1, () => watchDirectory());
+  effect(() => 1, () => { const handle = watchDirectory(); handle.close(); });
+  effect(() => 1, () => { solid.createRoot(() => { watchDirectory(); }); });
+}
+export async function run() {
+  await open();
+  services.openKvStore();
+  await open();
+  const handle = await open();
+  use(handle);
+}
+export async function beforeYield() {
+  const runLater = async () => { await wait(); };
+  use(runLater);
+  watchDirectory();
+}
+export function App() {
+  return <control onClick={() => { services["connectUnixSocket"](); }}
+    onPointerDown={() => { use(services.connectUnixSocket()); }} />;
+}
+export function Shadow(open: () => void, services: { connectUnixSocket(): void }) {
+  return <control onClick={() => { open(); services.connectUnixSocket(); }} />;
+}
+export async function branches(ready: boolean) {
+  if (ready) {
+    await wait();
+    watchDirectory();
+  } else {
+    watchDirectory();
+  }
+  watchDirectory();
+}
+`,
+  );
+  assert.deepEqual(
+    messages.map(diagnostic => diagnostic.labels[0].span.line),
+    [8, 9, 16, 17, 27, 36],
+  );
+  for (const { message, severity } of messages) {
+    assert.equal(severity, "error");
+    assert.match(message, /getOwner\(\) === null.*onCleanup.*retain.*(?:close|dispose)/i);
+  }
+});
+
+test("oxlint follows event bindings, nested ownerless callbacks, and async continuations", async t => {
+  const source = `import { createEffect, createRoot, renderApp, runWithOwner } from "@hewel/zgui";
+import * as solid from "#solid";
+import { watchDirectory } from "@hewel/zgui-services";
+function handler() { watchDirectory(); } // report
+const arrow = () => { watchDirectory(); }; // report
+function ordinary() { watchDirectory(); }
+export function App() {
+  const local = () => { watchDirectory(); }; // report
+  const props = {
+    onClick() { watchDirectory(); }, // report
+    onPointerDown: () => { watchDirectory(); }, // report
+    onKeyDown: handler,
+    other: () => { watchDirectory(); },
+    once: () => { watchDirectory(); },
+    only: () => { watchDirectory(); },
+    online: () => { watchDirectory(); },
+    onboarding: () => { watchDirectory(); },
+  };
+  use(props, ordinary);
+  function shadowed() { watchDirectory(); } // report
+  use(<control onClick={shadowed} />);
+  return <control onClick={handler} onPointerDown={arrow} onKeyDown={local}
+    on:click={() => {
+      watchDirectory(); // report
+    }}
+    once={() => { watchDirectory(); }} />;
+}
+export function Shadow() {
+  const handler = () => { watchDirectory(); };
+  function shadowed() { watchDirectory(); }
+  use(shadowed);
+  return <control ref={handler} />;
+}
+export function Nested() {
+  return <control onClick={() => {
+    [1].forEach(() => { watchDirectory(); }); // report
+    createRoot(() => { [1].forEach(() => { watchDirectory(); }); });
+    runWithOwner(owner, () => { watchDirectory(); });
+    renderApp(() => { watchDirectory(); return <text />; }, root);
+    solid.createMemo(() => { watchDirectory(); return 1; });
+    const later = () => { watchDirectory(); };
+    use(later);
+  }} />;
+}
+createEffect(() => 1, () => {
+  [1].forEach(() => { watchDirectory(); }); // report
+  createRoot(() => { watchDirectory(); });
+});
+export async function run() {
+  watchDirectory();
+  await wait();
+  [1].forEach(() => { watchDirectory(); }); // report
+  createRoot(() => { watchDirectory(); });
+  runWithOwner(owner, () => { watchDirectory(); });
+  renderApp(() => { watchDirectory(); return <text />; }, root);
+  solid.renderShell(() => { watchDirectory(); return <text />; }, root);
+  createEffect(() => { watchDirectory(); return 1; }, use);
+  solid.createRenderEffect(() => { watchDirectory(); return 1; }, use);
+  createRoot(async () => {
+    await wait();
+    watchDirectory(); // report
+  });
+}
+export function ShadowOwner(runWithOwner) {
+  return <control onClick={() => {
+    runWithOwner(owner, () => { watchDirectory(); }); // report
+  }} />;
+}
+export async function iterate(stream) {
+  watchDirectory();
+  for await (const item of stream) {
+    use(item);
+    watchDirectory(); // report
+    [1].forEach(() => { watchDirectory(); }); // report
+    createRoot(() => { watchDirectory(); });
+  }
+  watchDirectory(); // report
+}
+export const sequence = async () => (
+  watchDirectory(),
+  await wait(),
+  watchDirectory(), // report
+  0
+);
+export const retainedSequence = async () => (await wait(), watchDirectory());
+export const beforeSequence = async () => (watchDirectory(), await wait());
+export async function conditional(ready) {
+  if (ready) await wait();
+  watchDirectory();
+  ready && (await wait(), watchDirectory(), 0); // report
+}
+`;
+  const messages = await lintMemoryFixture(t, "no-unowned-disposable-call", source);
+  assert.deepEqual(
+    messages.map(diagnostic => diagnostic.labels[0].span.line),
+    source.split("\n").flatMap((line, i) => (line.endsWith("// report") ? [i + 1] : [])),
+  );
+});
+
+test("oxlint rejects unbounded effect appends only when the same effect tracks the signal", async t => {
+  const source = `import { createEffect as effect, createSignal, untrack } from "@hewel/zgui";
+import * as solid from "#solid";
+export function setup() {
+  const [items, replace] = createSignal<number[]>([]);
+  const [other, replaceOther] = solid.createSignal<number[]>([]);
+  effect(() => { replace([...items(), 1]); }); // report
+  solid.createRenderEffect(() => items(), () => { replace(prev => [...prev, 1]); }); // report
+  effect(() => items(), () => { replace(prev => { return [...prev, 1]; }); }); // report
+  effect(() => items(), () => { replace([...items(), 1]); }); // report
+  effect(() => { replace(prev => [...prev, 1]); items(); }); // report
+  effect(() => items(), () => { replace(prev => [...prev, 1].slice(-20)); });
+  effect(() => items(), () => { replace(prev => [...prev.slice(-20), 1]); });
+  effect(() => { replace([...items(), 1].slice(-20)); });
+  effect(() => items(), () => { replace(prev => [...prev]); });
+  effect(() => other(), () => { replace(prev => [...prev, 1]); });
+  effect(() => items(), () => { replaceOther(prev => [...prev, 1]); });
+  effect(() => untrack(() => items()), () => { replace(prev => [...prev, 1]); });
+  effect(() => () => items(), () => { replace(prev => [...prev, 1]); });
+  effect(() => items(), () => { const later = () => replace(prev => [...prev, 1]); use(later); });
+  effect(() => items(), () => { replace(prev => { { const prev = []; return [...prev, 1]; } }); });
+  effect(() => { const items = () => []; replace([...items(), 1]); });
+  effect(() => { const replace = (_value: number[]) => {}; replace([...items(), 1]); });
+  { const effect = (run: () => void) => run(); effect(() => { replace([...items(), 1]); }); }
+}
+`;
+  const messages = await lintMemoryFixture(t, "no-unbounded-effect-append", source);
+  const reportedLines = source
+    .split("\n")
+    .flatMap((line, i) => (line.endsWith("// report") ? [i + 1] : []));
+  assert.deepEqual(
+    messages.map(diagnostic => diagnostic.labels[0].span.line),
+    reportedLines,
+  );
+  for (const { message, severity } of messages) {
+    assert.equal(severity, "error");
+    assert.match(message, /items\(\).*\.slice\(/);
+  }
+});
+
+test("oxlint recognizes explicit effect dependencies and only genuine append bounds", async t => {
+  const source = `import { createEffect, createRenderEffect, createSignal } from "@hewel/zgui";
+export function setup(ready: boolean) {
+  const [items, setItems] = createSignal<number[]>([]);
+  const [other] = createSignal<number[]>([]);
+  const LIMIT = 100;
+  createEffect(items, () => { setItems(prev => [...prev, 1]); }); // report
+  createRenderEffect([items, other], () => { setItems(prev => [...prev, 1]); }); // report
+  createEffect(other, () => { setItems(prev => [...prev, 1]); });
+  createEffect(() => items(), () => { if (items().length < LIMIT) setItems(prev => [...prev, 1]); });
+  createEffect(items, () => { if (items().length >= LIMIT) return; setItems(prev => [...prev, 1]); });
+  createEffect(items, () => { setItems(prev => prev.length < LIMIT ? [...prev, 1] : prev); });
+  createEffect(items, () => { setItems(prev => { if (prev.length >= LIMIT) return prev; return [...prev, 1]; }); });
+  createEffect(items, () => { setItems(prev => { if (LIMIT > prev.length) return [...prev, 1]; return prev; }); });
+  createEffect(items, () => { setItems(prev => prev.length >= LIMIT ? prev : [...prev, 1]); });
+  createEffect(items, () => { if (!(items().length >= LIMIT)) setItems(prev => [...prev, 1]); });
+  createEffect(items, () => { if (items().length < LIMIT && ready) setItems(prev => [...prev, 1]); });
+  createEffect(items, () => { if (items().length >= LIMIT || ready) return; setItems(prev => [...prev, 1]); });
+  createEffect(items, () => { items().length < LIMIT && setItems(prev => [...prev, 1]); });
+  createEffect(items, () => { const count = items().length; if (count < LIMIT) setItems(prev => [...prev, 1]); });
+  createEffect(items, () => { setItems(prev => { const count = prev.length; if (count >= LIMIT) return prev; return [...prev, 1]; }); });
+  createEffect(items, () => { if (items()["length"] <= LIMIT) setItems(prev => [...prev, 1]); });
+  createEffect(items, () => { if (LIMIT < items().length) return; setItems(prev => [...prev, 1]); });
+  createEffect(items, () => { if (items().length !== LIMIT) return; setItems(prev => [...prev, 1]); });
+  createEffect(items, () => { if (items().length >= LIMIT) use(items()); else setItems(prev => [...prev, 1]); });
+  createEffect(items, () => { if (items().length < LIMIT || items().length === LIMIT) setItems(prev => [...prev, 1]); });
+  createEffect(items, () => { items().length >= LIMIT || setItems(prev => [...prev, 1]); });
+  createEffect(items, () => { if (items().length === LIMIT) setItems(prev => [...prev, 1]); });
+  createEffect(items, () => { if (items().length > LIMIT) setItems(prev => [...prev, 1]); }); // report
+  createEffect(items, () => { if (other().length < LIMIT) setItems(prev => [...prev, 1]); }); // report
+  createEffect(items, () => { if (items().length < LIMIT || ready) setItems(prev => [...prev, 1]); }); // report
+  createEffect(items, () => { if (items().length >= LIMIT && ready) return; setItems(prev => [...prev, 1]); }); // report
+  createEffect(items, () => { if (items().length < LIMIT) return; setItems(prev => [...prev, 1]); }); // report
+  createEffect(items, () => { setItems(prev => prev.length > LIMIT ? [...prev, 1] : prev); }); // report
+  createEffect(items, () => { if (ready) { if (items().length >= LIMIT) return; } setItems(prev => [...prev, 1]); }); // report
+  createEffect(items, () => { if (ready) use(items().length < LIMIT); setItems(prev => [...prev, 1]); }); // report
+  createEffect(items, () => { if (items().length < LIMIT) use(items()); setItems(prev => [...prev, 1]); }); // report
+  createEffect(items, () => { setItems(prev => { { const prev = []; if (prev.length >= LIMIT) return prev; } return [...prev, 1]; }); }); // report
+  createEffect(items, () => { const count = other().length; if (count < LIMIT) setItems(prev => [...prev, 1]); }); // report
+  createEffect(items, () => { if (items().length !== LIMIT) setItems(prev => [...prev, 1]); }); // report
+  createEffect(items, () => { if (items().length >= LIMIT) setItems(prev => [...prev, 1]); }); // report
+  createEffect(items, () => { if (LIMIT <= items().length) setItems(prev => [...prev, 1]); }); // report
+  createEffect(items, () => { if (!(items().length < LIMIT)) setItems(prev => [...prev, 1]); }); // report
+  createEffect(items, () => { if (items().length < Infinity) setItems(prev => [...prev, 1]); }); // report
+  createEffect(items, () => { setItems(prev => ready ? [...prev, 1] : [...prev, 2]); }); // report
+  createEffect(items, () => { let count = items().length; count = 0; if (count < LIMIT) setItems(prev => [...prev, 1]); }); // report
+  createEffect(items, () => { if (items().length ?? ready) setItems(prev => [...prev, 1]); }); // report
+  { const items = () => []; createEffect(items, () => { setItems(prev => [...prev, 1]); }); }
+  createEffect(items, () => { setItems(prev => ready ? [...prev, 1] : [...prev, 2].slice(-LIMIT)); }); // report
+}
+`;
+  const messages = await lintMemoryFixture(t, "no-unbounded-effect-append", source);
+  assert.deepEqual(
+    messages.map(diagnostic => diagnostic.labels[0].span.line),
+    source.split("\n").flatMap((line, i) => (line.endsWith("// report") ? [i + 1] : [])),
+  );
+});
+
 const forbiddenCleanupRule = "zgui(no-cleanup-in-forbidden-scope)";
 
 test("oxlint distinguishes tracked cleanup failures from ownerless effect apply callbacks", async t => {

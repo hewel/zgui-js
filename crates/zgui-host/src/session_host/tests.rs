@@ -1028,6 +1028,10 @@ struct LockedShell {
 
 impl LockedShell {
     fn new(package: &Fixture) -> Self {
+        Self::with_dev(package, false)
+    }
+
+    fn with_dev(package: &Fixture, dev: bool) -> Self {
         use zgui::{geom::{DevicePx, Point, Size}, platform::{AppHandler, MonitorInfo, PlatformCapabilities, PlatformCx}};
         let mut runtime = zgui::runtime::App::new()
             .with_renderer(Box::new(|_, target| {
@@ -1049,6 +1053,8 @@ impl LockedShell {
             SessionPolicy::live(host_services::Executor::new(2, 64).expect("create service executor")),
             RecoveryPolicy::Propagate, SurfaceOpacity::Transparent);
         host.set_pure_shell(zgui::app::Fonts::shipped_only());
+        host.set_dev_state(dev);
+        host.set_dev_banner_enabled(dev);
         let mut fixture = Self { host, runtime, cx, monitors };
         for _ in 0..2 { fixture.turn().expect("lock and attach the UI"); }
         fixture.assert_locked();
@@ -2394,4 +2400,236 @@ fn ime_preedit_protects_keys_and_escape_dismiss_until_commit() {
     let report = session.retire();
     assert!(report.failure.is_none(), "teardown failed: {:?}", report.failure);
     assert_eq!(report.counts.callbacks, 0, "all listeners cleaned up");
+}
+
+fn displayed_banner(native: &Native) -> Option<(NodeId, zgui::view::Semantics)> {
+    let parent = native.region.dom.parent(native.region.root_anchor.get())?;
+    native.backend.children(parent).into_iter().find_map(|node| {
+        let test_id = native.backend.attribute(node, zgui::view::AttrName::new("data-testid"));
+        (test_id.as_deref() == Some("zgui-dev-banner"))
+            .then(|| (node, native.backend.semantics(node).expect("accessible banner")))
+    })
+}
+
+fn dismiss_banner(native: &Native, banner: NodeId) {
+    let header = native.backend.children(banner)[0];
+    let button = native.backend.children(header)[1];
+    click_node(native, button);
+}
+
+fn click_node(native: &Native, button: NodeId) {
+    use zgui::{geom::{CssPx, Point}, view::{DiscardCommands, EventControl, EventCx}, vocab::{EventKind, Modifiers, Payload, Phase, PointerEvent, Timestamp}};
+    let listener = {
+        let doc = native.backend.document();
+        let key = doc.store().key_of(native.backend.index_of(button));
+        doc.store().columns().listeners.get(key).unwrap().iter().next().unwrap().id
+    };
+    let payload = Payload::Pointer(PointerEvent::mouse(Point::new(CssPx(1.0), CssPx(1.0))));
+    native.backend.handler(listener).unwrap()(&mut EventCx::new(
+        EventKind::Click, button, button, Phase::Target, Modifiers::NONE, Timestamp::ORIGIN,
+        &payload, &EventControl::new(), &mut DiscardCommands,
+    ));
+}
+
+#[test]
+fn dev_heap_banner_ratchets_and_never_displaces_a_build_error() {
+    use zgui::vocab::Role;
+    let fixture = Fixture::new(r#"
+        export const hostApiVersion = 1;
+        export function mount() {
+            const retained = [];
+            setTimeout(() => retained.push(new Uint8Array(48 * 1024 * 1024)), 1);
+            setTimeout(() => retained.push(new Uint8Array(1 * 1024 * 1024)), 2);
+            setTimeout(() => retained.push(new Uint8Array(6 * 1024 * 1024)), 3);
+            return () => { retained.length = 0; };
+        }
+    "#, "");
+    for build_error in [false, true] {
+        let mut native = Native::new(RecoveryPolicy::Fallback, SessionModule::package(fixture.package()));
+        native.host.set_dev_state(true);
+        native.host.set_dev_banner_enabled(true);
+        native.attach();
+        let document = native.region.document;
+        if build_error {
+            native.host.show_dev_banner(&mut native.surface, document, "Build failed", "type error");
+        }
+        let tick = |native: &mut Native| {
+            native.stub.advance(Duration::from_millis(1));
+            native.host.checkpoint(&mut native.surface, no_retry()).unwrap();
+        };
+        tick(&mut native);
+        let (node, semantics) = displayed_banner(&native).expect("75% or build banner");
+        assert_eq!(semantics.role, if build_error { Role::Alert } else { Role::Status });
+        if !build_error {
+            dismiss_banner(&native, node);
+        }
+        tick(&mut native);
+        assert_eq!(displayed_banner(&native).map(|(node, _)| node), build_error.then_some(node));
+        tick(&mut native);
+        let (critical, semantics) = displayed_banner(&native).expect("85% or build banner");
+        assert_eq!(semantics.role, Role::Alert);
+        if build_error {
+            assert_eq!(critical, node);
+            assert_eq!(semantics.label.as_deref(), Some("Build failed"));
+            native.host.clear_dev_banner(&mut native.surface, document);
+        } else {
+            assert_ne!(critical, node);
+            dismiss_banner(&native, critical);
+        }
+        tick(&mut native);
+        assert!(displayed_banner(&native).is_none(), "a consumed warning must not reappear");
+    }
+}
+
+#[test]
+fn dev_child_banner_requires_more_than_500_children_and_finds_the_first_annotated_child() {
+    use zgui::vocab::Role;
+    let fixture = Fixture::new(r#"
+        export const hostApiVersion = 1;
+        export function mount(root) {
+            const parent = __zgui.createElement('column');
+            __zgui.insertNode(parent, __zgui.createTextNode('unannotated marker'), null);
+            const annotated = __zgui.createElement('box');
+            __zgui.setProperty(annotated, 'data-zgui-source', 'src/list.tsx:7:3');
+            __zgui.insertNode(parent, annotated, null);
+            for (let i = 2; i < 500; i++) __zgui.insertNode(parent, __zgui.createElement('box'), null);
+            __zgui.insertNode(root, parent, null);
+            setTimeout(() => __zgui.insertNode(parent, __zgui.createElement('box'), null), 1);
+            setTimeout(() => __zgui.insertNode(parent, __zgui.createElement('box'), null), 2);
+            return () => __zgui.clearRoot(root);
+        }
+    "#, "");
+    for dev in [false, true] {
+        let mut native = Native::new(RecoveryPolicy::Fallback, SessionModule::package(fixture.package()));
+        native.host.set_dev_state(dev);
+        native.host.set_dev_banner_enabled(dev);
+        native.attach();
+        native.host.checkpoint(&mut native.surface, no_retry()).unwrap();
+        assert!(displayed_banner(&native).is_none(), "500 children are allowed");
+        native.stub.advance(Duration::from_millis(1));
+        native.host.checkpoint(&mut native.surface, no_retry()).unwrap();
+        if dev {
+            let (banner, semantics) = displayed_banner(&native).expect("501 children warn in dev");
+            assert_eq!(semantics.role, Role::Status);
+            let text = native.backend.text_content(banner);
+            assert!(text.contains("501") && text.contains("src/list.tsx:7:3") && text.contains("VirtualList"), "{text}");
+            dismiss_banner(&native, banner);
+        }
+        native.stub.advance(Duration::from_millis(1));
+        native.host.checkpoint(&mut native.surface, no_retry()).unwrap();
+        assert!(displayed_banner(&native).is_none(), "only one warning per generation");
+    }
+}
+
+#[test]
+fn primary_mount_and_reload_show_synchronous_warnings_without_a_checkpoint() {
+    let candidate = |label| Fixture::new(&format!(r#"
+        export const hostApiVersion = 1;
+        export function mount(root) {{
+            const list = __zgui.createElement('column');
+            __zgui.setProperty(list, 'data-zgui-source', '{label}');
+            for (let i = 0; i < 501; i++) __zgui.insertNode(list, __zgui.createElement('box'), null);
+            __zgui.insertNode(root, list, null);
+            return () => __zgui.clearRoot(root);
+        }}
+    "#), "");
+    let first = candidate("src/initial.tsx:1");
+    let mut native = Native::new(RecoveryPolicy::Fallback, SessionModule::package(first.package()));
+    native.host.set_dev_state(true);
+    native.host.set_dev_banner_enabled(true);
+    native.attach();
+    let (banner, _) = displayed_banner(&native).expect("initial mount shows its warning");
+    assert!(native.backend.text_content(banner).contains("src/initial.tsx:1"));
+
+    let document = native.region.document;
+    native.host.show_dev_banner(&mut native.surface, document, "Reload rejected", "previous failure");
+    let second = candidate("src/reload.tsx:2");
+    let outcome = native.host.mount_module(&mut native.surface, native.waker.clone(), document, SessionModule::package(second.package()), &no_retry());
+    assert!(matches!(outcome, ReloadOutcome::Mounted { .. }), "{outcome:?}");
+    let (banner, _) = displayed_banner(&native).expect("successful reload shows the new warning");
+    assert!(native.backend.text_content(banner).contains("src/reload.tsx:2"));
+}
+
+#[test]
+fn input_dispatch_records_heap_watermark_before_the_release_microtask() {
+    let fixture = Fixture::new(r#"
+        export const hostApiVersion = 1;
+        export function mount(root) {
+            const button = __zgui.createElement('control');
+            let buffer;
+            __zgui.setProperty(button, 'onClick', () => {
+                buffer = new Uint8Array(49 * 1024 * 1024);
+                queueMicrotask(() => {
+                    if (!buffer) throw Error('missing click allocation');
+                    buffer = null;
+                });
+            });
+            __zgui.insertNode(root, button, null);
+            return () => __zgui.clearRoot(root);
+        }
+    "#, "");
+    let mut native = Native::new(RecoveryPolicy::Fallback, SessionModule::package(fixture.package()));
+    native.host.set_dev_state(true);
+    native.host.set_dev_banner_enabled(true);
+    native.attach();
+    let session = native.session();
+    assert!(session.take_dev_warning().is_none());
+    click_node(&native, native.backend.children(native.region.root)[0]);
+    let (_, warning) = session.take_dev_warning().expect("dispatch records the watermark synchronously");
+    assert_eq!(warning.title, "High QuickJS heap");
+    native.host.checkpoint(&mut native.surface, no_retry()).unwrap();
+    let telemetry = session.retire().telemetry.unwrap();
+    assert!(telemetry.js_heap_bytes >= 49 * 1024 * 1024);
+    assert!(telemetry.js_heap_live_bytes < 4 * 1024 * 1024);
+}
+
+#[test]
+fn lock_children_do_not_warn_or_consume_the_normal_shell_surface_budget() {
+    const CHILD: &str = "ZGUI_TEST_LOCK_CHILD_WARNINGS";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "session_host::tests::lock_children_do_not_warn_or_consume_the_normal_shell_surface_budget", "--nocapture"])
+            .env(CHILD, "1")
+            .output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{}\n{stderr}", String::from_utf8_lossy(&output.stdout));
+        let warnings: Vec<_> = stderr.lines().filter(|line| line.starts_with("dev-dom-warning:")).collect();
+        assert_eq!(warnings.len(), 1, "{stderr}");
+        assert!(warnings[0].contains("src/panel.tsx:1") && !stderr.contains("src/lock.tsx:1"), "{stderr}");
+        return;
+    }
+    let package = lock_package(r#"
+        export const hostApiVersion = 1;
+        let lock;
+        function populate(source) {
+            return (root, bridge) => {
+                const list = bridge.createElement('column');
+                bridge.setProperty(list, 'data-zgui-source', source);
+                for (let i = 0; i < 501; i++) bridge.insertNode(list, bridge.createElement('box'), null);
+                bridge.insertNode(root, list, null);
+                return () => bridge.clearRoot(root);
+            };
+        }
+        export function mount() {
+            lock = __zguiShell.requestSessionLock(() => {});
+            __zguiShell.openLock('locker', 'A', populate('src/lock.tsx:1'));
+            return () => lock.unsubscribe();
+        }
+        export function unlock() { lock.unlock(); }
+        export function openPanel() { __zguiShell.openLayer('panel', {}, populate('src/panel.tsx:1')); }
+    "#);
+    let mut fixture = LockedShell::with_dev(&package, true);
+    let session = fixture.session();
+    let (_, lock) = session.mount_regions().pop().expect("lock surface mounted");
+    assert!(lock.is_lock_surface());
+    assert_eq!(lock.bridge.live_count(), 502, "the lock list really mounted");
+    assert!(!fixture.host.has_dev_banner(lock.region.document));
+
+    session.invoke("unlock").unwrap();
+    fixture.turn().unwrap();
+    assert_eq!(fixture.cx.session_lock_snapshot().unlock_count, 1);
+    session.invoke("openPanel").unwrap();
+    fixture.turn().unwrap();
+    let (_, panel) = session.mount_regions().into_iter().find(|(name, _)| name == "panel").expect("normal layer mounted");
+    assert!(fixture.host.has_dev_banner(panel.region.document));
 }

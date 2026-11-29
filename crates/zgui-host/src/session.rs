@@ -2,6 +2,7 @@ pub(crate) mod activation;
 pub(crate) mod window_control;
 
 use crate::runtime_capabilities::ResolvedCapabilities;
+use crate::dev_banner::BannerSeverity;
 use crate::{
     assets::{AssetSource, ContractFailure, MAX_SAFE_ID},
     bytecode_cache::BytecodeCache,
@@ -186,11 +187,14 @@ pub(crate) struct SessionPolicy {
     deadline: Option<Rc<Cell<Instant>>>,
     environment: Option<Rc<Environment>>,
     strict_rejections: bool,
+    package_preflight: bool,
     assets: AssetSource,
     launch: crate::work::Launch,
     socket_bindings: Option<Rc<BTreeMap<String, String>>>,
     reduced_motion: Option<bool>,
     teardown_reporter: Option<TeardownReporter>,
+    retired_telemetry: Option<Rc<Cell<Option<RuntimeTelemetry>>>>,
+    sample_peak_heap: bool,
     session_lock: Option<SessionLockState>,
     dev_state: bool,
     hydrated_dev_state: Option<DevStateSnapshot>,
@@ -212,11 +216,14 @@ impl SessionPolicy {
             deadline: None,
             environment: None,
             strict_rejections: false,
+            package_preflight: false,
             assets: AssetSource::Live(executor),
             launch: Default::default(),
             socket_bindings: None,
             reduced_motion: None,
             teardown_reporter: None,
+            retired_telemetry: None,
+            sample_peak_heap: false,
             session_lock: None,
             dev_state: false,
             hydrated_dev_state: None,
@@ -236,18 +243,30 @@ impl SessionPolicy {
         environment: Rc<Environment>,
         fixtures: Rc<crate::assets::fixture::FixtureRuntime>,
     ) -> Self {
+        Self::fixture(limits, Some(deadline), environment, fixtures)
+    }
+
+    fn fixture(
+        limits: RuntimeLimits,
+        deadline: Option<Rc<Cell<Instant>>>,
+        environment: Rc<Environment>,
+        fixtures: Rc<crate::assets::fixture::FixtureRuntime>,
+    ) -> Self {
         Self {
             limits,
             memory_limit_override: None,
             stack_limit_override: None,
-            deadline: Some(deadline),
+            deadline,
             environment: Some(environment),
             strict_rejections: true,
+            package_preflight: false,
             assets: AssetSource::Fixture(fixtures),
             launch: Default::default(),
             socket_bindings: None,
             reduced_motion: Some(false),
             teardown_reporter: None,
+            retired_telemetry: None,
+            sample_peak_heap: false,
             session_lock: None,
             dev_state: false,
             hydrated_dev_state: None,
@@ -257,6 +276,18 @@ impl SessionPolicy {
             safe_base_shell: false,
             last_overlay_failure: None,
             capture_registry: None,
+        }
+    }
+
+    pub(crate) fn package_preflight() -> Self {
+        let environment = Environment::new(Arc::new(zgui::platform::VirtualClock::new()), Some(0), 1);
+        let fixtures = crate::assets::fixture::FixtureRuntime::new(
+            crate::assets::fixture::FixtureDefinition::package_preflight(),
+            Rc::clone(&environment),
+        );
+        Self {
+            package_preflight: true,
+            ..Self::fixture(RuntimeLimits::default(), None, environment, fixtures)
         }
     }
     /// Install the explicit launch bindings shared by all live candidates.
@@ -308,6 +339,16 @@ impl SessionPolicy {
         registry: Option<crate::offscreen_capture::CaptureRegistry>,
     ) -> Self {
         self.capture_registry = registry;
+        self
+    }
+
+    pub(crate) fn with_preview_telemetry(
+        mut self,
+        retired: Rc<Cell<Option<RuntimeTelemetry>>>,
+        sample_peak_heap: bool,
+    ) -> Self {
+        self.retired_telemetry = Some(retired);
+        self.sample_peak_heap = sample_peak_heap;
         self
     }
 
@@ -422,6 +463,49 @@ pub(crate) struct ResourceCounts {
     pub engine_alive: bool,
 }
 
+impl ResourceCounts {
+    fn warning_detail(&self) -> String {
+        use std::fmt::Write as _;
+
+        let mut detail = format!("nodes={} callbacks={}", self.nodes, self.callbacks);
+        for (name, count) in [
+            ("wrappers", self.wrappers),
+            ("focusTraps", self.focus_traps),
+            ("scrollLocks", self.scroll_locks),
+            ("timers", self.timers),
+            ("frameCallbacks", self.frame_callbacks),
+            ("requests", self.requests),
+            ("imageHandles", self.image_handles),
+            ("frameStreams", self.frame_streams),
+            ("importedFrameFds", self.imported_frame_fds),
+            ("unixSockets", self.unix_sockets),
+            ("childProcesses", self.child_processes),
+            ("controlListeners", self.control_listeners),
+            ("sqliteDatabases", self.sqlite_databases),
+            ("sqliteTransactions", self.sqlite_transactions),
+            ("fileHandles", self.file_handles),
+            ("fsWatchers", self.fs_watchers),
+            ("systemFileHandles", self.system_file_handles),
+            ("fileJobs", self.file_jobs),
+            ("fileConflicts", self.file_conflicts),
+            ("volumeWatchers", self.volume_watchers),
+            ("httpRequests", self.http_requests),
+            ("eventStreams", self.event_streams),
+            ("webSockets", self.web_sockets),
+            ("activeDrags", self.active_drags),
+            ("canvasScenes", self.canvas_scenes),
+            ("workers", self.workers),
+            ("shellSurfaces", self.shell_surfaces),
+            ("fonts", self.fonts),
+        ] {
+            if count != 0 {
+                write!(detail, " {name}={count}").expect("write to String");
+            }
+        }
+        detail
+    }
+}
+
 fn is_zero(value: &usize) -> bool {
     *value == 0
 }
@@ -468,7 +552,7 @@ impl ProcessMemory {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RuntimeTelemetry {
     pub max_entry_duration: Duration,
-    /// Peak QuickJS heap observed while the session was live (mount / pre-disposal).
+    /// Peak QuickJS heap observed before disposal, including rejected bootstraps.
     pub js_heap_bytes: u64,
     /// Live QuickJS heap sampled immediately before teardown disposers ran.
     pub js_heap_live_bytes: u64,
@@ -482,6 +566,19 @@ pub(crate) struct RuntimeTelemetry {
 }
 
 impl RuntimeTelemetry {
+    fn live(engine: &JsRuntime) -> Self {
+        let live = engine.memory_usage_bytes();
+        Self {
+            max_entry_duration: engine.max_entry_duration(),
+            js_heap_bytes: live.max(engine.peak_memory_usage_bytes()),
+            js_heap_live_bytes: live,
+            js_memory_limit_bytes: engine.memory_limit_bytes(),
+            js_stack_limit_bytes: engine.stack_limit_bytes(),
+            ..Self::default()
+        }
+    }
+
+    // Combine completed generations, not intermediate samples within a generation.
     pub(crate) fn merge(current: Option<Self>, next: Option<Self>) -> Option<Self> {
         match (current, next) {
             (None, other) | (other, None) => other,
@@ -528,6 +625,20 @@ enum Startup {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum DevHeapWatermark {
+    #[default]
+    Normal,
+    Warning75,
+    Critical85,
+}
+
+pub(crate) struct DevWarning {
+    pub(crate) severity: BannerSeverity,
+    pub(crate) title: &'static str,
+    pub(crate) detail: String,
+}
+
 pub(crate) struct Session {
     // All persistent JS roots precede the engine and drain before it drops.
     disposer: RefCell<Option<Persistent<Function<'static>>>>,
@@ -551,6 +662,8 @@ pub(crate) struct Session {
     reported_unregistered_fonts: RefCell<std::collections::BTreeSet<String>>,
     pub(crate) fonts: Fonts,
     telemetry: Cell<Option<RuntimeTelemetry>>,
+    dev_heap_watermark: Cell<DevHeapWatermark>,
+    dev_warning: RefCell<Option<DevWarning>>,
     pub(crate) shutdown_started: Cell<bool>,
     mount_started: Cell<bool>,
     staged: Cell<bool>,
@@ -677,7 +790,6 @@ impl Session {
         if let Some(stack_limit_bytes) = policy.stack_limit_override {
             effective_limits.stack_limit_bytes = stack_limit_bytes;
         }
-        let mut engine = JsRuntime::new(effective_limits)?;
         let mut font_families = std::collections::BTreeSet::new();
         for sheet in &combined_styles {
             let summary = zgui_style::preflight_stylesheet(&sheet.css).map_err(|error| {
@@ -718,13 +830,19 @@ impl Session {
                 });
             }
         }
+        let mut engine = JsRuntime::new(effective_limits)?;
+        engine.set_track_peak_memory(policy.dev_state_enabled() || policy.sample_peak_heap);
         if let Some(deadline) = &policy.deadline {
             engine.set_enclosing_deadline(deadline.clone());
         }
         let mut extension_module_provider: Option<Rc<dyn js_runtime::VerifiedModuleProvider>> =
             None;
         let session = Rc::new_cyclic(|weak: &Weak<Self>| {
-            let bridges = Rc::new(BridgeGroup::new());
+            let bridges = Rc::new(if policy.dev_state_enabled() {
+                BridgeGroup::with_large_children_warnings()
+            } else {
+                BridgeGroup::new()
+            });
             let contract = if policy.strict_rejections {
                 ContractPolicy::Sticky
             } else {
@@ -900,12 +1018,14 @@ impl Session {
                 retirement_reported: Cell::new(false),
                 shell_stylesheets: RefCell::new(Vec::new()),
                 telemetry: Cell::new(None),
+                dev_heap_watermark: Cell::default(),
+                dev_warning: RefCell::new(None),
                 shutdown_started: Cell::new(false),
                 mount_started: Cell::new(false),
                 staged: Cell::new(false),
                 stylesheet_installed: Cell::new(false),
                 contract_reported: Cell::new(false),
-                font_leases: RefCell::new(Vec::new()),
+                font_leases: RefCell::new(font_leases),
                 reported_unregistered_fonts: RefCell::new(std::collections::BTreeSet::new()),
                 fonts,
                 generation,
@@ -923,47 +1043,71 @@ impl Session {
                 notifications_after: Cell::new(0),
             }
         });
+        let result = session.mark_reported(session.bootstrap(&mut engine, extension_module_provider));
+        if let Err(error) = result {
+            // No root disposer ran: the only budget-relevant sample is the rejected runtime's peak.
+            if let Some(retired) = &session.policy.retired_telemetry {
+                retired.set(RuntimeTelemetry::merge(
+                    retired.get(),
+                    Some(RuntimeTelemetry {
+                        js_heap_bytes: engine.peak_memory_usage_bytes(),
+                        ..RuntimeTelemetry::default()
+                    }),
+                ));
+            }
+            // Release host-held JS roots while the local runtime is still alive.
+            session.dispose([]);
+            return Err(error);
+        }
+        *session.engine.borrow_mut() = Some(engine);
+        Ok(session)
+    }
+
+    fn bootstrap(
+        self: &Rc<Self>,
+        engine: &mut JsRuntime,
+        extension_module_provider: Option<Rc<dyn js_runtime::VerifiedModuleProvider>>,
+    ) -> Result<()> {
         engine.with_context(|ctx| {
-            if let Some(environment) = &session.policy.environment {
+            if let Some(environment) = &self.policy.environment {
                 environment.install(&ctx)?;
             }
-            if let Some(primary) = &session.primary {
+            if let Some(primary) = &self.primary {
                 let api = primary.bridge.api(&ctx)?;
-                session
+                self
                     .work
                     .install_region_frame_api(&api, primary.region.host.clone())?;
-                session
+                self
                     .window_controls
                     .install_region_window_api(&api, primary.surface, true)?;
                 ctx.globals().set("__zgui", api)?;
                 ctx.globals().set("mountRoot", primary.bridge.root(&ctx)?)?;
             }
-            let shell_api = session.shell.install(&ctx)?;
-            session.shell.install_stylesheet_api(&shell_api, &session)?;
-            session.install_activation_api(&shell_api)?;
-            session.install_dnd(&ctx)?;
-            if let Some(dev_state) = &session.dev_state {
+            let shell_api = self.shell.install(&ctx)?;
+            self.shell.install_stylesheet_api(&shell_api, self)?;
+            self.install_activation_api(&shell_api)?;
+            self.install_dnd(&ctx)?;
+            if let Some(dev_state) = &self.dev_state {
                 DevStateStore::install(dev_state, &ctx)?;
             }
-            if let Some(shell_host) = &session.shell_host {
+            if let Some(shell_host) = &self.shell_host {
                 shell_host.install(&ctx)?;
             }
-            session.work.install(&ctx)
+            self.work.install(&ctx)
         })?;
         if let Some(provider) = extension_module_provider {
             engine.set_module_provider(provider);
-        } else if let Some(package) = session.module.as_package() {
+        } else if let Some(package) = self.module.as_package() {
             engine.set_module_provider(package.module_provider());
         }
-        let entry = session.module.take_or_load_entry()?;
+        let entry = self.module.take_or_load_entry()?;
         let loaded = match entry {
             crate::package::EntryPayload::Source(source) => {
-                engine.load_module(session.module.name(), &source)
+                engine.load_module(self.module.name(), &source)
             }
             crate::package::EntryPayload::Bytecode(bytes) => engine.load_bytecode_module(&bytes),
         };
-        session.check_contract()?;
-        loaded.map_err(|error| remap(&session.module, error))?;
+        self.check_bootstrap_result(loaded)?;
         engine
             .with_module(|ctx, loaded| {
                 let version: rquickjs::Value = loaded.get("hostApiVersion")?;
@@ -976,14 +1120,16 @@ impl Session {
                 let _: Function = loaded.get("mount")?;
                 Ok(())
             })
-            .map_err(|error| remap(&session.module, error))?;
+            .map_err(|error| remap(&self.module, error))?;
         // Drain bootstrap continuations while every host-creation guard is
         // still closed. Otherwise a top-level Promise could defer side effects
         // until the first mounted checkpoint and bypass preflight.
         let jobs = engine.pump_jobs();
-        session.check_contract()?;
+        if !self.policy.package_preflight {
+            self.check_contract()?;
+        }
         if let Some(error) = jobs.diagnostics.into_iter().next() {
-            return Err(remap(&session.module, error));
+            return Err(remap(&self.module, error));
         }
         if jobs.has_pending_jobs {
             return Err(js_runtime::Diagnostic {
@@ -995,11 +1141,7 @@ impl Session {
             }
             .into());
         }
-        let rejections = engine
-            .drain_rejections(RejectionPolicy::Strict)
-            .map_err(|error| remap(&session.module, error));
-        session.check_contract()?;
-        rejections?;
+        self.check_bootstrap_result(engine.drain_rejections(RejectionPolicy::Strict))?;
         if engine.is_job_pending() {
             return Err(js_runtime::Diagnostic {
                 kind: js_runtime::DiagnosticKind::BudgetExceeded,
@@ -1010,9 +1152,32 @@ impl Session {
             }
             .into());
         }
-        *session.engine.borrow_mut() = Some(engine);
-        *session.font_leases.borrow_mut() = font_leases;
-        Ok(session)
+        if self.policy.package_preflight
+            && let Some(package) = self.module.as_package()
+            && !package.manifest.chunks.is_empty()
+        {
+            let source = package.chunk_preflight_source();
+            engine
+                .with_context(|ctx| {
+                    rquickjs::Module::declare(ctx, crate::package::PREFLIGHT_CHUNK_MODULE, source)?;
+                    Ok(())
+                })
+                .map_err(|error| remap(&self.module, error))?;
+        }
+        Ok(())
+    }
+
+    fn check_bootstrap_result<T>(&self, result: std::result::Result<T, js_runtime::Diagnostic>) -> Result<()> {
+        // Preview needs the provider's typed failure. Package preflight instead
+        // reports the thrown JS diagnostic (including its source location).
+        if !self.policy.package_preflight {
+            self.check_contract()?;
+        }
+        result.map_err(|error| remap(&self.module, error))?;
+        if self.policy.package_preflight {
+            self.check_contract()?;
+        }
+        Ok(())
     }
 
     fn build_region(
@@ -1384,7 +1549,11 @@ impl Session {
                 .unwrap_or(false),
         );
         let owned = Rc::new(owned);
-        self.bridges.add(&owned.bridge);
+        if is_lock {
+            self.bridges.add_lock_surface(&owned.bridge);
+        } else {
+            self.bridges.add(&owned.bridge);
+        }
         self.layers.borrow_mut().insert(id, owned.clone());
         if !is_lock {
             self.shell.attach_blur_target(
@@ -1439,6 +1608,7 @@ impl Session {
         self.check_contract()?;
         self.preflight_stylesheets(&owned.bridge)?;
         owned.bridge.arm_stylesheets();
+        self.record_dev_warnings(engine);
         Ok(())
     }
 
@@ -1738,7 +1908,13 @@ impl Session {
                 package.manifest.id, package.manifest.build_id
             );
         }
-        self.record_live_telemetry(engine);
+        if !self.policy.dev_state_enabled() && !self.policy.sample_peak_heap {
+            self.telemetry.set(Some(RuntimeTelemetry {
+                js_heap_live_bytes: 0,
+                ..RuntimeTelemetry::live(engine)
+            }));
+        }
+        self.record_dev_warnings(engine);
         self.snapshot();
         self.work.mounted();
         self.check_contract()?;
@@ -1785,6 +1961,7 @@ impl Session {
                 .unwrap_or_else(|| self.diagnostic(error).into());
             self.fault.borrow_mut().get_or_insert(failure);
         }
+        self.record_dev_warnings(engine);
         // Cancellation is already applied and revoked before owner work is scheduled.
         self.wake_owner();
         DispatchOutcome::Executed
@@ -2085,6 +2262,9 @@ impl Session {
         }
         if self.deliverable_work(jobs_pending)? {
             self.wake_owner();
+        }
+        if worked {
+            self.record_dev_warnings(engine);
         }
         Ok(worked)
     }
@@ -2562,7 +2742,10 @@ impl Session {
     }
 
     pub(crate) fn counts(&self) -> ResourceCounts {
-        self.counts_with_work(self.work.resources())
+        ResourceCounts {
+            engine_alive: self.engine.borrow().is_some(),
+            ..self.counts_with_work(self.work.resources())
+        }
     }
 
     fn counts_with_work(&self, work: ResourceCounts) -> ResourceCounts {
@@ -2571,7 +2754,6 @@ impl Session {
             active_drags: self.dnd.active_count(),
             shell_surfaces: self.shell_surfaces.get(),
             fonts: self.font_leases.borrow().len(),
-            engine_alive: self.engine.borrow().is_some(),
             ..work
         };
         for owned in self.primary.iter().chain(self.layers.borrow().values()) {
@@ -2647,22 +2829,16 @@ impl Session {
             return;
         }
         let before = self.counts();
-        let pre_dispose_snapshot = self.engine.borrow().as_ref().map(|engine| {
-            let live_heap = engine.memory_usage_bytes();
-            RuntimeTelemetry {
-                max_entry_duration: engine.max_entry_duration(),
-                js_heap_bytes: live_heap,
-                js_heap_live_bytes: live_heap,
-                js_heap_post_dispose_bytes: 0,
-                js_memory_limit_bytes: engine.memory_limit_bytes(),
-                js_stack_limit_bytes: engine.stack_limit_bytes(),
-                process_memory: sample_process_memory(),
+        if self.mount_started.get()
+            && let Some(engine) = self.engine.borrow().as_ref()
+        {
+            let mut snapshot = RuntimeTelemetry::live(engine);
+            if let Some(mount) = self.telemetry.get() {
+                snapshot.js_heap_bytes = snapshot.js_heap_bytes.max(mount.js_heap_bytes);
             }
-        });
-        self.telemetry.set(RuntimeTelemetry::merge(
-            self.telemetry.get(),
-            pre_dispose_snapshot,
-        ));
+            snapshot.process_memory = sample_process_memory();
+            self.telemetry.set(Some(snapshot));
+        }
         self.shutdown_started.set(true);
         self.hide_lock_ui();
         self.bridges.begin_stop();
@@ -2738,9 +2914,13 @@ impl Session {
         {
             self.remove_sheets(primary);
         }
-        let snapshot = self.engine.borrow().as_ref().map(Self::snapshot_telemetry);
-        self.telemetry
-            .set(RuntimeTelemetry::merge(self.telemetry.get(), snapshot));
+        if let Some(engine) = self.engine.borrow().as_ref()
+            && let Some(mut snapshot) = self.telemetry.get()
+        {
+            snapshot.max_entry_duration = engine.max_entry_duration();
+            snapshot.js_heap_post_dispose_bytes = engine.memory_usage_bytes();
+            self.telemetry.set(Some(snapshot));
+        }
         drop(self.engine.borrow_mut().take());
         let mut counts = self.counts_with_work(leaked_work);
         counts.callbacks += window_callbacks + caps_lock_callbacks;
@@ -2766,19 +2946,13 @@ impl Session {
 
     /// Current read-only runtime telemetry without mutating or evaluating JS.
     pub(crate) fn live_telemetry(&self) -> Option<RuntimeTelemetry> {
-        let sampled = self.engine.borrow().as_ref().map(|engine| {
-            let live_heap = engine.memory_usage_bytes();
-            RuntimeTelemetry {
-                max_entry_duration: engine.max_entry_duration(),
-                js_heap_bytes: live_heap,
-                js_heap_live_bytes: live_heap,
-                js_heap_post_dispose_bytes: 0,
-                js_memory_limit_bytes: engine.memory_limit_bytes(),
-                js_stack_limit_bytes: engine.stack_limit_bytes(),
-                process_memory: None,
-            }
-        });
-        RuntimeTelemetry::merge(self.telemetry.get(), sampled)
+        let Some(engine) = self.engine.borrow().as_ref().map(RuntimeTelemetry::live) else {
+            return self.telemetry.get();
+        };
+        Some(RuntimeTelemetry {
+            js_heap_bytes: self.telemetry.get().map_or(engine.js_heap_bytes, |mount| mount.js_heap_bytes.max(engine.js_heap_bytes)),
+            ..engine
+        })
     }
 
     /// Pending checkpoint work depth (events + work items) for dev profiling.
@@ -2892,13 +3066,26 @@ impl Session {
             .clone();
         report.counts.shell_surfaces = self.shell_surfaces.get();
         if !self.retirement_reported.replace(true) {
-            if report.before.engine_alive {
+            if let Some(retired) = &self.policy.retired_telemetry {
+                retired.set(RuntimeTelemetry::merge(retired.get(), report.telemetry));
+            }
+            if self.mount_started.get() && report.before.engine_alive {
                 eprintln!(
                     "session-disposed: generation={} frames={} resources={:?}",
                     self.generation,
                     self.frames.get(),
                     report.counts
                 );
+                if self.policy.dev_state_enabled()
+                    && let Some(telemetry) = report.telemetry
+                    && telemetry.js_heap_post_dispose_bytes > telemetry.js_memory_limit_bytes as u64 / 4
+                {
+                    eprintln!(
+                        "dev-memory-leak-warning: generation={} post_dispose_bytes={} limit_bytes={} resources={:?}",
+                        self.generation, telemetry.js_heap_post_dispose_bytes,
+                        telemetry.js_memory_limit_bytes, report.counts
+                    );
+                }
             }
             if report.counts != ResourceCounts::default()
                 && let Some(reporter) = &self.policy.teardown_reporter
@@ -2909,37 +3096,78 @@ impl Session {
         report
     }
 
-    fn record_live_telemetry(&self, engine: &JsRuntime) {
-        let live_heap = engine.memory_usage_bytes();
-        let sample = RuntimeTelemetry {
-            max_entry_duration: engine.max_entry_duration(),
-            js_heap_bytes: live_heap,
-            js_heap_live_bytes: live_heap,
-            js_heap_post_dispose_bytes: 0,
-            js_memory_limit_bytes: engine.memory_limit_bytes(),
-            js_stack_limit_bytes: engine.stack_limit_bytes(),
-            process_memory: None,
-        };
-        self.telemetry
-            .set(RuntimeTelemetry::merge(self.telemetry.get(), Some(sample)));
+    pub(crate) fn take_dev_warning(&self) -> Option<(MountRegion, DevWarning)> {
+        let mut pending = self.dev_warning.borrow_mut();
+        pending.as_ref()?;
+        let region = self.primary
+            .iter()
+            .chain(self.layers.borrow().values())
+            .find(|owned| !owned.is_lock_surface())
+            .map(|owned| owned.region.clone())?;
+        pending.take().map(|warning| (region, warning))
     }
 
-    fn snapshot_telemetry(engine: &JsRuntime) -> RuntimeTelemetry {
-        let post_dispose = engine.memory_usage_bytes();
-        RuntimeTelemetry {
-            max_entry_duration: engine.max_entry_duration(),
-            js_heap_bytes: post_dispose,
-            js_heap_live_bytes: 0,
-            js_heap_post_dispose_bytes: post_dispose,
-            js_memory_limit_bytes: engine.memory_limit_bytes(),
-            js_stack_limit_bytes: engine.stack_limit_bytes(),
-            process_memory: None,
+    fn record_dev_warnings(&self, engine: &JsRuntime) {
+        use std::fmt::Write as _;
+
+        if !self.policy.dev_state_enabled() {
+            return;
+        }
+        let peak = engine.peak_memory_usage_bytes();
+        let limit = engine.memory_limit_bytes() as u64;
+        let watermark = self.dev_heap_watermark.get();
+        let next = if peak >= (limit / 20) * 17 && watermark < DevHeapWatermark::Critical85 {
+            Some((DevHeapWatermark::Critical85, BannerSeverity::Error, "critical", "Critical QuickJS heap"))
+        } else if peak >= (limit / 4) * 3 && watermark < DevHeapWatermark::Warning75 {
+            Some((DevHeapWatermark::Warning75, BannerSeverity::Warning, "warning", "High QuickJS heap"))
+        } else {
+            None
+        };
+        if let Some((watermark, severity, label, title)) = next {
+            self.dev_heap_watermark.set(watermark);
+            let resources = self.counts_with_work(self.work.resources()).warning_detail();
+            let live = engine.memory_usage_bytes();
+            eprintln!(
+                "dev-memory-warning: severity={label} generation={} heap_bytes={live} peak_bytes={peak} limit_bytes={limit} {resources}",
+                self.generation
+            );
+            const MIB: f64 = 1024.0 * 1024.0;
+            self.dev_warning.replace(Some(DevWarning {
+                severity,
+                title,
+                detail: format!("{:.1} MiB peak / {:.1} MiB limit ({:.1} MiB live); {resources}", peak as f64 / MIB, limit as f64 / MIB, live as f64 / MIB),
+            }));
+        }
+        if let Some(warning) = self.bridges.take_large_children_warning() {
+            const HINT: &str = "use VirtualList, VirtualGrid, or DataTable";
+            let count = warning.child_count;
+            let tag = warning.parent_tag;
+            eprintln!(
+                "dev-dom-warning: generation={} child_count={count} parent={tag:?} source={:?} hint=\"{HINT}\"",
+                self.generation, warning.source
+            );
+            let mut pending = self.dev_warning.borrow_mut();
+            if pending.is_none() {
+                let mut detail = format!("{tag} has {count} direct children; {HINT}.");
+                if let Some(source) = warning.source {
+                    write!(detail, " {source}").expect("write to String");
+                }
+                *pending = Some(DevWarning {
+                    severity: BannerSeverity::Warning,
+                    title: "Large child list",
+                    detail,
+                });
+            }
         }
     }
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.retire();
+        if self.mount_started.get() {
+            let _ = self.retire();
+        } else {
+            self.dispose([]);
+        }
     }
 }
 

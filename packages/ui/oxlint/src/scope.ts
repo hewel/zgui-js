@@ -9,6 +9,7 @@ import {
 
 export type Binding =
   | { kind: "const"; init: AstNode | null; scope: Scope; mutated: boolean }
+  | { kind: "tuple"; index: 0 | 1; accessor: string; init: AstNode; scope: Scope; mutated: boolean }
   | { kind: "import"; source: string; imported: string | null; scope: Scope; mutated: boolean }
   | { kind: "namespace"; source: string; imported: "*"; scope: Scope; mutated: boolean }
   | { kind: "other"; scope: Scope; mutated: boolean };
@@ -90,6 +91,20 @@ function registerVariableDecl(decl: VariableDeclarationNode, scope: Scope, varSc
       });
     } else {
       bindPatternNames(item.id, target);
+      if (decl.kind !== "var" && item.id.type === "ArrayPattern" && item.init) {
+        const [accessor, setter] = item.id.elements;
+        if (accessor?.type === "Identifier" && setter?.type === "Identifier") {
+          const pair = {
+            kind: "tuple",
+            accessor: accessor.name,
+            init: item.init,
+            scope: target,
+            mutated: false,
+          } as const;
+          target.bindings.set(accessor.name, { ...pair, index: 0 });
+          target.bindings.set(setter.name, { ...pair, index: 1 });
+        }
+      }
     }
   }
 }

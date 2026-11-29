@@ -47,6 +47,10 @@ function hostFailure(message: string, exitCode = 1): Error & { exitCode: number 
   return Object.assign(new Error(message), { exitCode });
 }
 
+export class NativeHostUnavailableError extends Error {
+  readonly exitCode = 1;
+}
+
 interface ProcessOptions {
   spawnProcess?: (
     executable: string,
@@ -225,6 +229,33 @@ export async function runNativeHost(
   return ownedProcess(executable, args, { root: path.resolve(root), signal }, processOptions);
 }
 
+export async function preflightBundle(
+  host: ResolvedNativeHost,
+  bundleDir: string,
+  { signal }: { signal?: AbortSignal | undefined } = {},
+): Promise<void> {
+  signal?.throwIfAborted();
+  if (host.abi?.preflight !== true) {
+    throw new Error(
+      `Resolved zgui-host (${host.executable}) does not advertise "preflight": true; install or build a host with preflight support.`,
+    );
+  }
+  const capture = { stdout: [] as string[], stderr: [] as string[] };
+  const code = await ownedProcess(host.executable, ["preflight", "--bundle", bundleDir], {
+    root: host.runRoot,
+    signal,
+    capture,
+  });
+  signal?.throwIfAborted();
+  if (code !== 0) {
+    const detail = capture.stderr.join("").trim() || capture.stdout.join("").trim();
+    throw hostFailure(
+      `zgui-host preflight failed for ${bundleDir} (exit ${code})${detail ? `: ${detail}` : ""}`,
+      code,
+    );
+  }
+}
+
 export function platformId(
   platform: string = process.platform,
   arch: string = process.arch,
@@ -286,6 +317,7 @@ function parseVersionText(text: string): NativeHostAbi | null {
           : {}),
         ...(typeof parsed.quickjsAbi === "string" ? { quickjsAbi: parsed.quickjsAbi } : {}),
         ...(typeof parsed.styleProfile === "string" ? { styleProfile: parsed.styleProfile } : {}),
+        preflight: typeof parsed.preflight === "boolean" ? parsed.preflight : undefined,
       };
     } catch {
       return null;
@@ -486,7 +518,7 @@ async function resolveCargoExecutable(
       `Explicit --host-root is not a zgui-js Cargo checkout (missing crates/zgui-host/Cargo.toml): ${cargoRoot}`,
     );
   }
-  throw hostFailure(
+  throw new NativeHostUnavailableError(
     `Local Cargo checkout detected at ${cargoRoot}, but zgui-host has not been built yet. Run \`cargo build -p zgui-host\` or invoke \`zgui-js dev\`.`,
   );
 }
@@ -580,7 +612,7 @@ export async function resolveNativeHost({
   const installHint = packageName
     ? `Install the prebuilt host package (${packageName})`
     : `No prebuilt host package is published for ${currentPlatform}`;
-  throw hostFailure(
+  throw new NativeHostUnavailableError(
     `Cannot locate a zgui-js zgui-host binary for ${currentPlatform}.\n` +
       `  1. ${installHint} (included in @hewel/zgui-cli optionalDependencies on supported platforms), or\n` +
       `  2. Pass --host-executable <PATH> or set ZGUI_JS_HOST_EXECUTABLE=<PATH>, or\n` +

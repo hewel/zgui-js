@@ -14,7 +14,7 @@ mod canvas;
 
 use std::{cell::{Cell, RefCell}, collections::{HashMap, VecDeque}, fmt, marker::PhantomData, rc::{Rc, Weak}, sync::Arc};
 use rquickjs::{class::Trace, function::{Func, Opt}, Class, Ctx, Exception, JsLifetime, Object, Persistent, Value};
-use registry::{BridgeError, Handle, NodeRegistry, Snapshot};
+use registry::{BridgeError, Handle, LargeChildrenWarning, NodeRegistry, Snapshot};
 
 #[derive(Trace, JsLifetime)]
 #[rquickjs::class]
@@ -343,6 +343,7 @@ pub struct BridgeGroup {
     active: Cell<bool>,
     user_gesture_depth: Cell<u32>,
     grant_stack: RefCell<Vec<GrantStackEntry>>,
+    large_children_warnings: Cell<bool>,
 }
 
 impl fmt::Debug for BridgeGroup {
@@ -354,6 +355,27 @@ impl fmt::Debug for BridgeGroup {
 impl BridgeGroup {
     /// Creates an empty turn boundary, usable before the first mount region opens.
     pub fn new() -> Self { Self::default() }
+
+    /// Enables a once-per-group diagnostic for large direct-child lists.
+    pub fn with_large_children_warnings() -> Self {
+        let group = Self::default();
+        group.large_children_warnings.set(true);
+        group
+    }
+
+    /// Returns the first settled warning and stops tracking it for this generation.
+    pub fn take_large_children_warning(&self) -> Option<LargeChildrenWarning> {
+        if !self.large_children_warnings.get() {
+            return None;
+        }
+        let bridges = self.bridges.borrow();
+        let warning = bridges.iter().find_map(|bridge| bridge.registry.borrow_mut().large_children_warning())?;
+        self.large_children_warnings.set(false);
+        for bridge in &*bridges {
+            bridge.registry.borrow_mut().disable_large_children_warnings();
+        }
+        Some(warning)
+    }
 
     /// Whether a user-initiated input event handler is currently executing in this group.
     pub fn in_user_gesture(&self) -> bool { self.user_gesture_depth.get() > 0 }
@@ -373,10 +395,25 @@ impl BridgeGroup {
     ///
     /// Membership may change only between turns. The bridge must not already
     /// belong to a live group, be in a standalone turn, or have been disposed.
+    /// When large-child diagnostics are enabled, join before creating nodes.
     pub fn add(self: &Rc<Self>, bridge: &Rc<UiBridge>) {
+        self.add_inner(bridge, false);
+    }
+
+    /// Joins a lock region to the turn boundary without collecting dev diagnostics.
+    ///
+    /// The membership requirements of [`Self::add`] apply.
+    pub fn add_lock_surface(self: &Rc<Self>, bridge: &Rc<UiBridge>) {
+        self.add_inner(bridge, true);
+    }
+
+    fn add_inner(self: &Rc<Self>, bridge: &Rc<UiBridge>, lock_surface: bool) {
         let mut bridges = self.bridges.borrow_mut();
         assert!(!bridge.active.get() && !bridge.disposed.get(), "bridge must be live and idle");
         assert!(bridge.group.borrow().upgrade().is_none(), "bridge already belongs to a group");
+        if self.large_children_warnings.get() && !lock_surface {
+            bridge.registry.borrow_mut().enable_large_children_warnings();
+        }
         bridges.push(bridge.clone());
         *bridge.group.borrow_mut() = Rc::downgrade(self);
     }
@@ -390,6 +427,7 @@ impl BridgeGroup {
         let mut bridges = self.bridges.borrow_mut();
         if let Some(index) = bridges.iter().position(|member| std::ptr::eq(member.as_ref(), bridge)) {
             *bridge.group.borrow_mut() = Weak::new();
+            bridge.registry.borrow_mut().disable_large_children_warnings();
             bridges.remove(index);
         }
     }
@@ -1243,6 +1281,15 @@ impl UiBridge {
             }
             if let properties::Mutation::TestId(value) = mutation {
                 return bridge.registry.borrow_mut().set_test_id(handle, value).map_err(|error| host_error(&ctx, error));
+            }
+            if let properties::Mutation::Attribute("data-zgui-source", value) = mutation {
+                let (dom, native) = {
+                    let registry = bridge.registry.borrow();
+                    (registry.dom_handle(), registry.native(handle).map_err(|error| host_error(&ctx, error))?)
+                };
+                dom.set_attribute(native, zgui::view::AttrName::new("data-zgui-source"), value.as_deref());
+                bridge.registry.borrow_mut().record_dev_source(handle.token(), value);
+                return Ok(());
             }
             let (dom, native) = {
                 let registry = bridge.registry.borrow();

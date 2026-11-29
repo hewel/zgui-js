@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { chmod, copyFile, cp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { buildWithResolvedHost } from "./build.ts";
+import { preflightBundle } from "./host.ts";
 import { packagedSdkRoot, workspaceRoot } from "./sdk.ts";
 
 const DISTRIBUTED_LICENSE_FILES = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"] as const;
@@ -83,6 +84,7 @@ export async function packageApplication(
     appDirectory = path.join(root, "apps/examples", app),
     out = path.join(appDirectory, "dist-package"),
     bytecode = false,
+    preflight = "auto",
     hostRoot,
     hostExecutable,
     hostSearchFrom,
@@ -98,12 +100,13 @@ export async function packageApplication(
   signal?.throwIfAborted();
   const resolvedAppDir = path.resolve(appDirectory);
   const outputDir = path.resolve(out);
-  const { application, resolveHost } = await buildWithResolvedHost(
+  const { application, resolveHost, preflightedDirectory } = await buildWithResolvedHost(
     app,
     {
       root,
       appDirectory: resolvedAppDir,
       bytecode,
+      preflight,
       hostSearchFrom,
       extraCapabilities,
       capabilitiesFile,
@@ -120,12 +123,15 @@ export async function packageApplication(
     );
   }
 
+  const bundleSource = preflightedDirectory ?? (await realpath(dist));
   const host = await resolveHost();
   const abi = host.abi;
   if (!abi) throw new Error("Resolved zgui-host did not report ABI metadata");
   signal?.throwIfAborted();
+  if (preflight === "auto" && preflightedDirectory === undefined && abi.preflight === true) {
+    await preflightBundle(host, bundleSource, { signal });
+  }
 
-  const bundleSource = await realpath(dist);
   const stagingDir = `${outputDir}.staging-${process.pid}-${Date.now()}`;
   const binDir = path.join(stagingDir, "bin");
   const bundleDir = path.join(stagingDir, "bundle");
