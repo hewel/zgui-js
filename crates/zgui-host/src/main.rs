@@ -40,6 +40,7 @@ mod work;
 use integration::{ExternalWake, IntegrationHarness};
 use js_runtime::{JsRuntime, RuntimeLimits};
 use package::Package;
+use runtime_capabilities::RuntimeBindings;
 use session::{SessionModule, SessionPolicy};
 use session_host::{
     ImageChoice, RecoveryPolicy, ReloadOutcome, Root, RuntimeSurface, SessionHost, SessionSurface,
@@ -47,7 +48,6 @@ use session_host::{
 };
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
     error::Error,
     path::PathBuf,
     rc::Rc,
@@ -97,14 +97,14 @@ impl Application {
         native: zgui::runtime::Runtime,
         pending: Rc<RefCell<Vec<session_host::MountRegion>>>,
         package: Option<Rc<Package>>,
-        socket_bindings: BTreeMap<String, String>,
+        bindings: RuntimeBindings,
     ) -> std::io::Result<Self> {
         let (sender, inbox) = mpsc::sync_channel(8);
         let module = package.map_or_else(integration::baseline_module, SessionModule::package);
         let failure = Rc::new(RefCell::new(None));
         let teardown_failure = Rc::clone(&failure);
         let policy = SessionPolicy::live(host_services::Executor::new(2, 64)?)
-            .with_socket_bindings(socket_bindings)
+            .with_runtime_bindings(bindings)
             .with_teardown_reporter(Rc::new(move |counts| {
                 teardown_failure.borrow_mut().get_or_insert_with(|| {
                     format!(
@@ -774,6 +774,7 @@ Options:
   --max-js-heap-bytes <N>      Override QuickJS heap memory limit in bytes (default from resourceProfile)
   --max-js-stack-bytes <N>     Override QuickJS stack size limit in bytes (default from resourceProfile)
   --bind-socket <NAME=PATH>    Bind a declared named Unix socket capability
+  --bind-image-prefix <NAME>=<DIR>  Bind a declared image directory prefix (repeatable)
   --control-socket <PATH>      Override control channel Unix socket path
   --exit-after-ms <MS>         Exit cleanly after MS milliseconds
   --exercise                   Run built-in host self-exercise harness
@@ -944,7 +945,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut bytecode_cache_dir: Option<PathBuf> = None;
     let mut control_socket = None;
     let mut dev_inspect_path: Option<PathBuf> = None;
-    let mut socket_bindings = BTreeMap::new();
+    let mut bindings = RuntimeBindings::default();
     while let Some(arg) = args.next().transpose()? {
         match arg.as_str() {
             "-h" | "--help" => {
@@ -1094,7 +1095,17 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .next()
                     .transpose()?
                     .ok_or("--bind-socket requires name=path")?;
-                runtime_capabilities::add_socket_binding(&mut socket_bindings, &binding)?;
+                runtime_capabilities::add_socket_binding(&mut bindings.sockets, &binding)?;
+            }
+            "--bind-image-prefix" => {
+                let binding = args
+                    .next()
+                    .transpose()?
+                    .ok_or("--bind-image-prefix requires name=dir")?;
+                runtime_capabilities::add_image_prefix_binding(
+                    &mut bindings.image_prefixes,
+                    &binding,
+                )?;
             }
             "--control-socket" => {
                 if control_socket.is_some() {
@@ -1286,7 +1297,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .expect("the native application provides a font collection")
     });
     let native_failure = native.failure();
-    let mut application = Application::new(native, pending, package, socket_bindings)?;
+    let mut application = Application::new(native, pending, package, bindings)?;
     application.host.set_capture_registry(capture_registry);
     application
         .host

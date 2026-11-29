@@ -101,6 +101,12 @@
         "sessionLock": { "type": "boolean", "default": false },
         "offscreenCapture": { "type": "boolean", "default": false },
         "imagePrefixes": { "$ref": "#/$defs/hostPaths", "default": [] },
+        "namedImagePrefixes": {
+          "type": "array",
+          "uniqueItems": true,
+          "default": [],
+          "items": { "$ref": "#/$defs/socketName" }
+        },
         "unixSockets": { "$ref": "#/$defs/hostPaths", "default": [] },
         "namedSockets": {
           "type": "array",

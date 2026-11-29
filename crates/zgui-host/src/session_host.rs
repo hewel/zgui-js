@@ -4,6 +4,7 @@
 //! neither owns this algorithm anymore.
 
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     collections::HashMap,
     path::Path,
@@ -398,10 +399,14 @@ impl SessionSurface for RuntimeSurface<'_> {
             .find(|window| window.document_id() == document)
             .expect("mounting cannot destroy its native window");
         let package = session.package();
-        let prefixes = session.resolved_capabilities().image_prefixes();
+        let resolved = session.resolved_capabilities();
+        let mut prefixes = Cow::Borrowed(resolved.image_prefixes());
+        for dir in resolved.named_image_prefixes().values().flatten() {
+            prefixes.to_mut().push(dir.clone());
+        }
         let policy = match (self.images, package) {
             (ImageChoice::Live, Some(package)) => {
-                ImagePolicy::package_assets(package.image_assets()).with_file_prefixes(prefixes)
+                ImagePolicy::package_assets(package.image_assets()).with_file_prefixes(&prefixes)
             }
             (ImageChoice::Live, None) => ImagePolicy::default(),
             (ImageChoice::PackageOnly, package) => ImagePolicy::package_only(
@@ -409,7 +414,7 @@ impl SessionSurface for RuntimeSurface<'_> {
                     .into_iter()
                     .flat_map(|package| package.image_assets()),
             )
-            .with_fixture_files(prefixes, session.fixture_image_files()),
+            .with_fixture_files(&prefixes, session.fixture_image_files()),
         };
         let (include_system_fonts, svg_font_faces) = session.fonts.svg_font_snapshot();
         window.replace_image_policy_with_mount_writes(

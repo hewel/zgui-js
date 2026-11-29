@@ -1,4 +1,4 @@
-use super::{MAX_CALLBACKS, Mode, Work, data_property, endpoint_value, owner};
+use super::{MAX_CALLBACKS, Mode, Work, data_property, owner, path_value};
 use crate::{
     assets::{AssetError, AssetSource, fixture::FixtureRuntime},
     instance::Inbox,
@@ -180,7 +180,7 @@ impl Work {
         value.prop("args", data_property(args))?;
         value.prop(
             "cwd",
-            data_property(endpoint_value(
+            data_property(path_value(
                 ctx,
                 info.and_then(|info| info.cwd.as_deref()),
             )?),

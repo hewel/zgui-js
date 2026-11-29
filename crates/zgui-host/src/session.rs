@@ -1,7 +1,7 @@
 pub(crate) mod activation;
 pub(crate) mod window_control;
 
-use crate::runtime_capabilities::ResolvedCapabilities;
+use crate::runtime_capabilities::{ResolvedCapabilities, RuntimeBindings};
 use crate::dev_banner::BannerSeverity;
 use crate::{
     assets::{AssetSource, ContractFailure, MAX_SAFE_ID},
@@ -190,7 +190,7 @@ pub(crate) struct SessionPolicy {
     package_preflight: bool,
     assets: AssetSource,
     launch: crate::work::Launch,
-    socket_bindings: Option<Rc<BTreeMap<String, String>>>,
+    bindings: Option<Rc<RuntimeBindings>>,
     reduced_motion: Option<bool>,
     teardown_reporter: Option<TeardownReporter>,
     retired_telemetry: Option<Rc<Cell<Option<RuntimeTelemetry>>>>,
@@ -219,7 +219,7 @@ impl SessionPolicy {
             package_preflight: false,
             assets: AssetSource::Live(executor),
             launch: Default::default(),
-            socket_bindings: None,
+            bindings: None,
             reduced_motion: None,
             teardown_reporter: None,
             retired_telemetry: None,
@@ -262,7 +262,7 @@ impl SessionPolicy {
             package_preflight: false,
             assets: AssetSource::Fixture(fixtures),
             launch: Default::default(),
-            socket_bindings: None,
+            bindings: None,
             reduced_motion: Some(false),
             teardown_reporter: None,
             retired_telemetry: None,
@@ -292,8 +292,8 @@ impl SessionPolicy {
     }
     /// Install the explicit launch bindings shared by all live candidates.
     #[must_use]
-    pub(crate) fn with_socket_bindings(mut self, bindings: BTreeMap<String, String>) -> Self {
-        self.socket_bindings = (!bindings.is_empty()).then(|| Rc::new(bindings));
+    pub(crate) fn with_runtime_bindings(mut self, bindings: RuntimeBindings) -> Self {
+        self.bindings = (!bindings.is_empty()).then(|| Rc::new(bindings));
         self
     }
 
@@ -757,10 +757,7 @@ impl Session {
             match &policy.assets {
                 AssetSource::Live(_) => ResolvedCapabilities::live(
                     &effective_capabilities,
-                    policy
-                        .socket_bindings
-                        .as_deref()
-                        .unwrap_or(&BTreeMap::new()),
+                    policy.bindings.as_deref().unwrap_or(&RuntimeBindings::default()),
                     |key| std::env::var_os(key),
                 ),
                 AssetSource::Fixture(fixture) => {

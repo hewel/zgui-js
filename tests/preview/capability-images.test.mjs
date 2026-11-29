@@ -145,6 +145,37 @@ test("preview images use the resolved runtime template without a host directory"
   assert.match(result.firstError?.message, /XDG_RUNTIME_DIR/);
 });
 
+test("preview renders file images only under a bound declared image prefix", async t => {
+  const { build, run } = await setup(t);
+  const dir = "/zgui-preview-only/named/artwork";
+  const file = `file://${dir}/sample.svg`;
+  const source = `
+    import { renderApp, type NativeNode } from "@hewel/zgui";
+    import { getAuthorizedImagePrefix } from "@hewel/zgui-services";
+    export const hostApiVersion = 1;
+    export function mount(root: NativeNode) {
+      const bound = getAuthorizedImagePrefix("artwork");
+      const src = bound === null ? ${JSON.stringify(file)} : \`file://\${bound}/sample.svg\`;
+      return renderApp(() => <image testId="file" src={src} style={{ width: "24px", height: "24px" }} />, root);
+    }
+  `;
+  const bundle = await build("named-images", source, { namedImagePrefixes: ["artwork"] });
+  const images = { files: { [file]: "assets/fixture-file.svg" } };
+  const { out } = await run("named-image", bundle, images, false, {
+    namedImagePrefixes: { artwork: dir },
+  });
+  const png = await readPng(path.join(out, "captures/image.png"));
+  const { x, y, width, height } = getNode(await readTree(out, "image"), "file").boundsDevice;
+  assert.deepEqual(
+    pixelAt(png, Math.floor(x + width / 2), Math.floor(y + height / 2)),
+    [0, 255, 0, 255],
+  );
+  const { result } = await run("unbound-image", bundle, images, true, {
+    namedImagePrefixes: { undeclared: dir },
+  });
+  assert.equal(result.firstError?.code, "E_ASSET_FAILED");
+});
+
 test("preview reports leaked Image handles as teardown failures", async t => {
   const { build, run } = await setup(t);
   const bundle = await build("leaked-image", appSource({ blob: true, leak: true }));

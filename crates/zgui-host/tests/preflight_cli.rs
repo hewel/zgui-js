@@ -105,10 +105,16 @@ fn preflight_validates_without_mounting_or_opening_a_display() {
     passes(Bundle::new(ENTRY, json!({}), &[]).run(&[]));
     passes(Bundle::new(ENTRY, json!({"capabilities":{"shellSurfaces":true}}), &[]).run(&[]));
     let entry = format!(
-        "if (__zguiServices.getAuthorizedEndpoint('peer') !== null) throw Error('preflight has live authority'); {ENTRY}"
+        "if (__zguiServices.getAuthorizedEndpoint('peer') !== null ||
+             __zguiServices.getAuthorizedImagePrefix('artwork') !== null)
+             throw Error('preflight has live authority'); {ENTRY}"
     );
     passes(Bundle::new(&entry, json!({
-        "capabilities": {"namedSockets":["peer"], "unixSockets":["$XDG_RUNTIME_DIR/example/$WAYLAND_DISPLAY"]}
+        "capabilities": {
+            "namedSockets":["peer"],
+            "namedImagePrefixes":["artwork"],
+            "unixSockets":["$XDG_RUNTIME_DIR/example/$WAYLAND_DISPLAY"]
+        }
     }), &[]).run(&[]));
 }
 

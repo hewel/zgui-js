@@ -14,7 +14,7 @@ use rquickjs::{
 };
 use std::{
     cell::{Cell, OnceCell, RefCell},
-    collections::{HashMap, VecDeque, hash_map::Entry},
+    collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry},
     fmt::Write,
     rc::{Rc, Weak},
     sync::{
@@ -839,23 +839,30 @@ impl Work {
             Ok(array)
         };
         let snapshot = Object::new(ctx.clone())?;
-        let named = Object::new(ctx.clone())?;
-        named.set_prototype(None)?;
-        for (name, endpoint) in self.resolved.named_sockets() {
-            named.prop(
-                name.as_str(),
-                data_property(endpoint_value(ctx, endpoint.as_deref())?),
-            )?;
-        }
+        let named_paths = |paths: &BTreeMap<String, Option<String>>| -> rquickjs::Result<Object<'js>> {
+            let named = Object::new(ctx.clone())?;
+            named.set_prototype(None)?;
+            for (name, path) in paths {
+                named.prop(name.as_str(), data_property(path_value(ctx, path.as_deref())?))?;
+            }
+            Ok(named)
+        };
         snapshot.prop(
             "imagePrefixes",
             data_property(paths(self.resolved.image_prefixes())?),
         )?;
         snapshot.prop(
+            "namedImagePrefixes",
+            data_property(named_paths(self.resolved.named_image_prefixes())?),
+        )?;
+        snapshot.prop(
             "unixSockets",
             data_property(paths(self.resolved.unix_sockets())?),
         )?;
-        snapshot.prop("namedSockets", data_property(named))?;
+        snapshot.prop(
+            "namedSockets",
+            data_property(named_paths(self.resolved.named_sockets())?),
+        )?;
         Ok(snapshot)
     }
 
@@ -1227,8 +1234,8 @@ fn registration_id(ctx: &Ctx<'_>, value: f64) -> rquickjs::Result<u64> {
     }
     Ok(value as u64)
 }
-fn endpoint_value<'js>(ctx: &Ctx<'js>, endpoint: Option<&str>) -> rquickjs::Result<Value<'js>> {
-    match endpoint {
+fn path_value<'js>(ctx: &Ctx<'js>, path: Option<&str>) -> rquickjs::Result<Value<'js>> {
+    match path {
         Some(path) => path.into_js(ctx),
         None => Ok(Value::new_null(ctx.clone())),
     }

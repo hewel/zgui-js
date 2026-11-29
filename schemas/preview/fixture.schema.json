@@ -25,6 +25,11 @@
           "type": "string",
           "pattern": "^(?!\\.{1,2}(?![\\s\\S]))[^/\\\\\\u0000-\\u001f\\u007f-\\u009f]+(?![\\s\\S])"
         },
+        "namedImagePrefixes": {
+          "type": "object",
+          "propertyNames": { "$ref": "../package.schema.json#/$defs/socketName" },
+          "additionalProperties": { "$ref": "../package.schema.json#/$defs/literalHostPath" }
+        },
         "namedSockets": {
           "type": "object",
           "propertyNames": { "$ref": "../package.schema.json#/$defs/socketName" },
@@ -53,9 +58,16 @@
             "files": {
               "type": "object",
               "default": {},
-              "description": "Exact file:// URIs map to manifest-declared assets; imagePrefixes authority is still required.",
+              "description": "Exact file:// URIs map to manifest-declared assets; a declared image prefix or bound named image prefix is still required.",
               "propertyNames": { "pattern": "^file:///" },
               "additionalProperties": { "$ref": "../package.schema.json#/$defs/path" }
+            },
+            "filesBase64": {
+              "type": "object",
+              "default": {},
+              "description": "Exact file:// URIs map to inline base64-encoded image bytes; a declared image prefix or bound named image prefix is still required.",
+              "propertyNames": { "pattern": "^file:///" },
+              "additionalProperties": { "type": "string" }
             },
             "blobs": {
               "type": "object",

@@ -48,6 +48,9 @@ fn fixture_runtime_environment_rejects_invalid_and_duplicate_bindings() {
         r#"{"namedSockets":{"bad name":"/socket"}}"#,
         r#"{"namedSockets":{"niri":"/run/./socket"}}"#,
         r#"{"namedSockets":{"niri":"/one","niri":"/two"}}"#,
+        r#"{"namedImagePrefixes":{"bad name":"/images"}}"#,
+        r#"{"namedImagePrefixes":{"artwork":"/images/"}}"#,
+        r#"{"namedImagePrefixes":{"artwork":"/one","artwork":"/two"}}"#,
     ] {
         let result = serde_json::from_str::<FixtureDefinition>(&fixture(runtime));
         assert!(
@@ -56,7 +59,7 @@ fn fixture_runtime_environment_rejects_invalid_and_duplicate_bindings() {
         );
     }
     let input = fixture(
-        r#"{"xdgRuntimeDir":"/synthetic/run","homeDir":"/synthetic/home","waylandDisplay":"wayland-2","namedSockets":{"niri":"/synthetic/niri.sock"}}"#,
+        r#"{"xdgRuntimeDir":"/synthetic/run","homeDir":"/synthetic/home","waylandDisplay":"wayland-2","namedSockets":{"niri":"/synthetic/niri.sock"},"namedImagePrefixes":{"artwork":"/synthetic/artwork"}}"#,
     );
     serde_json::from_str::<FixtureDefinition>(&input)
         .expect("read valid runtime environment")

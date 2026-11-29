@@ -921,6 +921,33 @@ load("dyn");
     }
 
     #[test]
+    fn overlay_named_image_prefixes_follow_named_socket_rules() {
+        let verify = |names: &[&str]| {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "overlay_id": "ovl-1",
+                "effective_host_capabilities": { "namedImagePrefixes": names },
+            }))
+            .unwrap();
+            VerifiedOverlay::load_from_bytes(&bytes, SharedRuntimeAbi::parse("1.1").unwrap())
+        };
+        let overlay = verify(&["image-cache_2"]).unwrap();
+        assert_eq!(
+            overlay.effective_host_capabilities.named_image_prefixes,
+            ["image-cache_2"]
+        );
+        for names in [&["2images"][..], &["cache", "cache"][..]] {
+            let Err((message, _)) = verify(names) else {
+                panic!("overlay accepted invalid named image prefixes: {names:?}");
+            };
+            assert!(
+                message.contains("invalid effective_host_capabilities")
+                    && message.contains("namedImagePrefixes")
+            );
+        }
+    }
+
+    #[test]
     fn extension_overlay_manifest_rejects_resource_profile_declarations() {
         let top_level = br#"{
             "schema_version": 1,

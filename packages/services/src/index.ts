@@ -14,6 +14,7 @@ declare const globalThis: {
     registerImageAsset(path: string): ImageHandle;
     registerImageBytes(bytes: Uint8Array): ImageHandle;
     getResolvedCapabilities(): ResolvedCapabilities;
+    getAuthorizedImagePrefix(name: string): string | null;
     getAuthorizedEndpoint(name: string): string | null;
     connectUnixSocket(path: string, options: UnixSocketOptions): UnixSocket;
     spawnCommand(
@@ -47,6 +48,7 @@ export interface HostServiceError extends Error {
 /** Path authority resolved once for the active session from its sealed manifest. */
 export type ResolvedCapabilities = {
   readonly imagePrefixes: readonly string[];
+  readonly namedImagePrefixes: Readonly<Record<string, string | null | undefined>>;
   readonly unixSockets: readonly string[];
   readonly namedSockets: Readonly<Record<string, string | null | undefined>>;
 };
@@ -54,6 +56,11 @@ export type ResolvedCapabilities = {
 /** Return fresh copies of the session's resolved path declarations. */
 export function getResolvedCapabilities(): ResolvedCapabilities {
   return globalThis.__zguiServices.getResolvedCapabilities();
+}
+
+/** Return a declared image directory, or null if unbound. Undeclared names throw E_CAPABILITY. */
+export function getAuthorizedImagePrefix(name: string): string | null {
+  return globalThis.__zguiServices.getAuthorizedImagePrefix(name);
 }
 
 /** Return a declared endpoint, or null if unbound. Undeclared names throw E_CAPABILITY. */

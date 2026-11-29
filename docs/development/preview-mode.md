@@ -514,7 +514,9 @@ Resources must be declared, locally available, and hashed. Reject remote URLs in
 
 For dynamic images, `services.images.files` maps exact `file://` URIs to
 manifest-declared asset paths. The package must also grant the URI's directory via
-`imagePrefixes`; the fixture never opens the URI on disk. `services.images.blobs`
+`imagePrefixes` or a `namedImagePrefixes` declaration bound in the fixture's
+`runtimeEnvironment.namedImagePrefixes`. The fixture never opens the URI on disk.
+`services.images.blobs`
 maps declared `registerImageAsset` input paths to declared assets containing the
 fixture bytes. Both maps are optional and have no live fallback.
 

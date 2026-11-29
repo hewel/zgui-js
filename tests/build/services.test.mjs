@@ -174,7 +174,7 @@ test("byte image handles release with their owner unless explicitly registered",
   }
 });
 
-test("endpoint queries defer host access and preserve unbound and undeclared outcomes", async () => {
+test("named path queries defer host access and preserve unbound and undeclared outcomes", async () => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, "__zguiServices");
   try {
     Object.defineProperty(globalThis, "__zguiServices", {
@@ -183,26 +183,44 @@ test("endpoint queries defer host access and preserve unbound and undeclared out
         throw new Error("Host must not be accessed during module evaluation");
       },
     });
-    const { getResolvedCapabilities, getAuthorizedEndpoint } = await import("@hewel/zgui-services");
-    const denied = Object.assign(new Error("undeclared socket"), { code: "E_CAPABILITY" });
+    const { getResolvedCapabilities, getAuthorizedEndpoint, getAuthorizedImagePrefix } =
+      await import("@hewel/zgui-services");
+    const denied = Object.assign(new Error("undeclared capability name"), { code: "E_CAPABILITY" });
     const host = {
       getResolvedCapabilities() {
         assert.equal(this, host);
-        return { imagePrefixes: [], unixSockets: [], namedSockets: { niri: null } };
+        return {
+          imagePrefixes: [],
+          namedImagePrefixes: { artwork: "/media", optional: null },
+          unixSockets: [],
+          namedSockets: { niri: null },
+        };
       },
       getAuthorizedEndpoint(name) {
         assert.equal(this, host);
         if (name === "niri") return null;
         throw denied;
       },
+      getAuthorizedImagePrefix(name) {
+        if (name === "artwork") return "/media";
+        if (name === "optional") return null;
+        throw denied;
+      },
     };
     Object.defineProperty(globalThis, "__zguiServices", { configurable: true, value: host });
     assert.deepEqual(getResolvedCapabilities(), {
       imagePrefixes: [],
+      namedImagePrefixes: { artwork: "/media", optional: null },
       unixSockets: [],
       namedSockets: { niri: null },
     });
     assert.equal(getAuthorizedEndpoint("niri"), null);
+    assert.equal(getAuthorizedImagePrefix("artwork"), "/media");
+    assert.equal(getAuthorizedImagePrefix("optional"), null);
+    assert.throws(
+      () => getAuthorizedImagePrefix("other"),
+      error => error === denied,
+    );
     assert.throws(
       () => getAuthorizedEndpoint("other"),
       error => error === denied,

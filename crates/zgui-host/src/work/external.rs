@@ -1,7 +1,7 @@
 //! Session-owned external endpoints and their bounded Bridge-turn deliveries.
 use super::files::throw_file_error;
 use super::system_files::{DescriptorInput, parse_array};
-use super::{ImageLease, Mode, Work, data_property, endpoint_value, owner, service_error};
+use super::{ImageLease, Mode, Work, data_property, owner, path_value, service_error};
 use crate::{
     assets::{
         AssetError, AssetSource,
@@ -327,7 +327,28 @@ impl Work {
         services.prop(
             "getAuthorizedEndpoint",
             data_property(Func::from(move |ctx: Ctx<'js>, name: Value<'js>| {
-                owner(&weak, &ctx)?.authorized_endpoint(&ctx, name)
+                let work = owner(&weak, &ctx)?;
+                work.authorized_path(
+                    &ctx,
+                    name,
+                    work.resolved.named_sockets(),
+                    "endpoint",
+                    "namedSockets",
+                )
+            })),
+        )?;
+        let weak = Rc::downgrade(self);
+        services.prop(
+            "getAuthorizedImagePrefix",
+            data_property(Func::from(move |ctx: Ctx<'js>, name: Value<'js>| {
+                let work = owner(&weak, &ctx)?;
+                work.authorized_path(
+                    &ctx,
+                    name,
+                    work.resolved.named_image_prefixes(),
+                    "image prefix",
+                    "namedImagePrefixes",
+                )
             })),
         )?;
         let weak = Rc::downgrade(self);
@@ -360,14 +381,17 @@ impl Work {
         )
     }
 
-    fn authorized_endpoint<'js>(
+    fn authorized_path<'js>(
         &self,
         ctx: &Ctx<'js>,
         name: Value<'js>,
+        paths: &BTreeMap<String, Option<String>>,
+        kind: &str,
+        field: &str,
     ) -> rquickjs::Result<Value<'js>> {
         let name = name
             .into_string()
-            .ok_or_else(|| Exception::throw_type(ctx, "endpoint name must be a string"))?;
+            .ok_or_else(|| Exception::throw_type(ctx, &format!("{kind} name must be a string")))?;
         let mut length = 0;
         // SAFETY: The primitive string belongs to this live context; its length is intrinsic.
         let status = unsafe {
@@ -377,26 +401,23 @@ impl Work {
             return Err(rquickjs::Error::Exception);
         }
         if usize::try_from(length)
-            .is_ok_and(|length| length <= crate::runtime_paths::MAX_SOCKET_NAME_BYTES)
+            .is_ok_and(|length| length <= crate::runtime_paths::MAX_PATH_NAME_BYTES)
         {
             let name = name.to_cstring()?;
-            if let Some(endpoint) = checked_utf8(&name)
-                .ok()
-                .and_then(|name| self.resolved.named_sockets().get(name))
-            {
-                return endpoint_value(ctx, endpoint.as_deref());
+            if let Some(path) = checked_utf8(&name).ok().and_then(|name| paths.get(name)) {
+                return path_value(ctx, path.as_deref());
             }
         }
-        let message = "endpoint name is not declared in capabilities.namedSockets";
+        let message = format!("{kind} name is not declared in capabilities.{field}");
         if let Some(fixture) = &self.external.fixture {
-            let failure = fixture.deny_capability(message);
+            let failure = fixture.deny_capability(&message);
             return Err(self.asset_error(ctx, AssetError::Contract(failure)));
         }
         Err(thrown(
             ctx,
             &ServiceError {
                 code: "E_CAPABILITY",
-                message: message.into(),
+                message,
             },
         ))
     }

@@ -53,6 +53,7 @@ export type Capabilities = {
   sessionLock?: boolean;
   offscreenCapture?: boolean;
   imagePrefixes?: string[];
+  namedImagePrefixes?: string[];
   unixSockets?: string[];
   namedSockets?: string[];
   commands?: string[];

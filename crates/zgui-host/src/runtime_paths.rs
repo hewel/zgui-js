@@ -34,8 +34,8 @@ pub(crate) const DISPLAY: &str = "$WAYLAND_DISPLAY";
 /// The display spelling that can be embedded in a filename.
 pub(crate) const EMBEDDED_DISPLAY: &str = "${WAYLAND_DISPLAY}";
 
-/// Maximum byte length of a named socket identifier.
-pub(crate) const MAX_SOCKET_NAME_BYTES: usize = 64;
+/// Maximum byte length of a named path capability identifier.
+pub(crate) const MAX_PATH_NAME_BYTES: usize = 64;
 
 /// Builds the XDG data default from a validated home path.
 #[must_use]
@@ -89,8 +89,8 @@ pub(crate) fn template(path: &str) -> Option<(Root, &str)> {
 
 /// Checks the closed grammar shared by manifest names and runtime bindings.
 #[must_use]
-pub(crate) fn socket_name(name: &str) -> bool {
-    name.len() <= MAX_SOCKET_NAME_BYTES
+pub(crate) fn path_name(name: &str) -> bool {
+    name.len() <= MAX_PATH_NAME_BYTES
         && name.as_bytes().split_first().is_some_and(|(first, tail)| {
             first.is_ascii_alphabetic()
                 && tail

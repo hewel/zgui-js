@@ -93,6 +93,7 @@ impl FixtureDefinition {
                 xdg_documents_dir: None,
                 wayland_display: Some("wayland-preflight".into()),
                 named_sockets: BTreeMap::new(),
+                named_image_prefixes: BTreeMap::new(),
             }),
             ..Self::default()
         }
@@ -115,6 +116,8 @@ object_struct! {
         wayland_display: Option<String>,
         #[serde(default, deserialize_with = "unique_entries", skip_serializing_if = "BTreeMap::is_empty")]
         named_sockets: BTreeMap<String, String>,
+        #[serde(default, deserialize_with = "unique_entries", skip_serializing_if = "BTreeMap::is_empty")]
+        named_image_prefixes: BTreeMap<String, String>,
     }
 }
 
@@ -142,11 +145,16 @@ impl RuntimeEnvironment {
         {
             return Err("fixture runtimeEnvironment.waylandDisplay must be a single safe filename component".into());
         }
-        for (name, path) in &self.named_sockets {
-            if !runtime_paths::socket_name(name) || !runtime_paths::canonical_absolute(path) {
-                return Err(format!(
-                    "fixture runtimeEnvironment.namedSockets has an invalid name or path for {name:?}"
-                ));
+        for (field, bindings) in [
+            ("namedSockets", &self.named_sockets),
+            ("namedImagePrefixes", &self.named_image_prefixes),
+        ] {
+            for (name, path) in bindings {
+                if !runtime_paths::path_name(name) || !runtime_paths::canonical_absolute(path) {
+                    return Err(format!(
+                        "fixture runtimeEnvironment.{field} has an invalid name or path for {name:?}"
+                    ));
+                }
             }
         }
         Ok(())
@@ -472,6 +480,8 @@ object_struct! {
     pub(crate) struct ImageProvider {
         #[serde(default, deserialize_with = "unique_entries", skip_serializing_if = "BTreeMap::is_empty")]
         files: BTreeMap<String, String>,
+        #[serde(rename = "filesBase64", default, deserialize_with = "unique_entries", skip_serializing_if = "BTreeMap::is_empty")]
+        files_base64: BTreeMap<String, String>,
         #[serde(default, deserialize_with = "unique_entries", skip_serializing_if = "BTreeMap::is_empty")]
         blobs: BTreeMap<String, String>,
     }
@@ -681,8 +691,23 @@ impl AssetState {
 }
 impl ImageProvider {
     fn validate(&self) -> Result<(), String> {
-        if self.files.keys().any(|uri| !uri.starts_with("file:///")) {
+        if self
+            .files
+            .keys()
+            .chain(self.files_base64.keys())
+            .any(|uri| !uri.starts_with("file:///"))
+        {
             return Err("fixture image file keys must be absolute file:// URIs".into());
+        }
+        if self
+            .files
+            .keys()
+            .any(|uri| self.files_base64.contains_key(uri))
+        {
+            return Err("fixture image files and filesBase64 must not repeat the same URI".into());
+        }
+        for encoded in self.files_base64.values() {
+            let _ = decode_base64(encoded)?;
         }
         if self
             .files
@@ -983,6 +1008,11 @@ impl FixtureRuntime {
                     .and_then(|inputs| inputs.named_sockets.get(name))
                     .cloned())
             },
+            |name| {
+                inputs
+                    .and_then(|inputs| inputs.named_image_prefixes.get(name))
+                    .map(String::as_str)
+            },
         )?;
         Ok(resolved.with_file_directories(
             declarations,
@@ -1065,12 +1095,25 @@ impl FixtureRuntime {
         package: &'a Package,
     ) -> impl Iterator<Item = (String, Arc<[u8]>)> + 'a {
         // Unavailable targets are not entries in this generation's authority.
-        self.definition
+        let asset_files = self
+            .definition
             .services
             .images
             .iter()
             .flat_map(|images| &images.files)
-            .filter_map(|(uri, path)| package.asset_data(path).map(|bytes| (uri.clone(), bytes)))
+            .filter_map(|(uri, path)| package.asset_data(path).map(|bytes| (uri.clone(), bytes)));
+        let inline_files = self
+            .definition
+            .services
+            .images
+            .iter()
+            .flat_map(|images| &images.files_base64)
+            .filter_map(|(uri, encoded)| {
+                decode_base64(encoded)
+                    .ok()
+                    .map(|bytes| (uri.clone(), Arc::<[u8]>::from(bytes)))
+            });
+        asset_files.chain(inline_files)
     }
     pub(super) fn image_blob(
         &self,

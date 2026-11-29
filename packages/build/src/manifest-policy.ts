@@ -489,13 +489,14 @@ function parseCapabilities(input: unknown, source: string): Capabilities {
       case "imagePrefixes":
       case "unixSockets":
       case "commands":
+      case "namedImagePrefixes":
       case "namedSockets": {
         if (!Array.isArray(value)) throw new Error(`${field} must be an array`);
         const entries = new Set<string>();
         for (const item of value as unknown[]) {
           if (
             !capabilityString(item) ||
-            (key === "namedSockets" && !HOST_NAME.test(item)) ||
+            ((key === "namedSockets" || key === "namedImagePrefixes") && !HOST_NAME.test(item)) ||
             ((key === "imagePrefixes" || key === "unixSockets") && !capabilityPath(item, "host"))
           )
             throw new Error(`${field} contains invalid entries`);
@@ -564,7 +565,13 @@ async function mergeCapabilities(
     if (sources.some(source => source[key])) merged[key] = true;
   if (base.sessionLock) merged.sessionLock = true;
   if (base.singleInstance) merged.singleInstance = true;
-  for (const key of ["imagePrefixes", "unixSockets", "namedSockets", "commands"] as const) {
+  for (const key of [
+    "imagePrefixes",
+    "namedImagePrefixes",
+    "unixSockets",
+    "namedSockets",
+    "commands",
+  ] as const) {
     const union = new Set(sources.flatMap(source => source[key] ?? []));
     if (union.size) merged[key] = [...union].sort();
   }

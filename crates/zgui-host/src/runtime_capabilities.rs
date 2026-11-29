@@ -18,6 +18,19 @@ use crate::{
 
 const ENV_SOCKETS: &[(&str, &str)] = &[("niri", "NIRI_SOCKET")];
 
+/// Explicit launch bindings; only declared names grant authority to a session.
+#[derive(Default)]
+pub(crate) struct RuntimeBindings {
+    pub(crate) sockets: BTreeMap<String, String>,
+    pub(crate) image_prefixes: BTreeMap<String, String>,
+}
+
+impl RuntimeBindings {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.sockets.is_empty() && self.image_prefixes.is_empty()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct ResolvedFileDirectory {
     pub(crate) declaration: String,
@@ -29,6 +42,7 @@ pub(crate) struct ResolvedFileDirectory {
 #[derive(Debug, Default)]
 pub(crate) struct ResolvedCapabilities {
     image_prefixes: Vec<String>,
+    named_image_prefixes: BTreeMap<String, Option<String>>,
     unix_sockets: Vec<String>,
     named_sockets: BTreeMap<String, Option<String>>,
     descriptor_sockets: Vec<String>,
@@ -40,10 +54,10 @@ impl ResolvedCapabilities {
     /// Resolves live declarations with explicit bindings taking precedence over the env allowlist.
     ///
     /// # Errors
-    /// Fails if a required root, display, or resolved socket path is invalid.
+    /// Fails if a required root, display, or resolved path is invalid.
     pub(crate) fn live(
         declarations: &Capabilities,
-        bindings: &BTreeMap<String, String>,
+        bindings: &RuntimeBindings,
         env: impl Fn(&str) -> Option<OsString>,
     ) -> Result<Self, ContractFailure> {
         let resolved = Self::resolve(
@@ -51,7 +65,7 @@ impl ResolvedCapabilities {
             |root| live_root(root, &env),
             || env_text(&env, "WAYLAND_DISPLAY"),
             |name| {
-                if let Some(path) = bindings.get(name) {
+                if let Some(path) = bindings.sockets.get(name) {
                     return Ok(Some(path.clone()));
                 }
                 let key = ENV_SOCKETS
@@ -59,6 +73,7 @@ impl ResolvedCapabilities {
                     .find_map(|&(allowed, key)| (name == allowed).then_some(key));
                 key.map_or(Ok(None), |key| env_text(&env, key))
             },
+            |name| bindings.image_prefixes.get(name).map(String::as_str),
         )?;
         for path in resolved
             .unix_sockets
@@ -81,11 +96,12 @@ impl ResolvedCapabilities {
     ///
     /// # Errors
     /// Fails if a required template variable or supplied binding is invalid.
-    pub(crate) fn resolve(
+    pub(crate) fn resolve<'a>(
         declarations: &Capabilities,
         mut root: impl FnMut(Root) -> Result<String, String>,
         mut display: impl FnMut() -> Result<Option<String>, String>,
-        mut named: impl FnMut(&str) -> Result<Option<String>, String>,
+        mut named_socket: impl FnMut(&str) -> Result<Option<String>, String>,
+        mut named_image_prefix: impl FnMut(&str) -> Option<&'a str>,
     ) -> Result<Self, ContractFailure> {
         let mut roots = [None, None, None];
         let mut display_value = None;
@@ -141,6 +157,19 @@ impl ResolvedCapabilities {
                 .map_err(denied)
         };
         let image_prefixes = paths(&declarations.image_prefixes)?;
+        let named_image_prefixes = declarations
+            .named_image_prefixes
+            .iter()
+            .map(|name| {
+                let dir = named_image_prefix(name);
+                if dir.is_some_and(|dir| !runtime_paths::canonical_absolute(dir)) {
+                    return Err(denied(format!(
+                        "named image prefix {name:?} must bind to a canonical absolute directory"
+                    )));
+                }
+                Ok((name.clone(), dir.map(str::to_owned)))
+            })
+            .collect::<Result<_, _>>()?;
         let unix_sockets = paths(&declarations.unix_sockets)?;
         let mut descriptor_sockets: Vec<_> = declarations
             .unix_sockets
@@ -153,7 +182,7 @@ impl ResolvedCapabilities {
             .named_sockets
             .iter()
             .map(|name| {
-                let path = named(name).map_err(denied)?;
+                let path = named_socket(name).map_err(denied)?;
                 if path
                     .as_deref()
                     .is_some_and(|path| !runtime_paths::canonical_absolute(path))
@@ -174,6 +203,7 @@ impl ResolvedCapabilities {
             .collect::<Result<_, _>>()?;
         Ok(Self {
             image_prefixes,
+            named_image_prefixes,
             unix_sockets,
             named_sockets,
             descriptor_sockets,
@@ -182,10 +212,16 @@ impl ResolvedCapabilities {
         })
     }
 
-    /// Resolved prefixes for the native image policy.
+    /// Resolved literal and templated declarations in `imagePrefixes` order.
     #[must_use]
     pub(crate) fn image_prefixes(&self) -> &[String] {
         &self.image_prefixes
+    }
+
+    /// Manifest-declared image prefix names, including unbound names.
+    #[must_use]
+    pub(crate) fn named_image_prefixes(&self) -> &BTreeMap<String, Option<String>> {
+        &self.named_image_prefixes
     }
 
     /// Resolved literal and templated declarations in `unixSockets` order.
@@ -301,11 +337,28 @@ pub(crate) fn add_socket_binding(
     bindings: &mut BTreeMap<String, String>,
     spec: &str,
 ) -> Result<(), String> {
+    add_path_binding(bindings, spec, "--bind-socket", "path")
+}
+
+/// Parses one named image directory binding. The directory need not exist at launch.
+pub(crate) fn add_image_prefix_binding(
+    bindings: &mut BTreeMap<String, String>,
+    spec: &str,
+) -> Result<(), String> {
+    add_path_binding(bindings, spec, "--bind-image-prefix", "dir")
+}
+
+fn add_path_binding(
+    bindings: &mut BTreeMap<String, String>,
+    spec: &str,
+    flag: &str,
+    target: &str,
+) -> Result<(), String> {
     let (name, path) = spec
         .split_once('=')
-        .ok_or("--bind-socket requires name=path")?;
-    if !runtime_paths::socket_name(name) || !runtime_paths::canonical_absolute(path) {
-        return Err("--bind-socket requires a valid name and canonical absolute path".into());
+        .ok_or_else(|| format!("{flag} requires name={target}"))?;
+    if !runtime_paths::path_name(name) || !runtime_paths::canonical_absolute(path) {
+        return Err(format!("{flag} requires a valid name and canonical absolute path"));
     }
     match bindings.entry(name.to_owned()) {
         std::collections::btree_map::Entry::Vacant(entry) => {
@@ -313,7 +366,7 @@ pub(crate) fn add_socket_binding(
             Ok(())
         }
         std::collections::btree_map::Entry::Occupied(_) => {
-            Err(format!("duplicate --bind-socket name {name:?}"))
+            Err(format!("duplicate {flag} name {name:?}"))
         }
     }
 }
@@ -440,6 +493,7 @@ mod tests {
                     _ => Some(format!("/named/{name}")),
                 })
             },
+            |_| None,
         )
         .unwrap();
         for path in ["/runtime/approved", "/named/approved"] {
@@ -451,6 +505,50 @@ mod tests {
             assert!(!resolved.allows_descriptor_socket(path));
         }
         assert!(!resolved.allows_descriptor_socket("/named/unbound"));
+    }
+
+    #[test]
+    fn live_named_image_prefixes_resolve_only_declared_canonical_bindings() {
+        let fixture = Fixture::new("", "");
+        let root = &fixture.package().directory;
+        let empty = root.join("empty");
+        fs::create_dir(&empty).unwrap();
+        let missing = root.join("not-created");
+        let mut bindings = RuntimeBindings::default();
+        for (name, dir) in [("empty", &empty), ("missing", &missing), ("hidden", root)] {
+            add_image_prefix_binding(
+                &mut bindings.image_prefixes,
+                &format!("{name}={}", dir.display()),
+            )
+            .unwrap();
+        }
+        let declarations = Capabilities {
+            named_image_prefixes: vec![
+                "empty".into(),
+                "missing".into(),
+                "optional".into(),
+                "root".into(),
+            ],
+            ..Default::default()
+        };
+        add_image_prefix_binding(&mut bindings.image_prefixes, "root=/").unwrap();
+        let resolve =
+            |bindings: &RuntimeBindings| ResolvedCapabilities::live(&declarations, bindings, |_| None);
+        let resolved = resolve(&bindings).unwrap();
+        assert_eq!(
+            *resolved.named_image_prefixes(),
+            BTreeMap::from([
+                ("empty".into(), Some(empty.to_str().unwrap().to_owned())),
+                ("missing".into(), Some(missing.to_str().unwrap().to_owned())),
+                ("optional".into(), None),
+                ("root".into(), Some("/".into())),
+            ])
+        );
+        for invalid in ["relative", "/media/../images", "/media/", "/media//"] {
+            bindings.image_prefixes.insert("empty".into(), invalid.into());
+            let error = resolve(&bindings).unwrap_err();
+            assert_eq!(error.code, "E_CAPABILITY", "{invalid}: {error}");
+        }
     }
 
     #[test]
@@ -477,7 +575,7 @@ mod tests {
             ..Default::default()
         };
         let resolve = |home, data, docs| {
-            ResolvedCapabilities::live(&declarations, &BTreeMap::new(), |key| {
+            ResolvedCapabilities::live(&declarations, &RuntimeBindings::default(), |key| {
                 match key {
                     "HOME" => home,
                     "XDG_DATA_HOME" => data,
@@ -540,17 +638,18 @@ mod tests {
             named_sockets: vec!["niri".into()],
             ..Default::default()
         };
-        let mut bindings = BTreeMap::new();
-        add_socket_binding(&mut bindings, &format!("niri={}", socket_link.display()))
+        let mut bindings = RuntimeBindings::default();
+        add_socket_binding(&mut bindings.sockets, &format!("niri={}", socket_link.display()))
             .expect("a symlink path can still pass lexical CLI validation");
         let failure = ResolvedCapabilities::live(&declarations, &bindings, |_| None)
             .expect_err("an existing symlink cannot be published as a named endpoint");
         assert_eq!(failure.code, "E_CAPABILITY", "{failure}");
 
         for path in [parent_link.join("not-created.sock"), dangling] {
-            let failure = ResolvedCapabilities::live(&declarations, &BTreeMap::new(), |key| {
-                (key == "NIRI_SOCKET").then(|| path.as_os_str().to_owned())
-            })
+            let failure =
+                ResolvedCapabilities::live(&declarations, &RuntimeBindings::default(), |key| {
+                    (key == "NIRI_SOCKET").then(|| path.as_os_str().to_owned())
+                })
             .expect_err("a symlink cannot grant authority before its target exists");
             assert_eq!(failure.code, "E_CAPABILITY", "{path:?}: {failure}");
         }
@@ -560,7 +659,7 @@ mod tests {
             unix_sockets: vec![literal.to_str().expect("UTF-8 test socket path").to_owned()],
             ..Default::default()
         };
-        let failure = ResolvedCapabilities::live(&declarations, &BTreeMap::new(), |_| None)
+        let failure = ResolvedCapabilities::live(&declarations, &RuntimeBindings::default(), |_| None)
             .expect_err("a literal socket path cannot have a symlinked parent");
         assert_eq!(failure.code, "E_CAPABILITY", "{failure}");
     }

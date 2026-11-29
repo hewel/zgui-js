@@ -626,15 +626,18 @@ fn template_resolution_rejects_missing_or_insecure_runtime_before_evaluation() {
         (Some(insecure.as_path()), "mode 0700"),
         (Some(special_mode.as_path()), "mode 0700"),
     ] {
-        let error =
-            ResolvedCapabilities::live(&package.manifest.capabilities, &BTreeMap::new(), |name| {
+        let error = ResolvedCapabilities::live(
+            &package.manifest.capabilities,
+            &RuntimeBindings::default(),
+            |name| {
                 if name == "XDG_RUNTIME_DIR" {
                     provided.map(|path| path.as_os_str().to_owned())
                 } else {
                     None
                 }
-            })
-            .expect_err("missing or insecure runtime root must not grant authority");
+            },
+        )
+        .expect_err("missing or insecure runtime root must not grant authority");
         assert_eq!(error.code, "E_CAPABILITY", "wrong failure for {provided:?}");
         assert!(error.message.contains("XDG_RUNTIME_DIR") && error.message.contains(reason), "{provided:?}: {error}");
     }
@@ -661,7 +664,7 @@ fn live_resolution_expands_display_templates_and_only_allowlisted_bindings() {
         named_sockets: vec!["niri".into(), "status".into()],
         ..Default::default()
     };
-    let resolve = |bindings: &BTreeMap<String, String>, display: Option<&str>, data: Option<&str>| {
+    let resolve = |bindings: &RuntimeBindings, display: Option<&str>, data: Option<&str>| {
         ResolvedCapabilities::live(&declarations, bindings, |key| match key {
             "XDG_RUNTIME_DIR" | "HOME" => Some(root.into()),
             "XDG_DATA_HOME" => data.map(Into::into),
@@ -670,15 +673,15 @@ fn live_resolution_expands_display_templates_and_only_allowlisted_bindings() {
             key => panic!("unexpected ambient lookup {key}"),
         })
     };
-    let mut cli = BTreeMap::new();
+    let mut cli = RuntimeBindings::default();
     let env = resolve(&cli, Some("wayland-2"), None).expect("resolve the allowlisted environment binding");
     assert_eq!(env.image_prefixes(), [format!("{root}/z-shell/media"), format!("{root}/.local/share/icons")], "resolved image roots and XDG default");
     assert_eq!(env.unix_sockets(), [format!("{root}/z-shell/host-wayland-2.sock"), format!("{root}/wayland-2/shell.sock")], "embedded and whole-segment display");
     assert_eq!(env.named_sockets()["niri"].as_deref(), Some("/run/allowlisted.sock"), "allowlisted fallback");
     assert_eq!(env.named_sockets()["status"], None, "undeclared environment mapping remains unbound");
 
-    crate::runtime_capabilities::add_socket_binding(&mut cli, "niri=/run/explicit.sock").expect("valid override");
-    crate::runtime_capabilities::add_socket_binding(&mut cli, "other=/run/other.sock").expect("valid but undeclared name");
+    crate::runtime_capabilities::add_socket_binding(&mut cli.sockets, "niri=/run/explicit.sock").expect("valid override");
+    crate::runtime_capabilities::add_socket_binding(&mut cli.sockets, "other=/run/other.sock").expect("valid but undeclared name");
     let explicit = resolve(&cli, Some("wayland-2"), Some(root)).expect("resolve the explicit endpoint and data root");
     assert_eq!(explicit.image_prefixes()[1], format!("{root}/icons"), "explicit data root overrides default");
     assert!(explicit.allows_socket("/run/explicit.sock"), "explicit binding overrides environment");
@@ -743,15 +746,15 @@ fn session_queries_named_socket_before_mount_and_connects_to_its_bound_path() {
     let package = fixture.package();
     let path = package.directory.join("explicit.sock");
     let env_path = std::path::PathBuf::from(std::env::var_os("NIRI_SOCKET").expect("test launch environment"));
-    let mut bindings = BTreeMap::new();
+    let mut bindings = RuntimeBindings::default();
     for (name, path) in [("niri", &path), ("hidden", &env_path)] {
-        crate::runtime_capabilities::add_socket_binding(&mut bindings, &format!("{name}={}", path.display()))
+        crate::runtime_capabilities::add_socket_binding(&mut bindings.sockets, &format!("{name}={}", path.display()))
             .expect("parse a test CLI binding");
     }
     let native = Native::new();
-    for (generation, endpoint, bindings) in [(1, env_path, BTreeMap::new()), (2, path, bindings)] {
+    for (generation, endpoint, bindings) in [(1, env_path, RuntimeBindings::default()), (2, path, bindings)] {
         let listener = UnixListener::bind(&endpoint).expect("bind the expected endpoint");
-        let policy = SessionPolicy::live(native.executor.clone()).with_socket_bindings(bindings);
+        let policy = SessionPolicy::live(native.executor.clone()).with_runtime_bindings(bindings);
         let session = Session::prepare(native.region.clone(), SessionModule::package(package.clone()), generation, native.waker.clone(), SurfaceId::new(7), policy)
             .expect("query endpoints during preflight");
         session.mount().expect("mount connects through the selected socket grant");

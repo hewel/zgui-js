@@ -90,6 +90,7 @@ Declare paths and endpoint names in `package.json` under `zgui.capabilities`:
 ```json
 {
   "imagePrefixes": ["$XDG_RUNTIME_DIR/z-shell/media"],
+  "namedImagePrefixes": ["artwork"],
   "unixSockets": ["$XDG_RUNTIME_DIR/z-shell/host-${WAYLAND_DISPLAY}.sock"],
   "namedSockets": ["niri", "status"]
 }
@@ -117,13 +118,19 @@ grant access. Bindings are literal canonical absolute paths, not templates.
 Live socket paths may be absent at startup, but existing targets and ancestors
 must not contain symlinks.
 
-`getResolvedCapabilities()` returns fresh copies of the resolved
-`imagePrefixes`, `unixSockets`, and `namedSockets`. The named map has no
-prototype: undeclared keys read as `undefined`. `getAuthorizedEndpoint(name)`
-returns the path or `null` if the declared name is unbound; undeclared names
-throw a `HostServiceError` with code `E_CAPABILITY`. Both queries are safe at
-module evaluation and never expose other environment values. Mutating a
-returned copy cannot change authority.
+Use repeatable `zgui-host --bind-image-prefix NAME=DIR` options to grant
+read-only `file://` image access beneath named directories. Each name can be
+supplied once and must be declared to grant access. Bindings have no environment
+fallback. `DIR` must be a canonical absolute path with no trailing slash except
+for `/`; it can be empty or not yet exist at launch.
+
+`getResolvedCapabilities()` returns fresh copies of `imagePrefixes`,
+`namedImagePrefixes`, `unixSockets`, and `namedSockets`. The named maps have no
+prototype: undeclared keys read as `undefined`. `getAuthorizedImagePrefix(name)`
+and `getAuthorizedEndpoint(name)` return the bound path or `null` if the declared
+name is unbound. Undeclared names throw a `HostServiceError` with code
+`E_CAPABILITY`. These queries are safe at module evaluation and never expose
+other environment values. Mutating a returned copy cannot change authority.
 
 ### Unix domain sockets
 
@@ -255,11 +262,12 @@ In deterministic previews these services use scripts from the
 [fixture schema](../../schemas/preview/fixture.schema.json) instead of real
 sockets, processes, or a CLI listener. Fixtures do not grant capabilities.
 For portable capabilities, set the fixture's `runtimeEnvironment` with
-`xdgRuntimeDir`, `homeDir`, `xdgDataHome`, `waylandDisplay`, and/or
-`namedSockets` (a name-to-literal-path object). Paths can be synthetic: preview
-never uses live environment or host file access to resolve them. Socket scripts
-and image mappings use the resolved literal paths. An undeclared endpoint
-query records a sticky `E_CAPABILITY` failure even when the exception is caught.
+`xdgRuntimeDir`, `homeDir`, `xdgDataHome`, `waylandDisplay`, `namedSockets`,
+and/or `namedImagePrefixes`. The named bindings map names to literal paths.
+Paths can be synthetic: preview never uses live environment or host file
+access to resolve them. Socket scripts and image mappings use the resolved
+literal paths. Querying an undeclared name records a sticky `E_CAPABILITY`
+failure even when the exception is caught.
 
 ### Application activation
 

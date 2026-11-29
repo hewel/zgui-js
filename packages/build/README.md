@@ -70,7 +70,7 @@ If `zgui.id` is omitted, the ID stays `dev.example.<app>`. An explicit ID must b
 
 All four application APIs accept `extraCapabilities` and `capabilitiesFile`. The CLI accepts `--capabilities-file <path>` for `build`, `dev`, and `preview`. The file contains a capabilities object, not a `package.json`; relative paths resolve from the caller's current working directory. Watch modes reread it after edits or atomic replacements of either the configured path or its symlink target.
 
-Each source is validated independently. `shellSurfaces` and `controlChannel` are ORed; `imagePrefixes`, `unixSockets`, `namedSockets`, and `commands` are merged by exact string and sorted. Duplicates within one source are errors. Host path templates, such as `$XDG_RUNTIME_DIR/host-${WAYLAND_DISPLAY}.sock`, are sealed verbatim. False flags and empty arrays are omitted from the manifest. Use only trusted overlays: their merged grants are sealed into the build ID.
+Each source is validated independently. `shellSurfaces` and `controlChannel` are ORed; `imagePrefixes`, `namedImagePrefixes`, `unixSockets`, `namedSockets`, and `commands` are merged by exact string and sorted. Duplicates within one source are errors. Host path templates, such as `$XDG_RUNTIME_DIR/host-${WAYLAND_DISPLAY}.sock`, are sealed verbatim. False flags and empty arrays are omitted from the manifest. Use only trusted overlays: their merged grants are sealed into the build ID.
 
 **Only the app's base `package.json` can declare `sessionLock: true` or `singleInstance: true`.** Either build-time overlay specifying either flag as `true` rejects the build even if the base already enables it. `false` or omission neither enables nor revokes the base declaration.
 

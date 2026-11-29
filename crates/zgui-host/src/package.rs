@@ -1,5 +1,5 @@
 use crate::bounded_fs::{self, BoundedReadError};
-use crate::runtime_paths::{canonical_absolute, socket_name, template};
+use crate::runtime_paths::{canonical_absolute, path_name, template};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::{
@@ -437,6 +437,9 @@ pub struct Capabilities {
     /// Literal or templated directory prefixes for read-only `file://` images.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub image_prefixes: Vec<String>,
+    /// Names of read-only image directory prefixes that may be bound at launch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named_image_prefixes: Vec<String>,
     /// Literal or templated exact Unix socket paths.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unix_sockets: Vec<String>,
@@ -481,6 +484,7 @@ impl Capabilities {
             && !self.session_lock
             && !self.offscreen_capture
             && self.image_prefixes.is_empty()
+            && self.named_image_prefixes.is_empty()
             && self.unix_sockets.is_empty()
             && self.named_sockets.is_empty()
             && self.commands.is_empty()
@@ -531,6 +535,7 @@ impl Capabilities {
         }
         for (name, entries) in [
             ("imagePrefixes", &self.image_prefixes),
+            ("namedImagePrefixes", &self.named_image_prefixes),
             ("unixSockets", &self.unix_sockets),
             ("namedSockets", &self.named_sockets),
             ("commands", &self.commands),
@@ -541,7 +546,7 @@ impl Capabilities {
                     "commands" => {
                         !entry.trim_matches(' ').is_empty() && !entry.chars().any(char::is_control)
                     }
-                    "namedSockets" => socket_name(entry),
+                    "namedImagePrefixes" | "namedSockets" => path_name(entry),
                     _ => canonical_absolute(entry) || template(entry).is_some(),
                 };
                 if !valid || !seen.insert(entry) {
@@ -599,6 +604,10 @@ impl Capabilities {
                 .image_prefixes
                 .iter()
                 .all(|entry| self.image_prefixes.contains(entry))
+            && other
+                .named_image_prefixes
+                .iter()
+                .all(|entry| self.named_image_prefixes.contains(entry))
             && other
                 .unix_sockets
                 .iter()
@@ -709,6 +718,10 @@ impl Capabilities {
             session_lock: self.session_lock,
             offscreen_capture: self.offscreen_capture,
             image_prefixes: merge_vec(&self.image_prefixes, &overlay.image_prefixes),
+            named_image_prefixes: merge_vec(
+                &self.named_image_prefixes,
+                &overlay.named_image_prefixes,
+            ),
             unix_sockets: merge_vec(&self.unix_sockets, &overlay.unix_sockets),
             named_sockets: merge_vec(&self.named_sockets, &overlay.named_sockets),
             commands: merge_vec(&self.commands, &overlay.commands),
@@ -3005,6 +3018,7 @@ mod tests {
             "sessionLock",
             "offscreenCapture",
             "imagePrefixes",
+            "namedImagePrefixes",
             "unixSockets",
             "namedSockets",
             "commands",
@@ -3075,6 +3089,7 @@ mod tests {
                 session_lock: true,
                 offscreen_capture: true,
                 image_prefixes: vec!["$HOME/Pictures".into()],
+                named_image_prefixes: vec!["artwork".into()],
                 unix_sockets: vec!["$XDG_RUNTIME_DIR/test.sock".into()],
                 named_sockets: vec!["bus".into()],
                 commands: vec!["echo".into()],
@@ -3151,6 +3166,7 @@ mod tests {
     fn overlay_capability_merge_is_lossless_and_blocks_lock_escalation() {
         let base = Capabilities {
             shell_surfaces: true,
+            named_image_prefixes: vec!["common".into(), "wallpapers".into()],
             network: NetworkCapabilities {
                 origins: vec!["https://public.example.com".into()],
                 ..Default::default()
@@ -3158,6 +3174,7 @@ mod tests {
             ..Default::default()
         };
         let overlay = Capabilities {
+            named_image_prefixes: vec!["thumbnails".into(), "common".into()],
             network: NetworkCapabilities {
                 origin_rules: vec![NetworkOriginRule {
                     origin: "http://127.0.0.1:8080".into(),
@@ -3172,6 +3189,10 @@ mod tests {
             ..Default::default()
         };
         let merged = base.merge_overlay(&overlay).expect("merge succeeds");
+        assert_eq!(
+            merged.named_image_prefixes,
+            ["common", "thumbnails", "wallpapers"]
+        );
         assert!(merged.network.origins.is_empty());
         assert!(!merged.network.allow_insecure_http);
         assert!(!merged.network.allow_private_networks);

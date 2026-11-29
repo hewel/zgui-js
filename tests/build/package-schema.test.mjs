@@ -53,6 +53,7 @@ test("package.schema.json aligns with Rust and TS capabilities", async () => {
               shellSurfaces: true,
               controlChannel: true,
               singleInstance: true,
+              namedImagePrefixes: ["Wallpapers", "thumb-cache_2"],
               clipboard: { read: true },
               sqlite: { databases: ["app_state"] },
               files: { directories: [{ path: "$XDG_DOCUMENTS_DIR/notes", mode: "readwrite" }] },
@@ -91,10 +92,57 @@ export function mount(root: NativeNode) {
     });
     validateAgainstSchema(manifest, schema, schema);
     assert.equal(manifest.capabilities?.singleInstance, true);
+    assert.deepEqual(manifest.capabilities?.namedImagePrefixes, ["Wallpapers", "thumb-cache_2"]);
+    const overlay = await buildApplication("schema-parity", {
+      root: workspaceRoot,
+      appDirectory: dir,
+      extraCapabilities: { namedImagePrefixes: ["icons", "Wallpapers"] },
+    });
+    assert.deepEqual(overlay.manifest.capabilities?.namedImagePrefixes, [
+      "Wallpapers",
+      "icons",
+      "thumb-cache_2",
+    ]);
+    assert.notEqual(overlay.manifest.buildId, manifest.buildId);
+    await assert.rejects(
+      () =>
+        buildApplication("schema-parity", {
+          root: workspaceRoot,
+          appDirectory: dir,
+          extraCapabilities: { namedImagePrefixes: ["overlay", "overlay"] },
+        }),
+      /extraCapabilities\.namedImagePrefixes contains duplicates/,
+    );
     assert.equal(manifest.resourceProfile, undefined);
 
     const pkgPath = path.join(dir, "package.json");
     const basePkg = JSON.parse(await readFile(pkgPath, "utf8"));
+    const buildWithNamedImagePrefixes = async namedImagePrefixes => {
+      const capabilities = { ...basePkg.zgui.capabilities, namedImagePrefixes };
+      await writeFile(
+        pkgPath,
+        JSON.stringify({ ...basePkg, zgui: { ...basePkg.zgui, capabilities } }),
+      );
+      return buildApplication("schema-parity", { root: workspaceRoot, appDirectory: dir });
+    };
+    const empty = await buildWithNamedImagePrefixes([]);
+    assert.equal(Object.hasOwn(empty.manifest.capabilities, "namedImagePrefixes"), false);
+    for (const entries of [["a", "a"], ["2invalid"], ["invalid\n"], ["a".repeat(65)]]) {
+      await assert.rejects(() => buildWithNamedImagePrefixes(entries), /namedImagePrefixes/);
+      assert.throws(
+        () => validateAgainstSchema(entries, capProps.namedImagePrefixes, schema),
+        /expected uniqueItems|failed pattern/,
+      );
+    }
+    assert.throws(
+      () =>
+        validateAgainstSchema(
+          { namedImagePrefixes: ["Wallpapers"] },
+          capProps.descriptorHandoff,
+          schema,
+        ),
+      /unexpected property namedImagePrefixes/,
+    );
     await writeFile(
       pkgPath,
       JSON.stringify(
