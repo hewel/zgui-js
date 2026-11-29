@@ -43,6 +43,7 @@ Relative file and directory flags are resolved from the current working director
   dev --width N          Override initial window width in logical pixels
   dev --height N         Override initial window height in logical pixels
   dev --title TEXT       Override initial window title
+  dev --max-js-heap-bytes N   Override the QuickJS heap memory limit in bytes
   dev --max-js-stack-bytes N  Override the QuickJS stack size limit in bytes
   dev --layer-config F   Use an upstream layer-shell configuration
   dev --pure-shell       Start without a primary window (requires shellSurfaces or sessionLock)
@@ -92,6 +93,7 @@ type Command =
       width?: string;
       height?: string;
       title?: string;
+      maxJsHeapBytes?: string;
       maxJsStackBytes?: string;
       layerConfig?: string;
       devInspect?: string;
@@ -268,6 +270,7 @@ function parse(args: string[]): Command {
           "--width",
           "--height",
           "--title",
+          "--max-js-heap-bytes",
           "--max-js-stack-bytes",
           "--layer-config",
           "--dev-inspect",
@@ -326,6 +329,10 @@ function parse(args: string[]): Command {
   if (exitAfterMs !== undefined && !/^[1-9][0-9]*$/.test(exitAfterMs)) {
     throw new Error("--exit-after-ms requires a positive integer");
   }
+  const maxJsHeapBytes = value("--max-js-heap-bytes");
+  if (maxJsHeapBytes !== undefined && !/^[1-9][0-9]*$/.test(maxJsHeapBytes)) {
+    throw new Error("--max-js-heap-bytes requires a positive integer");
+  }
   const maxJsStackBytes = value("--max-js-stack-bytes");
   if (maxJsStackBytes !== undefined && !/^[1-9][0-9]*$/.test(maxJsStackBytes)) {
     throw new Error("--max-js-stack-bytes requires a positive integer");
@@ -382,6 +389,7 @@ function parse(args: string[]): Command {
         width: value("--width"),
         height: value("--height"),
         title: value("--title"),
+        maxJsHeapBytes,
         maxJsStackBytes,
         layerConfig: pathValue("--layer-config"),
         devInspect: pathValue("--dev-inspect"),
@@ -591,6 +599,8 @@ export async function runCli(rawArgs: readonly string[]): Promise<number> {
     if (selected.width !== undefined) hostArgs.push("--width", selected.width);
     if (selected.height !== undefined) hostArgs.push("--height", selected.height);
     if (selected.title !== undefined) hostArgs.push("--title", selected.title);
+    if (selected.maxJsHeapBytes !== undefined)
+      hostArgs.push("--max-js-heap-bytes", selected.maxJsHeapBytes);
     if (selected.maxJsStackBytes !== undefined)
       hostArgs.push("--max-js-stack-bytes", selected.maxJsStackBytes);
     if (selected.layerConfig !== undefined) hostArgs.push("--layer-config", selected.layerConfig);

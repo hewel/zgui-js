@@ -41,6 +41,54 @@ pub struct WorkerEntry {
 pub const HOST_API_VERSION: u32 = 1;
 pub const SCHEMA_VERSION: u32 = 2;
 
+/// Coarse-grained resource budget tier declared by a sealed base package.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResourceProfile {
+    #[default]
+    Standard,
+    Extended,
+}
+
+impl ResourceProfile {
+    #[must_use]
+    pub const fn is_standard(&self) -> bool {
+        matches!(self, Self::Standard)
+    }
+
+    #[must_use]
+    pub const fn memory_limit_bytes(self) -> usize {
+        match self {
+            Self::Standard => js_runtime::STANDARD_MEMORY_LIMIT_BYTES,
+            Self::Extended => js_runtime::EXTENDED_MEMORY_LIMIT_BYTES,
+        }
+    }
+
+    #[must_use]
+    pub const fn stack_limit_bytes(self) -> usize {
+        match self {
+            Self::Standard => js_runtime::STANDARD_STACK_LIMIT_BYTES,
+            Self::Extended => js_runtime::EXTENDED_STACK_LIMIT_BYTES,
+        }
+    }
+
+    #[must_use]
+    pub const fn max_worker_heap_bytes(self) -> usize {
+        match self {
+            Self::Standard => host_services::compute_worker::STANDARD_MAX_WORKER_HEAP_BYTES,
+            Self::Extended => host_services::compute_worker::EXTENDED_MAX_WORKER_HEAP_BYTES,
+        }
+    }
+
+    #[must_use]
+    pub fn worker_session_budget(self) -> host_services::compute_worker::WorkerSessionMemoryBudget {
+        match self {
+            Self::Standard => host_services::compute_worker::WorkerSessionMemoryBudget::standard(),
+            Self::Extended => host_services::compute_worker::WorkerSessionMemoryBudget::extended(),
+        }
+    }
+}
+
 crate::schema::object_struct! {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Manifest {
@@ -67,6 +115,9 @@ pub struct Manifest {
     /// Optional primary window configuration sealed into the package manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowConfig>,
+    /// Base-package resource budget tier (`"standard"` default, omitted when canonical).
+    #[serde(default, skip_serializing_if = "ResourceProfile::is_standard")]
+    pub resource_profile: ResourceProfile,
     /// Host authority sealed into the package identity; omitted declarations grant nothing.
     #[serde(default, skip_serializing_if = "Capabilities::is_empty")]
     pub capabilities: Capabilities,
@@ -794,8 +845,8 @@ pub struct Package {
 
 impl Package {
     /// Returns true strictly when `next` preserves identical JS entry, chunks,
-    /// workers, assets, fonts, window declaration, capabilities, and style system,
-    /// differing only in packaged stylesheet assets.
+    /// workers, assets, fonts, window declaration, resource profile, capabilities,
+    /// and style system, differing only in packaged stylesheet assets.
     pub(crate) fn is_css_only_successor(&self, next: &Self) -> bool {
         let a = &self.manifest;
         let b = &next.manifest;
@@ -811,6 +862,7 @@ impl Package {
             || a.assets != b.assets
             || a.fonts != b.fonts
             || a.window != b.window
+            || a.resource_profile != b.resource_profile
             || a.capabilities != b.capabilities
             || a.style_system != b.style_system
         {
@@ -3008,6 +3060,7 @@ mod tests {
                 min_height: Some(240),
                 resizable: Some(true),
             }),
+            resource_profile: ResourceProfile::Extended,
             capabilities: Capabilities {
                 shell_surfaces: true,
                 session_lock: true,

@@ -616,6 +616,12 @@ impl SessionHost {
     pub(crate) fn set_reduced_motion(&mut self, reduced_motion: bool) {
         self.policy = self.policy.clone().with_reduced_motion(reduced_motion);
     }
+    pub(crate) fn set_memory_limit_bytes(&mut self, memory_limit_bytes: usize) {
+        self.policy = self
+            .policy
+            .clone()
+            .with_memory_limit_bytes(memory_limit_bytes);
+    }
     pub(crate) fn set_stack_limit_bytes(&mut self, stack_limit_bytes: usize) {
         self.policy = self
             .policy
@@ -1731,9 +1737,13 @@ fn read_and_crop_node(
     native: NodeId,
     requested_opaque: Option<bool>,
 ) -> Result<Vec<u8>, (&'static str, String)> {
-    let bounds = zgui::view::ViewHost::window_box(window.host().as_ref(), native).ok_or_else(
-        || ("E_LAYOUT", "target node has no laid-out window box".to_owned()),
-    )?;
+    let bounds =
+        zgui::view::ViewHost::window_box(window.host().as_ref(), native).ok_or_else(|| {
+            (
+                "E_LAYOUT",
+                "target node has no laid-out window box".to_owned(),
+            )
+        })?;
     if !bounds.origin.x.0.is_finite()
         || !bounds.origin.y.0.is_finite()
         || !bounds.size.width.0.is_finite()

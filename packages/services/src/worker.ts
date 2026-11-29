@@ -8,7 +8,10 @@ export interface WorkerErrorEvent {
 
 /** Options for spawning a manifest-declared compute worker. */
 export interface WorkerOptions {
-  /** Per-worker QuickJS heap cap in bytes (256 KiB..=16 MiB, default 16 MiB). */
+  /**
+   * Per-worker QuickJS heap cap in bytes
+   * (256 KiB..=64 MiB in standard profile, up to 128 MiB in extended profile; default 32 MiB).
+   */
   readonly maxHeapBytes?: number | undefined;
   /** Optional message listener registered before the worker starts executing. */
   readonly onMessage?: ((payload: unknown) => void) | undefined;

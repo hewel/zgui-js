@@ -875,6 +875,7 @@ impl DevInspector {
                 "maxEntryDurationUs": t.max_entry_duration.as_micros() as u64,
                 "jsHeapBytes": t.js_heap_bytes,
                 "jsHeapLiveBytes": t.js_heap_live_bytes,
+                "jsMemoryLimitBytes": t.js_memory_limit_bytes,
                 "jsStackLimitBytes": t.js_stack_limit_bytes,
             })),
             "picker": self.picker_snapshot(session_locked),
@@ -1036,9 +1037,9 @@ fn hit_test_region(
             continue;
         };
         let area = bounds.width * bounds.height;
-        let better = best
-            .as_ref()
-            .is_none_or(|(best_area, best_order, _)| area < *best_area || (area == *best_area && order > *best_order));
+        let better = best.as_ref().is_none_or(|(best_area, best_order, _)| {
+            area < *best_area || (area == *best_area && order > *best_order)
+        });
         if better {
             best = Some((
                 area,
@@ -1660,8 +1661,9 @@ mod tests {
         assert_eq!(secret_node["redacted"], true);
         assert_ne!(secret_node["text"], "SuperSecretPassword123!");
 
-        // 2. Frame profiler recorded phase timings cleanly.
+        // 2. Frame profiler recorded phase timings cleanly and telemetry exposes jsMemoryLimitBytes.
         assert!(snap["profiler"]["frameCount"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(snap["telemetry"]["jsMemoryLimitBytes"], 64 * 1024 * 1024);
 
         // 3. Mutate DOM after completed frame -> snapshot explicitly labels historical/incoherent
         //    and refuses to join live tree nodes to stale layout boxes.

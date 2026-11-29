@@ -30,9 +30,9 @@ impl SharedRuntimeAbi {
     pub(crate) const CURRENT: Self = Self { major: 1, minor: 0 };
 
     pub(crate) fn parse(raw: &str) -> Result<Self, String> {
-        let (maj, min) = raw
-            .split_once('.')
-            .ok_or_else(|| format!("invalid shared_runtime_abi {raw:?}: expected <major>.<minor>"))?;
+        let (maj, min) = raw.split_once('.').ok_or_else(|| {
+            format!("invalid shared_runtime_abi {raw:?}: expected <major>.<minor>")
+        })?;
         if maj.is_empty()
             || min.is_empty()
             || !maj.bytes().all(|b| b.is_ascii_digit())
@@ -583,8 +583,12 @@ impl VerifiedOverlay {
         host_abi: SharedRuntimeAbi,
     ) -> Result<Self, (String, FailedOverlayMeta)> {
         let raw_meta = extract_raw_overlay_metadata(bytes);
-        let parsed: ExtensionsOverlayManifest = serde_json::from_slice(bytes)
-            .map_err(|err| (format!("invalid extensions overlay JSON: {err}"), raw_meta.clone()))?;
+        let parsed: ExtensionsOverlayManifest = serde_json::from_slice(bytes).map_err(|err| {
+            (
+                format!("invalid extensions overlay JSON: {err}"),
+                raw_meta.clone(),
+            )
+        })?;
         Self::verify(parsed, bytes, host_abi).map_err(|err| (err, raw_meta))
     }
 
@@ -653,27 +657,32 @@ impl VerifiedOverlay {
                     ext.id, ext.bundle_root
                 ));
             }
-            let canonical_root = fs::canonicalize(root_path).map_err(|err| {
-                format!("extension {:?} bundle_root error: {err}", ext.id)
-            })?;
-            let root_meta = fs::symlink_metadata(&canonical_root).map_err(|err| {
-                format!("extension {:?} bundle_root stat failed: {err}", ext.id)
-            })?;
+            let canonical_root = fs::canonicalize(root_path)
+                .map_err(|err| format!("extension {:?} bundle_root error: {err}", ext.id))?;
+            let root_meta = fs::symlink_metadata(&canonical_root)
+                .map_err(|err| format!("extension {:?} bundle_root stat failed: {err}", ext.id))?;
             if !root_meta.file_type().is_dir() {
                 return Err(format!("extension {:?} bundle_root is not a directory", ext.id));
             }
 
-            let build_manifest_rel = normalize_relative_path(&ext.build_manifest).ok_or_else(|| {
-                format!("extension {:?} invalid build_manifest path {:?}", ext.id, ext.build_manifest)
+            let build_manifest_rel =
+                normalize_relative_path(&ext.build_manifest).ok_or_else(|| {
+                    format!(
+                        "extension {:?} invalid build_manifest path {:?}",
+                        ext.id, ext.build_manifest
+                    )
+                })?;
+            let build_manifest_bytes = bounded_fs::read_contained(
+                &canonical_root,
+                &build_manifest_rel,
+                MAX_BUILD_MANIFEST_BYTES,
+            )
+            .map_err(|err| {
+                format!(
+                    "extension {:?} build_manifest {build_manifest_rel:?} failed: {err:?}",
+                    ext.id
+                )
             })?;
-            let build_manifest_bytes =
-                bounded_fs::read_contained(&canonical_root, &build_manifest_rel, MAX_BUILD_MANIFEST_BYTES)
-                    .map_err(|err| {
-                        format!(
-                            "extension {:?} build_manifest {build_manifest_rel:?} failed: {err:?}",
-                            ext.id
-                        )
-                    })?;
             let build_manifest: ExtensionBuildManifest =
                 serde_json::from_slice(&build_manifest_bytes).map_err(|err| {
                     format!("extension {:?} invalid build_manifest JSON: {err}", ext.id)
@@ -909,5 +918,32 @@ load("dyn");
 "#;
         let imports = scan_static_esm_imports(src);
         assert_eq!(imports, vec!["solid-js", "./side.mjs", "./chunk.mjs"]);
+    }
+
+    #[test]
+    fn extension_overlay_manifest_rejects_resource_profile_declarations() {
+        let top_level = br#"{
+            "schema_version": 1,
+            "overlay_id": "ovl-1",
+            "resource_profile": "extended",
+            "extensions": []
+        }"#;
+        assert!(serde_json::from_slice::<ExtensionsOverlayManifest>(top_level).is_err());
+
+        let camel_case = br#"{
+            "schema_version": 1,
+            "overlay_id": "ovl-1",
+            "resourceProfile": "extended",
+            "extensions": []
+        }"#;
+        assert!(serde_json::from_slice::<ExtensionsOverlayManifest>(camel_case).is_err());
+
+        let in_caps = br#"{
+            "schema_version": 1,
+            "overlay_id": "ovl-1",
+            "effective_host_capabilities": { "resourceProfile": "extended" },
+            "extensions": []
+        }"#;
+        assert!(serde_json::from_slice::<ExtensionsOverlayManifest>(in_caps).is_err());
     }
 }

@@ -455,7 +455,11 @@ fn js_turn_forwards_turn_scoped_entries_without_exposing_between_turn_methods() 
         }).unwrap(),
         "pong"
     );
-    turn.with_context(|ctx| ctx.eval::<Function, _>("() => { globalThis.ran = true; }")?.defer(())).unwrap();
+    turn.with_context(|ctx| {
+        ctx.eval::<Function, _>("() => { globalThis.ran = true; }")?
+            .defer(())
+    })
+    .unwrap();
     assert!(turn.execute_job(Duration::from_millis(50)).unwrap());
     turn.with_cleanup_context(|ctx| ctx.eval::<(), _>("if (!ran) throw Error('missing')")).unwrap();
 }
@@ -506,7 +510,12 @@ fn self_replenishing_microtask_chain_yields_and_can_be_cancelled_by_next_entry()
 #[test]
 fn owner_deadline_clamps_entries_jobs_and_cleanup_and_can_be_renewed() {
     let mut runtime = runtime();
-    runtime.with_context(|ctx| ctx.eval::<Function, _>("() => { globalThis.jobRan = true; }")?.defer(())).unwrap();
+    runtime
+        .with_context(|ctx| {
+            ctx.eval::<Function, _>("() => { globalThis.jobRan = true; }")?
+                .defer(())
+        })
+        .unwrap();
     let deadline = Rc::new(Cell::new(Instant::now() - Duration::from_millis(1)));
     runtime.set_enclosing_deadline(deadline.clone());
     let error = runtime.evaluate_script("globalThis.scriptRan = true; 'ran'").unwrap_err();
@@ -532,7 +541,12 @@ fn owner_deadline_interrupts_running_script_job_and_cleanup() {
             ..RuntimeLimits::default()
         }).unwrap();
         if phase == "job" {
-            runtime.with_context(|ctx| ctx.eval::<Function, _>("() => { while (true) {} }")?.defer(())).unwrap();
+            runtime
+                .with_context(|ctx| {
+                    ctx.eval::<Function, _>("() => { while (true) {} }")?
+                        .defer(())
+                })
+                .unwrap();
         }
         let deadline = Rc::new(Cell::new(Instant::now() + Duration::from_millis(5)));
         runtime.set_enclosing_deadline(deadline.clone());
@@ -714,4 +728,181 @@ fn interrupted_script_under_expired_enclosing_deadline_still_reports_timeout() {
         error.message.contains("interrupted") && error.message.contains("timeout"),
         "expected timeout diagnostic message even when enclosing deadline expired, got: {error}",
     );
+}
+
+#[test]
+fn high_water_cyclic_garbage_is_collected_before_reaching_memory_limit() {
+    let mut runtime = JsRuntime::new(RuntimeLimits {
+        memory_limit_bytes: 8 * 1024 * 1024,
+        entry_timeout: Duration::from_secs(2),
+        ..RuntimeLimits::default()
+    })
+    .unwrap();
+    // Pin ~5.5 MiB live (> 2/3 of 8 MiB) and trigger an initial GC so QuickJS's
+    // default 1.5x threshold (~8.25 MiB) would exceed the 8 MiB allocator ceiling.
+    runtime
+        .evaluate_script(
+            r#"
+            globalThis.pinned = new Uint8Array(5600 * 1024);
+            globalThis.pinned.fill(1);
+            for (let i = 0; i < 4096; i++) {
+                const a = {};
+                const b = { a };
+                a.b = b;
+            }
+            'pinned'
+            "#,
+        )
+        .expect("pin live baseline above two-thirds of heap limit");
+
+    // Repeatedly churn ~1.5 MiB of unreachable cyclic ArrayBuffer graphs across turns.
+    for turn in 0..8 {
+        let out = runtime
+            .evaluate_script(
+                r#"
+                for (let i = 0; i < 96; i++) {
+                    const a = { buf: new Uint8Array(16 * 1024) };
+                    const b = { peer: a };
+                    a.peer = b;
+                }
+                'ok'
+                "#,
+            )
+            .unwrap_or_else(|err| panic!("turn {turn} prematurely failed with OOM: {err}"));
+        assert_eq!(out, "ok");
+    }
+}
+
+#[test]
+fn host_bulk_allocations_reclaim_same_turn_cyclic_garbage_before_failing() {
+    let limits = RuntimeLimits {
+        memory_limit_bytes: 8 * 1024 * 1024,
+        entry_timeout: Duration::from_secs(2),
+        ..RuntimeLimits::standard()
+    };
+    assert_eq!(
+        RuntimeLimits::standard().memory_limit_bytes,
+        64 * 1024 * 1024
+    );
+    assert_eq!(RuntimeLimits::standard().stack_limit_bytes, 1024 * 1024);
+    assert_eq!(
+        RuntimeLimits::extended().memory_limit_bytes,
+        256 * 1024 * 1024
+    );
+    assert_eq!(RuntimeLimits::extended().stack_limit_bytes, 2 * 1024 * 1024);
+
+    let mut runtime = JsRuntime::new(limits).unwrap();
+    assert_eq!(runtime.memory_limit_bytes(), 8 * 1024 * 1024);
+
+    // Same-turn: allocate ~5 MiB of unreachable cyclic ArrayBuffers without crossing the
+    // object-count GC trigger on the final Rust bulk allocation, then materialize a 4 MiB
+    // host buffer/string/JSON value in the very same entry.
+    let summary = runtime
+        .with_context(|ctx| {
+            ctx.eval::<(), _>(
+                r#"
+                for (let i = 0; i < 80; i++) {
+                    const a = { buf: new Uint8Array(64 * 1024) };
+                    const b = { peer: a };
+                    a.peer = b;
+                }
+                "#,
+            )?;
+            let bytes = js_runtime::alloc_bytes(&ctx, &vec![0xAB; 4 * 1024 * 1024])?;
+            let len = bytes.len();
+            drop(bytes);
+
+            ctx.eval::<(), _>(
+                r#"
+                for (let i = 0; i < 80; i++) {
+                    const a = { buf: new Uint8Array(64 * 1024) };
+                    const b = { peer: a };
+                    a.peer = b;
+                }
+                "#,
+            )?;
+            let text_payload = "x".repeat(4 * 1024 * 1024);
+            let js_str = js_runtime::alloc_string(&ctx, &text_payload)?;
+            let str_len = js_str.to_string()?.len();
+            drop(js_str);
+
+            let parsed = js_runtime::parse_json_bytes(&ctx, br#"{"ok":true,"count":42}"#)?;
+            let obj = parsed.into_object().expect("json object");
+            let count: i32 = obj.get("count")?;
+            let nul_err = js_runtime::parse_json_bytes(&ctx, b"{\"bad\":\"\0\"}");
+            assert!(
+                nul_err.is_err(),
+                "interior NUL byte must reject as SyntaxError"
+            );
+            if ctx.has_exception() {
+                let caught = ctx.catch();
+                let exc = caught.into_exception().expect("SyntaxError exception");
+                let name: String = exc.as_object().get("name")?;
+                assert_eq!(name, "SyntaxError");
+            }
+            Ok(format!("{len}:{str_len}:{count}"))
+        })
+        .expect("bulk host allocations must run GC retry before failing");
+    assert_eq!(
+        summary,
+        format!("{}:{}:42", 4 * 1024 * 1024, 4 * 1024 * 1024)
+    );
+}
+
+#[test]
+fn gc_threshold_stays_stable_above_live_occupancy_across_non_gc_turns() {
+    let limit = 8 * 1024 * 1024;
+    let mut runtime = JsRuntime::new(RuntimeLimits {
+        memory_limit_bytes: limit,
+        entry_timeout: Duration::from_millis(500),
+        bootstrap_timeout: Duration::from_secs(1),
+        ..RuntimeLimits::default()
+    })
+    .expect("create runtime");
+
+    // Retain ~89% live occupancy (> 85% high-water mark) and force a cycle-GC pass inside
+    // the turn via a small temporary allocation wave so QuickJS sets `gc_threshold = 1.5 * live`.
+    runtime
+        .load_module(
+            "high-occupancy.js",
+            r#"
+            export const retained = new Uint8Array(Math.floor(7.1 * 1024 * 1024));
+            for (let i = 0; i < 16; i++) {
+                const tmp = new Uint8Array(64 * 1024);
+                tmp[0] = i;
+            }
+            export function tinyTurn(n) {
+                return retained.byteLength + n;
+            }
+            "#,
+        )
+        .expect("load high-occupancy module");
+
+    let live = runtime.memory_usage_bytes() as usize;
+    let clamped = runtime.gc_threshold_bytes();
+    assert!(
+        live > (limit / 20) * 17,
+        "live occupancy ({live}) should exceed 85% high-water mark"
+    );
+    assert!(
+        clamped > live && clamped < limit,
+        "clamped threshold ({clamped}) must sit strictly between live ({live}) and limit ({limit})"
+    );
+
+    // Subsequent turns that do not cross `clamped` must NOT re-clamp `clamped` down to 85%
+    // (which would drop `gc_threshold` below `live` and thrash GC on every turn).
+    for step in 0..5 {
+        runtime
+            .with_module(|_ctx, m| {
+                let f: Function<'_> = m.get("tinyTurn")?;
+                let _: i32 = f.call((step,))?;
+                Ok(())
+            })
+            .expect("tinyTurn succeeds");
+        assert_eq!(
+            runtime.gc_threshold_bytes(),
+            clamped,
+            "gc_threshold must remain stable across non-GC turns above 85% live occupancy"
+        );
+    }
 }

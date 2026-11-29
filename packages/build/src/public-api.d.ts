@@ -78,6 +78,7 @@ export type WindowDeclaration = {
   minHeight?: number;
   resizable?: boolean;
 };
+export type ResourceProfile = "standard" | "extended";
 export type ResolvedApplication = { app: string; appDirectory: string; root: string };
 export type PublishedApplication = { dist: string; manifest: Manifest };
 
@@ -95,6 +96,7 @@ export type Manifest = {
   assets: string[];
   fonts: FontDeclaration[];
   window?: WindowDeclaration;
+  resourceProfile?: ResourceProfile;
   capabilities?: Capabilities;
   styleSystem: {
     name: "lightningcss";

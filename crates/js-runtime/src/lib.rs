@@ -15,7 +15,8 @@
 mod web_globals;
 
 use rquickjs::{
-    Context, Ctx, Function, Module, Object, Persistent, Runtime, Value, WriteOptions,
+    Context, Ctx, Exception, Function, Module, Object, Persistent, Runtime, TypedArray, Value,
+    WriteOptions,
     loader::{ImportAttributes, Loader, Resolver},
     module::Declared,
 };
@@ -32,7 +33,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Initial desktop host policy, not application performance targets.
+/// Default UI allocator ceiling for the `standard` resource profile (`64 MiB`).
+pub const STANDARD_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+/// UI allocator ceiling for the `extended` resource profile (`256 MiB`).
+pub const EXTENDED_MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
+/// Default UI stack ceiling for the `standard` resource profile (`1 MiB`).
+pub const STANDARD_STACK_LIMIT_BYTES: usize = 1024 * 1024;
+/// UI stack ceiling for the `extended` resource profile (`2 MiB`).
+pub const EXTENDED_STACK_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Desktop host execution policy for one JavaScript runtime.
 #[derive(Clone, Debug)]
 pub struct RuntimeLimits {
     /// Maximum synchronous script/callback/job execution: 100 ms in release (250 ms in debug).
@@ -45,10 +55,10 @@ pub struct RuntimeLimits {
     pub max_jobs_per_pump: usize,
     /// Whole pump deadline, also applied inside each job: 100 ms in release (250 ms in debug).
     pub job_timeout: Duration,
-    /// Engine allocator limit: 64 MiB. Does not cover native/GPU/Rust allocations.
+    /// Engine allocator limit (`64 MiB` standard, `256 MiB` extended). Does not cover native/GPU/Rust allocations.
     /// Requires the default allocator; do not enable rquickjs rust-alloc/allocator.
     pub memory_limit_bytes: usize,
-    /// Engine stack limit: 1 MiB by default.
+    /// Engine stack limit (`1 MiB` standard, `2 MiB` extended).
     pub stack_limit_bytes: usize,
     /// Exception-property access has its own bounded formatting entry: 5 ms.
     pub diagnostic_timeout: Duration,
@@ -59,21 +69,40 @@ pub struct RuntimeLimits {
     pub max_tracked_rejections: usize,
 }
 
-impl Default for RuntimeLimits {
-    fn default() -> Self {
-        let default_turn_timeout = Duration::from_millis(if cfg!(debug_assertions) { 250 } else { 100 });
+impl RuntimeLimits {
+    /// Standard application resource profile (`64 MiB` heap, `1 MiB` stack).
+    #[must_use]
+    pub fn standard() -> Self {
+        let default_turn_timeout =
+            Duration::from_millis(if cfg!(debug_assertions) { 250 } else { 100 });
         Self {
             entry_timeout: default_turn_timeout,
             bootstrap_timeout: Duration::from_secs(2),
             cleanup_timeout: Duration::from_millis(if cfg!(debug_assertions) { 200 } else { 20 }),
             max_jobs_per_pump: 256,
             job_timeout: default_turn_timeout,
-            memory_limit_bytes: 64 * 1024 * 1024,
-            stack_limit_bytes: 1024 * 1024,
+            memory_limit_bytes: STANDARD_MEMORY_LIMIT_BYTES,
+            stack_limit_bytes: STANDARD_STACK_LIMIT_BYTES,
             diagnostic_timeout: Duration::from_millis(5),
             max_diagnostic_bytes: 16 * 1024,
             max_tracked_rejections: 256,
         }
+    }
+
+    /// Extended workbench and multi-extension shell resource profile (`256 MiB` heap, `2 MiB` stack).
+    #[must_use]
+    pub fn extended() -> Self {
+        Self {
+            memory_limit_bytes: EXTENDED_MEMORY_LIMIT_BYTES,
+            stack_limit_bytes: EXTENDED_STACK_LIMIT_BYTES,
+            ..Self::standard()
+        }
+    }
+}
+
+impl Default for RuntimeLimits {
+    fn default() -> Self {
+        Self::standard()
     }
 }
 
@@ -379,39 +408,14 @@ pub fn compile_module_bytecode_in_dir(
     source: &str,
     source_dir: Option<&Path>,
 ) -> Result<Vec<u8>, Diagnostic> {
-    let runtime = Runtime::new().map_err(|e| {
-        Diagnostic::new(DiagnosticKind::Engine, "bytecode compile", e.to_string())
-    })?;
-    if let Some(dir) = source_dir {
-        let root = dir.to_path_buf();
-        runtime.set_loader(
-            CompileDirResolver { root: root.clone() },
-            CompileDirLoader { root },
-        );
-    }
-    let context = Context::full(&runtime).map_err(|e| {
-        Diagnostic::new(DiagnosticKind::Engine, "bytecode compile", e.to_string())
-    })?;
-    context.with(|ctx| {
-        let module = Module::declare(ctx.clone(), name, source).map_err(|err| {
-            let detail = match err {
-                rquickjs::Error::Exception => {
-                    let caught = ctx.catch();
-                    format!("exception while compiling {name}: {caught:?}")
-                }
-                other => other.to_string(),
-            };
-            Diagnostic::new(DiagnosticKind::Exception, "bytecode compile", detail)
-        })?;
-        module
-            .write(WriteOptions {
-                strip_source: false,
-                strip_debug: false,
-                ..WriteOptions::default()
-            })
-            .map_err(|err| {
-                Diagnostic::new(DiagnosticKind::Engine, "bytecode compile", err.to_string())
-            })
+    compile_module_bytecode_with_runtime(name, source, |runtime| {
+        if let Some(dir) = source_dir {
+            let root = dir.to_path_buf();
+            runtime.set_loader(
+                CompileDirResolver { root: root.clone() },
+                CompileDirLoader { root },
+            );
+        }
     })
 }
 
@@ -438,27 +442,36 @@ pub fn compile_verified_module_bytecode(
             ));
         }
     };
-    let runtime = Runtime::new().map_err(|e| {
-        Diagnostic::new(DiagnosticKind::Engine, "bytecode compile", e.to_string())
-    })?;
-    let limits = RuntimeLimits::default();
+    compile_module_bytecode_with_runtime(canonical_name, &source, move |runtime| {
+        runtime.set_loader(
+            ProviderResolver {
+                provider: Rc::clone(&provider),
+            },
+            ProviderLoader { provider },
+        );
+    })
+}
+
+fn compile_module_bytecode_with_runtime(
+    module_name: &str,
+    source: &str,
+    configure_loader: impl FnOnce(&Runtime),
+) -> Result<Vec<u8>, Diagnostic> {
+    let runtime = Runtime::new()
+        .map_err(|e| Diagnostic::new(DiagnosticKind::Engine, "bytecode compile", e.to_string()))?;
+    let limits = RuntimeLimits::extended();
     runtime.set_memory_limit(limits.memory_limit_bytes);
     runtime.set_max_stack_size(limits.stack_limit_bytes);
-    runtime.set_loader(
-        ProviderResolver {
-            provider: Rc::clone(&provider),
-        },
-        ProviderLoader { provider },
-    );
-    let context = Context::full(&runtime).map_err(|e| {
-        Diagnostic::new(DiagnosticKind::Engine, "bytecode compile", e.to_string())
-    })?;
+    let _ = clamp_runtime_gc_threshold(&runtime, limits.memory_limit_bytes);
+    configure_loader(&runtime);
+    let context = Context::full(&runtime)
+        .map_err(|e| Diagnostic::new(DiagnosticKind::Engine, "bytecode compile", e.to_string()))?;
     context.with(|ctx| {
-        let module = Module::declare(ctx.clone(), canonical_name, source).map_err(|err| {
+        let module = Module::declare(ctx.clone(), module_name, source).map_err(|err| {
             let detail = match err {
                 rquickjs::Error::Exception => {
                     let caught = ctx.catch();
-                    format!("exception while compiling {canonical_name}: {caught:?}")
+                    format!("exception while compiling {module_name}: {caught:?}")
                 }
                 other => other.to_string(),
             };
@@ -466,7 +479,7 @@ pub fn compile_verified_module_bytecode(
         })?;
         module
             .write(WriteOptions {
-                strip_source: false,
+                strip_source: true,
                 strip_debug: false,
                 ..WriteOptions::default()
             })
@@ -567,6 +580,7 @@ pub struct JsRuntime {
     limits: RuntimeLimits,
     enclosing_deadline: Option<Rc<Cell<Instant>>>,
     max_entry_duration: Cell<Duration>,
+    last_clamped_gc_threshold: Cell<Option<usize>>,
 }
 
 impl JsRuntime {
@@ -608,6 +622,7 @@ impl JsRuntime {
         })?;
         runtime.set_memory_limit(limits.memory_limit_bytes);
         runtime.set_max_stack_size(limits.stack_limit_bytes);
+        let initial_clamped = clamp_runtime_gc_threshold(&runtime, limits.memory_limit_bytes);
         let interrupt = Rc::new(InterruptState::new(external_cancel));
         let state = interrupt.clone();
         runtime.set_interrupt_handler(Some(Box::new(move || {
@@ -651,6 +666,7 @@ impl JsRuntime {
             limits,
             enclosing_deadline: None,
             max_entry_duration: Cell::new(Duration::ZERO),
+            last_clamped_gc_threshold: Cell::new(initial_clamped),
         })
     }
 
@@ -738,6 +754,10 @@ impl JsRuntime {
         self.limits.stack_limit_bytes
     }
 
+    pub fn memory_limit_bytes(&self) -> usize {
+        self.limits.memory_limit_bytes
+    }
+
     pub fn memory_usage_bytes(&self) -> u64 {
         self.runtime.memory_usage().memory_used_size.max(0) as u64
     }
@@ -761,11 +781,12 @@ impl JsRuntime {
         let started = Instant::now();
         // The runtime guard is released before entering JobException's context.
         let result = self.runtime.execute_pending_job().map_err(|exception| {
-            exception.0.with(|ctx| {
-                self.capture_error(&ctx, "pending job", rquickjs::Error::Exception)
-            })
+            exception
+                .0
+                .with(|ctx| self.capture_error(&ctx, "pending job", rquickjs::Error::Exception))
         });
         self.record_entry_duration(started);
+        self.clamp_gc_threshold();
         result
     }
 
@@ -847,7 +868,11 @@ impl JsRuntime {
                         record.reason = None;
                     }
                 }
-                tracker.records.retain(|record| !pending.iter().any(|(id, handled)| *id == record.id && *handled));
+                tracker.records.retain(|record| {
+                    !pending
+                        .iter()
+                        .any(|(id, handled)| *id == record.id && *handled)
+                });
             }
             for (id, handled) in pending {
                 let Some(diagnostic) = diagnostics.iter().find(|(key, _)| *key == id).map(|(_, d)| d.clone()) else {
@@ -934,12 +959,25 @@ impl JsRuntime {
     }
 
     /// Access exports without allowing borrowed JS values out of the entry.
-    pub fn with_module<T>(&mut self, action: impl for<'js> FnOnce(Ctx<'js>, Object<'js>) -> rquickjs::Result<T>) -> Result<T, Diagnostic> {
-        let namespace = self.module.as_ref().cloned().ok_or_else(|| Diagnostic::new(DiagnosticKind::Engine, "module", "no application module loaded"))?;
-        self.enter("module export", Instant::now() + self.limits.entry_timeout, |ctx| {
-            let object = namespace.restore(&ctx)?;
-            action(ctx, object)
-        })
+    pub fn with_module<T>(
+        &mut self,
+        action: impl for<'js> FnOnce(Ctx<'js>, Object<'js>) -> rquickjs::Result<T>,
+    ) -> Result<T, Diagnostic> {
+        let namespace = self.module.as_ref().cloned().ok_or_else(|| {
+            Diagnostic::new(
+                DiagnosticKind::Engine,
+                "module",
+                "no application module loaded",
+            )
+        })?;
+        self.enter(
+            "module export",
+            Instant::now() + self.limits.entry_timeout,
+            |ctx| {
+                let object = namespace.restore(&ctx)?;
+                action(ctx, object)
+            },
+        )
     }
 
     fn evaluate_module_namespace(
@@ -962,8 +1000,12 @@ impl JsRuntime {
             self.update_stack_top();
             self.context.with(|ctx| {
                 let module = match input {
-                    ModuleInput::Source { name, source } => Module::declare(ctx.clone(), name, source),
-                    ModuleInput::Bytecode(bytes) => load_verified_bytecode_module(ctx.clone(), bytes),
+                    ModuleInput::Source { name, source } => {
+                        Module::declare(ctx.clone(), name, source)
+                    }
+                    ModuleInput::Bytecode(bytes) => {
+                        load_verified_bytecode_module(ctx.clone(), bytes)
+                    }
                 }
                 .map_err(|error| self.capture_error(&ctx, "module evaluation", error))?;
                 let eval_end = self.clamp_deadline(bootstrap_end.min(Instant::now() + self.limits.entry_timeout));
@@ -1001,6 +1043,7 @@ impl JsRuntime {
                 result
             })?
         };
+        self.clamp_gc_threshold();
         loop {
             let settled = self.enter("module settlement", bootstrap_end, |ctx| {
                 promise.clone().restore(&ctx)?.result::<()>().transpose()
@@ -1070,6 +1113,34 @@ impl JsRuntime {
         }
     }
 
+    #[allow(unsafe_code)]
+    #[must_use]
+    pub fn gc_threshold_bytes(&self) -> usize {
+        // SAFETY: `self.context` is alive and owned by this single-threaded `JsRuntime`.
+        let current = unsafe { rquickjs::qjs::JS_GetGCThreshold(self.context.get_runtime_ptr()) };
+        usize::try_from(current).unwrap_or(usize::MAX)
+    }
+
+    #[allow(unsafe_code)]
+    #[inline]
+    fn clamp_gc_threshold(&self) {
+        let current = self.gc_threshold_bytes();
+        if self.last_clamped_gc_threshold.get() == Some(current) {
+            // QuickJS has not updated `gc_threshold` since our last clamp; avoid treating
+            // the already-clamped midpoint as an unclamped `1.5 * malloc_size` baseline.
+            return;
+        }
+        match clamped_gc_threshold(current, self.limits.memory_limit_bytes) {
+            Some(clamped) => {
+                self.runtime.set_gc_threshold(clamped);
+                self.last_clamped_gc_threshold.set(Some(clamped));
+            }
+            None => {
+                self.last_clamped_gc_threshold.set(None);
+            }
+        }
+    }
+
     fn enter<T>(
         &self,
         phase: &'static str,
@@ -1102,6 +1173,7 @@ impl JsRuntime {
         let result = self.context
             .with(|ctx| f(ctx.clone()).map_err(|error| self.capture_error(&ctx, phase, error)));
         self.record_entry_duration(started);
+        self.clamp_gc_threshold();
         result
     }
 
@@ -1174,6 +1246,98 @@ impl Drop for JsRuntime {
         self.rejections.borrow_mut().records.clear();
         self.module = None;
     }
+}
+
+fn clamped_gc_threshold(current: usize, limit: usize) -> Option<usize> {
+    let high_water = (limit / 20).saturating_mul(17).max(1);
+    if current <= high_water {
+        return None;
+    }
+    // QuickJS sets `malloc_gc_threshold = malloc_size * 1.5` after each automatic GC.
+    // Stepping halfway from that post-GC baseline toward `limit` prevents `1.5x` growth
+    // from overshooting `malloc_limit` without thrashing when live occupancy exceeds 85%.
+    let post_gc = (current / 3).saturating_mul(2);
+    let midpoint = post_gc.saturating_add(limit.saturating_sub(post_gc) / 2);
+    let ceiling = limit.saturating_sub(64 * 1024).max(limit / 2).max(1);
+    let target = midpoint.max(high_water.min(ceiling)).min(ceiling);
+    (target < current).then_some(target)
+}
+
+fn clamp_runtime_gc_threshold(runtime: &Runtime, limit: usize) -> Option<usize> {
+    let initial_default = 256 * 1024;
+    let clamped = clamped_gc_threshold(initial_default, limit);
+    if let Some(target) = clamped {
+        runtime.set_gc_threshold(target);
+    }
+    clamped
+}
+
+#[allow(unsafe_code)]
+fn run_ctx_gc(ctx: &Ctx<'_>) {
+    // SAFETY: `ctx` is an active single-threaded QuickJS context on this thread;
+    // `JS_RunGC` traces stack frames and live `JSValue` refcounts safely in place.
+    unsafe {
+        let rt = rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr());
+        rquickjs::qjs::JS_RunGC(rt);
+    }
+}
+
+/// Returns whether a caught QuickJS exception represents an out-of-memory condition.
+#[must_use]
+pub fn is_oom_exception(value: &Value<'_>) -> bool {
+    if value.is_null() {
+        return true;
+    }
+    value
+        .as_exception()
+        .and_then(|exc| {
+            exc.as_object()
+                .get::<_, Option<String>>("message")
+                .ok()
+                .flatten()
+        })
+        .is_some_and(|msg| msg.to_ascii_lowercase().contains("out of memory"))
+}
+
+fn retry_on_oom<'js, T>(
+    ctx: &Ctx<'js>,
+    mut alloc: impl FnMut() -> rquickjs::Result<T>,
+) -> rquickjs::Result<T> {
+    match alloc() {
+        Ok(val) => Ok(val),
+        Err(rquickjs::Error::Exception) => {
+            let caught = ctx.catch();
+            if !is_oom_exception(&caught) {
+                return Err(ctx.throw(caught));
+            }
+            drop(caught);
+            run_ctx_gc(ctx);
+            alloc()
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Allocates a QuickJS-managed `Uint8Array` copy (accounted under `memory_limit_bytes`),
+/// running one cycle-GC pass and retrying if uncollected cycles block the first attempt.
+pub fn alloc_bytes<'js>(ctx: &Ctx<'js>, bytes: &[u8]) -> rquickjs::Result<TypedArray<'js, u8>> {
+    retry_on_oom(ctx, || TypedArray::<u8>::new_copy(ctx.clone(), bytes))
+}
+
+/// Allocates a QuickJS `String` from UTF-8 `text`, running one cycle-GC pass and
+/// retrying if uncollected cyclic garbage blocks the initial allocation.
+pub fn alloc_string<'js>(ctx: &Ctx<'js>, text: &str) -> rquickjs::Result<rquickjs::String<'js>> {
+    retry_on_oom(ctx, || rquickjs::String::from_str(ctx.clone(), text))
+}
+
+/// Parses UTF-8 JSON bytes directly into a QuickJS [`Value`] without allocating an
+/// intermediate JavaScript string, rejecting interior NUL bytes as `SyntaxError` and
+/// retrying once after cycle GC on OOM.
+pub fn parse_json_bytes<'js>(ctx: &Ctx<'js>, bytes: &[u8]) -> rquickjs::Result<Value<'js>> {
+    if bytes.contains(&0) {
+        return Err(Exception::throw_syntax(ctx, "unexpected NUL byte in JSON"));
+    }
+    retry_on_oom(ctx, || ctx.json_parse(bytes))
 }
 
 fn truncate(mut text: String, max: usize) -> String {
@@ -1345,6 +1509,7 @@ export function trigger() {
     import("./chunks/lazy.mjs").then(m => { answer = m.value; });
 }
 export function boom() {
+    /* SECRET_RAW_SOURCE_COMMENT_MUST_NOT_RESIDE_IN_BYTECODE */
     throw new Error("bytecode-boom");
 }
 "#;
@@ -1352,7 +1517,14 @@ export function boom() {
         let bc_a = compile_module_bytecode("app.mjs", entry_src).expect("compile entry A");
         let bc_b = compile_module_bytecode("app.mjs", entry_src).expect("compile entry B");
         assert_eq!(bc_a, bc_b, "bytecode compilation must be deterministic");
-        let chunk_bc = compile_module_bytecode("chunks/lazy.mjs", chunk_src).expect("compile chunk");
+        assert!(
+            !bc_a
+                .windows(b"SECRET_RAW_SOURCE_COMMENT_MUST_NOT_RESIDE_IN_BYTECODE".len())
+                .any(|w| w == b"SECRET_RAW_SOURCE_COMMENT_MUST_NOT_RESIDE_IN_BYTECODE"),
+            "compiled .qjsb must strip embedded raw JS source",
+        );
+        let chunk_bc =
+            compile_module_bytecode("chunks/lazy.mjs", chunk_src).expect("compile chunk");
 
         let mut chunks = BTreeMap::new();
         chunks.insert("chunks/lazy.mjs".into(), chunk_bc);
@@ -1380,7 +1552,10 @@ export function boom() {
             .expect_err("boom throws");
         assert!(err.message.contains("bytecode-boom"));
         let stack = err.stack.as_deref().unwrap_or("");
-        assert!(stack.contains("app.mjs:7:"), "stack must preserve filename:line:col: {stack}");
+        assert!(
+            stack.contains("app.mjs:8:"),
+            "stack must preserve filename:line:col: {stack}"
+        );
     }
 
     struct InMemoryGraphProvider {

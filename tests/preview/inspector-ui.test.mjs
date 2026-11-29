@@ -20,6 +20,13 @@ async function runInspectorUiCase({ development }) {
         generation: 3,
         resources: { nodes: 14, callbacks: 4, timers: 0, unixSockets: 0 },
       },
+      telemetry: {
+        maxEntryDurationUs: 310,
+        jsHeapBytes: 2_621_440,
+        jsHeapLiveBytes: 2_097_152,
+        jsMemoryLimitBytes: 67_108_864,
+        jsStackLimitBytes: 1_048_576,
+      },
       profiler: {
         frameCount: 1,
         frames: [{ ordinal: 7, styleUs: 120, layoutUs: 240, paintUs: 410, totalUs: 770 }],
@@ -161,6 +168,7 @@ async function runInspectorUiCase({ development }) {
     assert.equal(getNode(loadedTree, "inspector-frame-phases").text, "120us / 240us / 410us");
     assert.equal(getNode(loadedTree, "inspector-frame-total").text, "770us");
     assert.equal(getNode(loadedTree, "inspector-session-stats").text, "gen 3 | 14 nodes");
+    assert.equal(getNode(loadedTree, "inspector-js-memory").text, "2 MiB / 64 MiB");
 
     const toolbar = getNode(loadedTree, "inspector-toolbar").boundsLogical;
     const workspaceTop = toolbar.y + toolbar.height;

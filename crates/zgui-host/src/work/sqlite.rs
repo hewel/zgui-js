@@ -948,8 +948,8 @@ fn sql_rows_to_js<'js>(ctx: &Ctx<'js>, rows: Vec<SqlRow>) -> rquickjs::Result<Ar
                 SqlValue::Null => Value::new_null(ctx.clone()),
                 SqlValue::Integer(v) => (v as f64).into_js(ctx)?,
                 SqlValue::Real(v) => v.into_js(ctx)?,
-                SqlValue::Text(s) => s.into_js(ctx)?,
-                SqlValue::Blob(bytes) => TypedArray::<u8>::new(ctx.clone(), bytes)?.into_value(),
+                SqlValue::Text(s) => js_runtime::alloc_string(ctx, &s)?.into_value(),
+                SqlValue::Blob(bytes) => js_runtime::alloc_bytes(ctx, &bytes)?.into_value(),
             };
             obj.prop(col.as_str(), data_property(js_val))?;
         }

@@ -33,8 +33,7 @@ use host_services::{
     },
 };
 use rquickjs::{
-    Array, Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Persistent, TypedArray,
-    Value,
+    Array, Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Persistent, Value,
     class::Trace,
     function::{Func, Opt, This},
 };
@@ -789,10 +788,10 @@ impl Work {
     ) -> rquickjs::Result<Value<'js>> {
         match value {
             Completed::Void => ().into_js(ctx),
-            Completed::Json(bytes) => ctx.json_parse(bytes),
-            Completed::Text(text) => text.into_js(ctx),
+            Completed::Json(bytes) => js_runtime::parse_json_bytes(ctx, &bytes),
+            Completed::Text(text) => js_runtime::alloc_string(ctx, &text).map(|s| s.into_value()),
             Completed::Bytes(bytes) => {
-                TypedArray::new(ctx.clone(), bytes).map(|array| array.into_value())
+                js_runtime::alloc_bytes(ctx, &bytes).map(|array| array.into_value())
             }
             Completed::Directory(Some(root)) => {
                 self.system_handle(ctx, root).map(Object::into_value)

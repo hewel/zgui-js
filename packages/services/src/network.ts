@@ -11,10 +11,14 @@ export interface HttpRequestOptions {
   readonly url: string;
   readonly method?: string | undefined;
   readonly headers?: HttpHeadersInit | undefined;
+  /** Request body payload (<= 16 MiB). */
   readonly body?: string | Uint8Array | undefined;
   /** Per-phase network timeout in milliseconds (100..=300000). */
   readonly timeoutMs?: number | undefined;
-  /** Maximum decompressed response body bytes (default 16 MiB, ceiling 64 MiB). */
+  /**
+   * Maximum decompressed response body bytes for `readChunk()` streaming
+   * (default 16 MiB, ceiling 64 MiB; whole-body `bytes()`/`text()`/`json()` cap at 16 MiB).
+   */
   readonly maxResponseBytes?: number | undefined;
   /** Maximum redirect hops (0..=10, default 5). Each hop is re-authorized against the manifest. */
   readonly maxRedirects?: number | undefined;
@@ -165,6 +169,7 @@ interface NativeHttpHead {
 interface NativeHttpHandle {
   readonly headPromise: Promise<NativeHttpHead>;
   readChunk(): Promise<Uint8Array | null>;
+  drainBody(kind: "bytes" | "text" | "json"): Promise<unknown>;
   cancel(): void;
 }
 
@@ -184,77 +189,25 @@ function nativeServices(): NativeNetworkBridge {
   return (globalThis as unknown as { readonly __zguiServices: NativeNetworkBridge }).__zguiServices;
 }
 
-function decodeUtf8(bytes: Uint8Array): string {
-  const parts: string[] = [];
-  let i = 0;
-  const len = bytes.length;
-  while (i < len) {
-    let chunk = "";
-    const end = Math.min(len, i + 4096);
-    while (i < end) {
-      const b0 = bytes[i++]!;
-      if (b0 < 0x80) {
-        chunk += String.fromCharCode(b0);
-      } else if ((b0 & 0xe0) === 0xc0 && i < len) {
-        const b1 = bytes[i++]!;
-        chunk += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
-      } else if ((b0 & 0xf0) === 0xe0 && i + 1 < len) {
-        const b1 = bytes[i++]!;
-        const b2 = bytes[i++]!;
-        chunk += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
-      } else if ((b0 & 0xf8) === 0xf0 && i + 2 < len) {
-        const b1 = bytes[i++]!;
-        const b2 = bytes[i++]!;
-        const b3 = bytes[i++]!;
-        const cp =
-          (((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f)) - 0x10000;
-        chunk += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
-      } else {
-        chunk += "\uFFFD";
-      }
-    }
-    parts.push(chunk);
-  }
-  return parts.join("");
-}
-
-function concatChunks(chunks: readonly Uint8Array[], totalLength: number): Uint8Array {
-  if (chunks.length === 0) return new Uint8Array(0);
-  if (chunks.length === 1) return chunks[0]!;
-  const out = new Uint8Array(totalLength);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return out;
-}
-
 function createHttpResponse(head: NativeHttpHead, native: NativeHttpHandle): HttpResponse {
   let bodyUsed = false;
   let closed = false;
 
+  const consumeBody = <T>(kind: "bytes" | "text" | "json"): Promise<T> => {
+    if (bodyUsed) {
+      return Promise.reject(
+        Object.assign(new Error("HTTP response body has already been consumed"), {
+          code: "E_PROTOCOL",
+        }),
+      );
+    }
+    bodyUsed = true;
+    return native.drainBody(kind) as Promise<T>;
+  };
+
   const readChunk = (): Promise<Uint8Array | null> => {
     bodyUsed = true;
     return native.readChunk();
-  };
-
-  const drainBytes = async (): Promise<Uint8Array> => {
-    if (bodyUsed) {
-      throw Object.assign(new Error("HTTP response body has already been consumed"), {
-        code: "E_PROTOCOL",
-      });
-    }
-    bodyUsed = true;
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for (;;) {
-      const next = await native.readChunk();
-      if (next === null) break;
-      chunks.push(next);
-      total += next.length;
-    }
-    return concatChunks(chunks, total);
   };
 
   return {
@@ -268,12 +221,14 @@ function createHttpResponse(head: NativeHttpHead, native: NativeHttpHandle): Htt
       return bodyUsed;
     },
     readChunk,
-    bytes: drainBytes,
-    async text(): Promise<string> {
-      return decodeUtf8(await drainBytes());
+    bytes(): Promise<Uint8Array> {
+      return consumeBody<Uint8Array>("bytes");
     },
-    async json<T = unknown>(): Promise<T> {
-      return JSON.parse(decodeUtf8(await drainBytes())) as T;
+    text(): Promise<string> {
+      return consumeBody<string>("text");
+    },
+    json<T = unknown>(): Promise<T> {
+      return consumeBody<T>("json");
     },
     close(): void {
       if (closed) return;

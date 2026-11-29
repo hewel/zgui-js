@@ -111,6 +111,7 @@ export async function buildFixtureApp(
     assets = {},
     files = {},
     fonts = [],
+    resourceProfile,
     capabilities,
     development = false,
   } = {},
@@ -126,11 +127,15 @@ export async function buildFixtureApp(
     await writeFile(dest, fileContent);
   }
   const assetEntries = Object.entries(assets);
-  if (fonts.length > 0 || capabilities !== undefined) {
+  if (fonts.length > 0 || resourceProfile !== undefined || capabilities !== undefined) {
     await writeJson(path.join(appDir, "package.json"), {
       name,
       private: true,
-      zgui: { fonts, capabilities },
+      zgui: {
+        fonts,
+        ...(resourceProfile !== undefined ? { resourceProfile } : {}),
+        capabilities,
+      },
     });
   }
   if (assetEntries.length > 0) {
@@ -164,6 +169,7 @@ export async function runPreview({
   scale,
   theme,
   timeoutMs,
+  maxJsHeapBytes,
   maxJsStackBytes,
   stderrPath,
   expectedAssertions,
@@ -191,6 +197,7 @@ export async function runPreview({
   if (scale !== undefined) args.push("--scale", String(scale));
   if (theme !== undefined) args.push("--theme", theme);
   if (timeoutMs !== undefined) args.push("--timeout-ms", String(timeoutMs));
+  if (maxJsHeapBytes !== undefined) args.push("--max-js-heap-bytes", String(maxJsHeapBytes));
   if (maxJsStackBytes !== undefined) args.push("--max-js-stack-bytes", String(maxJsStackBytes));
 
   if (!allowFailure) {

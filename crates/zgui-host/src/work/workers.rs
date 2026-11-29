@@ -3,7 +3,7 @@
 use super::{Mode, Work, data_property, owner, service_error};
 use crate::{
     assets::{AssetSource, fixture::FixtureRuntime},
-    package::Package,
+    package::{Package, ResourceProfile},
 };
 use host_services::compute_worker::{
     DEFAULT_WORKER_HEAP_BYTES, DeterministicWorkerEnv, INBOUND_MAILBOX_CAPACITY, LiveWorkerHandle,
@@ -64,6 +64,7 @@ pub(crate) enum WorkerStep {
 
 pub(super) struct WorkersState {
     package: Option<Rc<Package>>,
+    max_worker_heap_bytes: usize,
     backend: WorkersBackend,
     staging: Cell<bool>,
     entries: RefCell<BTreeMap<u64, WorkerEntry>>,
@@ -74,17 +75,20 @@ pub(super) struct WorkersState {
 
 impl WorkersState {
     pub(super) fn new(package: Option<Rc<Package>>, source: &AssetSource) -> Self {
+        let profile = package.as_deref().map_or(ResourceProfile::Standard, |pkg| {
+            pkg.manifest.resource_profile
+        });
+        let budget = profile.worker_session_budget();
         let backend = match source {
             AssetSource::Fixture(fixture) => WorkersBackend::Preview {
                 fixture: fixture.clone(),
-                budget: WorkerSessionMemoryBudget::default(),
+                budget,
             },
-            AssetSource::Live(_) => WorkersBackend::Live {
-                budget: WorkerSessionMemoryBudget::default(),
-            },
+            AssetSource::Live(_) => WorkersBackend::Live { budget },
         };
         Self {
             package,
+            max_worker_heap_bytes: profile.max_worker_heap_bytes(),
             backend,
             staging: Cell::new(false),
             entries: RefCell::new(BTreeMap::new()),
@@ -185,15 +189,20 @@ impl WorkersState {
     }
 
     pub(super) fn pending_count(&self) -> usize {
-        self.buffered.borrow().len() + self.entries.borrow().values().map(|entry| {
-            match &entry.handle {
-                WorkerHandleKind::Staged { queued, .. } => 1 + queued.len(),
-                WorkerHandleKind::Lockstep(worker) => {
-                    usize::from(worker.has_outbound()) + usize::from(worker.has_pending_quantum())
-                }
-                WorkerHandleKind::Live(_) => 0,
-            }
-        }).sum::<usize>()
+        self.buffered.borrow().len()
+            + self
+                .entries
+                .borrow()
+                .values()
+                .map(|entry| match &entry.handle {
+                    WorkerHandleKind::Staged { queued, .. } => 1 + queued.len(),
+                    WorkerHandleKind::Lockstep(worker) => {
+                        usize::from(worker.has_outbound())
+                            + usize::from(worker.has_pending_quantum())
+                    }
+                    WorkerHandleKind::Live(_) => 0,
+                })
+                .sum::<usize>()
     }
 
     pub(super) fn has_events(&self) -> bool {
@@ -370,20 +379,26 @@ impl Work {
             && !opt_val.is_undefined()
             && !opt_val.is_null()
         {
-            let obj = opt_val
-                .into_object()
-                .ok_or_else(|| Exception::throw_type(ctx, "spawnWorker options must be an object"))?;
+            let obj = opt_val.into_object().ok_or_else(|| {
+                Exception::throw_type(ctx, "spawnWorker options must be an object")
+            })?;
             if let Ok(val) = obj.get::<_, Value<'js>>("maxHeapBytes")
                 && !val.is_undefined()
             {
+                let max_heap_bytes = self.workers.max_worker_heap_bytes;
                 let bytes = val
                     .as_number()
-                    .filter(|n| n.is_finite() && n.fract() == 0.0 && *n >= MIN_WORKER_HEAP_BYTES as f64 && *n <= DEFAULT_WORKER_HEAP_BYTES as f64)
+                    .filter(|n| {
+                        n.is_finite()
+                            && n.fract() == 0.0
+                            && *n >= MIN_WORKER_HEAP_BYTES as f64
+                            && *n <= max_heap_bytes as f64
+                    })
                     .ok_or_else(|| {
                         Exception::throw_range(
                             ctx,
                             &format!(
-                                "worker maxHeapBytes must be an integer between {MIN_WORKER_HEAP_BYTES} and {DEFAULT_WORKER_HEAP_BYTES}"
+                                "worker maxHeapBytes must be an integer between {MIN_WORKER_HEAP_BYTES} and {max_heap_bytes}"
                             ),
                         )
                     })?;
@@ -392,9 +407,9 @@ impl Work {
             if let Ok(val) = obj.get::<_, Value<'js>>("onMessage")
                 && !val.is_undefined()
             {
-                let cb = val
-                    .into_function()
-                    .ok_or_else(|| Exception::throw_type(ctx, "worker onMessage option must be a function"))?;
+                let cb = val.into_function().ok_or_else(|| {
+                    Exception::throw_type(ctx, "worker onMessage option must be a function")
+                })?;
                 initial_on_message.push(WorkerListener {
                     id: self.workers.next_listener_id(),
                     callback: Persistent::save(ctx, cb),
@@ -403,9 +418,9 @@ impl Work {
             if let Ok(val) = obj.get::<_, Value<'js>>("onError")
                 && !val.is_undefined()
             {
-                let cb = val
-                    .into_function()
-                    .ok_or_else(|| Exception::throw_type(ctx, "worker onError option must be a function"))?;
+                let cb = val.into_function().ok_or_else(|| {
+                    Exception::throw_type(ctx, "worker onError option must be a function")
+                })?;
                 initial_on_error.push(WorkerListener {
                     id: self.workers.next_listener_id(),
                     callback: Persistent::save(ctx, cb),
@@ -430,12 +445,12 @@ impl Work {
                 queued: VecDeque::new(),
             }
         } else {
-            self.workers.activate_handle(config, &self.wake).map_err(|err| {
-                match service_error(ctx, err.code, &err.message) {
+            self.workers
+                .activate_handle(config, &self.wake)
+                .map_err(|err| match service_error(ctx, err.code, &err.message) {
                     Ok(js_err) => ctx.throw(js_err.into_value()),
                     Err(e) => e,
-                }
-            })?
+                })?
         };
 
         self.workers.entries.borrow_mut().insert(

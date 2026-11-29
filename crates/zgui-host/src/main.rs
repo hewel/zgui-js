@@ -772,7 +772,8 @@ Options:
   --height <PX>                Override initial primary window height (logical px, default 720)
   --title <TEXT>               Override initial primary window title
   --reduced-motion             Force reduced motion on for this session
-  --max-js-stack-bytes <N>     Override QuickJS stack size limit in bytes (default 1048576)
+  --max-js-heap-bytes <N>      Override QuickJS heap memory limit in bytes (default from resourceProfile)
+  --max-js-stack-bytes <N>     Override QuickJS stack size limit in bytes (default from resourceProfile)
   --bind-socket <NAME=PATH>    Bind a declared named Unix socket capability
   --control-socket <PATH>      Override control channel Unix socket path
   --exit-after-ms <MS>         Exit cleanly after MS milliseconds
@@ -923,6 +924,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut exercise = false;
     let mut watch = false;
     let mut reduced_motion = false;
+    let mut max_js_heap_bytes: Option<usize> = None;
     let mut max_js_stack_bytes: Option<usize> = None;
     let mut width_override: Option<f32> = None;
     let mut height_override: Option<f32> = None;
@@ -1057,6 +1059,17 @@ fn main() -> Result<(), Box<dyn Error>> {
                     );
                 }
                 title_override = Some(title);
+            }
+            "--max-js-heap-bytes" => {
+                let bytes: usize = args
+                    .next()
+                    .transpose()?
+                    .ok_or("--max-js-heap-bytes requires a byte count")?
+                    .parse()?;
+                if bytes == 0 {
+                    return Err("--max-js-heap-bytes must be positive".into());
+                }
+                max_js_heap_bytes = Some(bytes);
             }
             "--max-js-stack-bytes" => {
                 let bytes: usize = args
@@ -1281,6 +1294,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     if reduced_motion {
         application.host.set_reduced_motion(true);
+    }
+    if let Some(bytes) = max_js_heap_bytes {
+        application.host.set_memory_limit_bytes(bytes);
     }
     if let Some(bytes) = max_js_stack_bytes {
         application.host.set_stack_limit_bytes(bytes);

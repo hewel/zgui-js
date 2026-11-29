@@ -8,7 +8,7 @@
   `URL`, `URLSearchParams`, `TextEncoder`, and streaming UTF-8 `TextDecoder` are available in UI modules and compute workers. Use host services for locale and timezone operations instead of `Intl`.
 - **Reactivity & Compiler**: SolidJS 2.0 (`solid-js@2.0.1`) compiled with `@solidjs/compiler@2.0.1` (`generate: "universal"`, `moduleName: "@hewel/zgui/renderer"`) + Rolldown native TypeScript stripping.
 - **Styling**: Plain CSS + Lightning CSS Modules (`*.module.css`). StyleX and Babel are removed. Never use `composes` or `dashedIdents` in CSS Modules. Always import `./*.module.css` as a default object and join classes with `cx()`.
-- **Capabilities & Security**: All host I/O (files, Unix sockets, commands, HTTP/SSE/WS origins, clipboard, SQLite, workers, shell surfaces) is capability-gated in `package.json` under `zgui.capabilities` and sealed into `manifest.json` with SHA-256 `artifactDigests`.
+- **Capabilities & Security**: All host I/O (files, Unix sockets, commands, HTTP/SSE/WS origins, clipboard, SQLite, workers, shell surfaces) is capability-gated in `package.json` under `zgui.capabilities` and sealed into `manifest.json` with SHA-256 `artifactDigests`. Base packages may declare sibling `zgui.resourceProfile?: "standard" | "extended"` (`"standard"` default: `64 MiB` UI heap / `1 MiB` stack / `64 MiB` worker pool; `"extended"`: `256 MiB` UI heap / `2 MiB` stack / `256 MiB` worker pool; extension overlays cannot escalate it).
 - **Host-Owned Overlays & Preview**: Dev reload banners and visual inspector overlays are Rust-owned (`host-dev-*` stylesheets), never active outside dev mode, and strictly forbidden on `SessionLockSurface`.
 - **Linux/Wayland DevShell**: On Nix-only hosts, enter `shell.nix` once per session so `pkg-config`, native libraries, and Mesa `VK_DRIVER_FILES` match; on standard Linux distros with native dev packages installed, run `cargo` and `bun` directly.
 
@@ -17,7 +17,7 @@
 Install `@hewel/zgui-cli` (or scaffold with `bun create zgui-js`). The binary name is `zgui-js` (never `zgui`).
 
 - `zgui-js init [DIR] [--template desktop-app|wayland-shell] [--name NAME] [--force]` — Scaffold a new app.
-- `zgui-js dev [DIR] [--dev-inspect PATH] [--strict-typecheck] [--pure-shell] [--headless] [--scale N] [--width N] [--height N] [--title TEXT] [--exit-after-ms N] [-- APP_ARGS...]` — Build, watch, and run `zgui-host`, preserving the caller's working directory and forwarding arguments after `--`.
+- `zgui-js dev [DIR] [--dev-inspect PATH] [--strict-typecheck] [--pure-shell] [--headless] [--scale N] [--width N] [--height N] [--title TEXT] [--max-js-heap-bytes N] [--max-js-stack-bytes N] [--exit-after-ms N] [-- APP_ARGS...]` — Build, watch, and run `zgui-host`, preserving the caller's working directory and forwarding arguments after `--`.
 - `zgui-js build [DIR] [--watch] [--bytecode] [--capabilities-file FILE]` — Type-check and emit an immutable, SHA-256 sealed `dist/` bundle (optional QuickJS `.qjsb` bytecode via `--bytecode`).
 - `zgui-js typecheck [DIR] [--project FILE] [--include GLOB] [--types-only]` — Sync `*.module.css.d.ts` declarations and run `tsrs --noEmit`.
 - `zgui-js preview [DIR] [--watch] [--profile F] [--fixture F] [--scenario F] [--out DIR]` — Headless Vulkan/Stylo offscreen capture & scenario assertions.
@@ -89,8 +89,8 @@ Never invoke host services at module top level; call them inside component mount
 - **Time & Locale**: `getSystemTimeZone`, `getSystemLocale`, `isValidTimeZone`, `toZonedDateTime`, `fromZonedDateTime`, `addZonedDuration`, `formatDateTime`, `getCalendarLabels` (no capability required; ISO weekdays are Monday = 1 through Sunday = 7). Preview uses bundled zoneinfo and defaults to `UTC` / `en-US`; override with top-level `timeZone` and `locale` in `fixture.json`.
 - **Natural Collation**: `compareStrings`, `collatorSortIndices` (ICU4X, numeric by default; the batch returns stable `Uint32Array` indices without modifying the input).
 - **Reactive Host Reads**: `createHostQuery` (owner-scoped latest-wins `HostRequest<T>` adapter with generation cancellation and `keepPreviousData`)
-- **Network (Origin-Allowlisted)**: `httpRequest`, `openEventStream`, `connectWebSocket`, `createScopedFetch`
-- **Workers**: `spawnWorker`
+- **Network (Origin-Allowlisted)**: `httpRequest`, `openEventStream`, `connectWebSocket`, `createScopedFetch` (request bodies and whole-body `HttpResponse.{bytes,text,json}` materializations are bounded at `16 MiB` with native Rust UTF-8/JSON decoding; stream larger responses up to `64 MiB` via `readChunk()`).
+- **Workers**: `spawnWorker` (`32 MiB` default heap, `1 MiB` JS stack on `4 MiB` OS thread; `maxHeapBytes` up to `64 MiB` under `standard` or `128 MiB` under `extended`).
 
 ## Preview & Verification
 

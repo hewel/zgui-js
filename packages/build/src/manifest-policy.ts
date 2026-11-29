@@ -18,7 +18,7 @@ export async function readManifestPolicy(
   assets: ReadonlyMap<string, Uint8Array>,
   overlays: CapabilityOverlays,
 ): Promise<
-  Pick<Manifest, "id" | "window" | "capabilities" | "fonts"> & {
+  Pick<Manifest, "id" | "window" | "resourceProfile" | "capabilities" | "fonts"> & {
     workerEntries: { name: string; entry: string }[];
   }
 > {
@@ -35,6 +35,7 @@ export async function readManifestPolicy(
           zgui?: {
             id?: unknown;
             window?: unknown;
+            resourceProfile?: unknown;
             capabilities?: unknown;
             workers?: unknown;
             fonts?: unknown;
@@ -44,6 +45,7 @@ export async function readManifestPolicy(
   const id = zgui?.id === undefined ? `dev.example.${app}` : zgui.id;
   requireManifestText(id, "zgui.id");
   const window = parseWindowDeclaration(zgui?.window);
+  const resourceProfile = parseResourceProfile(zgui?.resourceProfile);
   const capabilities = await mergeCapabilities(zgui?.capabilities, overlays);
   const workerEntries = parseWorkerDeclarations(zgui?.workers, appDirectory);
   const fonts = parseFonts(zgui?.fonts, assets);
@@ -52,6 +54,7 @@ export async function readManifestPolicy(
     workerEntries,
     fonts,
     ...(window ? { window } : {}),
+    ...(resourceProfile ? { resourceProfile } : {}),
     ...(capabilities ? { capabilities } : {}),
   };
 }
@@ -676,6 +679,12 @@ async function mergeCapabilities(
     }
   }
   return Object.keys(merged).length ? merged : undefined;
+}
+
+function parseResourceProfile(input: unknown): "extended" | undefined {
+  if (input === undefined || input === "standard") return undefined;
+  if (input === "extended") return "extended";
+  throw new Error('package.json zgui.resourceProfile must be "standard" or "extended"');
 }
 
 const WINDOW_KEYS = new Set(["title", "width", "height", "minWidth", "minHeight", "resizable"]);

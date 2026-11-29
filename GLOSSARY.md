@@ -53,6 +53,9 @@ _Avoid_: Runtime permission, user grant
 **Grant**: A user-authorized, application-scoped authority persisted by the host for a specific external resource within the bounds of the package's capabilities.
 _Avoid_: Capability, ambient permission
 
+**Resource profile**: A base-package-declared scale tier governing the execution memory and stack budgets allocated to a session and its background workers, independent of external host authority.
+_Avoid_: Memory capability, heap grant
+
 **Descriptor handoff**: A host-authorized transfer of a scoped open file or directory description from a session's live handle to an explicitly permitted local peer or child process at transfer time, without returning ambient filesystem paths to JavaScript or revoking already-delivered descriptors on handle close.
 _Avoid_: Path token, raw path forwarding
 

@@ -123,3 +123,32 @@ fn utf8_encoding_preserves_scalar_boundaries_and_decoder_stream_state() {
         })
         .unwrap();
 }
+
+#[test]
+fn text_decoder_decodes_multi_megabyte_utf8_within_tight_heap_and_turn_budget() {
+    let mut runtime = JsRuntime::new(RuntimeLimits {
+        memory_limit_bytes: 36 * 1024 * 1024,
+        entry_timeout: std::time::Duration::from_millis(100),
+        ..RuntimeLimits::standard()
+    })
+    .unwrap();
+    let unit = "abcde界😀\n"; // 13 UTF-8 bytes, 9 UTF-16 code units
+    let repeats = 900_000; // ~11.7 MiB UTF-8
+    let raw = unit.repeat(repeats);
+    runtime
+        .with_context(|ctx| {
+            let ta = js_runtime::alloc_bytes(&ctx, raw.as_bytes())?;
+            ctx.globals().set("largeUtf8", ta)?;
+            Ok(())
+        })
+        .unwrap();
+    let summary = runtime
+        .evaluate_script(
+            r#"
+            const decoded = new TextDecoder().decode(globalThis.largeUtf8);
+            `${decoded.length}:${decoded.slice(0, 9)}:${decoded.slice(-9)}`
+            "#,
+        )
+        .expect("11.7 MiB UTF-8 decode must fit inside 36 MiB heap and 100 ms turn");
+    assert_eq!(summary, format!("{}:abcde界😀\n:abcde界😀\n", repeats * 9));
+}

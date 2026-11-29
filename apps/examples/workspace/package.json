@@ -8,6 +8,7 @@
     "preview": "zgui-js preview"
   },
   "zgui": {
+    "resourceProfile": "extended",
     "window": {
       "title": "zgui Studio Workspace",
       "width": 1240,

@@ -1135,7 +1135,10 @@ impl Work {
             },
         );
         match completion.result {
-            Ok(text) => pending.resolve.restore(ctx)?.call::<_, ()>((text,)),
+            Ok(text) => {
+                let js_text = js_runtime::alloc_string(ctx, &text)?;
+                pending.resolve.restore(ctx)?.call::<_, ()>((js_text,))
+            }
             Err(error) => pending.reject.restore(ctx)?.call::<_, ()>((service_error(
                 ctx,
                 error.code,

@@ -360,18 +360,28 @@ impl Driver {
             cleanup_timeout: defaults.cleanup_timeout.max(entry_timeout.min(Duration::from_millis(250))),
             max_jobs_per_pump:profile.profile.limits.max_jobs_per_pump as usize,
             job_timeout:Duration::from_millis(profile.profile.limits.max_pump_wall_ms),
-            stack_limit_bytes: profile.profile.limits.max_js_stack_bytes.unwrap_or(defaults.stack_limit_bytes),
             ..defaults
         };
         // Native surface shutdown and telemetry share the enclosing window, not the JS entry's budget.
         let teardown_budget = step_budget.min(Duration::from_secs(1)).max(limits.cleanup_timeout);
         let shell_opacity = if surface.opaque { SurfaceOpacity::Opaque } else { SurfaceOpacity::Transparent };
-        let mut session_host = SessionHost::new(pending.clone(), SessionModule::package(package.clone()),
-            SessionPolicy::preview(limits, deadline.clone(), environment.clone(), fixtures.clone())
-                .with_reduced_motion(profile.profile.reduced_motion)
-                .with_dev_state(dev_state)
-                .with_capture_registry(Some(observers.capture_registry())),
-            RecoveryPolicy::Propagate, shell_opacity);
+        let mut session_policy = SessionPolicy::preview(limits, deadline.clone(), environment.clone(), fixtures.clone())
+            .with_reduced_motion(profile.profile.reduced_motion)
+            .with_dev_state(dev_state)
+            .with_capture_registry(Some(observers.capture_registry()));
+        if let Some(heap_bytes) = profile.profile.limits.max_js_heap_bytes {
+            session_policy = session_policy.with_memory_limit_bytes(heap_bytes);
+        }
+        if let Some(stack_bytes) = profile.profile.limits.max_js_stack_bytes {
+            session_policy = session_policy.with_stack_limit_bytes(stack_bytes);
+        }
+        let mut session_host = SessionHost::new(
+            pending.clone(),
+            SessionModule::package(package.clone()),
+            session_policy,
+            RecoveryPolicy::Propagate,
+            shell_opacity,
+        );
         if pure_shell { session_host.set_pure_shell(profile.fonts.clone()); }
         platform.set_color_scheme(Some(if profile.profile.theme == "dark" { ColorScheme::Dark } else { ColorScheme::Light }));
         let observer_ref = observers.clone();

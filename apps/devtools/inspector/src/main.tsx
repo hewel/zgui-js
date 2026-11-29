@@ -109,6 +109,13 @@ interface PickerSnapshot {
 interface InspectorSnapshot {
   readonly readOnly?: boolean;
   readonly error?: string;
+  readonly telemetry?: {
+    readonly maxEntryDurationUs?: number;
+    readonly jsHeapBytes?: number;
+    readonly jsHeapLiveBytes?: number;
+    readonly jsMemoryLimitBytes?: number;
+    readonly jsStackLimitBytes?: number;
+  } | null;
   readonly picker?: PickerSnapshot;
   readonly surfaces?: readonly InspectorSurface[];
   readonly session?: {
@@ -143,6 +150,17 @@ function formatEdges(edges: BoxEdges): string {
 
 function formatBounds(bounds: Bounds): string {
   return `${Math.round(bounds.x)}, ${Math.round(bounds.y)} (${Math.round(bounds.width)}x${Math.round(bounds.height)})`;
+}
+
+function formatByteCount(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    const mib = bytes / (1024 * 1024);
+    return Number.isInteger(mib) ? `${mib} MiB` : `${mib.toFixed(1)} MiB`;
+  }
+  if (bytes >= 1024) {
+    return `${(bytes / 1024).toFixed(1)} KiB`;
+  }
+  return `${bytes} B`;
 }
 
 function buildSurfaceTree(surfaces: readonly InspectorSurface[]): {
@@ -583,6 +601,16 @@ function InspectorApp() {
                       {`gen ${snapshot()?.session?.generation ?? 0} | ${snapshot()?.session?.resources?.nodes ?? 0} nodes`}
                     </text>
                   </box>
+                  <Show when={snapshot()?.telemetry}>
+                    {tel => (
+                      <box class={styles.row}>
+                        <text class={styles.muted}>JS heap / limit</text>
+                        <text class={styles.mono} testId="inspector-js-memory">
+                          {`${formatByteCount(tel().jsHeapLiveBytes ?? tel().jsHeapBytes ?? 0)} / ${formatByteCount(tel().jsMemoryLimitBytes ?? 0)}`}
+                        </text>
+                      </box>
+                    )}
+                  </Show>
                 </box>
               </box>
             </scroll>

@@ -1679,9 +1679,11 @@ impl Work {
                             FileCompletionValue::Void => Value::new_undefined(ctx.clone()),
                             FileCompletionValue::Bool(b) => b.into_js(ctx)?,
                             FileCompletionValue::Count(count) => count.into_js(ctx)?,
-                            FileCompletionValue::Text(s) => s.into_js(ctx)?,
+                            FileCompletionValue::Text(s) => {
+                                js_runtime::alloc_string(ctx, &s)?.into_value()
+                            }
                             FileCompletionValue::Bytes(b) => {
-                                TypedArray::<u8>::new(ctx.clone(), b)?.into_value()
+                                js_runtime::alloc_bytes(ctx, &b)?.into_value()
                             }
                             FileCompletionValue::Stat(s) => stat_to_js(ctx, s)?.into_value(),
                             FileCompletionValue::DirEntries(entries) => {

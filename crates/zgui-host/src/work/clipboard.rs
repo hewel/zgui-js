@@ -569,7 +569,8 @@ impl Work {
                 .restore(ctx)?
                 .call::<_, ()>((Value::new_undefined(ctx.clone()),)),
             ClipboardResult::Text(Some(text)) => {
-                pending.resolve.restore(ctx)?.call::<_, ()>((text,))
+                let js_text = js_runtime::alloc_string(ctx, &text)?;
+                pending.resolve.restore(ctx)?.call::<_, ()>((js_text,))
             }
             ClipboardResult::Text(None) | ClipboardResult::Image(None) => pending
                 .resolve

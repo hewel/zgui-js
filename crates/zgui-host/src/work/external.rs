@@ -1153,7 +1153,8 @@ impl Work {
                     Some(Registration::Socket { message, .. }) => message.clone(),
                     _ => return Ok(()),
                 };
-                callback.restore(ctx)?.call::<_, ()>((text,))
+                let js_text = js_runtime::alloc_string(ctx, &text)?;
+                callback.restore(ctx)?.call::<_, ()>((js_text,))
             }
             unix_socket::Event::Image(bytes) => {
                 let callback = match self.external.registrations.borrow().get(&id) {
@@ -1359,8 +1360,14 @@ impl Work {
             (CommandCallbacks::Buffered { resolve, .. }, command::Event::Output(output)) => {
                 let result = Object::new(ctx.clone())?;
                 result.prop("status", data_property(status_value(ctx, output.status)))?;
-                result.prop("stdout", data_property(output.stdout))?;
-                result.prop("stderr", data_property(output.stderr))?;
+                result.prop(
+                    "stdout",
+                    data_property(js_runtime::alloc_string(ctx, &output.stdout)?),
+                )?;
+                result.prop(
+                    "stderr",
+                    data_property(js_runtime::alloc_string(ctx, &output.stderr)?),
+                )?;
                 resolve.restore(ctx)?.call::<_, ()>((result,))
             }
             (CommandCallbacks::Buffered { reject, .. }, command::Event::Error(error)) => reject

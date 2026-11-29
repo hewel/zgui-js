@@ -181,6 +181,8 @@ type TeardownReporter = Rc<dyn Fn(&ResourceCounts)>;
 #[derive(Clone)]
 pub(crate) struct SessionPolicy {
     limits: RuntimeLimits,
+    memory_limit_override: Option<usize>,
+    stack_limit_override: Option<usize>,
     deadline: Option<Rc<Cell<Instant>>>,
     environment: Option<Rc<Environment>>,
     strict_rejections: bool,
@@ -205,6 +207,8 @@ impl SessionPolicy {
     pub(crate) fn live(executor: host_services::Executor) -> Self {
         Self {
             limits: RuntimeLimits::default(),
+            memory_limit_override: None,
+            stack_limit_override: None,
             deadline: None,
             environment: None,
             strict_rejections: false,
@@ -234,6 +238,8 @@ impl SessionPolicy {
     ) -> Self {
         Self {
             limits,
+            memory_limit_override: None,
+            stack_limit_override: None,
             deadline: Some(deadline),
             environment: Some(environment),
             strict_rejections: true,
@@ -279,7 +285,14 @@ impl SessionPolicy {
         self
     }
 
+    pub(crate) fn with_memory_limit_bytes(mut self, memory_limit_bytes: usize) -> Self {
+        self.memory_limit_override = Some(memory_limit_bytes);
+        self.limits.memory_limit_bytes = memory_limit_bytes;
+        self
+    }
+
     pub(crate) fn with_stack_limit_bytes(mut self, stack_limit_bytes: usize) -> Self {
+        self.stack_limit_override = Some(stack_limit_bytes);
         self.limits.stack_limit_bytes = stack_limit_bytes;
         self
     }
@@ -461,6 +474,8 @@ pub(crate) struct RuntimeTelemetry {
     pub js_heap_live_bytes: u64,
     /// Residual QuickJS heap sampled after teardown disposers and bridge cleanup.
     pub js_heap_post_dispose_bytes: u64,
+    /// Effective QuickJS heap limit configured for this session generation.
+    pub js_memory_limit_bytes: usize,
     pub js_stack_limit_bytes: usize,
     /// Linux `/proc/self/smaps_rollup` process memory snapshot sampled before disposal.
     pub process_memory: Option<ProcessMemory>,
@@ -477,6 +492,7 @@ impl RuntimeTelemetry {
                 js_heap_post_dispose_bytes: a
                     .js_heap_post_dispose_bytes
                     .max(b.js_heap_post_dispose_bytes),
+                js_memory_limit_bytes: b.js_memory_limit_bytes.max(a.js_memory_limit_bytes),
                 js_stack_limit_bytes: b.js_stack_limit_bytes.max(a.js_stack_limit_bytes),
                 process_memory: ProcessMemory::merge(a.process_memory, b.process_memory),
             }),
@@ -649,7 +665,19 @@ impl Session {
             Startup::Primary { region, .. } => region.fonts.clone(),
             Startup::Shell { fonts, .. } => fonts.clone(),
         };
-        let mut engine = JsRuntime::new(policy.limits.clone())?;
+        let mut effective_limits = policy.limits.clone();
+        if let Some(package) = module.as_package() {
+            let profile = package.manifest.resource_profile;
+            effective_limits.memory_limit_bytes = profile.memory_limit_bytes();
+            effective_limits.stack_limit_bytes = profile.stack_limit_bytes();
+        }
+        if let Some(memory_limit_bytes) = policy.memory_limit_override {
+            effective_limits.memory_limit_bytes = memory_limit_bytes;
+        }
+        if let Some(stack_limit_bytes) = policy.stack_limit_override {
+            effective_limits.stack_limit_bytes = stack_limit_bytes;
+        }
+        let mut engine = JsRuntime::new(effective_limits)?;
         let mut font_families = std::collections::BTreeSet::new();
         for sheet in &combined_styles {
             let summary = zgui_style::preflight_stylesheet(&sheet.css).map_err(|error| {
@@ -2626,6 +2654,7 @@ impl Session {
                 js_heap_bytes: live_heap,
                 js_heap_live_bytes: live_heap,
                 js_heap_post_dispose_bytes: 0,
+                js_memory_limit_bytes: engine.memory_limit_bytes(),
                 js_stack_limit_bytes: engine.stack_limit_bytes(),
                 process_memory: sample_process_memory(),
             }
@@ -2744,6 +2773,7 @@ impl Session {
                 js_heap_bytes: live_heap,
                 js_heap_live_bytes: live_heap,
                 js_heap_post_dispose_bytes: 0,
+                js_memory_limit_bytes: engine.memory_limit_bytes(),
                 js_stack_limit_bytes: engine.stack_limit_bytes(),
                 process_memory: None,
             }
@@ -2886,6 +2916,7 @@ impl Session {
             js_heap_bytes: live_heap,
             js_heap_live_bytes: live_heap,
             js_heap_post_dispose_bytes: 0,
+            js_memory_limit_bytes: engine.memory_limit_bytes(),
             js_stack_limit_bytes: engine.stack_limit_bytes(),
             process_memory: None,
         };
@@ -2900,6 +2931,7 @@ impl Session {
             js_heap_bytes: post_dispose,
             js_heap_live_bytes: 0,
             js_heap_post_dispose_bytes: post_dispose,
+            js_memory_limit_bytes: engine.memory_limit_bytes(),
             js_stack_limit_bytes: engine.stack_limit_bytes(),
             process_memory: None,
         }

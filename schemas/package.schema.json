@@ -87,6 +87,11 @@
         "resizable": { "type": "boolean" }
       }
     },
+    "resourceProfile": {
+      "enum": ["standard", "extended"],
+      "default": "standard",
+      "description": "Coarse-grained base-package resource budget tier (standard: 64 MiB UI heap / 1 MiB stack / 64 MiB worker pool; extended: 256 MiB UI heap / 2 MiB stack / 256 MiB worker pool). Omitted when canonical standard."
+    },
     "capabilities": {
       "type": "object",
       "additionalProperties": false,

@@ -74,5 +74,21 @@ impl Fixture {
         fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         self
     }
+
+    pub(crate) fn with_resource_profile(self, profile: crate::package::ResourceProfile) -> Self {
+        let path = self.0.join("manifest.json");
+        let mut manifest: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let obj = manifest.as_object_mut().unwrap();
+        if profile.is_standard() {
+            obj.remove("resourceProfile");
+        } else {
+            obj.insert("resourceProfile".into(), serde_json::to_value(profile).unwrap());
+        }
+        obj.remove("buildId");
+        let digest = format!("sha256:{:x}", Sha256::digest(serde_json::to_vec(&manifest).unwrap()));
+        manifest["buildId"] = serde_json::json!(digest);
+        fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        self
+    }
 }
 impl Drop for Fixture { fn drop(&mut self) { fs::remove_dir_all(&self.0).unwrap(); } }

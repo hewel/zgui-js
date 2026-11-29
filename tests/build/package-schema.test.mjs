@@ -9,7 +9,13 @@ test("package.schema.json aligns with Rust and TS capabilities", async () => {
   const schema = JSON.parse(
     await readFile(path.join(workspaceRoot, "schemas/package.schema.json"), "utf8"),
   );
+  assert.ok("resourceProfile" in schema.properties, "schema missing top-level resourceProfile");
   const capProps = schema.properties.capabilities.properties;
+  assert.equal(
+    "resourceProfile" in capProps,
+    false,
+    "resourceProfile must not be declared inside capabilities",
+  );
   for (const key of ["clipboard", "sqlite", "files", "systemFiles", "network", "singleInstance"]) {
     assert.ok(key in capProps, `schema missing capabilities.${key}`);
   }
@@ -85,6 +91,53 @@ export function mount(root: NativeNode) {
     });
     validateAgainstSchema(manifest, schema, schema);
     assert.equal(manifest.capabilities?.singleInstance, true);
+    assert.equal(manifest.resourceProfile, undefined);
+
+    const pkgPath = path.join(dir, "package.json");
+    const basePkg = JSON.parse(await readFile(pkgPath, "utf8"));
+    await writeFile(
+      pkgPath,
+      JSON.stringify(
+        { ...basePkg, zgui: { ...basePkg.zgui, resourceProfile: "standard" } },
+        null,
+        2,
+      ),
+    );
+    const { manifest: explicitStandard } = await buildApplication("schema-parity", {
+      root: workspaceRoot,
+      appDirectory: dir,
+    });
+    assert.equal(explicitStandard.resourceProfile, undefined);
+    assert.equal(
+      explicitStandard.buildId,
+      manifest.buildId,
+      'explicit "standard" resourceProfile must canonicalize to omitted and preserve buildId',
+    );
+
+    await writeFile(
+      pkgPath,
+      JSON.stringify(
+        { ...basePkg, zgui: { ...basePkg.zgui, resourceProfile: "extended" } },
+        null,
+        2,
+      ),
+    );
+    const { manifest: extendedManifest } = await buildApplication("schema-parity", {
+      root: workspaceRoot,
+      appDirectory: dir,
+    });
+    validateAgainstSchema(extendedManifest, schema, schema);
+    assert.equal(extendedManifest.resourceProfile, "extended");
+    assert.notEqual(extendedManifest.buildId, manifest.buildId);
+
+    await writeFile(
+      pkgPath,
+      JSON.stringify({ ...basePkg, zgui: { ...basePkg.zgui, resourceProfile: "turbo" } }, null, 2),
+    );
+    await assert.rejects(
+      () => buildApplication("schema-parity", { root: workspaceRoot, appDirectory: dir }),
+      /zgui\.resourceProfile must be "standard" or "extended"/,
+    );
 
     assert.throws(
       () =>

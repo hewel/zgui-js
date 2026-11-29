@@ -1,6 +1,6 @@
 use super::*;
-use rquickjs::function::Func;
 use crate::test_package::Fixture;
+use rquickjs::function::Func;
 use std::{sync::mpsc, time::Duration};
 use zgui::geom::{DevicePx, Size};
 use zgui::view::{DomHandle, ElementName, HostHandle, ObservedValue, stub::StubHost};
@@ -29,14 +29,37 @@ impl Native {
         Self { backend, host, region, waker: Arc::new(ChannelWaker(sender)), wakes, executor: host_services::Executor::new(2, 64).unwrap() }
     }
     fn prepare(&self, package: Rc<Package>, generation: u64) -> Result<Rc<Session>> {
-        Session::prepare(self.region.clone(), SessionModule::package(package), generation, self.waker.clone(), SurfaceId::new(7), SessionPolicy::live(self.executor.clone()))
+        Session::prepare(
+            self.region.clone(),
+            SessionModule::package(package),
+            generation,
+            self.waker.clone(),
+            SurfaceId::new(7),
+            SessionPolicy::live(self.executor.clone()),
+        )
     }
-    fn preview(&self, package: Rc<Package>, limits: RuntimeLimits, deadline: Rc<Cell<Instant>>) -> Result<Rc<Session>> {
-        let environment = Environment::new(Arc::new(zgui::platform::VirtualClock::new()), Some(0), 1);
-        let fixtures = crate::assets::fixture::FixtureRuntime::new(Default::default(), environment.clone());
-        Session::prepare(self.region.clone(), SessionModule::package(package), 1, self.waker.clone(), SurfaceId::new(7), SessionPolicy::preview(limits, deadline, environment, fixtures))
+    fn preview(
+        &self,
+        package: Rc<Package>,
+        limits: RuntimeLimits,
+        deadline: Rc<Cell<Instant>>,
+    ) -> Result<Rc<Session>> {
+        let environment =
+            Environment::new(Arc::new(zgui::platform::VirtualClock::new()), Some(0), 1);
+        let fixtures =
+            crate::assets::fixture::FixtureRuntime::new(Default::default(), environment.clone());
+        Session::prepare(
+            self.region.clone(),
+            SessionModule::package(package),
+            1,
+            self.waker.clone(),
+            SurfaceId::new(7),
+            SessionPolicy::preview(limits, deadline, environment, fixtures),
+        )
     }
-    fn text(&self) -> String { self.region.dom.text_content(self.region.root) }
+    fn text(&self) -> String {
+        self.region.dom.text_content(self.region.root)
+    }
     fn completion(&self, session: &Session) -> host_services::Completion {
         self.wakes.recv_timeout(Duration::from_secs(5)).expect("asset completion did not wake owner");
         session.work.next_completion().expect("wake must follow publication")
@@ -603,10 +626,15 @@ fn template_resolution_rejects_missing_or_insecure_runtime_before_evaluation() {
         (Some(insecure.as_path()), "mode 0700"),
         (Some(special_mode.as_path()), "mode 0700"),
     ] {
-        let error = ResolvedCapabilities::live(
-            &package.manifest.capabilities, &BTreeMap::new(),
-            |name| if name == "XDG_RUNTIME_DIR" { provided.map(|path| path.as_os_str().to_owned()) } else { None },
-        ).expect_err("missing or insecure runtime root must not grant authority");
+        let error =
+            ResolvedCapabilities::live(&package.manifest.capabilities, &BTreeMap::new(), |name| {
+                if name == "XDG_RUNTIME_DIR" {
+                    provided.map(|path| path.as_os_str().to_owned())
+                } else {
+                    None
+                }
+            })
+            .expect_err("missing or insecure runtime root must not grant authority");
         assert_eq!(error.code, "E_CAPABILITY", "wrong failure for {provided:?}");
         assert!(error.message.contains("XDG_RUNTIME_DIR") && error.message.contains(reason), "{provided:?}: {error}");
     }
@@ -823,9 +851,13 @@ fn live_length_framing_routes_svg_as_an_image_and_rejects_invalid_text() {
     let native = Native::new();
     let session = native.prepare(fixture.package(), 1).expect("prepare socket app");
     let listener = UnixListener::bind(&path).expect("bind private test socket");
-    session.engine.borrow_mut().as_mut().expect("prepared engine").with_context(|ctx| {
-        ctx.globals().set("socketPath", socket_path)
-    }).expect("supply private socket path");
+    session
+        .engine
+        .borrow_mut()
+        .as_mut()
+        .expect("prepared engine")
+        .with_context(|ctx| ctx.globals().set("socketPath", socket_path))
+        .expect("supply private socket path");
     session.mount().expect("mount socket app");
     let mut peer = accept_service_peer(&listener);
     peer.set_write_timeout(Some(Duration::from_secs(5))).expect("bound peer write");
@@ -991,14 +1023,24 @@ fn promise_cancellation_runs_between_ready_service_completions() {
     let native = Native::new();
     let session = native.prepare(fixture.package(), 1).unwrap();
     session.mount().unwrap();
-    session.engine.borrow_mut().as_mut().unwrap().with_context(|ctx| ctx.eval::<(), _>(r#"
+    session
+        .engine
+        .borrow_mut()
+        .as_mut()
+        .unwrap()
+        .with_context(|ctx| {
+            ctx.eval::<(), _>(
+                r#"
         globalThis.resolved = 0;
         const requests = Array.from({ length: 4 }, () => __zguiServices.readTextAsset('test.txt'));
         for (const request of requests) request.promise.then(() => {
             resolved++;
             for (const other of requests) other.cancel();
         }, () => {});
-    "#)).unwrap();
+    "#,
+            )
+        })
+        .unwrap();
     // All four completions are already ready before owner scheduling starts.
     for _ in 0..4 { native.wakes.recv_timeout(Duration::from_secs(5)).unwrap(); }
     for _ in 0..16 {
@@ -1274,11 +1316,21 @@ fn geometry_delivers_immediately_while_the_engine_is_free() {
     session.bridge().run_turn(session.engine.borrow_mut().as_mut().unwrap().turn(), |_, js| {
         js.evaluate_script("globalThis.lateCancel = __zgui.observeGeometry(mountRoot, 'contentSize', () => {}); 'registered'")
     }).unwrap();
-    assert!(native.wakes.try_recv().is_ok(), "registration did not wake the owner");
-    assert!(native.wakes.try_recv().is_err(), "registration produced more than one wake");
-    session.bridge().run_turn(session.engine.borrow_mut().as_mut().unwrap().turn(), |_, js| {
-        js.evaluate_script("lateCancel(); 'cancelled'")
-    }).unwrap();
+    assert!(
+        native.wakes.try_recv().is_ok(),
+        "registration did not wake the owner"
+    );
+    assert!(
+        native.wakes.try_recv().is_err(),
+        "registration produced more than one wake"
+    );
+    session
+        .bridge()
+        .run_turn(
+            session.engine.borrow_mut().as_mut().unwrap().turn(),
+            |_, js| js.evaluate_script("lateCancel(); 'cancelled'"),
+        )
+        .unwrap();
     let box_node = native.backend.children(native.region.root)[1];
     native.backend.deliver(box_node, ObservedValue::BorderSize(Size::new(DevicePx(175.0), DevicePx(70.0))));
     assert_eq!(native.text(), "100");
@@ -1700,4 +1752,367 @@ fn shell_reduced_motion_notifies_window_and_zero_surface_sessions_and_releases_c
         assert_eq!(session.shell.callback_count(), 0, "retirement releases outstanding subscriptions");
         assert!(!session.update_reduced_motion(Some(true)).unwrap(), "retired sessions cannot notify");
     }
+}
+
+#[test]
+fn http_accepts_16mb_request_bodies_and_bounds_whole_body_materialization_at_16mb() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+
+    let server = std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let mut header_buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while !header_buf.ends_with(b"\r\n\r\n") {
+                if stream.read_exact(&mut byte).is_err() {
+                    break;
+                }
+                header_buf.push(byte[0]);
+            }
+            if !header_buf.ends_with(b"\r\n\r\n") {
+                continue;
+            }
+            let head = String::from_utf8_lossy(&header_buf);
+            let first_line = head.lines().next().unwrap_or("");
+            if first_line.contains("/text") {
+                // Split "中文😀" (E4 B8 AD E6 96 87 F0 9F 98 80) across two HTTP chunks.
+                let payload = "中文😀".as_bytes();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(&payload[..2]);
+                let _ = stream.flush();
+                let _ = stream.write_all(&payload[2..]);
+            } else if first_line.contains("/bad-json") {
+                let body = b"{not-json";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(body);
+            } else if first_line.contains("/oversized-chunked") {
+                // Unknown Content-Length > 16 MiB under default maxResponseBytes (16 MiB).
+                let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+                let block = vec![b'y'; 256 * 1024];
+                let header = format!("{:X}\r\n", block.len());
+                for _ in 0..68 {
+                    if stream.write_all(header.as_bytes()).is_err()
+                        || stream.write_all(&block).is_err()
+                        || stream.write_all(b"\r\n").is_err()
+                    {
+                        break;
+                    }
+                }
+                let _ = stream.write_all(b"0\r\n\r\n");
+            } else if first_line.contains("/oversized") {
+                // 17 MiB body: allowed for streaming readChunk() with maxResponseBytes=32 MiB,
+                // rejected at 16 MiB by native drainBody("bytes").
+                let total = 17 * 1024 * 1024usize;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let block = vec![b'x'; 256 * 1024];
+                let mut sent = 0;
+                while sent < total {
+                    let n = block.len().min(total - sent);
+                    if stream.write_all(&block[..n]).is_err() {
+                        break;
+                    }
+                    sent += n;
+                }
+            } else if first_line.contains("/stream-20mb") {
+                let total = 20 * 1024 * 1024usize;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let block = vec![b'z'; 256 * 1024];
+                let mut sent = 0;
+                while sent < total {
+                    let n = block.len().min(total - sent);
+                    if stream.write_all(&block[..n]).is_err() {
+                        break;
+                    }
+                    sent += n;
+                }
+                break;
+            }
+        }
+    });
+
+    let script = format!(
+        r#"
+        export const hostApiVersion = 1;
+        export let summary = 'PENDING';
+        export function mount() {{
+            // 12 MiB (> old 8 MiB host cap, <= 16 MiB unified cap) is accepted at boundary;
+            // 16 MiB + 1 synchronously throws E_LIMIT.
+            const ok12mb = __zguiServices.httpRequest({{
+                url: '{origin}/upload-12mb',
+                method: 'POST',
+                body: new Uint8Array(12 * 1024 * 1024),
+            }});
+            ok12mb.headPromise.catch(() => {{}});
+            ok12mb.cancel();
+
+            let overBodyCode = 'NONE';
+            try {{
+                __zguiServices.httpRequest({{
+                    url: '{origin}/upload-over',
+                    method: 'POST',
+                    body: new Uint8Array(16 * 1024 * 1024 + 1),
+                }});
+            }} catch (err) {{
+                overBodyCode = err.code;
+            }}
+
+            (async () => {{
+                const tHandle = __zguiServices.httpRequest({{ url: '{origin}/text' }});
+                await tHandle.headPromise;
+                const decoded = await tHandle.drainBody('text');
+
+                const jHandle = __zguiServices.httpRequest({{ url: '{origin}/bad-json' }});
+                await jHandle.headPromise;
+                let badJsonName = 'NONE';
+                try {{
+                    await jHandle.drainBody('json');
+                }} catch (err) {{
+                    badJsonName = err.name;
+                }}
+
+                const oHandle = __zguiServices.httpRequest({{
+                    url: '{origin}/oversized',
+                    maxResponseBytes: 32 * 1024 * 1024,
+                }});
+                await oHandle.headPromise;
+                let overDrainCode = 'NONE';
+                try {{
+                    await oHandle.drainBody('bytes');
+                }} catch (err) {{
+                    overDrainCode = `${{err.code}}:${{err.message.includes('readChunk()')}}`;
+                }}
+
+                const cHandle = __zguiServices.httpRequest({{
+                    url: '{origin}/oversized-chunked',
+                }});
+                await cHandle.headPromise;
+                let chunkedDrainCode = 'NONE';
+                try {{
+                    await cHandle.drainBody('bytes');
+                }} catch (err) {{
+                    chunkedDrainCode = `${{err.code}}:${{err.message.includes('readChunk()')}}`;
+                }}
+
+                const sHandle = __zguiServices.httpRequest({{
+                    url: '{origin}/stream-20mb',
+                    maxResponseBytes: 32 * 1024 * 1024,
+                }});
+                await sHandle.headPromise;
+                let streamed = 0;
+                for (;;) {{
+                    const chunk = await sHandle.readChunk();
+                    if (chunk === null) break;
+                    streamed += chunk.byteLength;
+                }}
+
+                summary = `${{overBodyCode}}|${{decoded}}|${{badJsonName}}|${{overDrainCode}}|${{chunkedDrainCode}}|${{streamed}}`;
+            }})();
+
+            return () => {{}};
+        }}
+        export function readSummary() {{ return summary; }}
+        "#
+    );
+
+    let fixture = Fixture::new(&script, "").with_capabilities(crate::package::Capabilities {
+        network: crate::package::NetworkCapabilities {
+            origin_rules: vec![crate::package::NetworkOriginRule {
+                origin,
+                allow_insecure_http: true,
+                allow_private_networks: true,
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let native = Native::new();
+    let session = native.prepare(fixture.package(), 1).unwrap();
+    session.mount().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let result = loop {
+        let _ = session.checkpoint();
+        let current = session
+            .engine
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .with_module(|_ctx, m| m.get::<_, String>("summary"))
+            .unwrap();
+        if current != "PENDING" {
+            break current;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for HTTP summary"
+        );
+        let _ = native.wakes.recv_timeout(Duration::from_millis(10));
+    };
+
+    assert_eq!(
+        result,
+        format!(
+            "E_LIMIT|中文😀|SyntaxError|E_LIMIT:true|E_LIMIT:true|{}",
+            20 * 1024 * 1024
+        ),
+    );
+    let _ = session.retire();
+    let _ = server.join();
+}
+
+#[test]
+fn resource_profile_tiers_govern_session_heap_stack_worker_caps_reload_and_overrides() {
+    use crate::package::ResourceProfile;
+
+    let worker_src = "globalThis.onmessage = (msg) => postMessage({ ok: msg });";
+    let standard_script = r#"
+        export const hostApiVersion = 1;
+        export let outcome = "";
+        export function mount() {
+            let rangeRejected = false;
+            try {
+                __zguiServices.spawnWorker("bg", { maxHeapBytes: 96 * 1024 * 1024 });
+            } catch (err) {
+                rangeRejected = err instanceof RangeError;
+            }
+            const w1 = __zguiServices.spawnWorker("bg", { maxHeapBytes: 64 * 1024 * 1024 });
+            let poolCode = "NONE";
+            try {
+                __zguiServices.spawnWorker("bg", { maxHeapBytes: 4 * 1024 * 1024 });
+            } catch (err) {
+                poolCode = err.code;
+            }
+            w1.terminate();
+            outcome = `${rangeRejected}|${poolCode}`;
+            return () => {};
+        }
+    "#;
+    let extended_script = r#"
+        export const hostApiVersion = 1;
+        export let outcome = "";
+        export function mount() {
+            const w1 = __zguiServices.spawnWorker("bg", { maxHeapBytes: 128 * 1024 * 1024 });
+            const w2 = __zguiServices.spawnWorker("bg", { maxHeapBytes: 128 * 1024 * 1024 });
+            let poolCode = "NONE";
+            try {
+                __zguiServices.spawnWorker("bg", { maxHeapBytes: 4 * 1024 * 1024 });
+            } catch (err) {
+                poolCode = err.code;
+            }
+            w1.terminate();
+            w2.terminate();
+            outcome = `ok|${poolCode}`;
+            return () => {};
+        }
+    "#;
+
+    let std_css_v1 =
+        Fixture::new(standard_script, ":root { color: #111111; }").with_worker(worker_src);
+    let std_css_v2 =
+        Fixture::new(standard_script, ":root { color: #222222; }").with_worker(worker_src);
+    let ext_css_v2 = Fixture::new(standard_script, ":root { color: #222222; }")
+        .with_worker(worker_src)
+        .with_resource_profile(ResourceProfile::Extended);
+
+    assert!(
+        std_css_v1
+            .package()
+            .is_css_only_successor(&std_css_v2.package()),
+        "identical resourceProfile with changed CSS remains CSS-only successor"
+    );
+    assert!(
+        !std_css_v1
+            .package()
+            .is_css_only_successor(&ext_css_v2.package()),
+        "changing resourceProfile must invalidate CSS-only hot reload"
+    );
+
+    let native = Native::new();
+    let std_session = native.prepare(std_css_v1.package(), 1).unwrap();
+    std_session.mount().unwrap();
+    let std_tel = std_session.live_telemetry().expect("live telemetry");
+    assert_eq!(std_tel.js_memory_limit_bytes, 64 * 1024 * 1024);
+    assert_eq!(std_tel.js_stack_limit_bytes, 1024 * 1024);
+    let std_outcome = std_session
+        .engine
+        .borrow_mut()
+        .as_mut()
+        .unwrap()
+        .with_module(|_ctx, m| m.get::<_, String>("outcome"))
+        .unwrap();
+    assert_eq!(std_outcome, "true|E_RESOURCE_LIMIT");
+    let std_retired = std_session.retire();
+    assert_eq!(
+        std_retired.telemetry.unwrap().js_memory_limit_bytes,
+        64 * 1024 * 1024
+    );
+
+    let ext_fixture = Fixture::new(extended_script, "")
+        .with_worker(worker_src)
+        .with_resource_profile(ResourceProfile::Extended);
+    let ext_session = native.prepare(ext_fixture.package(), 2).unwrap();
+    ext_session.mount().unwrap();
+    let ext_tel = ext_session.live_telemetry().expect("extended telemetry");
+    assert_eq!(ext_tel.js_memory_limit_bytes, 256 * 1024 * 1024);
+    assert_eq!(ext_tel.js_stack_limit_bytes, 2 * 1024 * 1024);
+    let ext_outcome = ext_session
+        .engine
+        .borrow_mut()
+        .as_mut()
+        .unwrap()
+        .with_module(|_ctx, m| m.get::<_, String>("outcome"))
+        .unwrap();
+    assert_eq!(ext_outcome, "ok|E_RESOURCE_LIMIT");
+    let _ = ext_session.retire();
+
+    // Symmetric CLI/profile overrides tighten an extended package or raise a standard package.
+    let tightened = Session::prepare(
+        native.region.clone(),
+        SessionModule::package(ext_fixture.package()),
+        3,
+        native.waker.clone(),
+        SurfaceId::new(7),
+        SessionPolicy::live(native.executor.clone()).with_memory_limit_bytes(32 * 1024 * 1024),
+    )
+    .unwrap();
+    assert_eq!(
+        tightened.live_telemetry().unwrap().js_memory_limit_bytes,
+        32 * 1024 * 1024
+    );
+    let _ = tightened.retire();
+
+    let raised = Session::prepare(
+        native.region.clone(),
+        SessionModule::package(std_css_v1.package()),
+        4,
+        native.waker.clone(),
+        SurfaceId::new(7),
+        SessionPolicy::live(native.executor.clone()).with_memory_limit_bytes(128 * 1024 * 1024),
+    )
+    .unwrap();
+    assert_eq!(
+        raised.live_telemetry().unwrap().js_memory_limit_bytes,
+        128 * 1024 * 1024
+    );
+    let _ = raised.retire();
 }

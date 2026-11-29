@@ -264,6 +264,7 @@ impl RunLedger {
                     "jsHeapBytes":telemetry.map(|item|item.js_heap_bytes),
                     "jsHeapLiveBytes":telemetry.map(|item|item.js_heap_live_bytes),
                     "jsHeapPostDisposeBytes":telemetry.map(|item|item.js_heap_post_dispose_bytes),
+                    "jsMemoryLimitBytes":telemetry.map(|item|item.js_memory_limit_bytes),
                     "jsStackLimitBytes":telemetry.map(|item|item.js_stack_limit_bytes),
                     "rssBytes":process_memory.map(|item|item.rss_bytes),
                     "pssBytes":process_memory.map(|item|item.pss_bytes),

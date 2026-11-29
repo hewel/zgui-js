@@ -8,9 +8,9 @@ use crate::assets::{
 use host_services::network::{
     DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_MAX_SSE_EVENT_BYTES, DEFAULT_MAX_WS_MESSAGE_BYTES,
     DEFAULT_MAX_WS_OUTBOUND_BYTES, EventStreamHandle, EventStreamSpec, HttpEvent, HttpHandle,
-    HttpRequestSpec, HttpResponseHead, InboundPayload, NetworkError, NetworkRuntime, OriginPolicy,
-    OutboundPayload, SessionByteBudget, SseEvent, SseMessage, WebSocketEvent, WebSocketHandle,
-    WebSocketSpec,
+    HttpRequestSpec, HttpResponseHead, InboundPayload, MAX_REQUEST_BODY_BYTES, NetworkError,
+    NetworkRuntime, OriginPolicy, OutboundPayload, SessionByteBudget, SseEvent, SseMessage,
+    WebSocketEvent, WebSocketHandle, WebSocketSpec,
 };
 use rquickjs::{
     Array, Ctx, Exception, Function, IntoJs, Object, Persistent, TypedArray, Value,
@@ -27,7 +27,7 @@ use std::{
 const MAX_CONCURRENT_HTTP: usize = 64;
 const MAX_CONCURRENT_SSE: usize = 32;
 const MAX_CONCURRENT_WS: usize = 32;
-const MAX_REQUEST_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_MATERIALIZED_RESPONSE_BYTES: usize = DEFAULT_MAX_RESPONSE_BYTES;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_MAX_REDIRECTS: u8 = 5;
 
@@ -53,9 +53,24 @@ struct PendingPromise {
     reject: Persistent<Function<'static>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyDrainKind {
+    Bytes,
+    Text,
+    Json,
+}
+
+struct PendingBodyDrain {
+    kind: BodyDrainKind,
+    accumulated: Vec<u8>,
+    promise: PendingPromise,
+}
+
 struct HttpEntry {
     head: Option<PendingPromise>,
     chunk: Option<PendingPromise>,
+    drain: Option<PendingBodyDrain>,
+    content_length: Option<u64>,
     handle: Option<HttpHandle>,
     staged_pulls: usize,
 }
@@ -397,7 +412,9 @@ impl NetworkState {
         self.staged_ops.borrow().len() + self.local_events.borrow().len()
             + usize::from(self.ready.borrow().is_some())
             + match &self.backend {
-                NetworkBackend::Preview { fixture } => fixture.pending_network_deliveries(generation),
+                NetworkBackend::Preview { fixture } => {
+                    fixture.pending_network_deliveries(generation)
+                }
                 NetworkBackend::Live { .. } => 0,
             }
     }
@@ -477,38 +494,90 @@ impl NetworkState {
                 .min_by_key(|&(id, _)| id);
                 let Some((id, kind)) = next else { break; };
                 let event = match kind {
-                    PollKind::Http => http.next().and_then(|(_, e)| e.handle.as_ref()?.try_recv()).map(|ev| match ev {
-                        HttpEvent::Head(head) => NetworkEvent::HttpHead { generation, id, head },
-                        HttpEvent::Chunk { data, .. } => NetworkEvent::HttpChunk { generation, id, data },
-                        HttpEvent::End => NetworkEvent::HttpEnd { generation, id },
-                        HttpEvent::Error(error) => NetworkEvent::HttpError { generation, id, error },
-                    }),
-                    PollKind::Sse => sse.next().and_then(|(_, e)| e.handle.as_ref()?.try_recv()).map(|ev| match ev {
-                        SseEvent::Open { status, url, headers } => {
-                            NetworkEvent::SseOpen { generation, id, status, url, headers }
-                        }
-                        SseEvent::Message { message, .. } => {
-                            NetworkEvent::SseMessage { generation, id, message }
-                        }
-                        SseEvent::Error(error) => NetworkEvent::SseError { generation, id, error },
-                        SseEvent::Close => NetworkEvent::SseClose { generation, id },
-                    }),
+                    PollKind::Http => http
+                        .next()
+                        .and_then(|(_, e)| e.handle.as_ref()?.try_recv())
+                        .map(|ev| match ev {
+                            HttpEvent::Head(head) => NetworkEvent::HttpHead {
+                                generation,
+                                id,
+                                head,
+                            },
+                            HttpEvent::Chunk { data, .. } => NetworkEvent::HttpChunk {
+                                generation,
+                                id,
+                                data,
+                            },
+                            HttpEvent::End => NetworkEvent::HttpEnd { generation, id },
+                            HttpEvent::Error(error) => NetworkEvent::HttpError {
+                                generation,
+                                id,
+                                error,
+                            },
+                        }),
+                    PollKind::Sse => sse
+                        .next()
+                        .and_then(|(_, e)| e.handle.as_ref()?.try_recv())
+                        .map(|ev| match ev {
+                            SseEvent::Open {
+                                status,
+                                url,
+                                headers,
+                            } => NetworkEvent::SseOpen {
+                                generation,
+                                id,
+                                status,
+                                url,
+                                headers,
+                            },
+                            SseEvent::Message { message, .. } => NetworkEvent::SseMessage {
+                                generation,
+                                id,
+                                message,
+                            },
+                            SseEvent::Error(error) => NetworkEvent::SseError {
+                                generation,
+                                id,
+                                error,
+                            },
+                            SseEvent::Close => NetworkEvent::SseClose { generation, id },
+                        }),
                     PollKind::Ws => ws.next().and_then(|(_, e)| {
                         let event = e.handle.as_ref()?.try_recv()?;
                         Some(match event {
-                            WebSocketEvent::Open { protocol } => {
-                                NetworkEvent::WsOpen { generation, id, url: e.url.clone(), protocol }
-                            }
-                            WebSocketEvent::Message { payload: InboundPayload::Text(text), .. } => {
-                                NetworkEvent::WsText { generation, id, text }
-                            }
-                            WebSocketEvent::Message { payload: InboundPayload::Binary(data), .. } => {
-                                NetworkEvent::WsBinary { generation, id, data }
-                            }
-                            WebSocketEvent::Error(error) => NetworkEvent::WsError { generation, id, error },
-                            WebSocketEvent::Close { code, reason, .. } => {
-                                NetworkEvent::WsClose { generation, id, code, reason }
-                            }
+                            WebSocketEvent::Open { protocol } => NetworkEvent::WsOpen {
+                                generation,
+                                id,
+                                url: e.url.clone(),
+                                protocol,
+                            },
+                            WebSocketEvent::Message {
+                                payload: InboundPayload::Text(text),
+                                ..
+                            } => NetworkEvent::WsText {
+                                generation,
+                                id,
+                                text,
+                            },
+                            WebSocketEvent::Message {
+                                payload: InboundPayload::Binary(data),
+                                ..
+                            } => NetworkEvent::WsBinary {
+                                generation,
+                                id,
+                                data,
+                            },
+                            WebSocketEvent::Error(error) => NetworkEvent::WsError {
+                                generation,
+                                id,
+                                error,
+                            },
+                            WebSocketEvent::Close { code, reason, .. } => NetworkEvent::WsClose {
+                                generation,
+                                id,
+                                code,
+                                reason,
+                            },
                         })
                     }),
                 };
@@ -524,41 +593,115 @@ impl NetworkState {
 
 fn from_delivery(delivery: NetworkDelivery) -> NetworkEvent {
     match delivery {
-        NetworkDelivery::HttpHead { generation, id, head } => {
-            NetworkEvent::HttpHead { generation, id, head }
-        }
-        NetworkDelivery::HttpChunk { generation, id, data } => {
-            NetworkEvent::HttpChunk { generation, id, data }
-        }
+        NetworkDelivery::HttpHead {
+            generation,
+            id,
+            head,
+        } => NetworkEvent::HttpHead {
+            generation,
+            id,
+            head,
+        },
+        NetworkDelivery::HttpChunk {
+            generation,
+            id,
+            data,
+        } => NetworkEvent::HttpChunk {
+            generation,
+            id,
+            data,
+        },
         NetworkDelivery::HttpEnd { generation, id } => NetworkEvent::HttpEnd { generation, id },
-        NetworkDelivery::HttpError { generation, id, error } => {
-            NetworkEvent::HttpError { generation, id, error }
-        }
-        NetworkDelivery::SseOpen { generation, id, status, url, headers } => {
-            NetworkEvent::SseOpen { generation, id, status, url, headers }
-        }
-        NetworkDelivery::SseMessage { generation, id, message } => {
-            NetworkEvent::SseMessage { generation, id, message }
-        }
-        NetworkDelivery::SseError { generation, id, error } => {
-            NetworkEvent::SseError { generation, id, error }
-        }
+        NetworkDelivery::HttpError {
+            generation,
+            id,
+            error,
+        } => NetworkEvent::HttpError {
+            generation,
+            id,
+            error,
+        },
+        NetworkDelivery::SseOpen {
+            generation,
+            id,
+            status,
+            url,
+            headers,
+        } => NetworkEvent::SseOpen {
+            generation,
+            id,
+            status,
+            url,
+            headers,
+        },
+        NetworkDelivery::SseMessage {
+            generation,
+            id,
+            message,
+        } => NetworkEvent::SseMessage {
+            generation,
+            id,
+            message,
+        },
+        NetworkDelivery::SseError {
+            generation,
+            id,
+            error,
+        } => NetworkEvent::SseError {
+            generation,
+            id,
+            error,
+        },
         NetworkDelivery::SseClose { generation, id } => NetworkEvent::SseClose { generation, id },
-        NetworkDelivery::WsOpen { generation, id, url, protocol } => {
-            NetworkEvent::WsOpen { generation, id, url, protocol }
-        }
-        NetworkDelivery::WsText { generation, id, text } => {
-            NetworkEvent::WsText { generation, id, text }
-        }
-        NetworkDelivery::WsBinary { generation, id, data } => {
-            NetworkEvent::WsBinary { generation, id, data }
-        }
-        NetworkDelivery::WsError { generation, id, error } => {
-            NetworkEvent::WsError { generation, id, error }
-        }
-        NetworkDelivery::WsClose { generation, id, code, reason } => {
-            NetworkEvent::WsClose { generation, id, code, reason }
-        }
+        NetworkDelivery::WsOpen {
+            generation,
+            id,
+            url,
+            protocol,
+        } => NetworkEvent::WsOpen {
+            generation,
+            id,
+            url,
+            protocol,
+        },
+        NetworkDelivery::WsText {
+            generation,
+            id,
+            text,
+        } => NetworkEvent::WsText {
+            generation,
+            id,
+            text,
+        },
+        NetworkDelivery::WsBinary {
+            generation,
+            id,
+            data,
+        } => NetworkEvent::WsBinary {
+            generation,
+            id,
+            data,
+        },
+        NetworkDelivery::WsError {
+            generation,
+            id,
+            error,
+        } => NetworkEvent::WsError {
+            generation,
+            id,
+            error,
+        },
+        NetworkDelivery::WsClose {
+            generation,
+            id,
+            code,
+            reason,
+        } => NetworkEvent::WsClose {
+            generation,
+            id,
+            code,
+            reason,
+        },
     }
 }
 
@@ -580,9 +723,9 @@ fn parse_headers<'js>(ctx: &Ctx<'js>, value: Option<Value<'js>>) -> rquickjs::Re
     if let Some(arr) = value.as_array() {
         for item in arr.iter::<Value>() {
             let item = item?;
-            let pair = item
-                .as_array()
-                .ok_or_else(|| Exception::throw_type(ctx, "headers array entries must be [name, value] tuples"))?;
+            let pair = item.as_array().ok_or_else(|| {
+                Exception::throw_type(ctx, "headers array entries must be [name, value] tuples")
+            })?;
             if pair.len() != 2 {
                 return Err(Exception::throw_type(ctx, "headers tuple must have length 2"));
             }
@@ -740,6 +883,8 @@ impl Work {
                     reject: Persistent::save(ctx, reject),
                 }),
                 chunk: None,
+                drain: None,
+                content_length: None,
                 handle: None,
                 staged_pulls: 0,
             },
@@ -764,6 +909,13 @@ impl Work {
         )?;
         let weak = Rc::downgrade(self);
         handle_obj.prop(
+            "drainBody",
+            data_property(Func::from(move |ctx: Ctx<'js>, kind: String| {
+                owner(&weak, &ctx)?.drain_http_body(&ctx, id, &kind)
+            })),
+        )?;
+        let weak = Rc::downgrade(self);
+        handle_obj.prop(
             "cancel",
             data_property(Func::from(move |ctx: Ctx<'js>| {
                 owner(&weak, &ctx)?.cancel_http(&ctx, id)
@@ -779,7 +931,7 @@ impl Work {
             resolve.call::<_, ()>((Value::new_null(ctx.clone()),))?;
             return Ok(promise.into_value());
         };
-        if entry.chunk.is_some() {
+        if entry.chunk.is_some() || entry.drain.is_some() {
             return Err(throw_network_error(
                 ctx,
                 &NetworkError::new("E_PROTOCOL", "concurrent readChunk calls on the same HTTP response are not allowed"),
@@ -789,6 +941,100 @@ impl Work {
         entry.chunk = Some(PendingPromise {
             resolve: Persistent::save(ctx, resolve),
             reject: Persistent::save(ctx, reject),
+        });
+        if self.network.staging.get() {
+            entry.staged_pulls += 1;
+            drop(map);
+            self.network
+                .staged_ops
+                .borrow_mut()
+                .push_back(StagedOp::PullHttp { id });
+        } else {
+            drop(map);
+            self.network.dispatch_http_pull(id);
+        }
+        Ok(promise.into_value())
+    }
+
+    fn drain_http_body<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        id: u64,
+        raw_kind: &str,
+    ) -> rquickjs::Result<Value<'js>> {
+        let kind = match raw_kind {
+            "bytes" => BodyDrainKind::Bytes,
+            "text" => BodyDrainKind::Text,
+            "json" => BodyDrainKind::Json,
+            _ => {
+                return Err(Exception::throw_type(
+                    ctx,
+                    "drainBody kind must be 'bytes', 'text', or 'json'",
+                ));
+            }
+        };
+        let mut map = self.network.http.borrow_mut();
+        let Some(entry) = map.get_mut(&id) else {
+            let (promise, resolve, reject) = ctx.promise()?;
+            match kind {
+                BodyDrainKind::Bytes => {
+                    let empty = js_runtime::alloc_bytes(ctx, &[])?;
+                    resolve.call::<_, ()>((empty,))?;
+                }
+                BodyDrainKind::Text => {
+                    let empty = js_runtime::alloc_string(ctx, "")?;
+                    resolve.call::<_, ()>((empty,))?;
+                }
+                BodyDrainKind::Json => {
+                    if let Err(rquickjs::Error::Exception) = js_runtime::parse_json_bytes(ctx, &[])
+                    {
+                        let caught = ctx.catch();
+                        reject.call::<_, ()>((caught,))?;
+                    }
+                }
+            }
+            return Ok(promise.into_value());
+        };
+        if entry.chunk.is_some() || entry.drain.is_some() {
+            return Err(throw_network_error(
+                ctx,
+                &NetworkError::new(
+                    "E_PROTOCOL",
+                    "concurrent body reads on the same HTTP response are not allowed",
+                ),
+            ));
+        }
+        if entry
+            .content_length
+            .is_some_and(|len| len > MAX_MATERIALIZED_RESPONSE_BYTES as u64)
+        {
+            let removed = map.remove(&id).expect("entry exists");
+            drop(map);
+            if let Some(handle) = removed.handle {
+                handle.cancel();
+            }
+            if let NetworkBackend::Preview { fixture } = &self.network.backend {
+                fixture.cancel_network_fixture(id);
+            }
+            let (promise, _, reject) = ctx.promise()?;
+            let js_err = service_error(
+                ctx,
+                "E_LIMIT",
+                &format!(
+                    "HTTP whole-body materialization exceeds {MAX_MATERIALIZED_RESPONSE_BYTES} bytes; consume large responses incrementally with readChunk()"
+                ),
+            )?;
+            reject.call::<_, ()>((js_err,))?;
+            return Ok(promise.into_value());
+        }
+        let (promise, resolve, reject) = ctx.promise()?;
+        entry.drain = Some(PendingBodyDrain {
+            kind,
+            accumulated: Vec::new(),
+            promise: PendingPromise {
+                resolve: Persistent::save(ctx, resolve),
+                reject: Persistent::save(ctx, reject),
+            },
         });
         if self.network.staging.get() {
             entry.staged_pulls += 1;
@@ -820,7 +1066,10 @@ impl Work {
             let _ = head.reject.restore(ctx)?.call::<_, ()>((err.clone(),));
         }
         if let Some(chunk) = entry.chunk {
-            let _ = chunk.reject.restore(ctx)?.call::<_, ()>((err,));
+            let _ = chunk.reject.restore(ctx)?.call::<_, ()>((err.clone(),));
+        }
+        if let Some(drain) = entry.drain {
+            let _ = drain.promise.reject.restore(ctx)?.call::<_, ()>((err,));
         }
         Ok(())
     }
@@ -1050,8 +1299,9 @@ impl Work {
     }
 
     fn ws_send_binary(&self, ctx: &Ctx<'_>, id: u64, value: Value<'_>) -> rquickjs::Result<()> {
-        let ta = TypedArray::<u8>::from_value(value)
-            .map_err(|_| Exception::throw_type(ctx, "WebSocket binary payload must be a Uint8Array"))?;
+        let ta = TypedArray::<u8>::from_value(value).map_err(|_| {
+            Exception::throw_type(ctx, "WebSocket binary payload must be a Uint8Array")
+        })?;
         let raw = ta
             .as_raw()
             .ok_or_else(|| Exception::throw_type(ctx, "WebSocket binary Uint8Array is detached"))?;
@@ -1108,12 +1358,20 @@ impl Work {
                 if generation != self.generation {
                     return Ok(());
                 }
+                let content_length = head
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, v)| v.trim().parse::<u64>().ok());
                 let pending = self
                     .network
                     .http
                     .borrow_mut()
                     .get_mut(&id)
-                    .and_then(|entry| entry.head.take());
+                    .and_then(|entry| {
+                        entry.content_length = content_length;
+                        entry.head.take()
+                    });
                 let Some(pending) = pending else {
                     return Ok(());
                 };
@@ -1129,17 +1387,75 @@ impl Work {
                 if generation != self.generation {
                     return Ok(());
                 }
-                let pending = self
-                    .network
-                    .http
-                    .borrow_mut()
-                    .get_mut(&id)
-                    .and_then(|entry| entry.chunk.take());
-                let Some(pending) = pending else {
-                    return Ok(());
+                enum ChunkAction {
+                    None,
+                    ResolveChunk(PendingPromise),
+                    ContinueDrain,
+                    OverflowDrain(Box<HttpEntry>),
+                }
+                let action = {
+                    let mut map = self.network.http.borrow_mut();
+                    match map.get_mut(&id) {
+                        None => ChunkAction::None,
+                        Some(entry) if entry.drain.is_some() => {
+                            let overflow = entry.drain.as_ref().is_some_and(|drain| {
+                                drain.accumulated.len().saturating_add(data.len())
+                                    > MAX_MATERIALIZED_RESPONSE_BYTES
+                            });
+                            if overflow {
+                                ChunkAction::OverflowDrain(Box::new(
+                                    map.remove(&id).expect("entry exists"),
+                                ))
+                            } else {
+                                entry
+                                    .drain
+                                    .as_mut()
+                                    .expect("drain present")
+                                    .accumulated
+                                    .extend_from_slice(&data);
+                                ChunkAction::ContinueDrain
+                            }
+                        }
+                        Some(entry) => match entry.chunk.take() {
+                            Some(pending) => ChunkAction::ResolveChunk(pending),
+                            None => ChunkAction::None,
+                        },
+                    }
                 };
-                let array = TypedArray::<u8>::new(ctx.clone(), data)?;
-                pending.resolve.restore(ctx)?.call::<_, ()>((array,))
+                match action {
+                    ChunkAction::None => Ok(()),
+                    ChunkAction::ResolveChunk(pending) => {
+                        let array = js_runtime::alloc_bytes(ctx, &data)?;
+                        pending.resolve.restore(ctx)?.call::<_, ()>((array,))
+                    }
+                    ChunkAction::ContinueDrain => {
+                        self.network.dispatch_http_pull(id);
+                        Ok(())
+                    }
+                    ChunkAction::OverflowDrain(entry) => {
+                        if let Some(handle) = entry.handle {
+                            handle.cancel();
+                        }
+                        if let NetworkBackend::Preview { fixture } = &self.network.backend {
+                            fixture.cancel_network_fixture(id);
+                        }
+                        if let Some(drain) = entry.drain {
+                            let js_err = service_error(
+                                ctx,
+                                "E_LIMIT",
+                                &format!(
+                                    "HTTP whole-body materialization exceeds {MAX_MATERIALIZED_RESPONSE_BYTES} bytes; consume large responses incrementally with readChunk()"
+                                ),
+                            )?;
+                            drain
+                                .promise
+                                .reject
+                                .restore(ctx)?
+                                .call::<_, ()>((js_err,))?;
+                        }
+                        Ok(())
+                    }
+                }
             }
             NetworkEvent::HttpEnd { generation, id } => {
                 if generation != self.generation {
@@ -1150,7 +1466,53 @@ impl Work {
                     return Ok(());
                 };
                 if let Some(chunk) = entry.chunk {
-                    chunk.resolve.restore(ctx)?.call::<_, ()>((Value::new_null(ctx.clone()),))?;
+                    chunk
+                        .resolve
+                        .restore(ctx)?
+                        .call::<_, ()>((Value::new_null(ctx.clone()),))?;
+                }
+                if let Some(drain) = entry.drain {
+                    match drain.kind {
+                        BodyDrainKind::Bytes => {
+                            let array = js_runtime::alloc_bytes(ctx, &drain.accumulated)?;
+                            drain
+                                .promise
+                                .resolve
+                                .restore(ctx)?
+                                .call::<_, ()>((array,))?;
+                        }
+                        BodyDrainKind::Text => {
+                            let decoded = String::from_utf8_lossy(&drain.accumulated);
+                            let text = js_runtime::alloc_string(ctx, &decoded)?;
+                            drain.promise.resolve.restore(ctx)?.call::<_, ()>((text,))?;
+                        }
+                        BodyDrainKind::Json => {
+                            let parsed = match std::str::from_utf8(&drain.accumulated) {
+                                Ok(_) => js_runtime::parse_json_bytes(ctx, &drain.accumulated),
+                                Err(_) => {
+                                    let decoded = String::from_utf8_lossy(&drain.accumulated);
+                                    js_runtime::parse_json_bytes(ctx, decoded.as_bytes())
+                                }
+                            };
+                            match parsed {
+                                Ok(val) => {
+                                    drain.promise.resolve.restore(ctx)?.call::<_, ()>((val,))?;
+                                }
+                                Err(rquickjs::Error::Exception) => {
+                                    let caught = ctx.catch();
+                                    if js_runtime::is_oom_exception(&caught) {
+                                        return Err(ctx.throw(caught));
+                                    }
+                                    drain
+                                        .promise
+                                        .reject
+                                        .restore(ctx)?
+                                        .call::<_, ()>((caught,))?;
+                                }
+                                Err(other) => return Err(other),
+                            }
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -1167,7 +1529,28 @@ impl Work {
                     head.reject.restore(ctx)?.call::<_, ()>((js_err.clone(),))?;
                 }
                 if let Some(chunk) = entry.chunk {
-                    chunk.reject.restore(ctx)?.call::<_, ()>((js_err,))?;
+                    chunk
+                        .reject
+                        .restore(ctx)?
+                        .call::<_, ()>((js_err.clone(),))?;
+                }
+                if let Some(drain) = entry.drain {
+                    let drain_err = if error.code == "E_LIMIT" {
+                        service_error(
+                            ctx,
+                            "E_LIMIT",
+                            &format!(
+                                "HTTP whole-body materialization exceeds {MAX_MATERIALIZED_RESPONSE_BYTES} bytes; pass maxResponseBytes and consume large responses incrementally with readChunk()"
+                            ),
+                        )?
+                    } else {
+                        js_err
+                    };
+                    drain
+                        .promise
+                        .reject
+                        .restore(ctx)?
+                        .call::<_, ()>((drain_err,))?;
                 }
                 Ok(())
             }
@@ -1207,7 +1590,7 @@ impl Work {
                 };
                 let obj = Object::new(ctx.clone())?;
                 obj.prop("event", data_property(message.event.as_str()))?;
-                obj.prop("data", data_property(message.data.as_str()))?;
+                obj.prop("data", data_property(js_runtime::alloc_string(ctx, &message.data)?))?;
                 if let Some(ev_id) = message.id {
                     obj.prop("id", data_property(ev_id.as_str()))?;
                 }
@@ -1282,7 +1665,8 @@ impl Work {
                 };
                 let msg = Object::new(ctx.clone())?;
                 msg.prop("kind", data_property("text"))?;
-                msg.prop("data", data_property(text.as_str()))?;
+                let data = js_runtime::alloc_string(ctx, &text)?;
+                msg.prop("data", data_property(data))?;
                 cb.call::<_, ()>((msg,))
             }
             NetworkEvent::WsBinary { generation, id, data } => {
@@ -1301,7 +1685,7 @@ impl Work {
                 };
                 let msg = Object::new(ctx.clone())?;
                 msg.prop("kind", data_property("binary"))?;
-                let bytes = TypedArray::<u8>::new(ctx.clone(), data)?;
+                let bytes = js_runtime::alloc_bytes(ctx, &data)?;
                 msg.prop("data", data_property(bytes))?;
                 cb.call::<_, ()>((msg,))
             }

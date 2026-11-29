@@ -11,7 +11,7 @@ use std::{
 };
 
 use rquickjs::{
-    Class, Ctx, Exception, Function, Object, Persistent, TypedArray, Value,
+    Class, Ctx, Exception, Function, Object, Persistent, Value,
     function::{Func, Opt},
 };
 use zgui::view::{DocumentId, NodeId};
@@ -199,11 +199,10 @@ impl Work {
             return Err(ctx.throw(err.into()));
         }
 
-        let resolver = self
-            .node_capture
-            .resolver
-            .get()
-            .ok_or_else(|| Exception::throw_internal(ctx, "capture target resolver unavailable"))?;
+        let resolver =
+            self.node_capture.resolver.get().ok_or_else(|| {
+                Exception::throw_internal(ctx, "capture target resolver unavailable")
+            })?;
         let resolved = match resolver(&node_class) {
             Ok(target) => target,
             Err(CaptureTargetError::StaleOrForeign(reason)) => {
@@ -322,7 +321,7 @@ impl Work {
         }
         match completion.result {
             Ok(bytes) => {
-                let array = TypedArray::<u8>::new_copy(ctx.clone(), &bytes)?;
+                let array = js_runtime::alloc_bytes(ctx, &bytes)?;
                 pending
                     .resolve
                     .restore(ctx)?
@@ -353,9 +352,9 @@ fn parse_capture_options<'js>(
     let scale = if scale_val.is_undefined() {
         None
     } else {
-        let num = scale_val
-            .as_number()
-            .ok_or_else(|| Exception::throw_type(ctx, "captureNodePng options.scale must be a number"))?;
+        let num = scale_val.as_number().ok_or_else(|| {
+            Exception::throw_type(ctx, "captureNodePng options.scale must be a number")
+        })?;
         if !num.is_finite() || !(MIN_CAPTURE_SCALE..=MAX_CAPTURE_SCALE).contains(&num) {
             return Err(Exception::throw_range(
                 ctx,
@@ -369,9 +368,9 @@ fn parse_capture_options<'js>(
     let opaque = if opaque_val.is_undefined() {
         None
     } else {
-        let flag = opaque_val
-            .as_bool()
-            .ok_or_else(|| Exception::throw_type(ctx, "captureNodePng options.opaque must be a boolean"))?;
+        let flag = opaque_val.as_bool().ok_or_else(|| {
+            Exception::throw_type(ctx, "captureNodePng options.opaque must be a boolean")
+        })?;
         Some(flag)
     };
 

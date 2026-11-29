@@ -389,6 +389,7 @@ export async function publishApplication(
   const {
     id,
     window: windowConfig,
+    resourceProfile,
     capabilities,
     workerEntries,
     fonts,
@@ -511,6 +512,7 @@ export async function publishApplication(
     assets: [...assets.keys()].sort(),
     fonts,
     ...(windowConfig ? { window: windowConfig } : {}),
+    ...(resourceProfile ? { resourceProfile } : {}),
     ...(capabilities ? { capabilities } : {}),
     styleSystem: result.styleSystem,
     artifactDigests: Object.fromEntries(

@@ -7,6 +7,7 @@ import {
   functionalProfile,
   getNode,
   pixelAt,
+  readMetrics,
   readPng,
   readTree,
   runScenario,
@@ -224,6 +225,9 @@ test(
       `expected sidebar SplitPane to widen: before=${sideBefore}, after=${sideAfter}`,
     );
 
+    const metrics = await readMetrics(out);
+    assert.equal(metrics.jsMemoryLimitBytes, 256 * 1024 * 1024);
+    assert.equal(metrics.jsStackLimitBytes, 2 * 1024 * 1024);
     assert.equal(result.teardown?.clean, true);
   },
 );
@@ -312,6 +316,9 @@ test(
       "expected FTS5 search results to include architecture.md",
     );
 
+    const metrics = await readMetrics(out);
+    assert.equal(metrics.jsMemoryLimitBytes, 256 * 1024 * 1024);
+    assert.equal(metrics.jsStackLimitBytes, 2 * 1024 * 1024);
     assert.equal(result.teardown?.clean, true);
   },
 );
@@ -395,6 +402,9 @@ test(
       `editor mode must expand editor panel (${editorModeEditorW} vs split ${splitEditorW})`,
     );
 
+    const metrics = await readMetrics(out);
+    assert.equal(metrics.jsMemoryLimitBytes, 256 * 1024 * 1024);
+    assert.equal(metrics.jsStackLimitBytes, 2 * 1024 * 1024);
     assert.equal(result.teardown?.clean, true);
   },
 );
@@ -440,6 +450,9 @@ test(
       `expected crisp blue SVG dot at 2x device offset (84, 104), got rgba(${dot.join(", ")})`,
     );
 
+    const metrics = await readMetrics(out);
+    assert.equal(metrics.jsMemoryLimitBytes, 256 * 1024 * 1024);
+    assert.equal(metrics.jsStackLimitBytes, 2 * 1024 * 1024);
     assert.equal(result.teardown?.clean, true);
   },
 );

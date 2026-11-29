@@ -901,4 +901,13 @@ export function Card() {
     }),
     /@import/,
   );
+
+  // Rejects non-positive --max-js-heap-bytes on dev.
+  await assert.rejects(
+    execute(process.execPath, [cli, "dev", "--max-js-heap-bytes", "0"], {
+      cwd: workspaceRoot,
+      timeout: 10000,
+    }),
+    /--max-js-heap-bytes requires a positive integer/,
+  );
 });

@@ -23,9 +23,14 @@ use std::{
 
 pub const MAX_WORKERS_PER_SESSION: usize = 8;
 pub const MIN_WORKER_HEAP_BYTES: usize = 256 * 1024;
-pub const DEFAULT_WORKER_HEAP_BYTES: usize = 16 * 1024 * 1024;
-pub const DEFAULT_AGGREGATE_SESSION_HEAP_BYTES: usize = 32 * 1024 * 1024;
-pub const WORKER_STACK_BYTES: usize = 512 * 1024;
+pub const DEFAULT_WORKER_HEAP_BYTES: usize = 32 * 1024 * 1024;
+pub const STANDARD_MAX_WORKER_HEAP_BYTES: usize = 64 * 1024 * 1024;
+pub const EXTENDED_MAX_WORKER_HEAP_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_WORKER_HEAP_BYTES: usize = EXTENDED_MAX_WORKER_HEAP_BYTES;
+pub const DEFAULT_AGGREGATE_SESSION_HEAP_BYTES: usize = 64 * 1024 * 1024;
+pub const EXTENDED_AGGREGATE_SESSION_HEAP_BYTES: usize = 256 * 1024 * 1024;
+pub const WORKER_STACK_BYTES: usize = 1024 * 1024;
+pub const WORKER_OS_THREAD_STACK_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 pub const MAX_MESSAGE_DEPTH: usize = 32;
 pub const INBOUND_MAILBOX_CAPACITY: usize = 32;
@@ -131,6 +136,12 @@ impl WorkerConfig {
         self.bytecode = Some(bytecode);
         self
     }
+
+    #[must_use]
+    pub fn effective_heap_bytes(&self) -> usize {
+        self.heap_limit_bytes
+            .clamp(MIN_WORKER_HEAP_BYTES, MAX_WORKER_HEAP_BYTES)
+    }
 }
 
 struct MemoryBudgetInner {
@@ -146,11 +157,21 @@ pub struct WorkerSessionMemoryBudget {
 
 impl Default for WorkerSessionMemoryBudget {
     fn default() -> Self {
-        Self::new(DEFAULT_AGGREGATE_SESSION_HEAP_BYTES)
+        Self::standard()
     }
 }
 
 impl WorkerSessionMemoryBudget {
+    #[must_use]
+    pub fn standard() -> Self {
+        Self::new(DEFAULT_AGGREGATE_SESSION_HEAP_BYTES)
+    }
+
+    #[must_use]
+    pub fn extended() -> Self {
+        Self::new(EXTENDED_AGGREGATE_SESSION_HEAP_BYTES)
+    }
+
     pub fn new(limit_bytes: usize) -> Self {
         Self {
             inner: Arc::new(MemoryBudgetInner {
@@ -329,9 +350,7 @@ impl WorkerEngine {
         cancel: Arc<AtomicBool>,
         lease: WorkerMemoryLease,
     ) -> Result<(Self, Vec<WorkerEvent>), WorkerError> {
-        let heap = config
-            .heap_limit_bytes
-            .clamp(MIN_WORKER_HEAP_BYTES, DEFAULT_WORKER_HEAP_BYTES);
+        let heap = config.effective_heap_bytes();
         let limits = RuntimeLimits {
             entry_timeout: config.turn_timeout,
             bootstrap_timeout: config.init_timeout,
@@ -536,9 +555,7 @@ impl LiveWorkerHandle {
         budget: &WorkerSessionMemoryBudget,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, WorkerError> {
-        let heap = config
-            .heap_limit_bytes
-            .clamp(MIN_WORKER_HEAP_BYTES, DEFAULT_WORKER_HEAP_BYTES);
+        let heap = config.effective_heap_bytes();
         let lease = budget.try_reserve(heap)?;
         let (in_tx, in_rx) = mpsc::sync_channel::<String>(INBOUND_MAILBOX_CAPACITY);
         let (out_tx, out_rx) = mpsc::sync_channel::<WorkerEvent>(OUTBOUND_MAILBOX_CAPACITY);
@@ -546,9 +563,12 @@ impl LiveWorkerHandle {
         let thread_cancel = Arc::clone(&cancel);
         let thread_name = format!("zgui-worker-{}", config.name);
 
-        let spawned = thread::Builder::new().name(thread_name).spawn(move || {
-            run_worker_thread(config, thread_cancel, lease, in_rx, out_tx, wake);
-        });
+        let spawned = thread::Builder::new()
+            .name(thread_name)
+            .stack_size(WORKER_OS_THREAD_STACK_BYTES)
+            .spawn(move || {
+                run_worker_thread(config, thread_cancel, lease, in_rx, out_tx, wake);
+            });
         if let Err(err) = spawned {
             return Err(WorkerError::new(
                 "E_RESOURCE_LIMIT",
@@ -699,9 +719,7 @@ impl LockstepWorker {
         config: WorkerConfig,
         budget: &WorkerSessionMemoryBudget,
     ) -> Result<Self, WorkerError> {
-        let heap = config
-            .heap_limit_bytes
-            .clamp(MIN_WORKER_HEAP_BYTES, DEFAULT_WORKER_HEAP_BYTES);
+        let heap = config.effective_heap_bytes();
         let lease = budget.try_reserve(heap)?;
         Ok(Self {
             config: Some(config),
@@ -943,6 +961,102 @@ mod tests {
         for i in 0..INBOUND_MAILBOX_CAPACITY {
             worker.post_message(format!("{i}")).expect("within cap");
         }
-        assert_eq!(worker.post_message("999".into()).unwrap_err().code, "E_BACKPRESSURE");
+        assert_eq!(
+            worker.post_message("999".into()).unwrap_err().code,
+            "E_BACKPRESSURE"
+        );
+    }
+
+    #[test]
+    fn worker_budgets_support_32mb_default_extended_128mb_heap_and_1mb_stack_on_4mb_os_thread() {
+        assert_eq!(DEFAULT_WORKER_HEAP_BYTES, 32 * 1024 * 1024);
+        assert_eq!(STANDARD_MAX_WORKER_HEAP_BYTES, 64 * 1024 * 1024);
+        assert_eq!(EXTENDED_MAX_WORKER_HEAP_BYTES, 128 * 1024 * 1024);
+        assert_eq!(DEFAULT_AGGREGATE_SESSION_HEAP_BYTES, 64 * 1024 * 1024);
+        assert_eq!(EXTENDED_AGGREGATE_SESSION_HEAP_BYTES, 256 * 1024 * 1024);
+        assert_eq!(WORKER_STACK_BYTES, 1024 * 1024);
+
+        let std_budget = WorkerSessionMemoryBudget::standard();
+        let cfg_default = WorkerConfig::new("a", "workers/a.mjs", "export function onMessage() {}");
+        assert_eq!(cfg_default.heap_limit_bytes, 32 * 1024 * 1024);
+        let _w1 =
+            LockstepWorker::new(cfg_default.clone(), &std_budget).expect("first 32 MiB worker");
+        let _w2 = LockstepWorker::new(cfg_default.clone(), &std_budget)
+            .expect("second 32 MiB worker fits 64 MiB standard pool");
+        assert_eq!(
+            LockstepWorker::new(cfg_default, &std_budget)
+                .err()
+                .expect("third exceeds 64 MiB")
+                .code,
+            "E_RESOURCE_LIMIT"
+        );
+
+        // Live worker with 96 MiB heap under extended session pool allocates 48 MiB (> old 16 MiB clamp)
+        // and exercises > 512 KiB JS recursion safely on its 4 MiB OS thread stack.
+        let ext_budget = WorkerSessionMemoryBudget::extended();
+        let mut heavy = WorkerConfig::new(
+            "heavy",
+            "workers/heavy.mjs",
+            r#"
+                function recurse(n) {
+                    const a = n + 1, b = n + 2, c = n + 3, d = n + 4;
+                    return n <= 0 ? (a + b + c + d) : 1 + recurse(n - 1);
+                }
+                export function onMessage(msg) {
+                    const buf = new Uint8Array(48 * 1024 * 1024);
+                    buf[0] = 7;
+                    buf[buf.length - 1] = 9;
+                    const depth = recurse(msg.depth);
+                    postMessage({ bytes: buf.byteLength, sum: buf[0] + buf[buf.length - 1], depth });
+                }
+            "#,
+        );
+        heavy.heap_limit_bytes = 96 * 1024 * 1024;
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let mut handle =
+            LiveWorkerHandle::spawn(heavy, &ext_budget, wake).expect("spawn 96 MiB live worker");
+        handle
+            .post_message(r#"{"depth":400}"#.into())
+            .expect("post heavy task");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let reply = loop {
+            if let Some(event) = handle.try_recv() {
+                break event;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for heavy worker"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            reply,
+            WorkerEvent::Message(format!(
+                r#"{{"bytes":{},"sum":16,"depth":410}}"#,
+                48 * 1024 * 1024
+            )),
+        );
+
+        // Exceeding the 1 MiB JS stack limit (~1.8 MiB C stack) reports a clean worker exception
+        // rather than overflowing the 4 MiB OS thread stack.
+        handle
+            .post_message(r#"{"depth":2000}"#.into())
+            .expect("post overflow check");
+        let overflow = loop {
+            if let Some(event) = handle.try_recv() {
+                break event;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for stack overflow reply"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(
+            matches!(&overflow, WorkerEvent::Error(err) if err.message.contains("stack")),
+            "expected clean JS stack overflow error, got: {overflow:?}",
+        );
+        handle.terminate();
     }
 }

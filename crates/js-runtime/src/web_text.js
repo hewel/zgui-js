@@ -1,11 +1,10 @@
-Object(function installTextGlobals(encodeUtf8) {
+Object(function installTextGlobals(encodeUtf8, createDecoder, decodeUtf8) {
   const wellFormed = Function.call.bind(String.prototype.toWellFormed);
   const charCodeAt = Function.call.bind(
     Object.getOwnPropertyDescriptor(String.prototype, "charCodeAt").value,
   );
   const Uint8 = Uint8Array;
   const isView = ArrayBuffer.isView.bind(ArrayBuffer);
-  const fromCharCode = String.fromCharCode;
   const getter = (prototype, key) => {
     const get = Reflect.get(Object.getOwnPropertyDescriptor(prototype, key) ?? {}, "get");
     return get && Function.call.bind(get);
@@ -130,12 +129,7 @@ Object(function installTextGlobals(encodeUtf8) {
   class TextDecoder {
     #fatal;
     #ignoreBOM;
-    #stream = false;
-    #seenBOM = false;
-    #left = 0;
-    #scalar = 0;
-    #min = 0x80;
-    #max = 0xbf;
+    #native;
 
     constructor(label = "utf-8", options) {
       label = `${label}`.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "").toLowerCase();
@@ -156,96 +150,25 @@ Object(function installTextGlobals(encodeUtf8) {
       }
       this.#fatal = fatal;
       this.#ignoreBOM = ignoreBOM;
+      this.#native = createDecoder(fatal, ignoreBOM);
     }
     get encoding() {
-      if (!(#fatal in this)) throw new TypeError("Invalid TextDecoder receiver");
+      if (!(#native in this)) throw new TypeError("Invalid TextDecoder receiver");
       return "utf-8";
     }
     get fatal() {
+      if (!(#native in this)) throw new TypeError("Invalid TextDecoder receiver");
       return this.#fatal;
     }
     get ignoreBOM() {
+      if (!(#native in this)) throw new TypeError("Invalid TextDecoder receiver");
       return this.#ignoreBOM;
     }
-
-    #resetSequence() {
-      this.#left = 0;
-      this.#scalar = 0;
-      this.#min = 0x80;
-      this.#max = 0xbf;
-    }
-    #malformed() {
-      if (this.#fatal) {
-        this.#stream = false;
-        throw new TypeError("Invalid UTF-8 data");
-      }
-      return 0xfffd;
-    }
     decode() {
-      if (!(#fatal in this)) throw new TypeError("Invalid TextDecoder receiver");
+      if (!(#native in this)) throw new TypeError("Invalid TextDecoder receiver");
       const bytes = asBytes(arguments[0]);
       const stream = !!dictionary(arguments[1])?.stream;
-      if (!this.#stream) {
-        this.#resetSequence();
-        this.#seenBOM = false;
-      }
-      this.#stream = stream;
-      const parts = [];
-      const units = [];
-      const emit = scalar => {
-        if (!this.#ignoreBOM && !this.#seenBOM) {
-          this.#seenBOM = true;
-          if (scalar === 0xfeff) return;
-        }
-        if (scalar <= 0xffff) units.push(scalar);
-        else units.push(0xd800 + ((scalar - 0x10000) >> 10), 0xdc00 + ((scalar - 0x10000) & 0x3ff));
-        if (units.length >= 4096) {
-          parts.push(fromCharCode(...units));
-          units.length = 0;
-        }
-      };
-      // WHATWG UTF-8 decoder: keep only the unfinished scalar, and reconsume a byte
-      // that fails a continuation check so it can start its own scalar or error.
-      for (let i = 0, length = typedLength(bytes); i < length; i++) {
-        const byte = bytes[i];
-        if (this.#left !== 0) {
-          if (byte < this.#min || byte > this.#max) {
-            this.#resetSequence();
-            emit(this.#malformed());
-            i--;
-            continue;
-          }
-          this.#min = 0x80;
-          this.#max = 0xbf;
-          this.#scalar = (this.#scalar << 6) | (byte & 0x3f);
-          if (--this.#left === 0) emit(this.#scalar);
-        } else if (byte <= 0x7f) {
-          emit(byte);
-        } else if (byte >= 0xc2 && byte <= 0xdf) {
-          this.#left = 1;
-          this.#scalar = byte & 0x1f;
-        } else if (byte >= 0xe0 && byte <= 0xef) {
-          this.#left = 2;
-          this.#scalar = byte & 0x0f;
-          if (byte === 0xe0) this.#min = 0xa0;
-          if (byte === 0xed) this.#max = 0x9f;
-        } else if (byte >= 0xf0 && byte <= 0xf4) {
-          this.#left = 3;
-          this.#scalar = byte & 0x07;
-          if (byte === 0xf0) this.#min = 0x90;
-          if (byte === 0xf4) this.#max = 0x8f;
-        } else {
-          emit(this.#malformed());
-        }
-      }
-      if (!stream && this.#left !== 0) {
-        this.#resetSequence();
-        emit(this.#malformed());
-      }
-      const tail = fromCharCode(...units);
-      if (parts.length === 0) return tail;
-      parts.push(tail);
-      return parts.join("");
+      return decodeUtf8(this.#native, bytes, stream);
     }
   }
 
