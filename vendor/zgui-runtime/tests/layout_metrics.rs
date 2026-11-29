@@ -246,3 +246,119 @@ fn layout_metrics_reports_box_model_overflow_truncation_collapse_and_display_non
     assert_eq!(hidden.border_box, Rect::ZERO);
     assert_eq!(hidden.content_box, Rect::ZERO);
 }
+
+#[test]
+fn layout_metrics_keeps_content_size_and_text_truncation_invariant_under_ancestor_scale() {
+    const SCALED_CSS: &str = "
+    .stage-out {
+        display: flex;
+        flex-direction: column;
+        transform: scale(0.5);
+    }
+    .stage-in {
+        display: flex;
+        flex-direction: column;
+        transform: scale(2);
+    }
+    .exact-fit {
+        display: block;
+        width: 96px;
+        overflow: hidden;
+        white-space: nowrap;
+    }
+    .overflow-clip {
+        display: block;
+        width: 48px;
+        overflow: hidden;
+        white-space: nowrap;
+    }
+    ";
+
+    let host_slot: Rc<OnceCell<HostHandle>> = Rc::new(OnceCell::new());
+    let host_capture = Rc::clone(&host_slot);
+
+    let fit_out_ref = NodeRef::new();
+    let clip_out_ref = NodeRef::new();
+    let fit_in_ref = NodeRef::new();
+    let clip_in_ref = NodeRef::new();
+
+    let mut app = support::app_with_text(SCALED_CSS, move |cx: &mut BuildCx<'_>| {
+        let _ = host_capture.set(cx.host_handle());
+        Box::new(
+            zgui_elements::column()
+                .child(
+                    zgui_elements::column()
+                        .class("stage-out")
+                        .child(
+                            zgui_elements::text()
+                                .class("exact-fit")
+                                .node_ref(fit_out_ref)
+                                .child("abcdefghijkl"),
+                        )
+                        .child(
+                            zgui_elements::text()
+                                .class("overflow-clip")
+                                .node_ref(clip_out_ref)
+                                .child("abcdefghijkl"),
+                        ),
+                )
+                .child(
+                    zgui_elements::column()
+                        .class("stage-in")
+                        .child(
+                            zgui_elements::text()
+                                .class("exact-fit")
+                                .node_ref(fit_in_ref)
+                                .child("abcdefghijkl"),
+                        )
+                        .child(
+                            zgui_elements::text()
+                                .class("overflow-clip")
+                                .node_ref(clip_in_ref)
+                                .child("abcdefghijkl"),
+                        ),
+                )
+                .into_view()
+                .build(cx),
+        )
+    });
+    app.settle(8);
+
+    let host = host_slot.get().expect("host handle captured");
+
+    // 12 glyphs * 8px = 96px local width: fits inside 96px both when zoomed out (0.5x -> 48px
+    // placed border_box) and when zoomed in (2.0x -> 192px placed border_box).
+    let fit_out = host
+        .layout_metrics(fit_out_ref.get_untracked().expect("fit_out"))
+        .expect("fit_out metrics");
+    assert_eq!(fit_out.border_box.size.width, DevicePx(48.0));
+    assert_eq!(fit_out.content_size.width, DevicePx(96.0));
+    assert!(
+        !fit_out.text_truncated,
+        "zoomed-out placed border_box must not falsely truncate locally fitting text"
+    );
+
+    let fit_in = host
+        .layout_metrics(fit_in_ref.get_untracked().expect("fit_in"))
+        .expect("fit_in metrics");
+    assert_eq!(fit_in.border_box.size.width, DevicePx(192.0));
+    assert_eq!(
+        fit_in.content_size.width,
+        DevicePx(96.0),
+        "zoomed-in placed border_box must not inflate local content_size"
+    );
+    assert!(!fit_in.text_truncated);
+
+    // Truly overflowing text (96px > 48px local box) still reports truncation at both scales.
+    let clip_out = host
+        .layout_metrics(clip_out_ref.get_untracked().expect("clip_out"))
+        .expect("clip_out metrics");
+    assert_eq!(clip_out.content_size.width, DevicePx(96.0));
+    assert!(clip_out.text_truncated);
+
+    let clip_in = host
+        .layout_metrics(clip_in_ref.get_untracked().expect("clip_in"))
+        .expect("clip_in metrics");
+    assert_eq!(clip_in.content_size.width, DevicePx(96.0));
+    assert!(clip_in.text_truncated);
+}

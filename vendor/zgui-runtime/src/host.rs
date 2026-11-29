@@ -769,23 +769,32 @@ impl ViewHost for RuntimeHost {
         };
 
         let style = &layout_node.style;
-        let (padding, border, margin, scrollbar_size) = if let Some(res) = resolved {
-            (res.padding, res.border, res.margin, res.scrollbar_size)
-        } else {
-            let (pad, brd) = layout
-                .fragments_of_box(box_key)
-                .first()
-                .and_then(|frag_key| layout.fragment(*frag_key))
-                .map_or((Edges::default(), Edges::default()), |frag| {
-                    (frag.padding, frag.border)
-                });
-            (
-                pad,
-                brd,
-                style_margins_device(style, scale),
-                Size::default(),
-            )
-        };
+        let (padding, border, margin, scrollbar_size, local_border_size) =
+            if let Some(res) = resolved {
+                (
+                    res.padding,
+                    res.border,
+                    res.margin,
+                    res.scrollbar_size,
+                    res.border_box().size,
+                )
+            } else {
+                let (pad, brd, local_size) = layout
+                    .fragments_of_box(box_key)
+                    .first()
+                    .and_then(|frag_key| layout.fragment(*frag_key))
+                    .map_or(
+                        (Edges::default(), Edges::default(), border_box.size),
+                        |frag| (frag.padding, frag.border, frag.border_box.size),
+                    );
+                (
+                    pad,
+                    brd,
+                    style_margins_device(style, scale),
+                    Size::default(),
+                    local_size,
+                )
+            };
 
         let content_box = Rect::new(
             Point::new(
@@ -813,16 +822,38 @@ impl ViewHost for RuntimeHost {
                 ),
             ),
         );
+        // `border_box` reflects ancestor CSS transforms (`placed_box`), whereas Parley text lines
+        // and Taffy child boxes live in untransformed local layout space.
+        let local_content_size = Size::new(
+            DevicePx(
+                (local_border_size.width.0
+                    - border.left.0
+                    - border.right.0
+                    - padding.left.0
+                    - padding.right.0
+                    - scrollbar_size.width.0)
+                    .max(0.0),
+            ),
+            DevicePx(
+                (local_border_size.height.0
+                    - border.top.0
+                    - border.bottom.0
+                    - padding.top.0
+                    - padding.bottom.0
+                    - scrollbar_size.height.0)
+                    .max(0.0),
+            ),
+        );
 
         let scroll_region = zgui_layout::scroll_region::region_of(&layout, box_key);
         let content_size = if let Some(region) = scroll_region {
             region.content
         } else {
             let (union_w, union_h) = box_content_union_extent(&layout, box_key, 0);
-            let base = resolved.map_or(content_box.size, |res| res.content_size);
+            let base = resolved.map_or(local_content_size, |res| res.content_size);
             Size::new(
-                DevicePx(base.width.0.max(content_box.size.width.0).max(union_w)),
-                DevicePx(base.height.0.max(content_box.size.height.0).max(union_h)),
+                DevicePx(base.width.0.max(local_content_size.width.0).max(union_w)),
+                DevicePx(base.height.0.max(local_content_size.height.0).max(union_h)),
             )
         };
 
@@ -835,7 +866,7 @@ impl ViewHost for RuntimeHost {
                 && region.content.height.0 > region.scrollport.size.height.0 + scroll_epsilon
         });
 
-        let text_truncated = box_text_truncated(&layout, box_key, content_box.size, scale);
+        let text_truncated = box_text_truncated(&layout, box_key, local_content_size, scale);
         let visible = style.get_inherited_box().visibility
             == zgui_css::values::size::VisibilityValue::Visible
             && border_box.size.width.0 > 0.0
