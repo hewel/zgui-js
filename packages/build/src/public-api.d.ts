@@ -51,6 +51,7 @@ export interface DescriptorHandoffCapabilities {
 export type Capabilities = {
   shellSurfaces?: boolean;
   sessionLock?: boolean;
+  offscreenCapture?: boolean;
   imagePrefixes?: string[];
   unixSockets?: string[];
   namedSockets?: string[];
@@ -174,6 +175,7 @@ export type DevMode = "desktop" | "preview";
 
 export interface DevApplicationOptions extends Omit<BuildApplicationOptions, "development"> {
   strictTypecheck?: boolean | undefined;
+  headless?: boolean | undefined;
   hostArgs?: string[];
   /** Working directory for the native process, independent of bundle and Cargo paths. */
   hostCwd?: string;
@@ -249,6 +251,7 @@ export interface PackageApplicationOptions extends Omit<BuildApplicationOptions,
   hostExecutable?: string | undefined;
   desktopEntry?: boolean | undefined;
   pureShell?: boolean | undefined;
+  headless?: boolean | undefined;
   signal?: AbortSignal | undefined;
 }
 

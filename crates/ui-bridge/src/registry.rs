@@ -499,6 +499,72 @@ impl NodeRegistry {
         Ok(self.validate(node)?.native)
     }
 
+    /// Returns `(native, kind, test_id, attached)` for a validated handle.
+    pub fn node_metadata(
+        &self,
+        node: Handle,
+    ) -> Result<(NodeId, &'static str, Option<String>, bool), BridgeError> {
+        let record = self.validate(node)?;
+        let kind = match record.kind {
+            Kind::Root => "root",
+            Kind::Element => "element",
+            Kind::Field => "field",
+            Kind::Editor => "editor",
+            Kind::Image => "image",
+            Kind::Vector => "vector",
+            Kind::Text => "text",
+            Kind::Portal => "portal",
+        };
+        Ok((
+            record.native,
+            kind,
+            record.test_id.clone(),
+            self.attached(node.token),
+        ))
+    }
+
+    /// Visits `node`, its ancestors up to the region root, and all descendants in `node`'s subtree.
+    pub(crate) fn any_token_in_chain_or_subtree(
+        &self,
+        node: Handle,
+        mut predicate: impl FnMut(u64, NodeId) -> bool,
+    ) -> Result<bool, BridgeError> {
+        let start = self.validate(node)?;
+        if predicate(node.token, start.native) {
+            return Ok(true);
+        }
+        let mut parent = start.parent;
+        while let Some(token) = parent {
+            if let Some(rec) = self.records.get(&token) {
+                if predicate(token, rec.native) {
+                    return Ok(true);
+                }
+                parent = rec.parent;
+            } else {
+                break;
+            }
+        }
+        let mut stack = Vec::new();
+        if let Some(first) = start.first {
+            stack.push(first);
+        }
+        while let Some(token) = stack.pop() {
+            let Some(rec) = self.records.get(&token) else {
+                continue;
+            };
+            if predicate(token, rec.native) {
+                return Ok(true);
+            }
+            if let Some(next) = rec.next {
+                stack.push(next);
+            }
+            if let Some(first) = rec.first {
+                stack.push(first);
+            }
+        }
+        Ok(false)
+    }
+
     /// Looks up one native ID by its bridge-local token.
     pub fn native_token(&self, token: u64) -> Result<NodeId, BridgeError> {
         self.native(self.handle(token))

@@ -299,6 +299,7 @@ function parseCapabilities(input: unknown, source: string): Capabilities {
     switch (key) {
       case "shellSurfaces":
       case "sessionLock":
+      case "offscreenCapture":
       case "controlChannel":
       case "singleInstance":
         if (typeof value !== "boolean") throw new Error(`${field} must be a boolean`);
@@ -556,7 +557,7 @@ async function mergeCapabilities(
     }
   }
   if (base.descriptorHandoff) merged.descriptorHandoff = base.descriptorHandoff;
-  for (const key of ["shellSurfaces", "controlChannel"] as const)
+  for (const key of ["shellSurfaces", "offscreenCapture", "controlChannel"] as const)
     if (sources.some(source => source[key])) merged[key] = true;
   if (base.sessionLock) merged.sessionLock = true;
   if (base.singleInstance) merged.singleInstance = true;

@@ -36,15 +36,18 @@ use zgui::{
 mod clipboard;
 mod external;
 mod files;
+mod fonts;
 mod invocation;
 mod locale;
 mod network;
+mod node_capture;
 mod sqlite;
 mod system_files;
 mod workers;
 
 pub(crate) use files::DroppedEntries;
 pub(crate) use invocation::Launch;
+pub(crate) use node_capture::{CaptureTargetError, ResolvedCaptureTarget};
 pub(crate) use workers::WorkerStep;
 
 const MAX_CALLBACKS: usize = 1024;
@@ -153,6 +156,8 @@ pub(crate) struct WorkSession {
     pub(crate) capabilities: Arc<crate::package::Capabilities>,
     pub(crate) generation: u64,
     pub(crate) assets: AssetSource,
+    pub(crate) fonts: zgui::app::Fonts,
+    pub(crate) offscreen_capture_supported: bool,
     pub(crate) launch: Launch,
     pub(crate) resolved: ResolvedCapabilities,
 }
@@ -172,6 +177,8 @@ pub(crate) struct Work {
     pub(crate) frame_streams: Rc<crate::frame_stream::Streams>,
     direct_images: Cell<DirectImageBudget>,
     clipboard: clipboard::ClipboardState,
+    fonts: fonts::FontsState,
+    node_capture: node_capture::NodeCaptureState,
     files: files::FilesState,
     invocations: invocation::Invocations,
     locale: host_services::locale::LocaleContext,
@@ -227,10 +234,16 @@ impl Work {
             capabilities,
             generation,
             assets,
+            fonts: app_fonts,
+            offscreen_capture_supported,
             resolved,
             launch,
         } = session;
         let allow_clipboard_read = capabilities.clipboard.read;
+        let allow_offscreen_capture = capabilities.offscreen_capture;
+        let fonts = fonts::FontsState::new(app_fonts, &assets);
+        let node_capture =
+            node_capture::NodeCaptureState::new(allow_offscreen_capture, offscreen_capture_supported);
         let files = files::FilesState::new(
             package.as_deref(),
             capabilities.files.workspace_grant_ceiling(),
@@ -269,6 +282,8 @@ impl Work {
             frame_streams: Rc::new(crate::frame_stream::Streams::new(generation)),
             direct_images: Cell::default(),
             clipboard: clipboard::ClipboardState::new(allow_clipboard_read),
+            fonts,
+            node_capture,
             files,
             invocations,
             locale,
@@ -558,6 +573,8 @@ impl Work {
                 || self.provider.has_completions()
                 || self.clipboard.has_ops()
                 || self.clipboard.has_completions()
+                || self.fonts.has_completions()
+                || self.node_capture.has_completions()
                 || self.has_external()
                 || self.sqlite.has_events()
                 || self.files.has_events()
@@ -573,6 +590,7 @@ impl Work {
         self.mode.get() == Mode::Mounted
             && (self.sqlite.pending_count() != 0
                 || self.files.pending_count() != 0
+                || self.fonts.has_inflight()
                 || self.system_files.has_inflight())
     }
 
@@ -582,6 +600,8 @@ impl Work {
         self.ready.borrow().len()
             + self.requests.borrow().len()
             + self.clipboard.pending_count()
+            + self.fonts.pending_count()
+            + self.node_capture.pending_count()
             + self.invocations.pending()
             + self.sqlite.pending_count()
             + self.files.pending_count()
@@ -606,6 +626,8 @@ impl Work {
             registrations.len() + ready.len() - timers,
             self.requests.borrow().len()
                 + self.clipboard.pending_count()
+                + self.fonts.pending_count()
+                + self.node_capture.pending_count()
                 + self.sqlite.pending_count()
                 + self.files.pending_count()
                 + self.system_files.pending_count(),
@@ -790,6 +812,8 @@ impl Work {
             })),
         )?;
         self.install_clipboard(&services)?;
+        self.install_fonts(&services)?;
+        self.install_node_capture(&services)?;
         self.install_files(&services)?;
         self.install_system_files(&services)?;
         self.install_invocations(&services)?;
@@ -1134,6 +1158,8 @@ impl Work {
             pending.cancelled.store(true, Ordering::Release);
         }
         self.clipboard.clear();
+        self.fonts.clear();
+        self.node_capture.clear();
         self.system_files.stop(self);
         self.workers.stop_all();
         self.provider.stop();
@@ -1157,6 +1183,8 @@ impl Work {
         self.ready.borrow_mut().clear();
         self.frame_hosts.borrow_mut().clear();
         self.clipboard.clear();
+        self.fonts.clear();
+        self.node_capture.clear();
         self.files.clear();
         self.system_files.clear();
         self.invocations.clear();

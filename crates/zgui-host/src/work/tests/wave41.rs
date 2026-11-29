@@ -55,6 +55,8 @@ fn fixture_session(caps: Value, definition: Value) -> (Session, Rc<FixtureRuntim
         capabilities: Arc::new(caps),
         generation: 7,
         assets: AssetSource::Fixture(runtime.clone()),
+        fonts: zgui::app::Fonts::shipped_only(),
+        offscreen_capture_supported: false,
         resolved,
         launch: Default::default(),
     });
@@ -425,6 +427,8 @@ fn live_socket_carries_read_only_fds_and_child_inputs_have_independent_offsets()
         capabilities: Arc::new(caps),
         generation: 8,
         assets: AssetSource::Live(host_services::Executor::new(1, 8).unwrap()),
+        fonts: zgui::app::Fonts::shipped_only(),
+        offscreen_capture_supported: false,
         resolved,
         launch: Default::default(),
     });

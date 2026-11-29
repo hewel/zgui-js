@@ -1,4 +1,4 @@
-import type { DroppedFileHandle, DroppedSystemEntry } from "@hewel/zgui/dnd";
+import type { DroppedFileHandle, DroppedSystemEntry, NativeNode } from "@hewel/zgui/dnd";
 import type { FileHandle } from "./files.js";
 import type { SystemEntryRef } from "./system-files.js";
 import { ownedRead } from "./owned-read.js";
@@ -34,6 +34,8 @@ declare const globalThis: {
       source: Uint8Array | ImageHandle,
       options?: ClipboardWriteOptions,
     ): HostRequest<void>;
+    captureNodePng(node: NativeNode, options?: CaptureNodePngOptions): HostRequest<Uint8Array>;
+    listFontFamilies(): HostRequest<readonly FontFamilyInfo[]>;
   };
 };
 
@@ -360,6 +362,45 @@ export function writeClipboardSystemEntries(
   options?: WriteClipboardSystemEntriesOptions,
 ): HostRequest<void> {
   return globalThis.__zguiServices.writeClipboardSystemEntries(entries, options);
+}
+
+/** Options controlling runtime offscreen node PNG capture (`captureNodePng`). */
+export interface CaptureNodePngOptions {
+  readonly scale?: number | undefined;
+  readonly opaque?: boolean | undefined;
+}
+
+/**
+ * Capture a laid-out `NativeNode` from an offscreen surface (`--headless` or `preview`) as an
+ * 8-bit RGBA PNG. Requires `capabilities.offscreenCapture: true` in the sealed manifest and
+ * refuses `SessionLockSurface` or secure password subtrees with `E_CAPABILITY`.
+ */
+export function captureNodePng(
+  node: NativeNode,
+  options?: CaptureNodePngOptions,
+): HostRequest<Uint8Array> {
+  return globalThis.__zguiServices.captureNodePng(node, options);
+}
+
+/** Metadata for one face within an enumerated font family. */
+export interface FontFaceInfo {
+  readonly weight: number;
+  readonly style: "normal" | "italic" | "oblique";
+  readonly stretch: number;
+}
+
+/** Metadata for one enumerated font family and its available faces. */
+export interface FontFamilyInfo {
+  readonly family: string;
+  readonly faces: readonly FontFaceInfo[];
+}
+
+/**
+ * Asynchronously enumerate registered and (outside hermetic `preview`) system font families,
+ * sorted lexicographically by `family`.
+ */
+export function listFontFamilies(): HostRequest<readonly FontFamilyInfo[]> {
+  return globalThis.__zguiServices.listFontFamilies();
 }
 
 export { openDatabase, openKvStore } from "./sqlite.js";

@@ -6,13 +6,14 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use zgui_geom::{Device, DevicePx, Rect};
+use zgui_geom::{Device, DevicePx, Edges, Rect};
 use zgui_reactive::prelude::*;
 use zgui_reactive::{LocalStorage, RwSignal, Signal};
 use zgui_vocab::Timestamp;
 
 use crate::host::{
-    FocusMove, FocusTrapId, FocusTrapOptions, FrameRequestId, Repeat, TimerId, ViewHost,
+    FocusMove, FocusTrapId, FocusTrapOptions, FrameRequestId, LayoutMetrics, Repeat, TimerId,
+    ViewHost,
 };
 use crate::id::NodeId;
 use crate::scroll::{ScrollBehavior, ScrollPosition, ScrollTarget};
@@ -65,6 +66,8 @@ pub struct StubHost {
     focused: RwSignal<Option<NodeId>, LocalStorage>,
     /// The border boxes a test declared.
     boxes: RefCell<BTreeMap<NodeId, Rect<DevicePx, Device>>>,
+    /// Explicit layout metrics a test declared.
+    metrics: RefCell<BTreeMap<NodeId, LayoutMetrics>>,
     /// The scroll positions a test declared.
     scrolls: RefCell<BTreeMap<NodeId, ScrollPosition>>,
     /// The scroll commands the view issued.
@@ -122,6 +125,7 @@ impl StubHost {
         Self {
             focused: RwSignal::new_local(None),
             boxes: RefCell::default(),
+            metrics: RefCell::default(),
             scrolls: RefCell::default(),
             scroll_commands: RefCell::default(),
             frozen: Cell::new(false),
@@ -192,6 +196,11 @@ impl StubHost {
     /// Declares a node's border box.
     pub fn set_border_box(&self, node: NodeId, bounds: Rect<DevicePx, Device>) {
         self.boxes.borrow_mut().insert(node, bounds);
+    }
+
+    /// Declares a node's resolved layout metrics.
+    pub fn set_layout_metrics(&self, node: NodeId, metrics: LayoutMetrics) {
+        self.metrics.borrow_mut().insert(node, metrics);
     }
 
     /// Declares a node's scroll position.
@@ -318,6 +327,27 @@ impl ViewHost for StubHost {
         // parent-relative answer and the window one. A fixture that needs the two to differ records
         // the window-relative box, because that is the one a control does arithmetic with.
         self.boxes.borrow().get(&node).copied()
+    }
+
+    fn layout_metrics(&self, node: NodeId) -> Option<LayoutMetrics> {
+        if let Some(metrics) = self.metrics.borrow().get(&node).copied() {
+            return Some(metrics);
+        }
+        let border_box = self.boxes.borrow().get(&node).copied()?;
+        Some(LayoutMetrics {
+            border_box,
+            content_box: border_box,
+            padding: Edges::default(),
+            border: Edges::default(),
+            margin: Edges::default(),
+            content_size: border_box.size,
+            scroll_overflow_x: false,
+            scroll_overflow_y: false,
+            text_truncated: false,
+            visible: border_box.size.width.0 > 0.0 && border_box.size.height.0 > 0.0,
+            display: "block",
+            position: "static",
+        })
     }
 
     fn is_rtl(&self, _node: NodeId) -> bool {

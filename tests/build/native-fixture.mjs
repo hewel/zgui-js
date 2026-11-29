@@ -246,6 +246,7 @@ export function createHost({
   const primary = { stylesheets, installs };
   const focused = { current: null, reveal: false };
   const rects = new Map();
+  const layoutMetrics = new Map();
   const texts = new Map();
   const animating = new Map();
   const invalidated = new Set();
@@ -335,7 +336,13 @@ export function createHost({
   const animatingQueries = [];
   const canvasScenes = [];
   const scenesByHandle = new WeakMap();
-  const queries = { rect: [], text: [], precedes: [], animating: animatingQueries };
+  const queries = {
+    rect: [],
+    layoutMetrics: [],
+    text: [],
+    precedes: [],
+    animating: animatingQueries,
+  };
   const clearCalls = [];
   const registrationsAfterStop = [];
   const leaseGroups = [portals, traps, locks, layers, geometry];
@@ -987,6 +994,30 @@ export function createHost({
       assertLive(node, "rect target", region);
       queries.rect.push(node);
       return rects.get(node) ?? null;
+    },
+    getLayoutMetrics: node => {
+      assertLive(node, "layoutMetrics target", region);
+      queries.layoutMetrics.push(node);
+      if (layoutMetrics.has(node)) return layoutMetrics.get(node);
+      const rect = rects.get(node);
+      if (!rect) return null;
+      const zeroEdges = { top: 0, right: 0, bottom: 0, left: 0 };
+      return {
+        kind: node.tag === "root" ? "root" : node.tag === "#text" ? "text" : "element",
+        testId: node.props.get("testId") ?? null,
+        borderBox: rect,
+        contentBox: rect,
+        padding: zeroEdges,
+        border: zeroEdges,
+        margin: zeroEdges,
+        contentSize: { width: rect.width, height: rect.height },
+        scrollOverflowX: false,
+        scrollOverflowY: false,
+        textTruncated: false,
+        visible: rect.width > 0 && rect.height > 0,
+        display: "block",
+        position: "static",
+      };
     },
     getTextContent: node => {
       assertLive(node, "text target", region);
@@ -1690,6 +1721,7 @@ export function createHost({
     sessionLockLog,
     animating,
     animatingQueries,
+    layoutMetrics,
     queries,
     portals,
     traps,

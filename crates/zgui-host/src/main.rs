@@ -13,12 +13,14 @@ mod extensions;
 mod fallback;
 mod frame_stream;
 mod handoff;
+mod headless_runtime;
 mod inspector;
 mod instance;
 mod integration;
 mod invocation;
 #[cfg(test)]
 mod native_tests;
+mod offscreen_capture;
 mod package;
 mod preview;
 #[cfg(test)]
@@ -540,6 +542,25 @@ impl Application {
             ImageChoice::Live,
         ));
     }
+
+    pub(crate) fn service_node_captures(
+        &mut self,
+        cx: &dyn PlatformCx,
+        headless: Option<&zgui_platform_headless::Headless>,
+    ) -> bool {
+        if cx.is_exiting() || self.failure.borrow().is_some() {
+            return false;
+        }
+        let produced = self
+            .host
+            .service_node_captures(&mut self.native, cx, headless);
+        if produced {
+            self.after_native(cx);
+            self.reconcile_control(cx);
+            self.drain_dev_inspector();
+        }
+        produced
+    }
 }
 impl AppHandler for Application {
     fn surfaces_available(&mut self, cx: &dyn PlatformCx) {
@@ -742,6 +763,8 @@ Options:
   --watch                      Watch --bundle for new generations and hot-reload
   --dev-inspect <PATH>         Enable dev-only read-only inspector/profiler on Unix socket PATH
   --pure-shell                 Start without a primary window (requires shellSurfaces or sessionLock)
+  --headless                   Run offscreen without a Wayland display
+  --scale <FACTOR>             Override initial headless surface scale factor (default 1.0, requires --headless)
   --extensions-overlay <PATH>  Load and watch a verified extensions overlay JSON manifest
   --bytecode-cache-dir <DIR>   Persistent 0600 QuickJS bytecode cache directory (64 MiB LRU)
   --layer-config <FILE>        Mount primary surface as a Wayland layer-shell surface
@@ -904,8 +927,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut width_override: Option<f32> = None;
     let mut height_override: Option<f32> = None;
     let mut title_override: Option<String> = None;
-    let mut layer_config = None;
+    let mut layer_config_path: Option<PathBuf> = None;
     let mut pure_shell = false;
+    let mut headless = false;
+    let mut scale_override: Option<f64> = None;
     let mut extensions_overlay: Option<PathBuf> = None;
     let mut bytecode_cache_dir: Option<PathBuf> = None;
     let mut control_socket = None;
@@ -967,6 +992,20 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             "--pure-shell" => {
                 pure_shell = true;
+            }
+            "--headless" => {
+                headless = true;
+            }
+            "--scale" => {
+                let raw = args
+                    .next()
+                    .transpose()?
+                    .ok_or("--scale requires a scale factor")?;
+                let value: f64 = raw.parse()?;
+                if !value.is_finite() || value <= 0.0 {
+                    return Err("--scale must be a positive finite number".into());
+                }
+                scale_override = Some(value);
             }
             "--extensions-overlay" => {
                 if extensions_overlay.is_some() {
@@ -1065,7 +1104,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .transpose()?
                     .ok_or("--layer-config requires a JSON file")?
                     .into();
-                layer_config = Some(shell::LayerConfig::load(&path)?);
+                layer_config_path = Some(path);
             }
             _ => return Err(format!("unknown argument: {arg} (run with --help for usage)").into()),
         }
@@ -1080,9 +1119,20 @@ fn main() -> Result<(), Box<dyn Error>> {
     if extensions_overlay.is_some() && bundle.is_none() {
         return Err("--extensions-overlay requires --bundle".into());
     }
-    if layer_config.is_some() && bundle.is_none() {
+    if headless && layer_config_path.is_some() {
+        return Err("--headless cannot be combined with --layer-config".into());
+    }
+    if scale_override.is_some() && !headless {
+        return Err("--scale requires --headless".into());
+    }
+    if layer_config_path.is_some() && bundle.is_none() {
         return Err("--layer-config requires --bundle".into());
     }
+    let layer_config = layer_config_path
+        .as_deref()
+        .map(shell::LayerConfig::load)
+        .transpose()?;
+    let headless_scale = scale_override.unwrap_or(1.0);
     let package = bundle
         .as_deref()
         .map(Package::load)
@@ -1185,12 +1235,24 @@ fn main() -> Result<(), Box<dyn Error>> {
         .map(|_| inspector::DevInspector::new());
     if let Some(insp) = &dev_inspector {
         app = app.with_probe(insp.probe());
+    } else if headless {
+        app = app.with_probe(offscreen_capture::coherence_probe());
     }
     if pure_shell {
         app = app
             .without_primary_window()
             .with_exit_policy(zgui::runtime::ExitPolicy::Explicit);
     }
+    let capture_registry = if headless {
+        let registry = offscreen_capture::CaptureRegistry::new();
+        let factory_reg = registry.clone();
+        app = app.with_renderer(offscreen_capture::renderer_factory(move |surface| {
+            factory_reg.register(surface)
+        }));
+        Some(registry)
+    } else {
+        None
+    };
     let mut native = app
         .into_handler(move || Root(roots.clone()))?
         .into_runtime();
@@ -1205,6 +1267,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     });
     let native_failure = native.failure();
     let mut application = Application::new(native, pending, package, socket_bindings)?;
+    application.host.set_capture_registry(capture_registry);
     application
         .host
         .set_launch(activation, instance.as_ref().map(instance::Primary::inbox));
@@ -1242,15 +1305,23 @@ fn main() -> Result<(), Box<dyn Error>> {
     application.watch_path = watch.then_some(bundle).flatten();
     application.control.override_path = control_socket;
     let failure = application.failure.clone();
-    eprintln!(
-        "zgui=ee29c7dc rquickjs=73fcd606 QuickJS-NG=6d46d07d fontique=patched platform-selection={}",
+    let platform_label = if headless {
+        "headless".to_owned()
+    } else {
         std::env::var("ZGUI_PLATFORM").unwrap_or_else(|_| "desktop-auto".into())
-    );
-    let handler: Box<dyn AppHandler> = match layer_config {
-        Some(config) => Box::new(shell::LayerHost::new(application, config)),
-        None => Box::new(application),
     };
-    let result = zgui::app::desktop()(handler);
+    eprintln!(
+        "zgui=ee29c7dc rquickjs=73fcd606 QuickJS-NG=6d46d07d fontique=patched platform-selection={platform_label}",
+    );
+    let result = if headless {
+        headless_runtime::run(application, headless_scale, pure_shell)
+    } else {
+        let handler: Box<dyn AppHandler> = match layer_config {
+            Some(config) => Box::new(shell::LayerHost::new(application, config)),
+            None => Box::new(application),
+        };
+        zgui::app::desktop()(handler).map_err(|error| Box::new(error) as Box<dyn Error>)
+    };
     zgui::reactive::shutdown();
     if let Some(error) = failure.borrow_mut().take() {
         return Err(error.into());

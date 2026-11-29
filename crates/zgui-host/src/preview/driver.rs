@@ -98,6 +98,13 @@ impl PreviewHost {
             self.fail(cx, Fault::application(error));
             return;
         }
+        if self.host.service_node_captures(&mut self.native, cx, None)
+            && let Err(TurnError::Checkpoint(error) | TurnError::Shell(error)) =
+                self.host.turn(&mut self.native, cx, ImageChoice::PackageOnly, &self.monitors, &retry)
+        {
+            self.fail(cx, Fault::application(error));
+            return;
+        }
         if let Some(name) = self.recreate_shell.take()
             && let Err(error) = self.host.recreate_shell_surface(&mut self.native, cx, ImageChoice::PackageOnly, &self.monitors, &name)
         {
@@ -362,7 +369,8 @@ impl Driver {
         let mut session_host = SessionHost::new(pending.clone(), SessionModule::package(package.clone()),
             SessionPolicy::preview(limits, deadline.clone(), environment.clone(), fixtures.clone())
                 .with_reduced_motion(profile.profile.reduced_motion)
-                .with_dev_state(dev_state),
+                .with_dev_state(dev_state)
+                .with_capture_registry(Some(observers.capture_registry())),
             RecoveryPolicy::Propagate, shell_opacity);
         if pure_shell { session_host.set_pure_shell(profile.fonts.clone()); }
         platform.set_color_scheme(Some(if profile.profile.theme == "dark" { ColorScheme::Dark } else { ColorScheme::Light }));

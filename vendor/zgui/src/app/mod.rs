@@ -9,7 +9,7 @@ use zgui_platform::{AppHandler, Decorations, PlatformError};
 use zgui_runtime::AppError;
 use zgui_view::{Anchor, BuildCx, IntoView, View};
 
-pub use crate::app::fonts::Fonts;
+pub use crate::app::fonts::{FontFaceInfo, FontFaceStyle, FontFamilyInfo, Fonts};
 #[cfg(target_arch = "wasm32")]
 pub use crate::app::web::Mounted;
 #[cfg(target_arch = "wasm32")]

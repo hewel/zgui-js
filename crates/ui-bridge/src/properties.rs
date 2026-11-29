@@ -377,10 +377,19 @@ pub(crate) struct Properties {
     class_dirty: BTreeSet<u64>,
     semantics: HashMap<u64, Semantics>,
     initialized_values: HashSet<u64>,
+    secure_tokens: HashSet<u64>,
 }
 impl Properties {
-    pub(crate) fn remove(&mut self, token: u64) { self.styles.remove(&token); self.classes.remove(&token); self.class_dirty.remove(&token); self.semantics.remove(&token); self.initialized_values.remove(&token); }
-    pub(crate) fn clear(&mut self) { self.styles.clear(); self.classes.clear(); self.class_dirty.clear(); self.semantics.clear(); self.initialized_values.clear(); }
+    pub(crate) fn remove(&mut self, token: u64) { self.styles.remove(&token); self.classes.remove(&token); self.class_dirty.remove(&token); self.semantics.remove(&token); self.initialized_values.remove(&token); self.secure_tokens.remove(&token); }
+    pub(crate) fn clear(&mut self) { self.styles.clear(); self.classes.clear(); self.class_dirty.clear(); self.semantics.clear(); self.initialized_values.clear(); self.secure_tokens.clear(); }
+
+    pub(crate) fn is_secure_token(&self, token: u64) -> bool {
+        self.secure_tokens.contains(&token)
+            || self
+                .semantics
+                .get(&token)
+                .is_some_and(|sem| sem.role == Role::PasswordInput)
+    }
 
     /// Returns an owned native value command, to execute after releasing this borrow.
     /// Only initialization metadata is retained; the native editor owns the text.
@@ -402,7 +411,16 @@ impl Properties {
                 }
                 self.class_dirty.insert(token);
             }
-            Mutation::Attribute(name, value) => dom.set_attribute(node, AttrName::new(name), value.as_deref()),
+            Mutation::Attribute(name, value) => {
+                if name == "secure" {
+                    if value.is_some() {
+                        self.secure_tokens.insert(token);
+                    } else {
+                        self.secure_tokens.remove(&token);
+                    }
+                }
+                dom.set_attribute(node, AttrName::new(name), value.as_deref());
+            }
             Mutation::DataAttribute(name, value) => dom.set_attribute(node, AttrName::new(&name), value.as_deref()),
             Mutation::Drawing(name, value) => dom.set_property(node, PropKey::new(name), value.as_deref().map_or(PropValue::Unset, PropValue::from)),
             Mutation::Inert(inert) => dom.set_ui_state(node, UiState::INERT, inert),

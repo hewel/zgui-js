@@ -530,6 +530,13 @@ impl SessionHost {
         self.overlay.bytecode_cache = Some(cache);
     }
 
+    pub(crate) fn set_capture_registry(
+        &mut self,
+        registry: Option<crate::offscreen_capture::CaptureRegistry>,
+    ) {
+        self.policy.capture_registry = registry;
+    }
+
     /// Configures `--extensions-overlay <path>` and performs initial verified load before first mount.
     pub(crate) fn configure_initial_overlay(&mut self, path: &Path) {
         self.overlay.enabled = true;
@@ -721,6 +728,133 @@ impl SessionHost {
         let mut produced = false;
         for session in self.sessions() {
             produced |= session.drain_clipboard(cx.clipboard());
+        }
+        produced
+    }
+
+    /// Services pending `captureNodePng` requests against coherent offscreen windows.
+    pub(crate) fn service_node_captures(
+        &mut self,
+        runtime: &mut zgui::runtime::Runtime,
+        cx: &dyn PlatformCx,
+        headless: Option<&zgui_platform_headless::Headless>,
+    ) -> bool {
+        let Some(registry) = self.policy.capture_registry.clone() else {
+            return false;
+        };
+        let sessions: Vec<Rc<Session>> = self.sessions().cloned().collect();
+        let locked = self.is_session_locked(Some(cx.session_lock_state()));
+        let clock = cx.clock();
+        let mut produced = false;
+
+        for session in sessions {
+            if !session.work.has_pending_node_capture_ops() {
+                continue;
+            }
+            let ops = session.work.take_node_capture_ops();
+            for op in ops {
+                if op.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
+                if locked || session.shell.lock_is_retained() {
+                    session.work.complete_node_capture(
+                        op.id,
+                        Err((
+                            "E_CAPABILITY",
+                            "captureNodePng is forbidden while a session lock is active".into(),
+                        )),
+                    );
+                    produced = true;
+                    continue;
+                }
+                let Some(region) = session.mount_region(op.document) else {
+                    session.work.complete_node_capture(
+                        op.id,
+                        Err(("E_LAYOUT", "target surface is no longer mounted".into())),
+                    );
+                    produced = true;
+                    continue;
+                };
+                if region.is_lock_surface() {
+                    session.work.complete_node_capture(
+                        op.id,
+                        Err((
+                            "E_CAPABILITY",
+                            "captureNodePng is forbidden on SessionLockSurface nodes".into(),
+                        )),
+                    );
+                    produced = true;
+                    continue;
+                }
+                let Some(window) = runtime
+                    .windows_mut()
+                    .iter_mut()
+                    .find(|win| win.document_id() == op.document)
+                else {
+                    session.work.complete_node_capture(
+                        op.id,
+                        Err(("E_LAYOUT", "target window is closed".into())),
+                    );
+                    produced = true;
+                    continue;
+                };
+                if crate::inspector::is_secure_subtree(window, op.native) {
+                    session.work.complete_node_capture(
+                        op.id,
+                        Err((
+                            "E_CAPABILITY",
+                            "captureNodePng refuses to capture secure password controls".into(),
+                        )),
+                    );
+                    produced = true;
+                    continue;
+                }
+                if !region.bridge.is_native_node_attached(op.native) {
+                    session.work.complete_node_capture(
+                        op.id,
+                        Err(("E_LAYOUT", "target node is detached".into())),
+                    );
+                    produced = true;
+                    continue;
+                }
+                let Some(capture_handle) = registry.get(window.surface().id()) else {
+                    session.work.complete_node_capture(
+                        op.id,
+                        Err((
+                            "E_UNSUPPORTED",
+                            "surface has no offscreen capture renderer".into(),
+                        )),
+                    );
+                    produced = true;
+                    continue;
+                };
+
+                let coherent = window.completed_frame().is_some_and(|frame| {
+                    frame.layout_document_coherent
+                        && frame.document_revision == window.dom().revision()
+                        && frame.style_revision == window.style_revision()
+                }) && capture_handle.state().presented_draw.is_some()
+                    && window.poll_image_barrier();
+
+                if !coherent {
+                    window.request_frame();
+                    window.surface().request_redraw();
+                    session.work.requeue_node_capture_op(op);
+                    continue;
+                }
+
+                let result = capture_window_node(
+                    window,
+                    &capture_handle,
+                    headless,
+                    clock.as_ref(),
+                    op.native,
+                    op.scale,
+                    op.opaque,
+                );
+                session.work.complete_node_capture(op.id, result);
+                produced = true;
+            }
         }
         produced
     }
@@ -1520,6 +1654,132 @@ impl SessionHost {
             .insert(document, Recovery { generation, view });
         surface.request_frame(document);
     }
+}
+
+fn capture_window_node(
+    window: &mut zgui::runtime::Window,
+    capture_handle: &crate::offscreen_capture::CaptureHandle,
+    headless: Option<&zgui_platform_headless::Headless>,
+    clock: &dyn zgui::platform::Clock,
+    native: NodeId,
+    requested_scale: Option<f64>,
+    requested_opaque: Option<bool>,
+) -> Result<Vec<u8>, (&'static str, String)> {
+    let current_scale = window.surface().scale_factor();
+    if let Some(target_scale) = requested_scale.filter(|s| (*s - current_scale).abs() > 1e-4) {
+        let Some(offscreen) = headless.and_then(|h| h.offscreen(window.surface().id())) else {
+            return Err((
+                "E_UNSUPPORTED",
+                "custom captureNodePng scale override requires --headless mode".into(),
+            ));
+        };
+        let orig_scale = current_scale;
+        let orig_size = window.surface().size();
+        let logical_w = f64::from(orig_size.width.0) / orig_scale;
+        let logical_h = f64::from(orig_size.height.0) / orig_scale;
+        let scaled_size = zgui::geom::Size::new(
+            zgui::geom::DevicePx((logical_w * target_scale).round().max(1.0) as f32),
+            zgui::geom::DevicePx((logical_h * target_scale).round().max(1.0) as f32),
+        );
+
+        offscreen.set_scale_factor(target_scale);
+        offscreen.resize(scaled_size);
+        let _ = window.queue(zgui::platform::SurfaceEvent::ScaleFactorChanged {
+            scale_factor: target_scale,
+            size: scaled_size,
+        });
+        window.request_frame();
+        for _ in 0..4 {
+            let report = window.frame(clock);
+            if capture_handle.state().presented_draw.is_none() {
+                window.present_held(clock);
+            }
+            let ready = window.completed_frame().is_some_and(|frame| {
+                frame.layout_document_coherent
+                    && frame.document_revision == window.dom().revision()
+                    && frame.style_revision == window.style_revision()
+            }) && capture_handle.state().presented_draw.is_some();
+            if ready && !report.needs_another_frame {
+                break;
+            }
+            window.request_frame();
+        }
+
+        let result = read_and_crop_node(window, capture_handle, native, requested_opaque);
+
+        offscreen.set_scale_factor(orig_scale);
+        offscreen.resize(orig_size);
+        let _ = window.queue(zgui::platform::SurfaceEvent::ScaleFactorChanged {
+            scale_factor: orig_scale,
+            size: orig_size,
+        });
+        window.request_frame();
+        let _restore_report = window.frame(clock);
+        if capture_handle.state().presented_draw.is_none() {
+            window.present_held(clock);
+        }
+        let _ = offscreen.take_pending_redraw();
+        return result;
+    }
+
+    read_and_crop_node(window, capture_handle, native, requested_opaque)
+}
+
+fn read_and_crop_node(
+    window: &zgui::runtime::Window,
+    capture_handle: &crate::offscreen_capture::CaptureHandle,
+    native: NodeId,
+    requested_opaque: Option<bool>,
+) -> Result<Vec<u8>, (&'static str, String)> {
+    let bounds = zgui::view::ViewHost::window_box(window.host().as_ref(), native).ok_or_else(
+        || ("E_LAYOUT", "target node has no laid-out window box".to_owned()),
+    )?;
+    if !bounds.origin.x.0.is_finite()
+        || !bounds.origin.y.0.is_finite()
+        || !bounds.size.width.0.is_finite()
+        || !bounds.size.height.0.is_finite()
+        || bounds.size.width.0 <= 0.0
+        || bounds.size.height.0 <= 0.0
+    {
+        return Err((
+            "E_LAYOUT",
+            "target node has zero or non-positive layout bounds".into(),
+        ));
+    }
+
+    let presented = capture_handle
+        .read_current(window.renderer())
+        .map_err(|msg| ("E_CAPTURE", msg))?;
+    let target_w = i64::from(presented.target.size.width);
+    let target_h = i64::from(presented.target.size.height);
+    if target_w <= 0 || target_h <= 0 {
+        return Err((
+            "E_LAYOUT",
+            "presented surface has empty dimensions".into(),
+        ));
+    }
+
+    let x0 = (f64::from(bounds.origin.x.0).round() as i64).clamp(0, target_w);
+    let y0 = (f64::from(bounds.origin.y.0).round() as i64).clamp(0, target_h);
+    let x1 = (f64::from(bounds.origin.x.0 + bounds.size.width.0).round() as i64).clamp(0, target_w);
+    let y1 =
+        (f64::from(bounds.origin.y.0 + bounds.size.height.0).round() as i64).clamp(0, target_h);
+    if x1 <= x0 || y1 <= y0 {
+        return Err((
+            "E_LAYOUT",
+            "target node lies outside presented surface bounds".into(),
+        ));
+    }
+
+    let rect = crate::offscreen_capture::CropRect {
+        x: x0 as u32,
+        y: y0 as u32,
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
+    };
+    let opaque = requested_opaque.unwrap_or(presented.target.opaque);
+    crate::offscreen_capture::crop_png(&presented.pixels, rect, opaque)
+        .map_err(|msg| ("E_CAPTURE", msg))
 }
 
 #[cfg(test)]

@@ -7,6 +7,49 @@ pub(crate) mod shared;
 
 pub use crate::system::options::{Enumeration, FontSystemOptions};
 
+/// CSS `font-style` slope classification of an enumerated font face.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FontFaceStyle {
+    /// Upright (`"normal"`).
+    Normal,
+    /// Italic (`"italic"`).
+    Italic,
+    /// Oblique (`"oblique"`).
+    Oblique,
+}
+
+impl FontFaceStyle {
+    /// Lowercase CSS keyword (`"normal"`, `"italic"`, or `"oblique"`).
+    #[must_use]
+    pub const fn as_css_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Italic => "italic",
+            Self::Oblique => "oblique",
+        }
+    }
+}
+
+/// Metadata for a single face within an enumerated font family.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FontFaceInfo {
+    /// CSS numeric font weight (e.g. `400.0`, `700.0`).
+    pub weight: f32,
+    /// Slope classification (`normal`, `italic`, or `oblique`).
+    pub style: FontFaceStyle,
+    /// Width/stretch ratio (`1.0` for normal width).
+    pub stretch: f32,
+}
+
+/// One enumerated font family and its distinct faces.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FontFamilyInfo {
+    /// Canonical family name registered in the collection.
+    pub family: String,
+    /// Faces available under `family`, sorted by `(weight, style, stretch)`.
+    pub faces: Vec<FontFaceInfo>,
+}
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, RwLock};
 
@@ -151,6 +194,57 @@ impl FontSystem {
         self.locked(|shared| parley::FontContext {
             collection: shared.collection.clone(),
             source_cache: shared.sources.clone(),
+        })
+    }
+
+    /// Enumerates all registered and system font families sorted lexicographically by family name.
+    pub fn list_families(&self) -> Vec<FontFamilyInfo> {
+        self.locked(|shared| {
+            let mut names: Vec<String> = shared
+                .collection
+                .family_names()
+                .map(str::to_owned)
+                .collect();
+            names.sort();
+            names.dedup();
+            let mut families = Vec::with_capacity(names.len());
+            for name in names {
+                let Some(family) = shared.collection.family_by_name(&name) else {
+                    continue;
+                };
+                let mut faces: Vec<FontFaceInfo> = family
+                    .fonts()
+                    .iter()
+                    .map(|font| FontFaceInfo {
+                        weight: font.weight().value(),
+                        style: match font.style() {
+                            fontique::FontStyle::Normal => FontFaceStyle::Normal,
+                            fontique::FontStyle::Italic => FontFaceStyle::Italic,
+                            fontique::FontStyle::Oblique(_) => FontFaceStyle::Oblique,
+                        },
+                        stretch: font.width().ratio(),
+                    })
+                    .collect();
+                if faces.is_empty() {
+                    continue;
+                }
+                faces.sort_by(|a, b| {
+                    a.weight
+                        .total_cmp(&b.weight)
+                        .then_with(|| a.style.cmp(&b.style))
+                        .then_with(|| a.stretch.total_cmp(&b.stretch))
+                });
+                faces.dedup_by(|a, b| {
+                    a.weight.to_bits() == b.weight.to_bits()
+                        && a.style == b.style
+                        && a.stretch.to_bits() == b.stretch.to_bits()
+                });
+                families.push(FontFamilyInfo {
+                    family: name,
+                    faces,
+                });
+            }
+            families
         })
     }
 }

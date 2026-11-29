@@ -20,6 +20,7 @@ import type {
   NativeFocusTrapOptions,
   NativeGeometry,
   NativeGeometryKind,
+  NativeLayoutMetrics,
   NativeNode,
   NativeNodeTarget,
   NativeWindowRect,
@@ -37,6 +38,13 @@ export function focus(node: NativeNode, options?: NativeFocusOptions): void {
 
 export function getWindowRect(node: NativeNode): NativeWindowRect | null {
   return bridgeFor(node).getWindowRect(node);
+}
+
+/** Read synchronous box-model, overflow, and text-truncation metrics as of the last completed frame, or `null`. */
+export function getLayoutMetrics(target: NativeNodeTarget): NativeLayoutMetrics | null {
+  const node = resolveNode(target);
+  if (!node) return null;
+  return bridgeFor(node).getLayoutMetrics(node);
 }
 
 export function getTextContent(node: NativeNode): string {

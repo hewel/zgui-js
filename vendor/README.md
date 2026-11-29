@@ -632,3 +632,13 @@ The public renderer import and readback gate is [`vendor/zgui-render-wgpu/tests/
 unsupported input before publishing an image handle. It uses the renderer's own raster
 header reader and bounded SVG parser without decoding pixels or consulting external files.
 The `zgui-host` system-file bridge test covers invalid input and image publication.
+
+## Layout metrics and font family enumeration
+
+`zgui-view` adds `LayoutMetrics` and a default `ViewHost::layout_metrics` seam (with `StubHost::set_layout_metrics` and border-box fallback for unit harnesses). `zgui-runtime` implements `RuntimeHost::layout_metrics` over the window's `Document`, `LayoutStore`, `Placements`, and `Scroller`, reporting window-space `border_box` and `content_box`, resolved `padding`/`border`/`margin`, scroll or child/inline-union `content_size`, `scroll_overflow_x`/`scroll_overflow_y`, inline `text_truncated` (`LineEllipsis` or clipped inline line overflow past `0.5` CSS px), `visible`, and lowercase CSS `display`/`position` keywords (including zeroed geometry for styled `display: none` nodes).
+
+`zgui-text-parley` adds `FontFaceStyle`, `FontFaceInfo`, `FontFamilyInfo`, and `FontSystem::list_families` (re-exported through `zgui::app::Fonts::list_families`), returning lexicographically sorted family names and deduplicated `(weight, style, stretch)` faces for asynchronous `listFontFamilies()` host enumeration without blocking JS turns.
+
+Regression gate:
+
+    bun run test:vendor zgui-runtime zgui-text-parley zgui && cargo test -p ui-bridge -p zgui-host --offline

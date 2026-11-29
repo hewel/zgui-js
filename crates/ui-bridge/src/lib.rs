@@ -722,6 +722,20 @@ impl UiBridge {
         self.registry.borrow().native(handle).map_err(|e| e.to_string())
     }
 
+    /// Returns whether `node`, any of its ancestors, or any of its descendants in this bridge
+    /// carries `secure` or `Role::PasswordInput`.
+    pub fn has_secure_in_chain_or_subtree(&self, node: &Class<'_, NativeNode>) -> Result<bool, BridgeError> {
+        if self.disposed.get() {
+            return Err(BridgeError::Disposed);
+        }
+        let handle = node.borrow().handle;
+        let registry = self.registry.borrow();
+        let properties = self.properties.borrow();
+        registry.any_token_in_chain_or_subtree(handle, |token, _native| {
+            properties.is_secure_token(token)
+        })
+    }
+
     /// Returns whether `native` is still live and effectively inert (itself or any native ancestor
     /// carries `UiState::INERT`).
     #[must_use]
@@ -1746,6 +1760,92 @@ impl UiBridge {
             let object = Object::new(ctx.clone())?;
             for (name, value) in values { object.set(name, value)?; }
             Ok(object.into_value())
+        }))?;
+        let weak = Rc::downgrade(self);
+        api.set("getLayoutMetrics", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>| -> rquickjs::Result<Value<'js>> {
+            let bridge = owner(&weak, &ctx)?;
+            let handle = node.borrow().handle;
+            let (native, kind, test_id, attached) = bridge
+                .registry
+                .borrow()
+                .node_metadata(handle)
+                .map_err(|e| host_error(&ctx, e))?;
+            if !attached {
+                return Ok(Value::new_null(ctx.clone()));
+            }
+            let Some(metrics) = bridge.host.layout_metrics(native) else {
+                return Ok(Value::new_null(ctx.clone()));
+            };
+            let scale = f64::from(bridge.host.scale());
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err(Exception::throw_range(&ctx, "native window scale must be finite and positive"));
+            }
+            let to_css = |px: zgui::geom::DevicePx| -> f64 { f64::from(px.0) / scale };
+            let nums = [
+                to_css(metrics.border_box.origin.x),
+                to_css(metrics.border_box.origin.y),
+                to_css(metrics.border_box.size.width),
+                to_css(metrics.border_box.size.height),
+                to_css(metrics.content_box.origin.x),
+                to_css(metrics.content_box.origin.y),
+                to_css(metrics.content_box.size.width),
+                to_css(metrics.content_box.size.height),
+                to_css(metrics.padding.top),
+                to_css(metrics.padding.right),
+                to_css(metrics.padding.bottom),
+                to_css(metrics.padding.left),
+                to_css(metrics.border.top),
+                to_css(metrics.border.right),
+                to_css(metrics.border.bottom),
+                to_css(metrics.border.left),
+                to_css(metrics.margin.top),
+                to_css(metrics.margin.right),
+                to_css(metrics.margin.bottom),
+                to_css(metrics.margin.left),
+                to_css(metrics.content_size.width),
+                to_css(metrics.content_size.height),
+            ];
+            if nums.iter().any(|value| !value.is_finite()) {
+                return Err(Exception::throw_range(&ctx, "native layout metrics must be finite"));
+            }
+            let make_rect = |x: f64, y: f64, width: f64, height: f64| -> rquickjs::Result<Object<'js>> {
+                let obj = Object::new(ctx.clone())?;
+                obj.set("x", x)?;
+                obj.set("y", y)?;
+                obj.set("width", width)?;
+                obj.set("height", height)?;
+                Ok(obj)
+            };
+            let make_edges = |top: f64, right: f64, bottom: f64, left: f64| -> rquickjs::Result<Object<'js>> {
+                let obj = Object::new(ctx.clone())?;
+                obj.set("top", top)?;
+                obj.set("right", right)?;
+                obj.set("bottom", bottom)?;
+                obj.set("left", left)?;
+                Ok(obj)
+            };
+            let content_size = Object::new(ctx.clone())?;
+            content_size.set("width", nums[20])?;
+            content_size.set("height", nums[21])?;
+            let out = Object::new(ctx.clone())?;
+            out.set("kind", kind)?;
+            match test_id {
+                Some(id) => out.set("testId", id)?,
+                None => out.set("testId", Value::new_null(ctx.clone()))?,
+            }
+            out.set("borderBox", make_rect(nums[0], nums[1], nums[2], nums[3])?)?;
+            out.set("contentBox", make_rect(nums[4], nums[5], nums[6], nums[7])?)?;
+            out.set("padding", make_edges(nums[8], nums[9], nums[10], nums[11])?)?;
+            out.set("border", make_edges(nums[12], nums[13], nums[14], nums[15])?)?;
+            out.set("margin", make_edges(nums[16], nums[17], nums[18], nums[19])?)?;
+            out.set("contentSize", content_size)?;
+            out.set("scrollOverflowX", metrics.scroll_overflow_x)?;
+            out.set("scrollOverflowY", metrics.scroll_overflow_y)?;
+            out.set("textTruncated", metrics.text_truncated)?;
+            out.set("visible", metrics.visible)?;
+            out.set("display", metrics.display)?;
+            out.set("position", metrics.position)?;
+            Ok(out.into_value())
         }))?;
         let weak = Rc::downgrade(self);
         api.set("getTextContent", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>| {

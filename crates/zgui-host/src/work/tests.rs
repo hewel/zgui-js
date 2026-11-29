@@ -104,6 +104,8 @@ impl Session {
             generation,
             resolved: Default::default(),
             assets: AssetSource::Live(host_services::Executor::new(1, 8).unwrap()),
+            fonts: zgui::app::Fonts::shipped_only(),
+            offscreen_capture_supported: false,
             launch: Default::default(),
         })
     }

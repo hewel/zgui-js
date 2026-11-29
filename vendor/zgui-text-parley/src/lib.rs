@@ -94,7 +94,9 @@ pub use crate::raster::Rasteriser;
 pub use crate::shape::{
     LineRequest, LineSettings, ResolvedLineMetrics, ShapedLayout, Shaper, SlotBrush,
 };
-pub use crate::system::{Enumeration, FontSystem, FontSystemOptions};
+pub use crate::system::{
+    Enumeration, FontFaceInfo, FontFaceStyle, FontFamilyInfo, FontSystem, FontSystemOptions,
+};
 /// What a [`LineSettings`] is written in: one OpenType feature, one variable-axis coordinate,
 /// and the packing of a four-character tag.
 pub use zgui_text_style::{FontFeature, FontVariation, tag};

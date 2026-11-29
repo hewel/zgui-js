@@ -12,6 +12,7 @@ use crate::app::fonts::pending::Pending;
 
 pub use crate::app::fonts::pending::system_collections_built;
 pub use scoped::FontLease;
+pub use zgui_text_parley::{FontFaceInfo, FontFaceStyle, FontFamilyInfo};
 
 /// The faces one application draws with.
 ///
@@ -146,5 +147,50 @@ impl Fonts {
     /// What turns these faces' glyphs into pixels.
     pub fn raster(&self) -> Arc<dyn zgui_text::GlyphRaster> {
         Arc::new(Rasteriser::new(Arc::clone(self.system.get()))) as Arc<dyn zgui_text::GlyphRaster>
+    }
+
+    /// Enumerates all registered and system font families sorted lexicographically by family name.
+    pub fn list_families(&self) -> Vec<FontFamilyInfo> {
+        self.system.get().list_families()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{FontFaceInfo, FontFaceStyle, Fonts};
+
+    const NOTO_SANS_REGULAR: &[u8] =
+        include_bytes!("../../../../../preview/fonts/NotoSans-Regular.ttf");
+
+    #[test]
+    fn list_families_sorts_families_and_deduplicates_faces() {
+        let fonts = Fonts::shipped_only();
+        assert!(fonts.list_families().is_empty());
+
+        let data: zgui_text::FontData = Arc::new(NOTO_SANS_REGULAR);
+        fonts
+            .register(Arc::clone(&data), Some("Zeta Sans"))
+            .expect("register Zeta Sans");
+        fonts
+            .register(Arc::clone(&data), Some("Alpha Sans"))
+            .expect("register Alpha Sans");
+        // Duplicate registration under the same family must deduplicate identical face tuples.
+        fonts
+            .register(data, Some("Alpha Sans"))
+            .expect("re-register Alpha Sans");
+
+        let families = fonts.list_families();
+        let names: Vec<&str> = families.iter().map(|entry| entry.family.as_str()).collect();
+        assert_eq!(names, vec!["Alpha Sans", "Zeta Sans"]);
+        assert_eq!(
+            families[0].faces,
+            vec![FontFaceInfo {
+                weight: 400.0,
+                style: FontFaceStyle::Normal,
+                stretch: 1.0,
+            }]
+        );
     }
 }

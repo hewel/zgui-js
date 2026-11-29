@@ -197,6 +197,7 @@ pub(crate) struct SessionPolicy {
     incoming_handoff: Option<SessionHandoffSnapshot>,
     safe_base_shell: bool,
     last_overlay_failure: Option<OverlayFailureInfo>,
+    pub(crate) capture_registry: Option<crate::offscreen_capture::CaptureRegistry>,
 }
 impl SessionPolicy {
     /// Ordinary live execution: wall clock, ambient limits, and package assets
@@ -220,6 +221,7 @@ impl SessionPolicy {
             incoming_handoff: None,
             safe_base_shell: false,
             last_overlay_failure: None,
+            capture_registry: None,
         }
     }
     /// Deterministic preview execution: supplied limits, an enclosing deadline,
@@ -248,6 +250,7 @@ impl SessionPolicy {
             incoming_handoff: None,
             safe_base_shell: false,
             last_overlay_failure: None,
+            capture_registry: None,
         }
     }
     /// Install the explicit launch bindings shared by all live candidates.
@@ -283,6 +286,15 @@ impl SessionPolicy {
 
     pub(crate) fn with_session_lock(mut self, state: Option<SessionLockState>) -> Self {
         self.session_lock = state;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_capture_registry(
+        mut self,
+        registry: Option<crate::offscreen_capture::CaptureRegistry>,
+    ) -> Self {
+        self.capture_registry = registry;
         self
     }
 
@@ -720,6 +732,8 @@ impl Session {
                 capabilities: Arc::clone(&effective_capabilities),
                 generation,
                 assets: policy.assets.clone(),
+                fonts: fonts.clone(),
+                offscreen_capture_supported: policy.capture_registry.is_some(),
                 launch: policy.launch.clone(),
                 resolved,
             };
@@ -766,6 +780,44 @@ impl Session {
             };
             work.guard_cleanup_with(shell.clone());
             work.set_gesture_source(bridges.clone());
+            let resolver_weak = weak.clone();
+            work.set_capture_target_resolver(Rc::new(move |node| {
+                let Some(session) = resolver_weak.upgrade() else {
+                    return Err(crate::work::CaptureTargetError::StaleOrForeign(
+                        "native session is disposed".into(),
+                    ));
+                };
+                let mut last_err = None;
+                for owned in session
+                    .primary
+                    .iter()
+                    .cloned()
+                    .chain(session.layers.borrow().values().cloned())
+                {
+                    match owned.bridge.resolve_owned_native_node(node) {
+                        Ok(native) => {
+                            let is_secure_subtree = owned
+                                .bridge
+                                .has_secure_in_chain_or_subtree(node)
+                                .map_err(|e| {
+                                    crate::work::CaptureTargetError::StaleOrForeign(e.to_string())
+                                })?;
+                            return Ok(crate::work::ResolvedCaptureTarget {
+                                document: owned.region.document,
+                                native,
+                                is_lock_surface: owned.is_lock_surface(),
+                                is_secure_subtree,
+                            });
+                        }
+                        Err(err) => last_err = Some(err),
+                    }
+                }
+                Err(crate::work::CaptureTargetError::StaleOrForeign(
+                    last_err.unwrap_or_else(|| {
+                        "native node does not belong to an active surface".into()
+                    }),
+                ))
+            }));
             let dev_state = if policy.dev_state {
                 let scope = DevStateScope::for_module(&module);
                 Some(Rc::new(RefCell::new(DevStateStore::new(
@@ -1815,6 +1867,24 @@ impl Session {
                         self.bridges
                             .run(engine.turn(), |js| {
                                 js.with_context(|ctx| self.work.settle_clipboard(&ctx, completion))
+                            })
+                            .map_err(|error| self.diagnostic(error))?;
+                        true
+                    } else if let Some(completion) = self.work.next_font_completion() {
+                        self.bridges
+                            .run(engine.turn(), |js| {
+                                js.with_context(|ctx| {
+                                    self.work.settle_font_completion(&ctx, completion)
+                                })
+                            })
+                            .map_err(|error| self.diagnostic(error))?;
+                        true
+                    } else if let Some(completion) = self.work.next_node_capture_completion() {
+                        self.bridges
+                            .run(engine.turn(), |js| {
+                                js.with_context(|ctx| {
+                                    self.work.settle_node_capture(&ctx, completion)
+                                })
                             })
                             .map_err(|error| self.diagnostic(error))?;
                         true

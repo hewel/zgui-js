@@ -605,6 +605,7 @@ struct ObserverRegistry {
     main: Option<FrameObserver>,
     next_is_main: Cell<bool>,
     surfaces: RefCell<BTreeMap<SurfaceId, FrameObserver>>,
+    capture_registry: crate::offscreen_capture::CaptureRegistry,
 }
 
 /// Which native surfaces contribute frame evidence for the preview.
@@ -645,7 +646,12 @@ impl FrameObservers {
             main,
             next_is_main: Cell::new(has_primary),
             surfaces: RefCell::default(),
+            capture_registry: crate::offscreen_capture::CaptureRegistry::new(),
         }))
+    }
+
+    pub(crate) fn capture_registry(&self) -> crate::offscreen_capture::CaptureRegistry {
+        self.0.capture_registry.clone()
     }
 
     pub fn set_emit_blur_shapes(&self, emit: bool) {
@@ -654,7 +660,7 @@ impl FrameObservers {
 
     fn register_renderer(&self, surface: SurfaceId) -> CaptureHandle {
         let mut surfaces = self.0.surfaces.borrow_mut();
-        surfaces
+        let handle = surfaces
             .entry(surface)
             .or_insert_with(|| {
                 if self.0.next_is_main.replace(false) {
@@ -669,7 +675,9 @@ impl FrameObservers {
             })
             .0
             .capture
-            .clone()
+            .clone();
+        self.0.capture_registry.insert(surface, handle.0.clone());
+        handle
     }
 
     pub fn get(&self, surface: SurfaceId) -> Option<FrameObserver> {

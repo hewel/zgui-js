@@ -23,8 +23,14 @@ function sanitizeDesktopField(value: string): string {
   return value.replace(/[\r\n]+/g, " ").trim();
 }
 
-function buildLauncherScript({ pureShell = false }: { pureShell?: boolean }): string {
-  const extraFlags = pureShell ? " --pure-shell" : "";
+function buildLauncherScript({
+  pureShell = false,
+  headless = false,
+}: {
+  pureShell?: boolean;
+  headless?: boolean;
+}): string {
+  const extraFlags = `${pureShell ? " --pure-shell" : ""}${headless ? " --headless" : ""}`;
   return `#!/usr/bin/env sh
 set -eu
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -85,6 +91,7 @@ export async function packageApplication(
     cssModuleInclude,
     desktopEntry = false,
     pureShell = false,
+    headless = false,
     signal,
   }: PackageApplicationOptions = {},
 ): Promise<PackagedApplication> {
@@ -139,7 +146,7 @@ export async function packageApplication(
       await copyFile(source, path.join(licensesDir, filename));
       licensePaths.push(`licenses/${filename}`);
     }
-    await writeFile(launcherPath, buildLauncherScript({ pureShell }), "utf8");
+    await writeFile(launcherPath, buildLauncherScript({ pureShell, headless }), "utf8");
     await chmod(launcherPath, 0o755);
 
     if (desktopEntry) {

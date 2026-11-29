@@ -234,6 +234,28 @@ export interface NativeSize {
   readonly width: number;
   readonly height: number;
 }
+export interface NativeBoxEdges {
+  readonly top: number;
+  readonly right: number;
+  readonly bottom: number;
+  readonly left: number;
+}
+export interface NativeLayoutMetrics {
+  readonly kind: string;
+  readonly testId: string | null;
+  readonly borderBox: NativeWindowRect;
+  readonly contentBox: NativeWindowRect;
+  readonly padding: NativeBoxEdges;
+  readonly border: NativeBoxEdges;
+  readonly margin: NativeBoxEdges;
+  readonly contentSize: NativeSize;
+  readonly scrollOverflowX: boolean;
+  readonly scrollOverflowY: boolean;
+  readonly textTruncated: boolean;
+  readonly visible: boolean;
+  readonly display: string;
+  readonly position: string;
+}
 export interface NativeScrollPosition {
   readonly offset: NativePoint;
   readonly contentSize: NativeSize;

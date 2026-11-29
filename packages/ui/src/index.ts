@@ -80,6 +80,7 @@ export {
   focus,
   getBackgroundBlurSupported,
   getDocumentSelection,
+  getLayoutMetrics,
   getReducedMotion,
   getSelection,
   getTextContent,

@@ -35,6 +35,7 @@ export async function devApplication(
     hostExecutable,
     hostSearchFrom,
     strictTypecheck = false,
+    headless = false,
     mode = "desktop",
     extraCapabilities,
     capabilitiesFile,
@@ -87,6 +88,8 @@ export async function devApplication(
     if (controller.signal.aborted) return exitCode ?? 143;
     if (mode !== "desktop" && mode !== "preview")
       throw new Error(`Unknown development mode: ${String(mode)}`);
+    if (headless && mode !== "desktop")
+      throw new Error("--headless cannot be combined with preview development mode");
     watcher = watch(app, {
       root,
       appDirectory,
@@ -134,10 +137,12 @@ export async function devApplication(
         const dist = await Promise.race([published.promise, stopped.promise]);
         if (controller.signal.aborted) return;
         // Launch from this single startup path, never from a rebuild callback.
+        const extraHostArgs =
+          headless && !hostArgs.includes("--headless") ? ["--headless", ...hostArgs] : hostArgs;
         const args =
           mode === "preview"
-            ? ["preview", "watch", "--bundle", dist!, ...hostArgs]
-            : ["--bundle", dist!, "--watch", ...hostArgs];
+            ? ["preview", "watch", "--bundle", dist!, ...extraHostArgs]
+            : ["--bundle", dist!, "--watch", ...extraHostArgs];
         stop(await run(executable, args, { root: hostCwd ?? runRoot, signal: controller.signal }));
       } catch (error) {
         fail(error);

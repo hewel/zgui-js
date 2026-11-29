@@ -46,11 +46,13 @@ Relative file and directory flags are resolved from the current working director
   dev --max-js-stack-bytes N  Override the QuickJS stack size limit in bytes
   dev --layer-config F   Use an upstream layer-shell configuration
   dev --pure-shell       Start without a primary window (requires shellSurfaces or sessionLock)
+  dev --headless         Run offscreen without a Wayland display
+  dev --scale N          Override initial headless surface scale factor (requires --headless)
   dev --dev-inspect PATH Enable dev-only read-only inspector Unix socket
   dev --strict-typecheck Gate dev publication on tsrs before reloading
   preview --watch        Re-run offscreen scenarios on changes, without a desktop host
   preview --profile F --fixture F --scenario F --out NEW_DIRECTORY
-  package --out DIR [--bytecode] [--desktop-entry] [--pure-shell]
+  package --out DIR [--bytecode] [--desktop-entry] [--pure-shell] [--headless]
   doctor [--json] [--host-root DIR] [--host-executable PATH]
   inspect [--ui] [--host-root DIR] [--host-executable PATH] [--] <zgui-host inspect args...>
   init [DIR] [--template desktop-app|wayland-shell] [--name NAME] [--force]`;
@@ -93,7 +95,9 @@ type Command =
       maxJsStackBytes?: string;
       layerConfig?: string;
       devInspect?: string;
+      scale?: string;
       pureShell: boolean;
+      headless: boolean;
       strictTypecheck: boolean;
       appArgs: string[];
     } & HostOptions)
@@ -111,6 +115,7 @@ type Command =
       bytecode: boolean;
       desktopEntry: boolean;
       pureShell: boolean;
+      headless: boolean;
     } & HostOptions);
 
 function parseInspect(args: string[]): Extract<Command, { command: "inspect" }> {
@@ -267,16 +272,19 @@ function parse(args: string[]): Command {
           "--layer-config",
           "--dev-inspect",
           "--pure-shell",
+          "--headless",
+          "--scale",
           "--strict-typecheck",
         ]
       : []),
     ...(command === "preview" ? ["--profile", "--fixture", "--scenario", "--out"] : []),
-    ...(command === "package" ? ["--out", "--desktop-entry", "--pure-shell"] : []),
+    ...(command === "package" ? ["--out", "--desktop-entry", "--pure-shell", "--headless"] : []),
   ]);
   const booleanFlags = new Set([
     "--watch",
     "--bytecode",
     "--pure-shell",
+    "--headless",
     "--desktop-entry",
     "--json",
     "--strict-typecheck",
@@ -331,6 +339,19 @@ function parse(args: string[]): Command {
       }
     }
   }
+  const scale = value("--scale");
+  if (scale !== undefined) {
+    if (!flags.has("--headless")) {
+      throw new Error("--scale requires --headless");
+    }
+    const parsed = Number(scale);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      throw new Error("--scale requires a positive finite number");
+    }
+  }
+  if (flags.has("--headless") && flags.has("--layer-config")) {
+    throw new Error("--headless cannot be combined with --layer-config");
+  }
   const selector = directory ?? value("--app");
   const capabilitiesFile = pathValue("--capabilities-file");
   const host = {
@@ -364,7 +385,9 @@ function parse(args: string[]): Command {
         maxJsStackBytes,
         layerConfig: pathValue("--layer-config"),
         devInspect: pathValue("--dev-inspect"),
+        scale,
         pureShell: flags.has("--pure-shell"),
+        headless: flags.has("--headless"),
         strictTypecheck: flags.has("--strict-typecheck"),
         appArgs,
       };
@@ -390,6 +413,7 @@ function parse(args: string[]): Command {
         bytecode: flags.has("--bytecode"),
         desktopEntry: flags.has("--desktop-entry"),
         pureShell: flags.has("--pure-shell"),
+        headless: flags.has("--headless"),
       };
   }
 }
@@ -571,12 +595,14 @@ export async function runCli(rawArgs: readonly string[]): Promise<number> {
       hostArgs.push("--max-js-stack-bytes", selected.maxJsStackBytes);
     if (selected.layerConfig !== undefined) hostArgs.push("--layer-config", selected.layerConfig);
     if (selected.devInspect !== undefined) hostArgs.push("--dev-inspect", selected.devInspect);
+    if (selected.scale !== undefined) hostArgs.push("--scale", selected.scale);
     if (selected.pureShell) hostArgs.push("--pure-shell");
     if (selected.appArgs.length) hostArgs.push("--", ...selected.appArgs);
     return withInterrupt(signal =>
       devApplication(application.app, {
         ...application,
         strictTypecheck: selected.strictTypecheck,
+        headless: selected.headless,
         ...host,
         hostArgs,
         ...(selected.hostRoot === undefined ? { hostCwd: process.cwd() } : {}),
@@ -604,6 +630,7 @@ export async function runCli(rawArgs: readonly string[]): Promise<number> {
         ...host,
         desktopEntry: selected.desktopEntry,
         pureShell: selected.pureShell,
+        headless: selected.headless,
         signal,
       });
       console.log(

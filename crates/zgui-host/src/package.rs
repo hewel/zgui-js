@@ -379,6 +379,9 @@ pub struct Capabilities {
     /// Allows the session to request a compositor session lock.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub session_lock: bool,
+    /// Allows runtime offscreen PNG capture of live nodes via `captureNodePng`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub offscreen_capture: bool,
     /// Literal or templated directory prefixes for read-only `file://` images.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub image_prefixes: Vec<String>,
@@ -424,6 +427,7 @@ impl Capabilities {
     pub(crate) fn is_empty(&self) -> bool {
         !self.shell_surfaces
             && !self.session_lock
+            && !self.offscreen_capture
             && self.image_prefixes.is_empty()
             && self.unix_sockets.is_empty()
             && self.named_sockets.is_empty()
@@ -529,8 +533,49 @@ impl Capabilities {
         Ok(())
     }
 
+    /// Whether `self` grants every authority requested by `other`.
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn covers(&self, other: &Self) -> bool {
+        (!other.shell_surfaces || self.shell_surfaces)
+            && (!other.session_lock || self.session_lock)
+            && (!other.offscreen_capture || self.offscreen_capture)
+            && (!other.control_channel || self.control_channel)
+            && (!other.single_instance || self.single_instance)
+            && (!other.clipboard.read || self.clipboard.read)
+            && other
+                .image_prefixes
+                .iter()
+                .all(|entry| self.image_prefixes.contains(entry))
+            && other
+                .unix_sockets
+                .iter()
+                .all(|entry| self.unix_sockets.contains(entry))
+            && other
+                .named_sockets
+                .iter()
+                .all(|entry| self.named_sockets.contains(entry))
+            && other.commands.iter().all(|entry| self.commands.contains(entry))
+            && other
+                .sqlite
+                .databases
+                .iter()
+                .all(|db| self.sqlite.databases.contains(db))
+            && (!other.files.allow_bookmarks || self.files.allow_bookmarks)
+            && (other.files.read_only_grants || !self.files.read_only_grants)
+            && other.files.directories.iter().all(|wanted| {
+                self.files.directories.iter().any(|grant| {
+                    grant.path == wanted.path
+                        && (grant.mode == wanted.mode
+                            || grant.mode == host_services::files::FileMode::ReadWrite)
+                })
+            })
+            && self.descriptor_handoff.covers(&other.descriptor_handoff)
+            && self.system_files.covers(&other.system_files)
+    }
+
     /// Losslessly combines base capabilities with an extension overlay's effective capabilities.
-    /// Never escalates `sessionLock`, `shellSurfaces` or `singleInstance`, or widens per-origin flags.
+    /// Never escalates `sessionLock`, `shellSurfaces`, `offscreenCapture`, or `singleInstance`, or widens per-origin flags.
     pub(crate) fn merge_overlay(&self, overlay: &Self) -> std::result::Result<Self, String> {
         self.validate().map_err(|e| e.to_string())?;
         overlay.validate().map_err(|e| e.to_string())?;
@@ -539,6 +584,9 @@ impl Capabilities {
         }
         if overlay.shell_surfaces && !self.shell_surfaces {
             return Err("overlay cannot grant capabilities.shellSurfaces".into());
+        }
+        if overlay.offscreen_capture && !self.offscreen_capture {
+            return Err("overlay cannot grant capabilities.offscreenCapture".into());
         }
         if overlay.single_instance && !self.single_instance {
             return Err("overlay cannot grant capabilities.singleInstance".into());
@@ -607,6 +655,7 @@ impl Capabilities {
         let merged = Self {
             shell_surfaces: self.shell_surfaces,
             session_lock: self.session_lock,
+            offscreen_capture: self.offscreen_capture,
             image_prefixes: merge_vec(&self.image_prefixes, &overlay.image_prefixes),
             unix_sockets: merge_vec(&self.unix_sockets, &overlay.unix_sockets),
             named_sockets: merge_vec(&self.named_sockets, &overlay.named_sockets),
@@ -2893,6 +2942,7 @@ mod tests {
         for key in [
             "shellSurfaces",
             "sessionLock",
+            "offscreenCapture",
             "imagePrefixes",
             "unixSockets",
             "namedSockets",
@@ -2961,6 +3011,7 @@ mod tests {
             capabilities: Capabilities {
                 shell_surfaces: true,
                 session_lock: true,
+                offscreen_capture: true,
                 image_prefixes: vec!["$HOME/Pictures".into()],
                 unix_sockets: vec!["$XDG_RUNTIME_DIR/test.sock".into()],
                 named_sockets: vec!["bus".into()],

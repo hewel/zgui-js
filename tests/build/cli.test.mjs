@@ -497,6 +497,84 @@ test("zgui-js dev forwards only arguments after the delimiter and keeps the invo
     execute(process.execPath, [...args, "--unrecognized", "--", "app argument"], { cwd: dir }),
     /Unknown or duplicate option: --unrecognized/,
   );
+
+  // --headless and --scale forward cleanly to zgui-host, while invalid combinations fail closed.
+  const { stdout: headlessOut } = await execute(
+    process.execPath,
+    [
+      cli,
+      "dev",
+      appDir,
+      "--host-executable",
+      host,
+      "--headless",
+      "--scale",
+      "2",
+      "--exit-after-ms",
+      "1",
+    ],
+    { cwd: dir },
+  );
+  const headlessLaunched = JSON.parse(headlessOut);
+  assert.deepEqual(headlessLaunched.args.slice(2), [
+    "--watch",
+    "--headless",
+    "--exit-after-ms",
+    "1",
+    "--scale",
+    "2",
+  ]);
+  await assert.rejects(
+    execute(process.execPath, [cli, "dev", appDir, "--host-executable", host, "--scale", "2"], {
+      cwd: dir,
+    }),
+    /--scale requires --headless/,
+  );
+  await assert.rejects(
+    execute(
+      process.execPath,
+      [cli, "dev", appDir, "--host-executable", host, "--headless", "--scale", "0"],
+      { cwd: dir },
+    ),
+    /--scale requires a positive finite number/,
+  );
+  await assert.rejects(
+    execute(
+      process.execPath,
+      [
+        cli,
+        "dev",
+        appDir,
+        "--host-executable",
+        host,
+        "--headless",
+        "--layer-config",
+        path.join(dir, "layer.json"),
+      ],
+      { cwd: dir },
+    ),
+    /--headless cannot be combined with --layer-config/,
+  );
+
+  const headlessPkgDir = path.join(dir, "headless-packaged");
+  await execute(
+    process.execPath,
+    [cli, "package", appDir, "--host-executable", host, "--headless", "--out", headlessPkgDir],
+    { cwd: dir },
+  );
+  const { stdout: headlessBootOut } = await execute(
+    path.join(headlessPkgDir, "app"),
+    ["--exit-after-ms", "1"],
+    { cwd: dir },
+  );
+  const headlessBoot = JSON.parse(headlessBootOut);
+  assert.deepEqual(headlessBoot.args, [
+    "--bundle",
+    path.join(headlessPkgDir, "bundle"),
+    "--headless",
+    "--exit-after-ms",
+    "1",
+  ]);
 });
 
 test("zgui-js package resolves explicit host and output paths from the caller's cwd", async t => {

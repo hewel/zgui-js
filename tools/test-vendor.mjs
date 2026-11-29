@@ -72,6 +72,8 @@ const SUITES = [
       "document_selection",
       "--test",
       "blur_region",
+      "--test",
+      "layout_metrics",
     ],
   },
   {

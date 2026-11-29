@@ -94,6 +94,7 @@
       "properties": {
         "shellSurfaces": { "type": "boolean", "default": false },
         "sessionLock": { "type": "boolean", "default": false },
+        "offscreenCapture": { "type": "boolean", "default": false },
         "imagePrefixes": { "$ref": "#/$defs/hostPaths", "default": [] },
         "unixSockets": { "$ref": "#/$defs/hostPaths", "default": [] },
         "namedSockets": {

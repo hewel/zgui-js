@@ -206,6 +206,44 @@ pub(crate) fn is_secure_node(window: &Window, native: NodeId) -> bool {
     false
 }
 
+/// Whether `native`, any ancestor, or any descendant in `window`'s document is a secure control.
+pub(crate) fn is_secure_subtree(window: &Window, native: NodeId) -> bool {
+    if is_secure_node(window, native) {
+        return true;
+    }
+    let Some(key) = zgui_view_dom::id::to_document(native) else {
+        return false;
+    };
+    let document = window.document().borrow();
+    let Some(root_idx) = document.store().index_of(key) else {
+        return false;
+    };
+    let mut pending = vec![root_idx];
+    while let Some(index) = pending.pop() {
+        let record = document.store().core(index);
+        if zgui_dom::Node::new(record).attr("secure").is_some() {
+            return true;
+        }
+        let desc_native = zgui_view_dom::id::to_view(document.store().key_of(index));
+        if window
+            .dom()
+            .semantics(desc_native)
+            .is_some_and(|sem| sem.role == Role::PasswordInput)
+        {
+            return true;
+        }
+        if index != root_idx
+            && let Some(next) = record.next_sibling()
+        {
+            pending.push(next);
+        }
+        if let Some(child) = record.first_child() {
+            pending.push(child);
+        }
+    }
+    false
+}
+
 /// Bounded native text extraction with mandatory secure/password redaction for
 /// the dev inspector (never copies raw secret text from secure subtrees).
 fn bounded_redacted_text(

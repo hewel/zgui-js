@@ -22,6 +22,7 @@ import type {
   NativeDismissReason,
   NativeGeometry,
   NativeGeometryKind,
+  NativeLayoutMetrics,
   NativeNode,
   NativeOverlayLayer,
   NativeWindowRect,
@@ -150,6 +151,7 @@ interface RegionBridge extends SessionPreferenceBridge {
   subscribeCapsLock(callback: (capsLock: boolean) => void): () => void;
   onCloseRequest(callback: (event: CloseRequestEvent) => void): () => void;
   getWindowRect(node: NativeNode): NativeWindowRect | null;
+  getLayoutMetrics(node: NativeNode): NativeLayoutMetrics | null;
   getTextContent(node: NativeNode): string;
   isAnimating(node: NativeNode): boolean;
   /** The optional attachment callback runs on registration and mount-tree changes, before layout. */

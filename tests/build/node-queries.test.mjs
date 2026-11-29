@@ -3,15 +3,18 @@ import { test } from "node:test";
 import { createHost, moduleFor } from "./native-fixture.mjs";
 
 const fixture = `
-import { renderApp, getWindowRect, getTextContent, precedes } from "@hewel/zgui";
+import { renderApp, getWindowRect, getLayoutMetrics, getTextContent, precedes } from "@hewel/zgui";
 export let first, second;
 export function mount(root, configure) {
   return renderApp(() => {
-    first = <box><text>{"  é𐐷"}</text></box>;
+    first = <box testId="first-box"><text>{"  é𐐷"}</text></box>;
     second = <box />;
     configure?.(first, second);
     globalThis.__seen.rect = getWindowRect(first);
     globalThis.__seen.missing = getWindowRect(second);
+    globalThis.__seen.metrics = getLayoutMetrics(first);
+    globalThis.__seen.metricsViaAccessor = getLayoutMetrics(() => first);
+    globalThis.__seen.metricsMissing = getLayoutMetrics(() => undefined);
     globalThis.__seen.text = getTextContent(first);
     return <column>{first}{second}</column>;
   }, root);
@@ -43,8 +46,25 @@ test("node queries resolve the host lazily and forward native snapshots", async 
   globalThis.__zgui = harness.host;
   globalThis.__seen = {};
   const root = harness.makeNode("root");
+  const expectedMetrics = {
+    kind: "box",
+    testId: "first-box",
+    borderBox: rect,
+    contentBox: { x: 12, y: 7, width: 16, height: 4 },
+    padding: { top: 2, right: 2, bottom: 2, left: 2 },
+    border: { top: 0, right: 0, bottom: 0, left: 0 },
+    margin: { top: 0, right: 0, bottom: 0, left: 0 },
+    contentSize: { width: 32, height: 4 },
+    scrollOverflowX: false,
+    scrollOverflowY: false,
+    textTruncated: true,
+    visible: true,
+    display: "flex",
+    position: "static",
+  };
   dispose = mod.mount(root, firstNode => {
     harness.rects.set(firstNode, rect);
+    harness.layoutMetrics.set(firstNode, expectedMetrics);
   });
 
   const column = root.children[0];
@@ -52,11 +72,15 @@ test("node queries resolve the host lazily and forward native snapshots", async 
   const order = mod.checkOrder();
   assert.equal(globalThis.__seen.rect, rect, "the host answer is passed through, not rebuilt");
   assert.equal(globalThis.__seen.missing, null);
+  assert.equal(globalThis.__seen.metrics, expectedMetrics);
+  assert.equal(globalThis.__seen.metricsViaAccessor, expectedMetrics);
+  assert.equal(globalThis.__seen.metricsMissing, null);
   assert.equal(globalThis.__seen.text, "  é𐐷", "the text snapshot is passed through exactly");
   assert.equal(order.ordered, true);
   assert.equal(order.reverse, false);
   assert.equal(order.self, false);
   assert.deepEqual(harness.queries.rect, [first, second]);
+  assert.deepEqual(harness.queries.layoutMetrics, [first, first]);
   assert.deepEqual(harness.queries.text, [first]);
   assert.deepEqual(harness.queries.precedes, [
     [first, second],

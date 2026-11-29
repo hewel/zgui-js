@@ -2,8 +2,11 @@ use std::{cell::RefCell, rc::Rc};
 use js_runtime::{JsRuntime, RuntimeLimits};
 use ui_bridge::{HostPort, UiBridge, registry::NodeRegistry};
 use zgui::{
-    geom::{Device, DevicePx, Point, Rect, Size},
-    view::{DomHandle, ElementName, HostHandle, NodeId, ScrollBehavior, ScrollTarget, ViewHost, stub::StubHost},
+    geom::{Device, DevicePx, Edges, Point, Rect, Size},
+    view::{
+        DomHandle, ElementName, HostHandle, LayoutMetrics, NodeId, ScrollBehavior, ScrollTarget,
+        ViewHost, stub::StubHost,
+    },
 };
 use zgui::reactive::prelude::GetUntracked;
 use zgui_dom::Document;
@@ -129,6 +132,7 @@ fn queries_reject_fabricated_foreign_stale_and_disposed_nodes() {
         const forged = Object.assign(Object.create(Object.getPrototypeOf(a)), a);
         for (const query of [
             () => __zgui.getWindowRect(forged),
+            () => __zgui.getLayoutMetrics(forged),
             () => __zgui.getTextContent(forged),
             () => __zgui.precedes(forged, a),
             () => __zgui.precedes(a, forged),
@@ -157,6 +161,7 @@ fn queries_reject_fabricated_foreign_stale_and_disposed_nodes() {
         for (const foreign of [foreignSession, foreignGeneration]) {
             for (const query of [
                 () => __zgui.getWindowRect(foreign),
+                () => __zgui.getLayoutMetrics(foreign),
                 () => __zgui.getTextContent(foreign),
                 () => __zgui.precedes(foreign, a),
                 () => __zgui.precedes(a, foreign),
@@ -175,6 +180,7 @@ fn queries_reject_fabricated_foreign_stale_and_disposed_nodes() {
     native.script(r#"
         for (const query of [
             () => __zgui.getWindowRect(a),
+            () => __zgui.getLayoutMetrics(a),
             () => __zgui.getTextContent(a),
             () => __zgui.precedes(a, root),
             () => __zgui.precedes(root, a),
@@ -192,13 +198,78 @@ fn queries_reject_fabricated_foreign_stale_and_disposed_nodes() {
     "#);
     native.bridge.dispose();
     native.engine.evaluate_script(r#"
-        for (const query of [() => __zgui.getWindowRect(root), () => __zgui.getTextContent(root)]) {
+        for (const query of [
+            () => __zgui.getWindowRect(root),
+            () => __zgui.getLayoutMetrics(root),
+            () => __zgui.getTextContent(root),
+        ]) {
             let rejected = false;
             try { query(); } catch (error) { rejected = error instanceof TypeError; }
             if (!rejected) throw Error('disposed owner answered a query');
         }
         'disposed'
     "#).unwrap();
+    drop(native);
+}
+
+#[test]
+fn layout_metrics_scales_boxes_edges_and_reports_kind_and_testid() {
+    let mut native = Queries::new(77);
+    native.script(r#"
+        const card = __zgui.createElement('box');
+        const detached = __zgui.createElement('box');
+        __zgui.setProperty(card, 'testId', 'hero-card');
+        __zgui.insertNode(root, card, null);
+        if (__zgui.getLayoutMetrics(card) !== null) throw Error('unanswered metrics read is not null');
+        if (__zgui.getLayoutMetrics(detached) !== null) throw Error('detached metrics read is not null');
+        'mounted'
+    "#);
+    let card = child(&native.backend, native.root, 0);
+    native.host.set_scale(2.0);
+    native.host.set_layout_metrics(
+        card,
+        LayoutMetrics {
+            border_box: device_rect(20.0, 40.0, 200.0, 120.0),
+            content_box: device_rect(36.0, 52.0, 160.0, 92.0),
+            padding: Edges::new(DevicePx(8.0), DevicePx(16.0), DevicePx(12.0), DevicePx(12.0)),
+            border: Edges::new(DevicePx(4.0), DevicePx(4.0), DevicePx(4.0), DevicePx(4.0)),
+            margin: Edges::new(DevicePx(10.0), DevicePx(20.0), DevicePx(30.0), DevicePx(40.0)),
+            content_size: Size::new(DevicePx(300.0), DevicePx(220.0)),
+            scroll_overflow_x: false,
+            scroll_overflow_y: true,
+            text_truncated: true,
+            visible: true,
+            display: "flex",
+            position: "relative",
+        },
+    );
+    native.script(r#"
+        const m = __zgui.getLayoutMetrics(card);
+        if (m.kind !== 'element' || m.testId !== 'hero-card')
+            throw Error(`unexpected metadata: ${JSON.stringify(m)}`);
+        if (m.borderBox.x !== 10 || m.borderBox.y !== 20 || m.borderBox.width !== 100 || m.borderBox.height !== 60)
+            throw Error(`unexpected borderBox: ${JSON.stringify(m.borderBox)}`);
+        if (m.contentBox.x !== 18 || m.contentBox.y !== 26 || m.contentBox.width !== 80 || m.contentBox.height !== 46)
+            throw Error(`unexpected contentBox: ${JSON.stringify(m.contentBox)}`);
+        if (m.padding.top !== 4 || m.padding.right !== 8 || m.padding.bottom !== 6 || m.padding.left !== 6)
+            throw Error(`unexpected padding: ${JSON.stringify(m.padding)}`);
+        if (m.border.top !== 2 || m.border.right !== 2 || m.border.bottom !== 2 || m.border.left !== 2)
+            throw Error(`unexpected border: ${JSON.stringify(m.border)}`);
+        if (m.margin.top !== 5 || m.margin.right !== 10 || m.margin.bottom !== 15 || m.margin.left !== 20)
+            throw Error(`unexpected margin: ${JSON.stringify(m.margin)}`);
+        if (m.contentSize.width !== 150 || m.contentSize.height !== 110)
+            throw Error(`unexpected contentSize: ${JSON.stringify(m.contentSize)}`);
+        if (m.scrollOverflowX !== false || m.scrollOverflowY !== true || m.textTruncated !== true || m.visible !== true)
+            throw Error(`unexpected flags: ${JSON.stringify(m)}`);
+        if (m.display !== 'flex' || m.position !== 'relative')
+            throw Error(`unexpected style keywords: ${JSON.stringify(m)}`);
+        m.borderBox.width = 999;
+        const fresh = __zgui.getLayoutMetrics(card);
+        if (fresh === m || fresh.borderBox.width !== 100)
+            throw Error('layout metrics snapshot was mutated');
+        'verified'
+    "#);
+    native.bridge.dispose();
     drop(native);
 }
 
