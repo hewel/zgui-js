@@ -282,26 +282,6 @@ impl Window {
         self.last_report
     }
 
-    /// Residency and budget statistics for the renderer's container GPU surface-tile cache.
-    pub fn surface_cache_stats(&self) -> zgui_render::SurfaceCacheStats {
-        self.renderer.surface_cache_stats()
-    }
-
-    /// Surface-cache container hits on the most recent paint pass.
-    pub fn last_surface_cache_hits(&self) -> usize {
-        self.surface_cache.last_hits()
-    }
-
-    /// Surface-cache container misses on the most recent paint pass.
-    pub fn last_surface_cache_misses(&self) -> usize {
-        self.surface_cache.last_misses()
-    }
-
-    /// Updates the soft byte budget for the renderer's container GPU surface-tile cache.
-    pub fn set_surface_cache_budget(&mut self, bytes: u64) {
-        self.renderer.set_surface_cache_budget(bytes);
-    }
-
     /// Presents the frame the renderer holds, now that the platform is ready for it.
     ///
     /// The frame was composed and its damage retired when it ran. This is only the copy to the
@@ -532,14 +512,6 @@ impl Window {
         // window, where a shortcut hears it.
         self.drop_focus_that_went(timestamp);
         self.reconcile_inert(timestamp);
-
-        {
-            let document = self.document.borrow();
-            self.surface_cache
-                .sync_enabled(&self.dom, &document, &mut *self.renderer);
-            self.surface_cache.observe_dirty(&document);
-        }
-
         mark("f.restyle");
         let style_start = probed.then(Instant::now);
         let restyled = self.restyle();
@@ -573,10 +545,6 @@ impl Window {
         self.build_boxes();
         mark("f.boxes.done");
         self.apply_imperative_updates();
-        if self.surface_cache.has_entries() {
-            let document = self.document.borrow();
-            self.surface_cache.observe_dirty(&document);
-        }
         zgui_profile::latency::note_with("d.prelayout", || {
             format!(
                 "full={} n={} area={:?} rects={:?}",
@@ -661,7 +629,7 @@ impl Window {
         self.binding.before_paint(timestamp);
         mark("f.paint");
         let paint_start = Instant::now();
-        let outcome = self.paint_and_draw(suppress_first_paint, now);
+        let outcome = self.paint_and_draw(suppress_first_paint);
         let paint_elapsed = paint_start.elapsed();
         let paint_us = if probed {
             paint_elapsed.as_micros() as u64
@@ -726,7 +694,6 @@ impl Window {
             // record's chunk lets the next frame restore residence in one pass of uploads,
             // rather than serving each chunk transiently until its fragment encodes again.
             self.painter.renote_chunks(&mut self.scene);
-            self.surface_cache.invalidate_all();
         }
 
         // After the renderer, and before the arenas are recycled. After, because what a screen
@@ -951,11 +918,6 @@ impl Window {
         // probe is the only thing that finds out the compositor came back without an event saying
         // so.
         let retry = self.retry_after.filter(|_| !self.occluded);
-        // Post-motion exact-scale settle refresh for resampled container GPU surface caches.
-        let surface_cache_settle = self
-            .surface_cache
-            .settle_due()
-            .filter(|_| !(self.occluded || self.starved));
         let render = [
             animation,
             timer,
@@ -966,7 +928,6 @@ impl Window {
             overlay_bar,
             held,
             retry,
-            surface_cache_settle,
         ]
         .into_iter()
         .flatten()
@@ -1376,10 +1337,6 @@ impl Window {
         if pass.styled != 0 && self.probe.is_some() {
             self.probed_style_passes += 1;
         }
-        if pass.styled > 0 && self.surface_cache.has_entries() {
-            self.surface_cache
-                .observe_restyled(&document, pass.records.iter().map(|record| record.index));
-        }
         self.consumed_style_revision = self.style_revision;
         self.broad_restyle = false;
         let mut layout = self.layout.borrow_mut();
@@ -1514,9 +1471,6 @@ impl Window {
         if table.claims() == self.scene.text_paints.claims() && !self.brushes_moved {
             return;
         }
-        if self.brushes_moved {
-            self.surface_cache.invalidate_all();
-        }
         self.brushes_moved = false;
         self.scene.text_paints = table.clone();
     }
@@ -1578,20 +1532,17 @@ impl Window {
         });
         if rebuild {
             zgui_layout::boxtree::build(&mut layout, &document);
-            self.surface_cache.invalidate_all();
         }
     }
 
-    /// Applies pending restyle-free imperative transform overrides and surface-cache invalidations.
+    /// Applies pending restyle-free imperative transform overrides.
     pub(super) fn apply_imperative_updates(&mut self) {
         let pending_transforms = self.dom.take_pending_transform_overrides();
-        let pending_caches = self.dom.take_pending_surface_cache_changes();
-        if pending_transforms.is_empty() && pending_caches.is_empty() {
+        if pending_transforms.is_empty() {
             return;
         }
         let layout = self.layout.borrow();
         let mut refragment_nodes: Vec<zgui_dom::NodeKey> = Vec::new();
-        let mut placed_nodes: Vec<zgui_dom::NodeKey> = Vec::new();
         for node in pending_transforms {
             let override_ = self.dom.transform_override(node);
             let Some(&box_key) = layout.boxes_of(node).first() else {
@@ -1644,7 +1595,6 @@ impl Window {
                 self.damage.absorb_set(&placement.damage);
                 self.hit.note_space_moved();
                 self.imperative_space_moved = true;
-                placed_nodes.push(node);
                 if override_.is_none() {
                     self.scene.withdraw_travel(space);
                 }
@@ -1658,34 +1608,7 @@ impl Window {
                 refragment_nodes.push(node);
             }
         }
-        let drawn = self.host.placements();
-        for node in pending_caches {
-            for &box_key in layout.boxes_of(node) {
-                for &frag_key in layout.fragments_of_box(box_key) {
-                    if let Some(fragment) = layout.fragment(frag_key) {
-                        let built = fragment.on_device(fragment.subtree_ink, &drawn);
-                        let ink = match fragment.transform {
-                            Some(space) if drawn.has_placed_delta() => {
-                                drawn.reproject(fragment.anchor, space, built)
-                            }
-                            _ => built,
-                        };
-                        if !ink.is_empty() {
-                            self.damage.absorb(zgui_scene::place::ink::whole(ink));
-                        }
-                    }
-                }
-            }
-        }
-        drop(drawn);
         drop(layout);
-        if !placed_nodes.is_empty() && self.surface_cache.has_entries() {
-            let document = self.document.borrow();
-            for node in placed_nodes {
-                self.surface_cache
-                    .invalidate_strict_ancestors(&document, node);
-            }
-        }
         if !refragment_nodes.is_empty() {
             let mut document = self.document.borrow_mut();
             for node in refragment_nodes {
@@ -2050,45 +1973,8 @@ impl Window {
         self.first_frame && self.translucent && self.surface.supports_popup_reposition()
     }
 
-    fn paint_and_draw(&mut self, suppress_first_paint: bool, now: Instant) -> FrameOutcome {
+    fn paint_and_draw(&mut self, suppress_first_paint: bool) -> FrameOutcome {
         use zgui_profile::latency::mark;
-        // Reconcile late mid-frame `setSurfaceCache` toggles and fire any due post-motion settle
-        // refresh before damage culling begins.
-        {
-            let document = self.document.borrow();
-            self.surface_cache
-                .sync_enabled(&self.dom, &document, &mut *self.renderer);
-            self.surface_cache.observe_dirty(&document);
-        }
-        let settled_surface_nodes = self.surface_cache.take_due_settle(now);
-        if !settled_surface_nodes.is_empty() {
-            let layout = self.layout.borrow();
-            let placements = self.host.placements();
-            for node in settled_surface_nodes {
-                for &box_key in layout.boxes_of(node) {
-                    if let Some(ink) = crate::window::surface_cache::container_device_ink(
-                        &layout,
-                        &placements,
-                        box_key,
-                    ) {
-                        self.damage.absorb(ink);
-                    }
-                }
-            }
-        }
-        if self.surface_cache.has_entries() {
-            let layout = self.layout.borrow();
-            let placements = self.host.placements();
-            self.surface_cache.sync_before_paint(
-                self.scale,
-                self.scheme,
-                self.subpixel_order,
-                false,
-                &layout,
-                &placements,
-                &self.damage_after_layout,
-            );
-        }
         let (blur_registration, blur_version) = self.blur.slot.snapshot();
         self.blur.snapshot_version = blur_version;
         let vector_before = self.renderer.vector_status();
@@ -2165,12 +2051,10 @@ impl Window {
         let mut capabilities = self.renderer.capabilities();
         // What the device can blend is narrowed to what this window draws on its display.
         capabilities.subpixel_text = self.subpixel_order.is_some();
-        self.renderer.surface_cache_begin_frame();
         // Decided inside the borrow below, performed after it: the copy belongs in the renderer's
         // own frame, and the renderer is not reachable while the layout store is borrowed.
         let shift: Option<zgui_render::ScrollShift>;
         let vector_report;
-        let surface_cache_report: (usize, usize, Vec<zgui_dom::NodeKey>);
         {
             let layout = self.layout.borrow();
             // Before anything reads the set. What a scroll absorbs is where every moved fragment
@@ -2309,17 +2193,12 @@ impl Window {
             // rather than the one being composed, which is the same reading the damage rectangles
             // for those marks were absorbed under.
             let placements = self.host.placements();
-            let surface_oracle = crate::window::surface_cache::RuntimeSurfaceCacheOracle::new(
-                &self.surface_cache,
-                &mut *self.renderer,
-            );
             let input = PaintInput {
                 scale: self.scale,
                 capabilities,
                 glyphs: &content,
                 glyph_placements: &content,
                 placements: Some(&placements),
-                surface_cache: &surface_oracle,
                 highlights: self.carets.plan(),
                 replaced,
                 vectors: &vectors,
@@ -2376,11 +2255,6 @@ impl Window {
             let report = self.painter.emit(&input, &mut self.scene);
             vector_report = report.vector_routes;
             self.layers_owed = report.layers_owed;
-            surface_cache_report = (
-                report.surface_cache_hits,
-                report.surface_cache_misses,
-                report.surface_cache_settle_nodes,
-            );
             let after = glyph_counts();
             zgui_profile::latency::note_with("p.finish", || {
                 format!(
@@ -2392,12 +2266,6 @@ impl Window {
                 )
             });
         }
-        self.surface_cache.finish_paint(
-            surface_cache_report.0,
-            surface_cache_report.1,
-            &surface_cache_report.2,
-            now,
-        );
         let mut touched = rustc_hash::FxHashMap::default();
         for report in vector_report {
             touched

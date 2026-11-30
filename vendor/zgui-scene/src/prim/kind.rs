@@ -13,8 +13,6 @@
 /// diffable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PrimitiveKind {
-    /// A surface-cache capture opening marker, redirecting enclosed primitives into tile targets.
-    SurfaceCaptureStart,
     /// A group's opening marker, which redirects everything after it into a target of its own.
     GroupStart,
     /// A box shadow.
@@ -37,20 +35,15 @@ pub enum PrimitiveKind {
     ColorSprite,
     /// A texture the renderer did not draw.
     External,
-    /// A cached container surface tile composite.
-    SurfaceTile,
     /// A filter sampling the composite beneath it.
     Backdrop,
     /// A group's closing marker, which composites its target back down.
     GroupEnd,
-    /// A surface-cache capture closing marker.
-    SurfaceCaptureEnd,
 }
 
 impl PrimitiveKind {
     /// Every kind, in tie-break order.
-    pub const ALL: [Self; 16] = [
-        Self::SurfaceCaptureStart,
+    pub const ALL: [Self; 13] = [
         Self::GroupStart,
         Self::Shadow,
         Self::Quad,
@@ -62,10 +55,8 @@ impl PrimitiveKind {
         Self::SubpixelSprite,
         Self::ColorSprite,
         Self::External,
-        Self::SurfaceTile,
         Self::Backdrop,
         Self::GroupEnd,
-        Self::SurfaceCaptureEnd,
     ];
 
     /// Whether a group's start or end marker.
@@ -74,10 +65,5 @@ impl PrimitiveKind {
     /// them: half a pair leaves a target open or composites one that was never begun.
     pub const fn is_group_marker(self) -> bool {
         matches!(self, Self::GroupStart | Self::GroupEnd)
-    }
-
-    /// Whether a surface-cache capture start or end marker.
-    pub const fn is_surface_capture_marker(self) -> bool {
-        matches!(self, Self::SurfaceCaptureStart | Self::SurfaceCaptureEnd)
     }
 }

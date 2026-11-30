@@ -12,81 +12,16 @@
 //! Everything here is `Send + Sync` because the trait demands it: intrinsics are read from layout
 //! workers. Writes happen between frames, so the locks are never contended for long.
 
-use std::sync::{Arc, RwLock};
+pub use zgui_dom::host::replaced::{IntrinsicTable, ReplacedMux};
 
-use rustc_hash::FxHashMap;
+#[cfg(test)]
 use zgui_dom::host::replaced::{Intrinsic, ReplacedContent, ReplacedId};
 
-/// The intrinsics of one owner's replaced nodes, shared between the owner and the mux.
-///
-/// The owner keeps a clone and writes through it; the mux holds the other and reads. Entries are
-/// the owner's to remove: a table is a statement of which nodes are the owner's, so leaving a dead
-/// node's entry behind claims a node that may since have become someone else's.
-#[derive(Default)]
-pub struct IntrinsicTable {
-    entries: RwLock<FxHashMap<ReplacedId, Intrinsic>>,
-}
-
-impl IntrinsicTable {
-    /// An empty table.
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    /// Files `id` as this owner's, with what is known of its content so far.
-    ///
-    /// Filing with `Intrinsic::default()` is meaningful: it claims the node while saying its
-    /// natural size is not yet known.
-    pub fn set(&self, id: ReplacedId, intrinsic: Intrinsic) {
-        self.entries
-            .write()
-            .expect("an intrinsic write never panics mid-write")
-            .insert(id, intrinsic);
-    }
-
-    /// Removes `id` from this owner's nodes.
-    pub fn remove(&self, id: ReplacedId) {
-        self.entries
-            .write()
-            .expect("an intrinsic write never panics mid-write")
-            .remove(&id);
-    }
-
-    /// What this table knows about `id`, if the node is this owner's at all.
-    pub fn get(&self, id: ReplacedId) -> Option<Intrinsic> {
-        self.entries
-            .read()
-            .expect("an intrinsic write never panics mid-write")
-            .get(&id)
-            .copied()
-    }
-}
-
-/// The document's one replaced-content source, answering from the owners' tables in order.
-pub struct ReplacedMux {
-    /// The owners' tables. Order is precedence, though a node filed in two tables is a bug in
-    /// whichever owner filed it second.
-    tables: Vec<Arc<IntrinsicTable>>,
-}
-
-impl ReplacedMux {
-    /// A mux over `tables`.
-    pub fn new(tables: Vec<Arc<IntrinsicTable>>) -> Self {
-        Self { tables }
-    }
-}
-
-impl ReplacedContent for ReplacedMux {
-    fn intrinsic(&self, id: ReplacedId) -> Intrinsic {
-        self.tables
-            .iter()
-            .find_map(|table| table.get(id))
-            .unwrap_or_default()
-    }
-}
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use zgui_arena::{DomainId, Generation};
     use zgui_dom::NodeKey;
 

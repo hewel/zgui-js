@@ -88,6 +88,11 @@ impl Pixels {
         &self.bytes
     }
 
+    /// Takes the tightly packed backing buffer in its original channel order.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+
     /// Returns `true` where the bytes store blue first.
     ///
     /// A caller handing these to something that names its own formats — a scanout, a codec — has

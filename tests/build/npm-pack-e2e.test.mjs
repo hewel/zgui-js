@@ -272,6 +272,11 @@ test(
 
     const mockHost = path.join(tmpDir, "mock-zgui-host");
     await writeFile(mockHost, makeMockReleaseHost(), { mode: 0o755 });
+    await writeFile(
+      path.join(tmpDir, "zgui-static-render"),
+      "#!/bin/sh\nprintf 'static renderer\\n'\n",
+      { mode: 0o755 },
+    );
 
     await withPackLock(async () => {
       await execute(
@@ -354,6 +359,21 @@ test(
     const hostCheck = doctor.checks.find(c => c.id === "zgui-host");
     assert.equal(hostCheck?.status, "ok");
     assert.match(hostCheck?.detail ?? "", /\[platform-package\]/);
+    const { stdout: rasterProbe } = await execute(
+      process.execPath,
+      [
+        "-e",
+        'import { createRequire } from "node:module";' +
+          'const cliRequire = createRequire(import.meta.resolve("@hewel/zgui-cli/package.json"));' +
+          'const { resolveStaticRenderBinary } = cliRequire("@hewel/zgui-host-linux-x64");' +
+          "const binary = resolveStaticRenderBinary();" +
+          'if (!binary) throw new Error("static renderer not installed");' +
+          'const result = Bun.spawnSync([binary], { stdout: "inherit" });' +
+          "process.exit(result.exitCode);",
+      ],
+      { cwd: appDir, env: cleanEnv },
+    );
+    assert.equal(rasterProbe, "static renderer\n");
 
     // Expand src/main.tsx to cover all public SDK entry points under strict typing + hoisting.
     await writeFile(

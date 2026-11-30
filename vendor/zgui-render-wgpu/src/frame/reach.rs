@@ -53,10 +53,8 @@ fn reach_of(scene: &Scene, spaces: &mut Spaces<'_>, batch: &Batch) -> Option<Rec
         Batch::Marks(_)
         | Batch::Vector(_)
         | Batch::External(_)
-        | Batch::SurfaceTile(_)
         | Batch::Backdrop(_)
-        | Batch::Group(_)
-        | Batch::SurfaceCapture(_) => return None,
+        | Batch::Group(_) => return None,
     };
     let remap = scene.remap(kind);
     let mut low = (f32::INFINITY, f32::INFINITY);

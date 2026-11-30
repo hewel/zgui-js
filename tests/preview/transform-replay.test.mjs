@@ -11,8 +11,8 @@ import {
   runScenario,
 } from "./harness.mjs";
 
-test("inline pan and zoom match a fresh paint and move observations and hit targets", async () => {
-  const temp = await createTempWorkspace("preview-transform-replay-");
+async function checkReplay(mode) {
+  const temp = await createTempWorkspace(`preview-transform-${mode}-`);
   try {
     const bundle = await buildFixtureApp(
       temp.dir,
@@ -38,7 +38,7 @@ test("inline pan and zoom match a fresh paint and move observations and hit targ
     const { out } = await runScenario({
       projectDir: temp.dir,
       bundle,
-      name: "transform-replay",
+      name: `transform-replay-${mode}`,
       profile: functionalProfile,
       width: 359,
       height: 290,
@@ -46,6 +46,7 @@ test("inline pan and zoom match a fresh paint and move observations and hit targ
       hostExecutable: process.env.ZGUI_TEST_HOST,
       requiredCapabilities: ["pixels", "selectors.test-id", "input.pointer"],
       steps: [
+        ...(mode === "imperative" ? [click("imperative")] : []),
         capture("initial"),
         click("pan"),
         capture("pan"),
@@ -64,6 +65,7 @@ test("inline pan and zoom match a fresh paint and move observations and hit targ
         capture("after-clicks"),
         click("remount"),
         capture("zoom-fresh"),
+        ...(mode === "imperative" ? [click("imperative"), capture("cleared")] : []),
       ],
     });
     const data = async name => {
@@ -97,7 +99,15 @@ test("inline pan and zoom match a fresh paint and move observations and hit targ
       "zoom must repaint identically",
     );
     assert.equal(getNode(await readTree(out, "after-clicks"), "clicks").text, "1");
+    if (mode === "imperative") {
+      assert.deepEqual(await data("cleared"), initial, "clearing must restore the CSS transform");
+    }
   } finally {
     await temp.cleanup();
   }
-});
+}
+
+test("inline pan and zoom match a fresh paint and move observations and hit targets", () =>
+  checkReplay("inline"));
+test("imperative pan and zoom match a fresh paint and move observations and hit targets", () =>
+  checkReplay("imperative"));

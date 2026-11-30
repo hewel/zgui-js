@@ -14,9 +14,7 @@ rust-version = "1.90"
 [dependencies]
 web-time = "1.1.0"
 rustc-hash = "2.1"
-cssparser = "=0.37.0"
-resvg = { version = "=0.46.0", default-features = false, features = ["raster-images", "text", "system-fonts"] }
-roxmltree = "=0.21.2"
+zgui-static-core = { path = "../../crates/zgui-static-core" }
 thiserror = "2.0.19"
 tracing = "0.1.44"
 zgui-a11y = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206eb04ba7bcf514058a278c9070ba" }
@@ -46,9 +44,6 @@ zgui-view = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206eb04ba
 zgui-view-dom = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206eb04ba7bcf514058a278c9070ba" }
 zgui-vocab = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206eb04ba7bcf514058a278c9070ba" }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "=1.1.6", features = ["fs"] }
-
 [dev-dependencies]
 png = "=0.18.1"
 accesskit_consumer = "0.38.0"
@@ -57,6 +52,9 @@ zgui-elements = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206eb
 zgui-platform-headless = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206eb04ba7bcf514058a278c9070ba" }
 zgui-profile = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206eb04ba7bcf514058a278c9070ba", features = ["counters"] }
 zgui-testkit-scene = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206eb04ba7bcf514058a278c9070ba" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "=1.1.6", features = ["fs"] }
 
 [lints.rust]
 missing_docs = "deny"

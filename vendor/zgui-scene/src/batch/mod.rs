@@ -63,8 +63,6 @@ pub enum Batch {
     Vector(usize),
     /// One external texture, by its index in the scene's array.
     External(usize),
-    /// One cached container surface tile composite, by its index in the scene's array.
-    SurfaceTile(usize),
     /// One backdrop filter, by its index in the scene's array.
     Backdrop(usize),
     /// One group marker, by its index in the scene's array.
@@ -72,8 +70,6 @@ pub enum Batch {
     /// Never merged with anything: a renderer has to change target at exactly this point, and a
     /// marker swallowed into a batch is a target switched at the wrong moment.
     Group(usize),
-    /// One surface-cache capture marker, by its index in the scene's array.
-    SurfaceCapture(usize),
 }
 
 /// The scene's primitives, grouped into draw calls.
@@ -136,7 +132,7 @@ impl Iterator for Batches<'_> {
     fn next(&mut self) -> Option<Batch> {
         let (best, second) = self.two_lowest();
         let (_, kind) = best?;
-        let limit = second.unwrap_or((DrawOrder::MAX, PrimitiveKind::SurfaceCaptureEnd));
+        let limit = second.unwrap_or((DrawOrder::MAX, PrimitiveKind::GroupEnd));
         let start = self.cursors[kind as usize];
         let (batch, next) = self.scene.take_batch(kind, start, limit);
         self.cursors[kind as usize] = next;

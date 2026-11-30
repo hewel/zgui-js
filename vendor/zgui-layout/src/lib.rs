@@ -80,6 +80,7 @@ pub mod intrinsic;
 pub mod invariants;
 pub mod key;
 pub mod measure;
+pub mod metrics;
 pub mod node;
 pub mod parity;
 pub mod round;

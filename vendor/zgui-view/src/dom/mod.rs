@@ -211,14 +211,6 @@ pub trait Dom {
     /// Writing this override updates the node's coordinate system directly without opening a
     /// style or layout invalidation batch. Passing `None` restores the node's CSS transform.
     fn set_transform_override(&self, _el: NodeId, _value: Option<TransformOverride>) {}
-
-    /// Enables or disables persistent GPU surface caching for `el`'s subtree.
-    ///
-    /// Disabling retires any cached surface tiles immediately and returns `el` to direct paint.
-    fn set_surface_cache(&self, _el: NodeId, _enabled: bool) {}
-
-    /// Forces any cached GPU surface tiles for `el` to re-render on the next paint.
-    fn invalidate_surface_cache(&self, _el: NodeId) {}
 }
 
 #[cfg(test)]

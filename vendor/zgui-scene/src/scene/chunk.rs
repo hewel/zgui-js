@@ -376,13 +376,9 @@ fn order_of(prims: &crate::scene::primitives::Primitives, op: PaintOp) -> DrawOr
         PrimitiveKind::ColorSprite => prims.color_sprites.get(index).map_or(0, |prim| prim.order),
         PrimitiveKind::Marks => prims.marks.get(index).map_or(0, |prim| prim.order),
         PrimitiveKind::External => prims.externals.get(index).map_or(0, |prim| prim.order),
-        PrimitiveKind::SurfaceTile => prims.surface_tiles.get(index).map_or(0, |prim| prim.order),
         PrimitiveKind::Backdrop => prims.backdrops.get(index).map_or(0, |prim| prim.order),
         PrimitiveKind::Vector => prims.vectors.get(index).map_or(0, |prim| prim.order),
-        PrimitiveKind::GroupStart
-        | PrimitiveKind::GroupEnd
-        | PrimitiveKind::SurfaceCaptureStart
-        | PrimitiveKind::SurfaceCaptureEnd => 0,
+        PrimitiveKind::GroupStart | PrimitiveKind::GroupEnd => 0,
     }
 }
 
@@ -437,11 +433,7 @@ fn slot_of(chunk: &ChunkPrims, op: PaintOp) -> u32 {
             .get(index)
             .and_then(|prim| prim.transform)
             .map_or(viewport, crate::spatial::SpatialId::index),
-        PrimitiveKind::GroupStart
-        | PrimitiveKind::GroupEnd
-        | PrimitiveKind::SurfaceTile
-        | PrimitiveKind::SurfaceCaptureStart
-        | PrimitiveKind::SurfaceCaptureEnd => viewport,
+        PrimitiveKind::GroupStart | PrimitiveKind::GroupEnd => viewport,
     }
 }
 
@@ -462,11 +454,7 @@ fn ink_of(chunk: &ChunkPrims, op: PaintOp) -> Option<Rect<DevicePx, Device>> {
         // A drawing's ink can reach past everything else in its chunk, and a later primitive
         // over that overflow has to order above it.
         PrimitiveKind::Vector => chunk.vectors.get(index).map(|prim| prim.local_ink),
-        PrimitiveKind::GroupStart
-        | PrimitiveKind::GroupEnd
-        | PrimitiveKind::SurfaceTile
-        | PrimitiveKind::SurfaceCaptureStart
-        | PrimitiveKind::SurfaceCaptureEnd => None,
+        PrimitiveKind::GroupStart | PrimitiveKind::GroupEnd => None,
     }
 }
 
@@ -683,11 +671,7 @@ impl Scene {
                 PrimitiveKind::Vector => {
                     copied(&self.primitives.vectors, index, &mut chunk.vectors)
                 }
-                PrimitiveKind::GroupStart
-        | PrimitiveKind::GroupEnd
-        | PrimitiveKind::SurfaceTile
-        | PrimitiveKind::SurfaceCaptureStart
-        | PrimitiveKind::SurfaceCaptureEnd => None,
+                PrimitiveKind::GroupStart | PrimitiveKind::GroupEnd => None,
             };
             let Some(at) = at else {
                 continue;
@@ -910,11 +894,7 @@ impl Scene {
                     }
                     self.push_vector(item);
                 }
-                PrimitiveKind::GroupStart
-                | PrimitiveKind::GroupEnd
-                | PrimitiveKind::SurfaceTile
-                | PrimitiveKind::SurfaceCaptureStart
-                | PrimitiveKind::SurfaceCaptureEnd => {}
+                PrimitiveKind::GroupStart | PrimitiveKind::GroupEnd => {}
             }
             if self.checking && self.ops.len() > logged {
                 self.spaces[logged] = recorded;

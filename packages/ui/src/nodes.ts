@@ -87,19 +87,6 @@ export function setTransformOverride(
   bridgeFor(node).setTransformOverride(node, value);
 }
 
-/** Enables or disables persistent GPU surface caching for `node`'s subtree. */
-export function setSurfaceCache(node: NativeNode, enabled: boolean): void {
-  if (typeof enabled !== "boolean") {
-    throw new TypeError("setSurfaceCache requires a boolean");
-  }
-  bridgeFor(node).setSurfaceCache(node, enabled);
-}
-
-/** Forces any cached GPU surface tiles for `node` to re-render on the next paint. */
-export function invalidateSurfaceCache(node: NativeNode): void {
-  bridgeFor(node).invalidateSurfaceCache(node);
-}
-
 /** Creates a retained drawing, disposed automatically under a Solid owner. */
 export function createCanvasScene(): CanvasScene {
   const scene = bridgeFor().createCanvasScene();

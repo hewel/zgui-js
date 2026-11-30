@@ -38,7 +38,6 @@ use crate::renderer::shared::{DeviceState, SharedGraphics};
 use crate::target::acquire::Acquisition;
 use crate::target::group_pool::{GroupPool, GroupPrecision};
 use crate::target::scene_texture::SceneTexture;
-use crate::target::surface_cache::SurfaceTileStore;
 use crate::target::swapchain::Presentation;
 
 /// Something to run between submitting a frame's work and putting it on the screen.
@@ -110,8 +109,6 @@ pub struct WgpuRenderer {
     atlas: AtlasTextures,
     /// Targets isolated content is composed in.
     groups: GroupPool,
-    /// Persistent cached container surface tiles (`<= 512×512`).
-    surface_tiles: SurfaceTileStore,
     /// The sampler every magnifying read goes through.
     sampler: wgpu::Sampler,
     /// Whatever rasterises the vector parts of a scene, when one has been attached.
@@ -275,7 +272,6 @@ impl WgpuRenderer {
             buffers,
             atlas,
             groups,
-            surface_tiles: SurfaceTileStore::default(),
             sampler,
             vectors: None,
             vector_factory: None,
@@ -368,7 +364,6 @@ impl WgpuRenderer {
         let target = self.target;
         let subpixel_order = self.subpixel_order;
         let precision = self.groups.precision();
-        let surface_cache_budget = self.surface_tiles.stats().budget_bytes;
         let vector_factory = self.vector_factory;
         let vector_backend = self.vector_backend;
         let rebuilt = match self.shared.clone() {
@@ -411,7 +406,6 @@ impl WgpuRenderer {
         self.present_gate = present_gate;
         self.subpixel_order = subpixel_order;
         self.groups.set_precision(precision);
-        self.surface_tiles.set_budget(surface_cache_budget);
         self.vector_factory = vector_factory;
         self.vector_backend = vector_backend;
         if had_raster {
@@ -775,7 +769,6 @@ impl WgpuRenderer {
             self.composed_binding =
                 bind_composed(&self.gpu, &self.pipelines.borrow(), &self.composed);
         }
-        self.surface_tiles.retain_format(self.composed.format());
     }
 }
 

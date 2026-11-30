@@ -11,7 +11,7 @@ workspace = true
 [dependencies]
 zgui.workspace = true
 rquickjs.workspace = true
-roxmltree.workspace = true
+zgui-static-core = { path = "../zgui-static-core" }
 zgui-profile = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206eb04ba7bcf514058a278c9070ba" }
 
 [dev-dependencies]

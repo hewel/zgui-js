@@ -21,6 +21,7 @@ pub use crate::fragment::hit::entry::HitEntry;
 pub use crate::fragment::hit::index::HitIndex;
 pub use crate::fragment::hit::pointer_events::PointerEvents;
 
+use zgui_dom::NodeKey;
 use zgui_geom::{Corners, Vec2};
 
 /// Where an entry sits in painting order, as a key with room between neighbours.
@@ -67,4 +68,24 @@ pub fn entry_for(
         bounds: fragment.border_box,
         envelope: fragment.local_ink,
     })
+}
+/// The element a fragment belongs to, following box parents through anonymous boxes.
+///
+/// A fragment records its element directly when it has one. When it does not — an anonymous
+/// wrapper, a line box, a generated marker — the answer is the nearest box above it that does,
+/// which is the element a person would say they had clicked on.
+pub fn element_of(layout: &LayoutStore, fragment: FragKey) -> Option<NodeKey> {
+    let fragment = layout.fragment(fragment)?;
+    if let Some(node) = fragment.node {
+        return Some(node);
+    }
+    let mut box_ = Some(fragment.box_);
+    while let Some(key) = box_ {
+        let node = layout.get(key)?;
+        if let Some(source) = node.source {
+            return Some(source);
+        }
+        box_ = node.parent;
+    }
+    None
 }

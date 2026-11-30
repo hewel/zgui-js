@@ -150,14 +150,28 @@ with `send(text)` and `close()`. Set `options.framing` to match the peer:
   socket with `InvalidMessage`. Invalid UTF-8 text closes it with `InvalidUtf8`,
   never an image callback.
 
-Each frame can carry up to 8 MiB of data, excluding the LF delimiter or the
-length header and kind byte. `send` queues text without waiting for socket I/O
+Text and encoded image frames can carry up to 8 MiB of data, excluding framing.
+`send` queues text without waiting for socket I/O
 and throws `Busy` if its queue is full. Delivered socket images share a
 64-handle, 64 MiB budget per session; exceeding it closes the receiving socket.
 The optional `onClose(error)` receives `null` on peer EOF or a `HostServiceError`
 on asynchronous failure. Explicit `close()` stops delivery without calling
 `onClose` or waiting for the worker to close the connection. A Solid owner
 closes the socket on cleanup; otherwise close it explicitly.
+
+#### Raw images
+
+Use `framing: "length"`, `acceptRawImages: true` and `onRawImage(delivery)`
+to receive immutable premultiplied sRGB RGBA8 rasters. Kind `0x04` carries a
+JSON header (up to 4096 bytes) and one sealed Linux `memfd` attached to the
+first byte of the length prefix. `RawImageDelivery` contains `ticket`,
+`rasterKey`, `width`, `height` and an `ImageHandle`. Only metadata and the
+handle enter JavaScript. Use `handle.src` as the image source and call
+`handle.release()` when done, even if the socket has already closed.
+
+A raster is limited to 8192 pixels per axis and 64 MiB; raw handles have a
+separate 128-handle, 256 MiB session budget. Exceeding it closes the receiving
+socket with `TooLarge`.
 
 #### Frame streams
 

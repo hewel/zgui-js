@@ -9,7 +9,9 @@ import path from "node:path";
 import { STAGED_LICENSE_FILES, stageLicenseFiles } from "./pack-package.ts";
 
 const usage = `Usage: bun tools/stage-host-package.ts --platform <linux-x64|linux-arm64> --binary <PATH> [--package-dir DIR] [--glibc-baseline STR] [--skip-probe]
-       bun tools/stage-host-package.ts --verify <PACKAGE_DIR> [--require-licenses] [--skip-probe]`;
+       bun tools/stage-host-package.ts --verify <PACKAGE_DIR> [--require-licenses] [--skip-probe]
+
+For linux-x64, --binary must be next to the compiled zgui-static-render executable.`;
 
 function detectGlibcBaseline(): string | undefined {
   if (process.platform !== "linux") return undefined;

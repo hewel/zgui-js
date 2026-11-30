@@ -114,7 +114,8 @@ git push origin main v0.2.0
   1. `verify-rust-and-vendor` (parallel, 60m timeout): runs workspace Rust tests, Clippy, and all
      vendored crate test suites on `ubuntu-24.04`.
   2. `build-and-verify-linux-x64` (parallel, 60m timeout): runs `release.ts check --tag`, JS/TS
-     formatting, lint, typecheck, and build tests, builds release `zgui-host`, audits `ldd`, packs
+     formatting, lint, typecheck, and build tests, builds release `zgui-host` and
+     `zgui-static-render`, audits both with `ldd`, packs
      and audits all 6 tarballs, and uploads `release-artifacts`.
   3. `verify-installed-release`: clean `ubuntu-24.04` runner without Rust/Cargo that runs
      `tools/verify-release-artifacts.ts` over an in-process local HTTP registry serving the exact

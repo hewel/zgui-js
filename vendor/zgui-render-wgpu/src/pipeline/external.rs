@@ -2,7 +2,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use zgui_render::ExternalTexture;
-use zgui_scene::{ExternalQuad, SurfaceTileQuad};
+use zgui_scene::ExternalQuad;
 
 /// The block one external quad reads.
 #[repr(C)]
@@ -34,26 +34,6 @@ impl ExternalParams {
                 quad.transform.index() as f32,
                 quad.opacity.clamp(0.0, 1.0),
                 f32::from(texture.premultiplied),
-            ],
-            mask_box: [0.0; 4],
-            mask_tile: [0.0; 4],
-        }
-    }
-
-    /// The block for a cached container surface tile quad (always premultiplied).
-    pub fn of_surface_tile(quad: &SurfaceTileQuad) -> Self {
-        Self {
-            bounds: [
-                quad.bounds.origin.x.0,
-                quad.bounds.origin.y.0,
-                quad.bounds.size.width.0,
-                quad.bounds.size.height.0,
-            ],
-            control: [
-                quad.clip.0 as f32,
-                quad.transform.index() as f32,
-                quad.opacity.clamp(0.0, 1.0),
-                1.0,
             ],
             mask_box: [0.0; 4],
             mask_tile: [0.0; 4],

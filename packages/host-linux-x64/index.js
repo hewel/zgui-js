@@ -6,10 +6,15 @@ const packageDir = path.dirname(fileURLToPath(import.meta.url));
 
 export const platform = "linux-x64";
 export const binaryPath = path.join(packageDir, "bin", "zgui-host");
+export const staticRenderBinaryPath = path.join(packageDir, "bin", "zgui-static-render");
 export const manifestPath = path.join(packageDir, "host-manifest.json");
 
 export function resolveHostBinary() {
   return existsSync(binaryPath) ? binaryPath : null;
+}
+
+export function resolveStaticRenderBinary() {
+  return existsSync(staticRenderBinaryPath) ? staticRenderBinaryPath : null;
 }
 
 export function readHostManifest() {

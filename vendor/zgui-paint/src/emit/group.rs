@@ -118,11 +118,7 @@ pub fn isolation(style: &PaintStyle, fragment: &Fragment) -> Isolation {
 /// matrix, which gives the way back for a translation and a scale. A matrix that turns, skews or
 /// flips, or a fragment with no ink of its own, maps back through the current matrix instead, as
 /// the box around the result.
-pub(crate) fn local_bounds(
-    scene: &Scene,
-    fragment: &Fragment,
-    space: SpatialId,
-) -> Rect<DevicePx, Device> {
+fn local_bounds(scene: &Scene, fragment: &Fragment, space: SpatialId) -> Rect<DevicePx, Device> {
     let device = fragment.on_device_in(fragment.subtree_ink, &scene.spatial);
     let Some(matrix) = scene.spatial.resolve(space) else {
         return device;

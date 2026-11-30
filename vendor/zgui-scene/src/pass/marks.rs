@@ -171,8 +171,8 @@ pub(crate) fn plan(input: Input<'_>, plan: &mut MarkPlan) {
     for op in ops {
         let index = op.index as usize;
         match op.kind {
-            PrimitiveKind::GroupStart | PrimitiveKind::SurfaceCaptureStart => depth += 1,
-            PrimitiveKind::GroupEnd | PrimitiveKind::SurfaceCaptureEnd => {
+            PrimitiveKind::GroupStart => depth += 1,
+            PrimitiveKind::GroupEnd => {
                 depth = depth.saturating_sub(1);
             }
             PrimitiveKind::Marks if primitives.marks[index].is_union() => {

@@ -34,7 +34,6 @@ pub mod pool;
 pub mod renderer;
 pub mod shift;
 pub mod subpixel;
-pub mod surface_cache;
 pub mod target;
 pub mod texture;
 pub mod vector;
@@ -49,10 +48,6 @@ pub use crate::pool::TargetPoolReport;
 pub use crate::renderer::Renderer;
 pub use crate::shift::ScrollShift;
 pub use crate::subpixel::SubpixelOrder;
-pub use crate::surface_cache::{
-    DEFAULT_SURFACE_CACHE_BUDGET_BYTES, SURFACE_TILE_SIZE, SurfaceCacheStats, SurfaceGridEpoch,
-    SurfaceTileInfo, SurfaceTileSpec,
-};
 pub use crate::target::RenderTarget;
 pub use crate::texture::{ExternalTexture, TextureHandle};
 pub use crate::vector::{

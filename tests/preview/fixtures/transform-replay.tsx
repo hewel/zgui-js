@@ -1,5 +1,13 @@
-import { Show, createSignal, mountStylesheet, observeGeometry, renderApp } from "@hewel/zgui";
-import type { NativeNode } from "@hewel/zgui";
+import {
+  Show,
+  createEffect,
+  createSignal,
+  mountStylesheet,
+  observeGeometry,
+  renderApp,
+  setTransformOverride,
+} from "@hewel/zgui";
+import type { NativeNode, NativeTransformOverride } from "@hewel/zgui";
 
 export const hostApiVersion = 1;
 
@@ -15,7 +23,24 @@ const css = `
 .observation { position: fixed; top: 250px; left: 0; }
 `;
 
-function Stage(props: { transform: string; onClick: () => void }) {
+const initial = { x: 0, y: 0, scale: 1 };
+
+function Stage(props: {
+  transform: NativeTransformOverride | null;
+  imperative: boolean;
+  onClick: () => void;
+}) {
+  const [stage, setStage] = createSignal<NativeNode | null>(null);
+  const cssTransform = () => {
+    const { x, y, scale } = (props.imperative ? null : props.transform) ?? initial;
+    return `translate(${x}px, ${y}px) scale(${scale})`;
+  };
+  createEffect(
+    () => [stage(), props.imperative ? props.transform : null] as const,
+    ([node, override]) => {
+      if (node) setTransformOverride(node, override);
+    },
+  );
   const [card, setCard] = createSignal<NativeNode | null>(null);
   const [geometry, setGeometry] = createSignal("");
   observeGeometry(card, "borderBox", ({ x, y, width, height }) => {
@@ -24,7 +49,7 @@ function Stage(props: { transform: string; onClick: () => void }) {
   return (
     <>
       <box class="viewport">
-        <box class="stage" style={{ transform: props.transform }}>
+        <box class="stage" ref={setStage} style={{ transform: cssTransform() }}>
           <control
             class="card"
             ref={setCard}
@@ -48,23 +73,39 @@ function Stage(props: { transform: string; onClick: () => void }) {
 export function mount(root: NativeNode): () => void {
   return renderApp(() => {
     mountStylesheet("transform-replay", css);
-    const [transform, setTransform] = createSignal("translate(0px, 0px) scale(1)");
+    const [transform, setTransform] = createSignal<NativeTransformOverride | null>(null);
+    const [imperative, setImperative] = createSignal(false);
     const [revision, setRevision] = createSignal(1);
     const [clicks, setClicks] = createSignal(0);
     return (
       <>
         <Show when={revision()} keyed>
-          {() => <Stage transform={transform()} onClick={() => setClicks(n => n + 1)} />}
+          {() => (
+            <Stage
+              transform={transform()}
+              imperative={imperative()}
+              onClick={() => setClicks(n => n + 1)}
+            />
+          )}
         </Show>
         <row class="controls">
-          <control testId="pan" onClick={() => setTransform("translate(83px, 18px) scale(1)")}>
+          <control testId="pan" onClick={() => setTransform({ x: 83, y: 18, scale: 1 })}>
             Pan
           </control>
-          <control testId="zoom" onClick={() => setTransform("translate(83px, 18px) scale(1.5)")}>
+          <control testId="zoom" onClick={() => setTransform({ x: 83, y: 18, scale: 1.5 })}>
             Zoom
           </control>
           <control testId="remount" onClick={() => setRevision(n => n + 1)}>
             Remount
+          </control>
+          <control
+            testId="imperative"
+            onClick={() => {
+              setImperative(true);
+              setTransform(null);
+            }}
+          >
+            Override
           </control>
         </row>
         <text class="report" testId="clicks">

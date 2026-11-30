@@ -34,11 +34,7 @@ impl Scene {
         for op in self.ops() {
             if matches!(
                 op.kind,
-                PrimitiveKind::GroupStart
-                    | PrimitiveKind::GroupEnd
-                    | PrimitiveKind::SurfaceCaptureStart
-                    | PrimitiveKind::SurfaceCaptureEnd
-                    | PrimitiveKind::Vector
+                PrimitiveKind::GroupStart | PrimitiveKind::GroupEnd | PrimitiveKind::Vector
             ) {
                 continue;
             }

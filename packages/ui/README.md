@@ -508,6 +508,15 @@ the scroll offset right and down. `scrollPhase` describes the gesture;
 `phase` describes event propagation. Call `preventDefault()` inside the
 handler to suppress native scrolling, independently of propagation.
 
+## Imperative transforms
+
+Call `setTransformOverride(node, { x, y, scale })` on a live node, typically from
+a gesture handler or an animation frame. `x` and `y` are finite translations in
+CSS pixels; `scale` must be finite and positive. The override replaces the CSS
+transform, uses the CSS `transform-origin`, and moves painting and hit testing
+without restyling or relayout. Use `setTransformOverride(node, null)` to restore
+the CSS transform.
+
 ## Spring motion
 
 `createSpring(target, options?)` returns a numeric accessor initialized to

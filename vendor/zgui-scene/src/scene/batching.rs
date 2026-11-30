@@ -27,13 +27,8 @@ impl Scene {
             PrimitiveKind::ColorSprite => &self.remap.color_sprites,
             PrimitiveKind::Marks => &self.remap.marks,
             PrimitiveKind::External => &self.remap.externals,
-            PrimitiveKind::SurfaceTile => &self.remap.surface_tiles,
             PrimitiveKind::Backdrop => &self.remap.backdrops,
-            PrimitiveKind::Vector
-            | PrimitiveKind::GroupStart
-            | PrimitiveKind::GroupEnd
-            | PrimitiveKind::SurfaceCaptureStart
-            | PrimitiveKind::SurfaceCaptureEnd => &[],
+            PrimitiveKind::Vector | PrimitiveKind::GroupStart | PrimitiveKind::GroupEnd => &[],
         }
     }
 
@@ -59,13 +54,9 @@ impl Scene {
             PrimitiveKind::ColorSprite => self.primitives.color_sprites[index].ink(),
             PrimitiveKind::Marks => self.primitives.marks[index].ink(),
             PrimitiveKind::External => self.primitives.externals[index].ink(),
-            PrimitiveKind::SurfaceTile => self.primitives.surface_tiles[index].ink(),
             PrimitiveKind::Backdrop => self.primitives.backdrops[index].bounds,
             PrimitiveKind::GroupStart | PrimitiveKind::GroupEnd => {
                 self.primitives.groups[index].bounds
-            }
-            PrimitiveKind::SurfaceCaptureStart | PrimitiveKind::SurfaceCaptureEnd => {
-                self.primitives.surface_captures[index].bounds
             }
             PrimitiveKind::Vector => self.primitives.vectors[index].ink,
         }
@@ -88,15 +79,9 @@ impl Scene {
             PrimitiveKind::ColorSprite => self.primitives.color_sprites.get(index)?.transform,
             PrimitiveKind::Marks => self.primitives.marks.get(index)?.transform,
             PrimitiveKind::External => self.primitives.externals.get(index)?.transform.index(),
-            PrimitiveKind::SurfaceTile => {
-                self.primitives.surface_tiles.get(index)?.transform.index()
-            }
             PrimitiveKind::Vector => return self.primitives.vectors.get(index)?.transform,
             PrimitiveKind::GroupStart | PrimitiveKind::GroupEnd => {
                 return self.primitives.groups.get(index)?.transform;
-            }
-            PrimitiveKind::SurfaceCaptureStart | PrimitiveKind::SurfaceCaptureEnd => {
-                return self.primitives.surface_captures.get(index)?.transform;
             }
             PrimitiveKind::Backdrop => return self.primitives.backdrops.get(index)?.transform,
         };
@@ -135,20 +120,10 @@ impl Scene {
                 .map(|held| held.order),
             PrimitiveKind::Marks => self.primitives.marks.get(index).map(|held| held.order),
             PrimitiveKind::External => self.primitives.externals.get(index).map(|held| held.order),
-            PrimitiveKind::SurfaceTile => self
-                .primitives
-                .surface_tiles
-                .get(index)
-                .map(|held| held.order),
             PrimitiveKind::Backdrop => self.primitives.backdrops.get(index).map(|held| held.order),
             PrimitiveKind::GroupStart | PrimitiveKind::GroupEnd => {
                 self.primitives.groups.get(index).map(|held| held.order)
             }
-            PrimitiveKind::SurfaceCaptureStart | PrimitiveKind::SurfaceCaptureEnd => self
-                .primitives
-                .surface_captures
-                .get(index)
-                .map(|held| held.order),
             PrimitiveKind::Vector => self.primitives.vectors.get(index).map(|held| held.order),
         }
     }
@@ -202,21 +177,12 @@ impl Scene {
                 let slot = self.slot(kind, position)?;
                 self.primitives.externals.get(slot).map(|held| held.order)
             }
-            PrimitiveKind::SurfaceTile => {
-                let slot = self.slot(kind, position)?;
-                self.primitives
-                    .surface_tiles
-                    .get(slot)
-                    .map(|held| held.order)
-            }
             PrimitiveKind::Backdrop => {
                 let slot = self.slot(kind, position)?;
                 self.primitives.backdrops.get(slot).map(|held| held.order)
             }
             PrimitiveKind::GroupStart => self.marker_order(position, true),
             PrimitiveKind::GroupEnd => self.marker_order(position, false),
-            PrimitiveKind::SurfaceCaptureStart => self.capture_marker_order(position, true),
-            PrimitiveKind::SurfaceCaptureEnd => self.capture_marker_order(position, false),
             // A composite belongs above every item of its pass, not where any one of them draws.
             PrimitiveKind::Vector => self
                 .pass_plan()
@@ -324,12 +290,6 @@ impl Scene {
                     .expect("the merge peeked this position");
                 (Batch::External(slot), start + 1)
             }
-            PrimitiveKind::SurfaceTile => {
-                let slot = self
-                    .slot(kind, start)
-                    .expect("the merge peeked this position");
-                (Batch::SurfaceTile(slot), start + 1)
-            }
             PrimitiveKind::Backdrop => {
                 let slot = self
                     .slot(kind, start)
@@ -339,10 +299,6 @@ impl Scene {
             PrimitiveKind::GroupStart | PrimitiveKind::GroupEnd => {
                 (Batch::Group(self.marker_index(start, kind)), start + 1)
             }
-            PrimitiveKind::SurfaceCaptureStart | PrimitiveKind::SurfaceCaptureEnd => (
-                Batch::SurfaceCapture(self.capture_marker_index(start, kind)),
-                start + 1,
-            ),
         }
     }
 
@@ -411,24 +367,6 @@ impl Scene {
         let is_start = kind == PrimitiveKind::GroupStart;
         self.markers
             .stream(is_start)
-            .get(index)
-            .map_or(index, |position| *position as usize)
-    }
-
-    /// The order of the `index`-th surface-capture marker of the requested direction.
-    fn capture_marker_order(&self, index: usize, is_start: bool) -> Option<DrawOrder> {
-        let position = *self.markers.capture_stream(is_start).get(index)?;
-        self.primitives
-            .surface_captures
-            .get(position as usize)
-            .map(|capture| capture.order)
-    }
-
-    /// Where the `index`-th surface-capture marker of `kind` sits in the shared array.
-    fn capture_marker_index(&self, index: usize, kind: PrimitiveKind) -> usize {
-        let is_start = kind == PrimitiveKind::SurfaceCaptureStart;
-        self.markers
-            .capture_stream(is_start)
             .get(index)
             .map_or(index, |position| *position as usize)
     }

@@ -44,7 +44,7 @@ fn connect(
         let _ = wake.send(());
     });
     let socket = if opt_in {
-        Socket::connect_frames(path.0.clone(), FrameBudget::default(), None, wake)
+        Socket::connect_frames(path.0.clone(), FrameBudget::default(), None, false, wake)
     } else {
         Socket::connect(path.0.clone(), Framing::Length, wake)
     }

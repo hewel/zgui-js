@@ -164,8 +164,6 @@ interface RegionBridge extends SessionPreferenceBridge {
   ): () => void;
   precedes(first: NativeNode, second: NativeNode): boolean;
   setTransformOverride(node: NativeNode, value: NativeTransformOverride | null): void;
-  setSurfaceCache(node: NativeNode, enabled: boolean): void;
-  invalidateSurfaceCache(node: NativeNode): void;
   clearRoot(root: NativeNode): void;
 }
 

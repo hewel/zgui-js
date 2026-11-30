@@ -87,7 +87,6 @@ pub mod resource;
 pub mod scene;
 pub mod shader;
 pub mod spatial;
-pub mod surface_cache;
 pub mod table;
 pub mod vector;
 
@@ -139,9 +138,6 @@ pub use crate::shader::{
 pub use crate::spatial::{
     Anchoring, OwnSpace, Placements, PropertyId, PropertyNode, PropertyOwner, PropertyTree,
     SPATIAL_DOMAIN, SpatialId, SpatialNode, SpatialTree,
-};
-pub use crate::surface_cache::{
-    SurfaceCaptureBoundary, SurfaceCaptureTile, SurfaceTileId, SurfaceTileQuad,
 };
 pub use crate::table::{ChangeCoverage, Table, TableVersion};
 pub use crate::vector::VectorItem;

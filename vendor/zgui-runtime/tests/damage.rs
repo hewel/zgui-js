@@ -58,12 +58,8 @@ const SURFACE_AREA: i64 = 400 * 300;
 /// What one frame was drawn against.
 #[derive(Debug, Clone)]
 struct Drawn {
-    /// Whether the set was the whole surface rather than a list of rectangles.
-    full: bool,
-    /// The area the rectangles cover, or `None` for a full-surface set.
-    area: Option<i64>,
-    /// The rectangle the set's own rectangles are bounded by, or `None` when it is empty.
-    bounds: Option<Rect<i32, Device>>,
+    /// The damage submitted to the renderer.
+    damage: DamageSet,
     /// How many glyph sprites this frame put in the display list.
     glyphs: usize,
     /// The solid fills of every quad in the display list.
@@ -116,9 +112,7 @@ impl Renderer for Recorder {
 
     fn draw(&mut self, scene: &Scene, damage: &DamageSet) -> FrameOutcome {
         self.log.borrow_mut().push(Drawn {
-            full: damage.is_full(),
-            area: damage.area(),
-            bounds: damage.bounds(),
+            damage: *damage,
             glyphs: scene.primitives.mono_sprites.len(),
             fills: scene
                 .primitives
@@ -331,11 +325,11 @@ fn covered(frames: &[Drawn]) -> (Option<Rect<i32, Device>>, i64) {
     let mut area = 0;
     for frame in frames {
         assert!(
-            !frame.full,
+            !frame.damage.is_full(),
             "a frame in this burst was drawn against a full-surface damage set"
         );
-        area += frame.area.expect("a set that is not full has an area");
-        if let Some(rect) = frame.bounds {
+        area += frame.damage.area().expect("a set that is not full has an area");
+        if let Some(rect) = frame.damage.bounds() {
             bounds = Some(bounds.map_or(rect, |held: Rect<i32, Device>| held.union(rect)));
         }
     }
@@ -353,7 +347,7 @@ fn assert_mounted_fully(log: &Log) {
         .cloned()
         .expect("mounting a document drew at least one frame");
     assert!(
-        first.full || first.area.is_some_and(|area| area >= SURFACE_AREA),
+        first.damage.is_full() || first.damage.area().is_some_and(|area| area >= SURFACE_AREA),
         "the first frame of a document did not damage the whole surface: {first:?}"
     );
 }
@@ -933,8 +927,8 @@ fn a_blinking_caret_in_a_moved_field_damages_the_pixels_it_is_drawn_on() {
     let flips: Vec<Rect<i32, Device>> = log
         .borrow()
         .iter()
-        .filter(|drawn| !drawn.full)
-        .filter_map(|drawn| drawn.bounds)
+        .filter(|drawn| !drawn.damage.is_full())
+        .filter_map(|drawn| drawn.damage.bounds())
         .collect();
     assert!(
         !flips.is_empty(),
@@ -1321,11 +1315,11 @@ fn close_swatches_that_change_together_redraw_as_one_region_with_the_gaps() {
     let frames = toggle_spaced("near");
     assert_eq!(frames.len(), 1, "one change drew {frames:?}");
     let frame = &frames[0];
-    assert!(!frame.full, "three swatches damaged the whole surface");
-    let bounds = frame.bounds.expect("the change damaged something");
+    assert!(!frame.damage.is_full(), "three swatches damaged the whole surface");
+    let bounds = frame.damage.bounds().expect("the change damaged something");
     let bounds_area = i64::from(bounds.size.width) * i64::from(bounds.size.height);
     assert_eq!(
-        frame.area,
+        frame.damage.area(),
         Some(bounds_area),
         "the damage is one rectangle only when it covers all of its bounds"
     );
@@ -1347,7 +1341,7 @@ fn far_swatches_that_change_together_redraw_apart() {
     assert_eq!(frames.len(), 1, "one change drew {frames:?}");
     let frame = &frames[0];
     assert_eq!(
-        frame.area,
+        frame.damage.area(),
         Some(3 * 30 * 20),
         "three swatches far apart damaged other pixels than the three swatches: {frame:?}"
     );
@@ -1356,4 +1350,61 @@ fn far_swatches_that_change_together_redraw_apart() {
         "the frame drew the space between far swatches: {:?}",
         frame.fills
     );
+}
+
+#[test]
+fn an_imperative_transform_damages_both_subtree_positions_and_not_the_gap() {
+    let handles = Rc::new(RefCell::new(None));
+    let mounted = Rc::clone(&handles);
+    let log = Log::default();
+    let mut app = mount(
+        "root { display: block; width: 400px; height: 300px }
+         .stage { display: block; position: absolute; left: 20px; top: 20px;
+                  width: 60px; height: 50px; transform: translateX(12px); transform-origin: 0 0 }
+         .swatch { display: block; width: 30px; height: 20px; background-color: #101010 }",
+        &log,
+        move |cx| {
+            let state = zgui_elements::column().class("root").into_view().build(cx);
+            let dom = cx.dom_handle();
+            let root = zgui_view::Anchor::first_node(&state).expect("root");
+            let stage = dom.create_element(zgui_view::ElementName::new("column"));
+            let swatch = dom.create_element(zgui_view::ElementName::new("column"));
+            dom.toggle_class(stage, zgui_view::ClassName::new("stage"), true);
+            dom.toggle_class(swatch, zgui_view::ClassName::new("swatch"), true);
+            dom.insert(stage, swatch, None);
+            dom.insert(root, stage, None);
+            *mounted.borrow_mut() = Some((dom, stage));
+            Box::new(state)
+        },
+    );
+    app.settle(8);
+    let (dom, stage) = handles.borrow_mut().take().expect("stage mounted");
+    let place = |x| dom.set_transform_override(stage, zgui_view::TransformOverride::new(x, 0.0, 1.0));
+    place(24.0);
+    app.app().windows()[0].request_frame();
+    app.settle(8);
+    log.borrow_mut().clear();
+
+    place(220.0);
+    app.app().windows()[0].request_frame();
+    app.settle(8);
+
+    let frames = log.borrow();
+    let gap = Rect::new(Point::new(125, 30), Size::new(10, 10));
+    assert!(
+        frames.iter().all(|frame| !frame.damage.intersects(gap)),
+        "the move damaged the gap between the old and new positions"
+    );
+    for x in [44, 240] {
+        let swatch = Rect::new(Point::new(x, 20), Size::new(30, 20));
+        assert!(
+            frames
+                .iter()
+                .flat_map(|frame| frame.damage.rects())
+                .any(|rect| contains(*rect, swatch)),
+            "damage missed the swatch at {swatch:?}"
+        );
+    }
+    let frame = app.app().windows()[0].last_frame_report().expect("pan frame");
+    assert_eq!(frame.restyled, 0, "an in-place transform must not restyle");
 }

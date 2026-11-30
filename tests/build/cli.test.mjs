@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import {
+  chmod,
   cp,
   lstat,
   mkdir,
@@ -154,6 +155,7 @@ test("deterministic host resolution honors precedence, verifies staged packages,
     mode: 0o755,
   });
   await writeFile(pkgSourceHost, makeMockHostScript({ tag: "pkg" }), { mode: 0o755 });
+  await writeFile(path.join(dir, "zgui-static-render"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
 
   // Stage a mock @hewel/zgui-host-linux-x64 inside an isolated consumer directory.
   const consumerDir = path.join(dir, "consumer");
@@ -185,6 +187,13 @@ test("deterministic host resolution honors precedence, verifies staged packages,
     hostPkgDir,
   ]);
   assert.match(verifyOut, /Verified @hewel\/zgui-host-linux-x64/);
+  const stagedRenderer = path.join(hostPkgDir, "bin/zgui-static-render");
+  await chmod(stagedRenderer, 0o644);
+  await assert.rejects(
+    verifyHostPackage(hostPkgDir),
+    /non-executable staged binary: .*zgui-static-render/,
+  );
+  await chmod(stagedRenderer, 0o755);
 
   const explicitCargoRoot = path.join(dir, "explicit-cargo-root");
   await mkdir(path.join(explicitCargoRoot, "crates/zgui-host"), { recursive: true });
@@ -277,7 +286,7 @@ test("deterministic host resolution honors precedence, verifies staged packages,
   });
   assert.equal(r3b.source, "platform-package");
   assert.equal(r3b.packageName, "@hewel/zgui-host-linux-x64");
-  assert.equal(r3b.executable, staged.binaryPath);
+  assert.equal(r3b.executable, await realpath(staged.binaryPath));
 
   // 4. Explicit ABI mismatch fails closed.
   assert.throws(() => probeNativeHost(badAbiHost), /ABI mismatch.*hostApiVersion=99/);

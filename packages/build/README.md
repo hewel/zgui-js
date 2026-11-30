@@ -123,4 +123,4 @@ When actively developing `zgui-js` alongside an external consumer repo (such as 
 To verify exact npm-installed packaging without publishing to npmjs.org:
 
 - **SDK-only snapshot:** run `bun pm pack --filename /tmp/zgui-local/zgui.tgz` inside `packages/ui` (and `packages/services` as needed) to run `prepack` builds cleanly and install those `.tgz` files into the consumer.
-- **Full 6-package matrix:** run `cargo build -p zgui-host` then `bun run release:pack -- --out /tmp/zgui-local --host-binary ./target/debug/zgui-host`, and point consumer `dependencies`/`overrides` to the generated tarballs. Use distinct filenames or `bun install --force` when repacking the same SemVer version.
+- **Full 6-package matrix:** run `cargo build -p zgui-host -p zgui-static-render` then `bun run release:pack -- --out /tmp/zgui-local --host-binary ./target/debug/zgui-host`, and point consumer `dependencies`/`overrides` to the generated tarballs. Use distinct filenames or `bun install --force` when repacking the same SemVer version.

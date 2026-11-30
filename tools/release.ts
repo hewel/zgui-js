@@ -74,6 +74,7 @@ const usage = `Usage:
   bun tools/release.ts version --set <SEMVER>
   bun tools/release.ts check [--tag <vSEMVER>]
   bun tools/release.ts pack --out <DIR> --host-binary <PATH> [--glibc-baseline <STR>] [--skip-host-probe] [--keep-staged-host]
+    The host binary must be next to the compiled zgui-static-render executable.
   bun tools/release.ts publish --manifest <PATH> [--tag <DIST_TAG>] [--registry <URL>] [--provenance | --no-provenance] [--dry-run]`;
 
 function readJson<T>(filePath: string): T {
@@ -428,6 +429,7 @@ function auditTarball(tarballPath: string, expectedName: string, expectedVersion
     ],
     "@hewel/zgui-host-linux-x64": [
       "package/bin/zgui-host",
+      "package/bin/zgui-static-render",
       "package/host-manifest.json",
       "package/index.js",
       "package/index.d.ts",

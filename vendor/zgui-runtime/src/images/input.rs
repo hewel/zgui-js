@@ -1,22 +1,12 @@
-use std::{
-    io,
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    },
-};
+use std::{io, path::Path, sync::Arc};
 
-use resvg::{tiny_skia, usvg};
+pub(super) use zgui_static_core::svg::is_svg_bytes;
+use zgui_static_core::svg::SvgImage;
 use zgui_geom::{Device, Size};
 use zgui_image::{DecodeError, Decoded, Limits};
 
 use crate::image_policy::{RawRgbaBlob, SvgFonts, files::FileAccess};
 
-/// Maximum decoded byte length of one embedded raster data URI inside an SVG.
-const MAX_SVG_EMBEDDED_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum number of embedded raster images permitted in a single SVG document.
-const MAX_SVG_EMBEDDED_IMAGES: usize = 32;
 
 /// Measured natural extent and whether the image can be cleanly rasterized at higher scales.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,7 +29,7 @@ pub(super) enum Input {
 /// Check a dynamic image's raster header or bounded SVG tree without decoding pixels.
 #[must_use]
 pub fn probe_dynamic_image(bytes: &[u8]) -> bool {
-    match svg_tree(bytes, Limits::default(), None) {
+    match SvgImage::sniff(bytes, Limits::default(), None) {
         Some(tree) => tree.is_ok(),
         None => zgui_image::probe(bytes).is_ok(),
     }
@@ -52,14 +42,11 @@ impl Input {
         limits: Limits,
         svg_fonts: Option<&SvgFonts>,
     ) -> Result<Probed, DecodeError> {
-        let probe = |bytes: &[u8]| match svg_tree(bytes, limits, svg_fonts) {
-            Some(tree) => {
-                let native = tree?.size().to_int_size();
-                Ok(Probed {
-                    size: Size::new(native.width(), native.height()),
-                    scalable: true,
-                })
-            }
+        let probe = |bytes: &[u8]| match SvgImage::sniff(bytes, limits, svg_fonts) {
+            Some(image) => Ok(Probed {
+                size: image?.rounded_size(),
+                scalable: true,
+            }),
             None => zgui_image::probe(bytes).map(|size| Probed {
                 size,
                 scalable: false,
@@ -85,8 +72,8 @@ impl Input {
         limits: Limits,
         svg_fonts: Option<&SvgFonts>,
     ) -> Result<Decoded, DecodeError> {
-        let decode = |bytes: &[u8]| match svg_tree(bytes, limits, svg_fonts) {
-            Some(tree) => rasterize(&tree?, class.min(limits.max_dimension).max(1)),
+        let decode = |bytes: &[u8]| match SvgImage::sniff(bytes, limits, svg_fonts) {
+            Some(image) => image?.rasterize(class.min(limits.max_dimension).max(1)),
             None => zgui_image::decode_scaled(bytes, class, limits),
         };
         match self {
@@ -116,7 +103,7 @@ impl Input {
     }
 }
 
-fn decode_raw_rgba(blob: RawRgbaBlob) -> Decoded {
+pub(super) fn decode_raw_rgba(blob: RawRgbaBlob) -> Decoded {
     let RawRgbaBlob {
         width,
         height,
@@ -145,152 +132,6 @@ fn decode_raw_rgba(blob: RawRgbaBlob) -> Decoded {
     }
 }
 
-pub(super) fn is_svg_bytes(bytes: &[u8]) -> bool {
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
-    bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'<')
-}
-
-fn svg_tree(
-    bytes: &[u8],
-    limits: Limits,
-    svg_fonts: Option<&SvgFonts>,
-) -> Option<Result<usvg::Tree, DecodeError>> {
-    is_svg_bytes(bytes).then(|| parse_svg(bytes, limits, svg_fonts))
-}
-
-fn parse_svg(
-    bytes: &[u8],
-    limits: Limits,
-    svg_fonts: Option<&SvgFonts>,
-) -> Result<usvg::Tree, DecodeError> {
-    let text = std::str::from_utf8(bytes).map_err(svg_error)?;
-    // usvg's convenience parser enables DTDs and accepts compressed input. Use plain XML instead.
-    let document = roxmltree::Document::parse(text).map_err(svg_error)?;
-    let refused = AtomicBool::new(false);
-    let embedded_count = AtomicUsize::new(0);
-    let embedded_pixels = AtomicU64::new(0);
-    let mut options = usvg::Options {
-        resources_dir: None,
-        image_href_resolver: usvg::ImageHrefResolver {
-            resolve_string: Box::new(|_, _| {
-                refused.store(true, Ordering::Relaxed);
-                None
-            }),
-            // Allow bounded embedded PNG/JPEG/WebP data URIs (used by Linux icon themes for
-            // raster shadow/glow layers) while refusing nested SVG and unverified formats.
-            resolve_data: Box::new(|mime, data, _| {
-                let resolved = resolve_embedded_raster(
-                    mime,
-                    data,
-                    limits,
-                    &embedded_count,
-                    &embedded_pixels,
-                );
-                if resolved.is_none() {
-                    refused.store(true, Ordering::Relaxed);
-                }
-                resolved
-            }),
-        },
-        ..usvg::Options::default()
-    };
-    if let Some(fonts) = svg_fonts {
-        options.fontdb = Arc::clone(&fonts.db);
-        options.font_family = fonts.default_family.clone();
-    }
-    let tree = usvg::Tree::from_xmltree(&document, &options).map_err(svg_error)?;
-    if refused.load(Ordering::Relaxed) {
-        return Err(svg_error(
-            "SVG image references (including nested data) are unsupported",
-        ));
-    }
-    Ok(tree)
-}
-
-fn resolve_embedded_raster(
-    mime: &str,
-    data: Arc<Vec<u8>>,
-    limits: Limits,
-    count: &AtomicUsize,
-    total_pixels: &AtomicU64,
-) -> Option<usvg::ImageKind> {
-    if data.is_empty() || data.len() > MAX_SVG_EMBEDDED_BYTES {
-        return None;
-    }
-    if count.fetch_add(1, Ordering::Relaxed) >= MAX_SVG_EMBEDDED_IMAGES {
-        return None;
-    }
-    let kind = match mime.to_ascii_lowercase().as_str() {
-        "image/png" if data.starts_with(b"\x89PNG\r\n\x1a\n") => usvg::ImageKind::PNG(data),
-        "image/jpeg" | "image/jpg" if data.starts_with(&[0xff, 0xd8, 0xff]) => {
-            usvg::ImageKind::JPEG(data)
-        }
-        "image/webp" if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" => {
-            usvg::ImageKind::WEBP(data)
-        }
-        _ => return None,
-    };
-    let raw = match &kind {
-        usvg::ImageKind::PNG(bytes)
-        | usvg::ImageKind::JPEG(bytes)
-        | usvg::ImageKind::WEBP(bytes) => bytes.as_slice(),
-        _ => return None,
-    };
-    let probed = zgui_image::probe(raw).ok()?;
-    if probed.width == 0
-        || probed.height == 0
-        || probed.width > limits.max_dimension
-        || probed.height > limits.max_dimension
-    {
-        return None;
-    }
-    let pixels = u64::from(probed.width).checked_mul(u64::from(probed.height))?;
-    let max_total_pixels =
-        u64::from(limits.max_dimension).saturating_mul(u64::from(limits.max_dimension));
-    let next = total_pixels
-        .fetch_add(pixels, Ordering::Relaxed)
-        .saturating_add(pixels);
-    if next > max_total_pixels {
-        return None;
-    }
-    Some(kind)
-}
-
-fn svg_error(error: impl std::fmt::Display) -> DecodeError {
-    io::Error::new(io::ErrorKind::InvalidData, format!("invalid SVG: {error}")).into()
-}
-
-fn rasterize(tree: &usvg::Tree, long_edge: u32) -> Result<Decoded, DecodeError> {
-    let native = tree.size();
-    let native_long = native.width().max(native.height());
-    if !native.width().is_finite()
-        || !native.height().is_finite()
-        || native.width() <= 0.0
-        || native.height() <= 0.0
-        || !native_long.is_finite()
-        || native_long <= 0.0
-    {
-        return Err(DecodeError::Empty);
-    }
-    let max_px = long_edge.max(1) as f32;
-    let scale = max_px / native_long;
-    let width = (native.width() * scale).round().clamp(1.0, max_px) as u32;
-    let height = (native.height() * scale).round().clamp(1.0, max_px) as u32;
-    let scale_x = width as f32 / native.width();
-    let scale_y = height as f32 / native.height();
-    let mut pixmap = tiny_skia::Pixmap::new(width, height)
-        .ok_or_else(|| svg_error("could not allocate raster surface"))?;
-    resvg::render(
-        tree,
-        tiny_skia::Transform::from_scale(scale_x, scale_y),
-        &mut pixmap.as_mut(),
-    );
-    // tiny-skia already produces tightly packed, premultiplied RGBA.
-    Ok(Decoded {
-        size: Size::new(width, height),
-        texels: Arc::new(pixmap.take()),
-    })
-}
 
 #[cfg(test)]
 mod tests {
@@ -394,7 +235,8 @@ mod tests {
         assert!(err.to_string().contains("SVG image references"), "{err}");
 
         let mut many_images = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">"#);
-        for _ in 0..=MAX_SVG_EMBEDDED_IMAGES {
+        // One more than the 32 embedded rasters the SVG decoder accepts.
+        for _ in 0..33 {
             many_images.push_str(&format!(
                 r#"<image width="2" height="2" href="data:image/png;base64,{encoded}"/>"#
             ));

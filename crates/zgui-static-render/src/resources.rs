@@ -1,0 +1,285 @@
+use std::{
+    collections::{BTreeSet, HashMap},
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use zgui_image::{Decoded, Limits};
+use zgui_static_core::{
+    files::FilePrefixes,
+    svg::{SvgFonts, SvgImage},
+};
+use zgui_text::{FontData, FontSource};
+use zgui_text_parley::{FontSystem, FontSystemOptions, Rasteriser};
+
+use crate::wire::{Fault, FontMode, ResourceConfig, Result, StaticNode, Tag};
+
+// An atlas pads its tiles; leave two texels so the maximum decode fits an 8192px texture.
+const IMAGE_LIMITS: Limits = Limits {
+    max_dimension: 8190,
+};
+const LATIN: &[u8] = include_bytes!("../../../preview/fonts/NotoSans-Regular.ttf");
+const CJK: &[u8] = include_bytes!("../../../preview/fonts/NotoSansCJKsc-Regular.otf");
+
+#[derive(Debug)]
+pub(crate) struct Family {
+    name: String,
+    faces: Vec<Face>,
+}
+
+impl Serialize for Family {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut fields = serializer.serialize_struct("Family", 3)?;
+        fields.serialize_field("name", &self.name)?;
+        fields.serialize_field("family", &self.name)?;
+        fields.serialize_field("faces", &self.faces)?;
+        fields.end()
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct Face {
+    weight: f32,
+    style: &'static str,
+    stretch: f32,
+}
+
+pub(crate) struct Resources {
+    pub fonts: Arc<FontSystem>,
+    pub raster: Rasteriser,
+    pub families: Vec<Family>,
+    pub fingerprint: String,
+    svg_fonts: Arc<SvgFonts>,
+    image_prefixes: FilePrefixes,
+}
+
+impl Resources {
+    pub fn load(config: ResourceConfig) -> Result<Self> {
+        let live = matches!(config.font_mode, FontMode::Live);
+        // Hermetic searches are restricted to the files explicitly registered in this request.
+        let fonts = Arc::new(FontSystem::new(if live {
+            FontSystemOptions::with_system_fonts()
+        } else {
+            FontSystemOptions::registered_only()
+        }));
+        let mut directories = BTreeSet::new();
+        if live {
+            for dir in &config.font_dirs {
+                collect_fonts(dir, &mut directories)
+                    .map_err(|e| Fault::denied(format!("font directory {}: {e}", dir.display())))?;
+            }
+        }
+        let mut files = Vec::new();
+        let mut fingerprint = Sha256::new();
+        fingerprint.update([u8::from(live)]);
+        for path in &directories {
+            let data = read_font(path)?;
+            register(&fonts, &mut fingerprint, &data, &[])?;
+            files.push((data, &[][..]));
+        }
+        for file in &config.font_files {
+            let data = read_font(&file.path)?;
+            register(&fonts, &mut fingerprint, &data, &file.aliases)?;
+            files.push((data, file.aliases.as_slice()));
+        }
+        if !live && files.is_empty() {
+            for bytes in [LATIN, CJK] {
+                let data: FontData = Arc::new(bytes);
+                register(&fonts, &mut fingerprint, &data, &[])?;
+                files.push((data, &[][..]));
+            }
+        }
+        let families: Vec<_> = fonts
+            .list_families()
+            .into_iter()
+            .map(|item| Family {
+                name: item.family,
+                faces: item
+                    .faces
+                    .into_iter()
+                    .map(|face| Face {
+                        weight: face.weight,
+                        style: face.style.as_css_str(),
+                        stretch: face.stretch,
+                    })
+                    .collect(),
+            })
+            .collect();
+        if live {
+            // Explicit faces are hashed by content; include the observed system inventory in live mode.
+            for f in &families {
+                hash_bytes(&mut fingerprint, f.name.as_bytes());
+                for face in &f.faces {
+                    fingerprint.update(face.weight.to_le_bytes());
+                    fingerprint.update(face.stretch.to_le_bytes());
+                    hash_bytes(&mut fingerprint, face.style.as_bytes());
+                }
+            }
+        }
+        let svg_fonts = SvgFonts::with_aliases(live, files);
+        let raster = Rasteriser::new(Arc::clone(&fonts));
+        Ok(Self {
+            fonts,
+            raster,
+            families,
+            svg_fonts,
+            fingerprint: format!("{:x}", fingerprint.finalize()),
+            image_prefixes: FilePrefixes::new(&config.allowed_image_prefixes),
+        })
+    }
+
+    pub fn load_images(&self, root: &StaticNode) -> Images {
+        let mut images = HashMap::new();
+        let mut pending = vec![root];
+        while let Some(node) = pending.pop() {
+            pending.extend(&node.children);
+            if node.tag == Tag::Image
+                && let Some(src) = node.src.as_ref().or_else(|| node.attrs.get("src"))
+                && !images.contains_key(src)
+            {
+                let handle = images.len() as u64 + 1;
+                images.insert(
+                    src.clone(),
+                    self.load_image(src).map(|data| Image { handle, data }),
+                );
+            }
+        }
+        images
+    }
+
+    fn load_image(&self, src: &str) -> std::result::Result<ImageData, String> {
+        let bytes = self
+            .image_prefixes
+            .read(src)
+            .map_err(|err| err.to_string())?;
+        if let Some(svg) = SvgImage::sniff(&bytes, IMAGE_LIMITS, Some(&self.svg_fonts)) {
+            return svg
+                .map(|svg| ImageData::Svg(Box::new(svg)))
+                .map_err(|err| err.to_string());
+        }
+        // Decode during preparation so corrupt data cannot publish a speculative natural size.
+        let natural = zgui_image::probe(&bytes).map_err(|err| err.to_string())?;
+        let validation_edge = zgui_static_core::image_decode_class(
+            1,
+            Some(natural.width.max(natural.height)),
+            false,
+            IMAGE_LIMITS.max_dimension,
+        );
+        let decoded = zgui_image::decode_scaled(&bytes, validation_edge, IMAGE_LIMITS)
+            .map_err(|err| err.to_string())?;
+        // Small images already hold the largest variant; they never need their encoded bytes again.
+        let encoded = (validation_edge < natural.width.max(natural.height)).then_some(bytes);
+        Ok(ImageData::Raster {
+            decoded,
+            encoded,
+            natural,
+            validation_edge,
+        })
+    }
+}
+
+fn hash_bytes(hash: &mut Sha256, bytes: &[u8]) {
+    hash.update((bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
+fn register(
+    fonts: &FontSystem,
+    hash: &mut Sha256,
+    bytes: &FontData,
+    aliases: &[String],
+) -> Result<()> {
+    let err = |e: zgui_text::FontError| Fault::denied(format!("font registration: {e}"));
+    fonts.register(Arc::clone(bytes), None).map_err(err)?;
+    hash_bytes(hash, bytes.as_ref().as_ref());
+    hash.update((aliases.len() as u64).to_le_bytes());
+    for alias in aliases {
+        fonts
+            .register(Arc::clone(bytes), Some(zgui_interned::Ident::new(alias)))
+            .map_err(err)?;
+        hash_bytes(hash, alias.as_bytes());
+    }
+    Ok(())
+}
+
+fn read_font(path: &Path) -> Result<FontData> {
+    let denied = |e| Fault::denied(format!("font {}: {e}", path.display()));
+    if !fs::metadata(path).map_err(denied)?.is_file() {
+        return Err(Fault::denied(format!(
+            "font {} is not a regular file",
+            path.display()
+        )));
+    }
+    Ok(Arc::new(fs::read(path).map_err(denied)?))
+}
+
+fn collect_fonts(dir: &Path, paths: &mut BTreeSet<PathBuf>) -> io::Result<()> {
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| {
+                        ["ttf", "otf", "ttc", "otc"]
+                            .into_iter()
+                            .any(|kind| ext.eq_ignore_ascii_case(kind))
+                    })
+            {
+                paths.insert(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) type Images = HashMap<String, std::result::Result<Image, String>>;
+
+pub(crate) struct Image {
+    pub handle: u64,
+    pub data: ImageData,
+}
+
+pub(crate) enum ImageData {
+    Raster {
+        decoded: Decoded,
+        encoded: Option<Vec<u8>>,
+        natural: zgui_geom::Size<u32, zgui_geom::Device>,
+        validation_edge: u32,
+    },
+    Svg(Box<SvgImage>),
+}
+
+impl ImageData {
+    pub fn natural(&self) -> zgui_geom::Size<u32, zgui_geom::Device> {
+        match self {
+            Self::Raster { natural, .. } => *natural,
+            Self::Svg(svg) => svg.rounded_size(),
+        }
+    }
+
+    pub fn intrinsic(&self) -> zgui_dom::host::replaced::Intrinsic {
+        use zgui_dom::host::replaced::Intrinsic;
+        use zgui_geom::{CssPx, Size};
+        let natural = self.natural();
+        let (width, height) = (natural.width as f32, natural.height as f32);
+        Intrinsic {
+            size: Some(Size::new(CssPx(width), CssPx(height))),
+            ratio: Some(width / height),
+            baseline: None,
+        }
+    }
+}

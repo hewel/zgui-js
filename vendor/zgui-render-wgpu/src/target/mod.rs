@@ -7,5 +7,4 @@ pub mod marks;
 pub mod native;
 pub mod scale;
 pub mod scene_texture;
-pub mod surface_cache;
 pub mod swapchain;

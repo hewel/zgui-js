@@ -53,8 +53,6 @@ test("tools/test-vendor.mjs stays in parity with Cargo.toml excludes, vendor/*/t
   assert.ok(excludeMatch, "Cargo.toml must declare [workspace] exclude");
   for (const entry of excludeMatch[1].matchAll(/"vendor\/([^"]+)"/g)) {
     const crate = entry[1];
-    // zgui-view has no unit/integration tests registered directly (covered through zgui-view-dom).
-    if (crate === "zgui-view") continue;
     assert.ok(
       registeredCrates.has(crate),
       `Vendored crate vendor/${crate} is missing from tools/test-vendor.mjs`,

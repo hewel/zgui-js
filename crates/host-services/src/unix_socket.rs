@@ -16,6 +16,7 @@ use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg, sockopt,
 };
+use serde::Deserialize;
 use std::{
     collections::VecDeque,
     fmt, fs,
@@ -42,6 +43,11 @@ const IMAGE_KIND: u8 = 0x01;
 const STREAM_KIND: u8 = 0x02;
 /// Length frame kind for host-to-peer descriptor transfers.
 pub const HANDOFF_KIND: u8 = 0x03;
+const RAW_IMAGE_KIND: u8 = 0x04;
+const MAX_RAW_IMAGE_HEADER: usize = 4096;
+const MAX_RAW_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const RAW_IMAGE_SEALS: libc::c_int =
+    libc::F_SEAL_SEAL | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW | libc::F_SEAL_WRITE;
 /// Maximum number of handoff descriptors waiting for transfer on one socket.
 pub const MAX_INFLIGHT_HANDOFF_FDS: usize = 32;
 const HANDOFF_VERSION: u8 = 1;
@@ -59,7 +65,7 @@ pub enum HandoffDescriptorRole {
 pub enum Framing {
     /// UTF-8 text terminated by LF, which is not part of the delivered text.
     Line,
-    /// A big-endian `u32` byte count including a kind byte (text, image or opted-in frame submit).
+    /// A big-endian `u32` byte count including a kind byte.
     Length,
 }
 
@@ -91,10 +97,29 @@ pub enum Event {
     Message(String),
     /// A length frame tagged as image data; image decoding occurs separately.
     Image(Arc<[u8]>),
+    /// An opted-in, immutable raw image received outside the JavaScript heap.
+    RawImage(RawSocketImage),
     /// The first pending submission opened this stream ID.
     FrameStream(u64),
     /// The final notification, with an error for abnormal closure.
     Close(Option<ServiceError>),
+}
+
+/// A tightly packed, top-row-first, premultiplied sRGB RGBA8 raster from the peer.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RawSocketImage {
+    /// The request correlation token chosen by the consumer.
+    pub ticket: String,
+    /// The producer's identity for the raster.
+    pub raster_key: String,
+    /// Pixel width.
+    pub width: u32,
+    /// Pixel height.
+    pub height: u32,
+    /// Always true for this wire format.
+    pub premultiplied: bool,
+    /// Exactly four bytes per pixel, without row padding.
+    pub pixels: Arc<[u8]>,
 }
 
 /// A bounded Unix connection owned by one caller.
@@ -141,13 +166,25 @@ impl Socket {
         framing: Framing,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Self> {
-        Self::start(path, framing, None, wake)
+        Self::start(path, framing, None, false, wake)
+    }
+
+    /// Starts a length-framed connection which accepts sealed raw image descriptors.
+    ///
+    /// # Errors
+    /// Returns the same setup errors as [`Self::connect`].
+    pub fn connect_raw_images(
+        path: PathBuf,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Self> {
+        Self::start(path, Framing::Length, None, true, wake)
     }
 
     /// Starts a length-framed connection which accepts SCM_RIGHTS frame submissions.
     ///
     /// Pass the same budget to all frame sockets in the session. `None` advertises memfd
     /// only; otherwise `modifiers` lists the renderer's supported imports.
+    /// `accept_raw_images` also admits independent sealed raw images on the connection.
     ///
     /// # Errors
     /// Returns the same setup errors as [`Self::connect`].
@@ -155,16 +192,18 @@ impl Socket {
         path: PathBuf,
         budget: FrameBudget,
         modifiers: Option<Modifiers>,
+        accept_raw_images: bool,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Self> {
         let frames = Arc::new(frame_stream::Endpoint::new(budget, modifiers, wake.clone()));
-        Self::start(path, Framing::Length, Some(frames), wake)
+        Self::start(path, Framing::Length, Some(frames), accept_raw_images, wake)
     }
 
     fn start(
         path: PathBuf,
         framing: Framing,
         frames: Option<Arc<frame_stream::Endpoint>>,
+        accept_raw_images: bool,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> io::Result<Self> {
         if !path.is_absolute() || path.as_os_str().as_bytes().contains(&0) {
@@ -178,7 +217,11 @@ impl Socket {
         let worker_frames = frames.clone();
         let worker = Worker::start(
             "zgui-unix-socket",
-            MAX_MESSAGE_BYTES,
+            if accept_raw_images {
+                MAX_RAW_IMAGE_BYTES
+            } else {
+                MAX_MESSAGE_BYTES
+            },
             wake,
             move |publisher| {
                 let result = connect_and_serve(
@@ -186,6 +229,7 @@ impl Socket {
                     framing,
                     &worker_outgoing,
                     worker_frames.as_ref(),
+                    accept_raw_images,
                     publisher,
                 );
                 if let Some(frames) = worker_frames {
@@ -324,6 +368,7 @@ fn connect_and_serve(
     framing: Framing,
     outgoing: &Mutex<Outgoing>,
     frames: Option<&Arc<frame_stream::Endpoint>>,
+    accept_raw_images: bool,
     publisher: &Publisher<Event>,
 ) -> Result<(), ServiceError> {
     if publisher.stopped() {
@@ -360,7 +405,14 @@ fn connect_and_serve(
             }
         }
     }
-    serve(&stream, framing, outgoing, frames, publisher)
+    serve(
+        &stream,
+        framing,
+        outgoing,
+        frames,
+        accept_raw_images,
+        publisher,
+    )
 }
 
 pub(super) fn nonblocking_connect(path: &Path) -> io::Result<(UnixStream, bool)> {
@@ -417,11 +469,13 @@ fn serve(
     framing: Framing,
     outgoing: &Mutex<Outgoing>,
     frames: Option<&Arc<frame_stream::Endpoint>>,
+    accept_raw_images: bool,
     publisher: &Publisher<Event>,
 ) -> Result<(), ServiceError> {
     let mut buffer = [0; 8192];
     let (mut start, mut end) = (0, 0);
     let mut decoder = Decoder::new(framing);
+    let accept_descriptors = frames.is_some() || accept_raw_images;
     let mut pending_event = None;
     let mut outgoing_frame = frames
         .map(|frames| Frame::new(frames.hello(), framing, STREAM_KIND))
@@ -448,10 +502,14 @@ fn serve(
             && frames.is_none_or(|frames| frames.allow_receive())
         {
             if start == end {
-                let limit = frames.map_or(buffer.len(), |_| decoder.recv_limit().min(buffer.len()));
+                let limit = if accept_descriptors {
+                    decoder.recv_limit().min(buffer.len())
+                } else {
+                    buffer.len()
+                };
                 match receive(stream, &mut buffer[..limit]) {
                     Ok((_, fds))
-                        if !fds.is_empty() && (frames.is_none() || decoder.is_partial()) =>
+                        if !fds.is_empty() && (!accept_descriptors || decoder.is_partial()) =>
                     {
                         return Err(protocol(
                             "SCM_RIGHTS must accompany the first byte of an opted-in frame",
@@ -481,7 +539,8 @@ fn serve(
                 }
             }
             if start != end {
-                let (consumed, event) = decoder.read(&buffer[start..end], frames)?;
+                let (consumed, event) =
+                    decoder.read(&buffer[start..end], frames, accept_raw_images)?;
                 start += consumed;
                 pending_event =
                     event.and_then(|(event, bytes)| publisher.offer(event, bytes).err());
@@ -729,6 +788,7 @@ enum FrameKind {
     Text,
     Image,
     Stream,
+    RawImage,
 }
 
 impl Decoder {
@@ -754,7 +814,7 @@ impl Decoder {
         let header = self
             .length
             .as_ref()
-            .expect("frame streams use length framing");
+            .expect("descriptor reception uses length framing");
         match (header.filled, header.kind) {
             (0, _) => 1,
             (1..4, _) => 4 - header.filled,
@@ -767,6 +827,7 @@ impl Decoder {
         &mut self,
         input: &[u8],
         endpoint: Option<&Arc<frame_stream::Endpoint>>,
+        accept_raw_images: bool,
     ) -> Result<Decoded, ServiceError> {
         if let Some(header) = &mut self.length {
             let mut consumed = 0;
@@ -801,6 +862,10 @@ impl Decoder {
                         STREAM_KIND => {
                             return Err(protocol("frame streams were not enabled on this socket"));
                         }
+                        RAW_IMAGE_KIND if accept_raw_images => FrameKind::RawImage,
+                        RAW_IMAGE_KIND => {
+                            return Err(protocol("raw images were not enabled on this socket"));
+                        }
                         _ => {
                             return Err(ServiceError::new(
                                 "InvalidMessage",
@@ -808,14 +873,25 @@ impl Decoder {
                             ));
                         }
                     };
-                    if matches!(kind, FrameKind::Stream) {
-                        if self.fds.is_empty() || header.size > frame_stream::MAX_HEADER {
-                            return Err(protocol(
-                                "frame submit requires descriptors and bounded header data",
-                            ));
+                    match kind {
+                        FrameKind::Stream => {
+                            if self.fds.is_empty() || header.size > frame_stream::MAX_HEADER {
+                                return Err(protocol(
+                                    "frame submit requires descriptors and bounded header data",
+                                ));
+                            }
                         }
-                    } else if !self.fds.is_empty() {
-                        return Err(protocol("SCM_RIGHTS sent with a non-frame message"));
+                        FrameKind::RawImage => {
+                            if self.fds.len() != 1 || header.size > MAX_RAW_IMAGE_HEADER {
+                                return Err(protocol(
+                                    "raw image requires one descriptor and at most 4096 header bytes",
+                                ));
+                            }
+                        }
+                        FrameKind::Text | FrameKind::Image if !self.fds.is_empty() => {
+                            return Err(protocol("SCM_RIGHTS sent with a non-descriptor message"));
+                        }
+                        FrameKind::Text | FrameKind::Image => {}
                     }
                     header.kind = Some(kind);
                     kind
@@ -837,6 +913,12 @@ impl Decoder {
                     ServiceError::new("InvalidUtf8", "Unix socket text frame is not valid UTF-8")
                 })?),
                 FrameKind::Image => Event::Image(Arc::from(payload)),
+                FrameKind::RawImage => {
+                    let fd = self.fds.pop().expect("raw image requires one descriptor");
+                    let image = read_raw_image(&payload, fd)?;
+                    let bytes = image.pixels.len();
+                    return Ok((consumed, Some((Event::RawImage(image), bytes))));
+                }
                 FrameKind::Stream => {
                     let endpoint = endpoint.expect("stream kind requires an opted-in connection");
                     let frame =
@@ -868,6 +950,89 @@ impl Decoder {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RawImageHeader {
+    version: u32,
+    ticket: String,
+    raster_key: String,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: String,
+    byte_length: u64,
+}
+
+fn read_raw_image(payload: &[u8], fd: OwnedFd) -> Result<RawSocketImage, ServiceError> {
+    let header: RawImageHeader =
+        serde_json::from_slice(payload).map_err(|_| protocol("invalid raw image header"))?;
+    if header.version != 1 || header.ticket.is_empty() || header.format != "rgba8_srgb_premul" {
+        return Err(protocol("invalid raw image version, ticket or format"));
+    }
+    if !(1..=8192).contains(&header.width)
+        || !(1..=8192).contains(&header.height)
+        || header.width.checked_mul(4) != Some(header.stride)
+        || u64::from(header.stride).checked_mul(u64::from(header.height))
+            != Some(header.byte_length)
+    {
+        return Err(protocol(
+            "invalid raw image dimensions, stride or byte length",
+        ));
+    }
+    if header.byte_length > MAX_RAW_IMAGE_BYTES as u64 {
+        return Err(too_large());
+    }
+    // SAFETY: fd is owned and F_GET_SEALS takes no third argument.
+    let seals = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GET_SEALS) };
+    if seals < 0 || seals & RAW_IMAGE_SEALS != RAW_IMAGE_SEALS {
+        return Err(protocol("raw image requires an immutable sealed memfd"));
+    }
+    let file = fs::File::from(fd);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() < header.byte_length {
+        return Err(protocol("raw image exceeds its regular file size"));
+    }
+
+    // Read into the shared allocation itself rather than copying a Vec into an Arc.
+    let mut pixels = Arc::<[u8]>::new_uninit_slice(header.byte_length as usize);
+    let buffer = Arc::get_mut(&mut pixels).expect("image allocation has a single owner");
+    let mut offset = 0;
+    while offset < buffer.len() {
+        let remaining = &mut buffer[offset..];
+        // SAFETY: pread initializes at most remaining.len() bytes of the writable slice.
+        let read = unsafe {
+            libc::pread(
+                file.as_raw_fd(),
+                remaining.as_mut_ptr().cast(),
+                remaining.len(),
+                offset as libc::off_t,
+            )
+        };
+        if read == 0 {
+            return Err(protocol("raw image descriptor ended before byteLength"));
+        }
+        if read < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error.into());
+        }
+        offset += read as usize;
+    }
+    drop(file);
+    // SAFETY: pread initialized the entire slice, starting at offset zero.
+    let pixels = unsafe { pixels.assume_init() };
+    Ok(RawSocketImage {
+        ticket: header.ticket,
+        raster_key: header.raster_key,
+        width: header.width,
+        height: header.height,
+        premultiplied: true,
+        pixels,
+    })
+}
+
 fn too_large() -> ServiceError {
     ServiceError::new("TooLarge", "Unix socket message exceeds the byte limit")
 }
@@ -881,7 +1046,10 @@ mod tests {
     };
     use std::{
         io::Read,
-        os::unix::{fs::symlink, net::UnixListener},
+        os::unix::{
+            fs::{FileExt, symlink},
+            net::UnixListener,
+        },
         thread,
         time::{Duration, Instant},
     };
@@ -1257,6 +1425,130 @@ mod tests {
             panic!("8 MiB of length-framed text must be delivered");
         };
         assert!(message == payload, "preserve data across partial reads");
+    }
+
+    fn raw_memfd(size: u64, sealed: bool) -> fs::File {
+        use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
+
+        let file =
+            fs::File::from(memfd_create("zgui-raw-image-test", MemfdFlags::ALLOW_SEALING).unwrap());
+        file.set_len(size).unwrap();
+        (&file).write_all(&[0x40, 0x20, 0x10, 0x80]).unwrap();
+        file.write_at(&[0x10, 0x20, 0x30, 0xff], size - 4).unwrap();
+        if sealed {
+            fcntl_add_seals(
+                &file,
+                SealFlags::SEAL | SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE,
+            )
+            .unwrap();
+        }
+        file
+    }
+
+    fn raw_header(width: u32, height: u32, stride: u32) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1, "ticket": "t-1", "rasterKey": "stage/frame",
+            "width": width, "height": height, "stride": stride,
+            "format": "rgba8_srgb_premul", "byteLength": u64::from(stride) * u64::from(height)
+        }))
+        .unwrap()
+    }
+
+    fn send_with_rights(mut peer: &UnixStream, kind: u8, body: &[u8], file: &fs::File, at: usize) {
+        let mut wire = ((body.len() as u32) + 1).to_be_bytes().to_vec();
+        wire.push(kind);
+        wire.extend_from_slice(body);
+        peer.write_all(&wire[..at]).unwrap();
+        let mut space = [mem::MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        let rights = [file.as_fd()];
+        assert!(control.push(SendAncillaryMessage::ScmRights(&rights)));
+        assert_eq!(
+            sendmsg(
+                peer,
+                &[IoSlice::new(&wire[at..at + 1])],
+                &mut control,
+                SendFlags::NOSIGNAL
+            )
+            .unwrap(),
+            1
+        );
+        // A rejected frame can close the socket before this write.
+        if let Err(error) = peer.write_all(&wire[at + 1..]) {
+            assert!(matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            ));
+        }
+    }
+
+    #[test]
+    fn raw_image_accepts_large_sealed_pixels_at_offset_zero_between_text_frames() {
+        let dir = TempDir::new();
+        let path = dir.join("peer.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (wake, inbox) = waiter();
+        let socket = Socket::connect_raw_images(path, wake).unwrap();
+        let mut peer = accept(&listener);
+        let len = 2560 * 1440 * 4;
+        let file = raw_memfd(len as u64, true);
+        peer.write_all(b"\0\0\0\x07\0before").unwrap();
+        send_with_rights(&peer, 4, &raw_header(2560, 1440, 10240), &file, 0);
+        drop(file);
+        peer.write_all(b"\0\0\0\x06\0after").unwrap();
+
+        assert_eq!(
+            observe(&inbox, || socket.try_recv()),
+            Event::Message("before".into())
+        );
+        let Event::RawImage(image) = observe(&inbox, || socket.try_recv()) else {
+            panic!("expected the sealed raster between the text messages");
+        };
+        assert_eq!((&*image.ticket, &*image.raster_key), ("t-1", "stage/frame"));
+        assert_eq!((image.width, image.height), (2560, 1440));
+        assert!(image.premultiplied);
+        assert_eq!(image.pixels.len(), len);
+        assert_eq!(image.pixels[..4], [0x40, 0x20, 0x10, 0x80]);
+        assert_eq!(image.pixels[len - 4..], [0x10, 0x20, 0x30, 0xff]);
+        assert_eq!(
+            observe(&inbox, || socket.try_recv()),
+            Event::Message("after".into())
+        );
+    }
+
+    #[test]
+    fn raw_image_rejects_unsealed_bad_layout_late_or_unsolicited_rights() {
+        let valid = raw_header(2, 2, 8);
+        for (opt_in, sealed, kind, header, at, code) in [
+            (false, true, 4, valid.clone(), 0, "E_PROTOCOL"),
+            (true, false, 4, valid.clone(), 0, "E_PROTOCOL"),
+            (true, true, 4, raw_header(2, 2, 4), 0, "E_PROTOCOL"),
+            (true, true, 4, raw_header(0, 2, 0), 0, "E_PROTOCOL"),
+            (true, true, 4, raw_header(8193, 2, 32772), 0, "E_PROTOCOL"),
+            (true, true, 4, raw_header(8192, 8192, 32768), 0, "TooLarge"),
+            (true, true, 4, raw_header(3, 2, 12), 0, "E_PROTOCOL"),
+            (true, true, 4, vec![b' '; 4097], 0, "E_PROTOCOL"),
+            (true, true, 4, valid.clone(), 1, "E_PROTOCOL"),
+            (true, true, 0, b"text".to_vec(), 0, "E_PROTOCOL"),
+            (true, true, 1, b"image".to_vec(), 0, "E_PROTOCOL"),
+        ] {
+            let dir = TempDir::new();
+            let path = dir.join("peer.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let (wake, inbox) = waiter();
+            let socket = if opt_in {
+                Socket::connect_raw_images(path, wake)
+            } else {
+                Socket::connect(path, Framing::Length, wake)
+            }
+            .unwrap();
+            let peer = accept(&listener);
+            send_with_rights(&peer, kind, &header, &raw_memfd(16, sealed), at);
+            let Event::Close(Some(error)) = observe(&inbox, || socket.try_recv()) else {
+                panic!("invalid raw frame must close without a delivery");
+            };
+            assert_eq!(error.code, code);
+        }
     }
 
     #[test]

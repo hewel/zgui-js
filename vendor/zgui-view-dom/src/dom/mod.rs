@@ -8,7 +8,7 @@ mod query;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use zgui_dom::{Document, EverythingMatters, NodeIndex, NodeKey, StyleFilter};
 use zgui_interned::{AttrName, ElementName};
 use zgui_view::{DocumentId, NodeId, TransformOverride};
@@ -94,14 +94,6 @@ pub struct DocumentDom {
     transform_overrides: RefCell<FxHashMap<NodeKey, TransformOverride>>,
     /// Nodes whose imperative transform override changed since the last frame drained them.
     pending_transform_overrides: RefCell<Vec<NodeKey>>,
-    /// Nodes opted into persistent GPU surface caching.
-    surface_cache_enabled: RefCell<FxHashSet<NodeKey>>,
-    /// Monotonic invalidation generation per node for GPU surface cache residency checks.
-    surface_cache_generations: RefCell<FxHashMap<NodeKey, u64>>,
-    /// Next generation number assigned to a surface cache toggle or invalidation.
-    surface_cache_clock: Cell<u64>,
-    /// Nodes whose GPU surface cache opt-in or invalidation changed since the last frame.
-    pending_surface_cache_changes: RefCell<Vec<NodeKey>>,
 }
 
 /// What [`DocumentDom::set_attribute_hook`] installs.
@@ -147,10 +139,6 @@ impl DocumentDom {
             attribute_hook: RefCell::new(None),
             transform_overrides: RefCell::new(FxHashMap::default()),
             pending_transform_overrides: RefCell::new(Vec::new()),
-            surface_cache_enabled: RefCell::new(FxHashSet::default()),
-            surface_cache_generations: RefCell::new(FxHashMap::default()),
-            surface_cache_clock: Cell::new(0),
-            pending_surface_cache_changes: RefCell::new(Vec::new()),
         }
     }
 
@@ -394,15 +382,6 @@ impl DocumentDom {
         self.pending_transform_overrides
             .borrow_mut()
             .retain(|key| store.index_of(*key).is_some());
-        self.surface_cache_enabled
-            .borrow_mut()
-            .retain(|key| store.index_of(*key).is_some());
-        self.surface_cache_generations
-            .borrow_mut()
-            .retain(|key, _| store.index_of(*key).is_some());
-        self.pending_surface_cache_changes
-            .borrow_mut()
-            .retain(|key| store.index_of(*key).is_some());
     }
 
     /// Writes or clears an imperative transform override without invalidating styles or layout.
@@ -428,42 +407,6 @@ impl DocumentDom {
         }
     }
 
-    /// Enables or disables GPU surface caching for `node`.
-    pub(crate) fn write_surface_cache(&self, node: NodeId, enabled: bool) {
-        let Some(index) = self.live_index_of(node) else {
-            return;
-        };
-        let key = self.document.borrow().store().key_of(index);
-        let changed = {
-            let mut set = self.surface_cache_enabled.borrow_mut();
-            if enabled { set.insert(key) } else { set.remove(&key) }
-        };
-        if changed {
-            self.bump_surface_cache_generation(key);
-        }
-    }
-
-    /// Marks any GPU surface cache tiles for `node` invalid so they re-render on the next paint.
-    pub(crate) fn mark_surface_cache_invalid(&self, node: NodeId) {
-        let Some(index) = self.live_index_of(node) else {
-            return;
-        };
-        let key = self.document.borrow().store().key_of(index);
-        self.bump_surface_cache_generation(key);
-    }
-
-    fn bump_surface_cache_generation(&self, key: NodeKey) {
-        let next = self.surface_cache_clock.get().wrapping_add(1).max(1);
-        self.surface_cache_clock.set(next);
-        self.surface_cache_generations.borrow_mut().insert(key, next);
-        let mut pending = self.pending_surface_cache_changes.borrow_mut();
-        if !pending.contains(&key) {
-            pending.push(key);
-        }
-        self.revision.set(self.revision.get().wrapping_add(1));
-        self.document.borrow().request_redraw();
-    }
-
     /// Drains nodes whose imperative transform override changed since the previous frame.
     pub fn take_pending_transform_overrides(&self) -> Vec<NodeKey> {
         core::mem::take(&mut *self.pending_transform_overrides.borrow_mut())
@@ -484,38 +427,6 @@ impl DocumentDom {
             map.iter().map(|(&k, &v)| (k, v)).collect();
         entries.sort_unstable_by_key(|(k, _)| *k);
         entries
-    }
-
-    /// Drains nodes whose GPU surface cache opt-in or invalidation generation changed.
-    pub fn take_pending_surface_cache_changes(&self) -> Vec<NodeKey> {
-        core::mem::take(&mut *self.pending_surface_cache_changes.borrow_mut())
-    }
-
-    /// Whether `key` is currently opted into persistent GPU surface caching.
-    pub fn is_surface_cache_enabled(&self, key: NodeKey) -> bool {
-        self.surface_cache_enabled.borrow().contains(&key)
-    }
-
-    /// Current explicit invalidation generation for `key` (`0` if never toggled/invalidated).
-    pub fn surface_cache_generation(&self, key: NodeKey) -> u64 {
-        self.surface_cache_generations
-            .borrow()
-            .get(&key)
-            .copied()
-            .unwrap_or(0)
-    }
-
-    /// Snapshot of currently enabled surface-cache node keys and their explicit generations.
-    pub fn surface_cache_entries(&self) -> Vec<(NodeKey, u64)> {
-        let enabled = self.surface_cache_enabled.borrow();
-        if enabled.is_empty() {
-            return Vec::new();
-        }
-        let gens = self.surface_cache_generations.borrow();
-        enabled
-            .iter()
-            .map(|&key| (key, gens.get(&key).copied().unwrap_or(0)))
-            .collect()
     }
 
     /// The window's root and its overlay layers.

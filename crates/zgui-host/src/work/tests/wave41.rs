@@ -12,7 +12,7 @@ use crate::{
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
-    io::{self, Read},
+    io::{self, Read, Write},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::net::{UnixListener, UnixStream},
@@ -404,6 +404,98 @@ fn fixture_handoff_matches_wire_order_and_rechecks_closed_or_unreadable_sources(
         .assert_calls("sockets", "sendDescriptorHandoff", 1, None)
         .unwrap();
     runtime.finalize().unwrap();
+}
+
+#[test]
+fn raw_socket_image_handles_keep_native_bytes_and_release_their_separate_lease() {
+    use host_services::unix_socket::{Event, RawSocketImage};
+    use zgui::runtime::image_policy::BlobEntry;
+
+    let temp = Assets::new();
+    let path = temp.0.canonicalize().unwrap().join("raster.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let caps = Capabilities { unix_sockets: vec![path.to_str().unwrap().into()], ..Default::default() };
+    let resolved = ResolvedCapabilities::live(&caps, &Default::default(), |_| None).unwrap();
+    let mut session = Session::from_work(WorkSession {
+        package: None,
+        capabilities: Arc::new(caps),
+        generation: 9,
+        assets: AssetSource::Live(host_services::Executor::new(1, 8).unwrap()),
+        fonts: zgui::app::Fonts::shipped_only(),
+        offscreen_capture_supported: false,
+        resolved,
+        launch: Default::default(),
+    });
+    session.work.mounted();
+    assert_eq!(session.script(&format!(r#"
+        const path = {};
+        const services = __zguiServices;
+        const images = [];
+        let closeCode;
+        let invalidCode;
+        try {{
+            services.connectUnixSocket(path, {{ framing: 'line', acceptRawImages: true, onMessage() {{}} }});
+        }} catch (err) {{ invalidCode = err.code; }}
+        const socket = services.connectUnixSocket(path, {{
+            framing: 'length', acceptRawImages: true,
+            onMessage() {{}}, onRawImage(delivery) {{ images.push(delivery); }},
+            onClose(error) {{ closeCode = error?.code; }},
+        }});
+        invalidCode;
+    "#, json!(path))), "InvalidArgument");
+    let deadline = Instant::now() + DEADLINE;
+    let mut peer = loop {
+        match listener.accept() {
+            Ok((peer, _)) => break peer,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::yield_now();
+            }
+            Err(error) => panic!("cannot accept raster client: {error}"),
+        }
+    };
+    // Obtain the real socket registration. Inject validated worker events at the Work
+    // boundary to exercise a full 256 MiB lease using one native allocation.
+    peer.write_all(b"\0\0\0\x01\0").unwrap();
+    let id = loop {
+        if let Some(event) = session.work.next_external() {
+            let crate::work::external::Event::Socket(id, Event::Message(_)) = event else {
+                panic!("expected a text event on the live socket");
+            };
+            break id;
+        }
+        session.wakes.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+    };
+    let pixels: Arc<[u8]> = Arc::from(vec![0; 4096 * 4096 * 4]);
+    let receive = |session: &mut Session, ticket: &str| {
+        let image = RawSocketImage {
+            ticket: ticket.into(), raster_key: "artboard".into(), width: 4096, height: 4096,
+            premultiplied: true, pixels: Arc::clone(&pixels),
+        };
+        session.engine.with_context(|ctx| {
+            session.work.settle_external(&ctx, crate::work::external::Event::Socket(id, Event::RawImage(image)))
+        }).unwrap();
+    };
+    for ticket in ["first", "second", "third", "fourth"] {
+        receive(&mut session, ticket);
+    }
+    assert_eq!(session.script("JSON.stringify(images.map(({ticket,rasterKey,width,height}) => [ticket,rasterKey,width,height])[0])"),
+        r#"["first","artboard",4096,4096]"#);
+    let src = session.script("images[0].handle.src");
+    let Some(BlobEntry::RawRgba(blob)) = session.work.image_blobs().lookup_entry(&src) else {
+        panic!("the JS handle must point to a native raw image");
+    };
+    assert!(blob.premultiplied && Arc::ptr_eq(&blob.pixels, &pixels));
+    assert_eq!(session.work.image_blobs().len(), 4);
+    session.script("images[0].handle.release(); images[0].handle.release(); 'released'");
+    assert!(session.work.image_blobs().lookup_entry(&src).is_none());
+    receive(&mut session, "replacement");
+    receive(&mut session, "over-budget");
+    assert_eq!(session.script("[closeCode, ...images.map(({ticket}) => ticket)].join(',')"),
+        "TooLarge,first,second,third,fourth,replacement");
+    assert_eq!(session.work.image_blobs().len(), 4, "rejected pixels must not become a handle");
+    session.script("for (const {handle} of images) handle.release(); 'done'");
+    assert!(session.work.image_blobs().is_empty());
 }
 
 #[test]

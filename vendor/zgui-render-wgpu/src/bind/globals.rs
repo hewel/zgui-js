@@ -92,13 +92,6 @@ impl Globals {
         self
     }
 
-    /// The same block, for a target whose first texel maps to the exact device coordinate
-    /// `(origin_x, origin_y)`.
-    pub fn with_origin_f32(mut self, origin_x: f32, origin_y: f32) -> Self {
-        self.origin = [origin_x, origin_y, 0.0, 0.0];
-        self
-    }
-
     /// The same block, telling application effects what frame they are drawing in.
     pub fn with_frame(mut self, clock: FrameClock) -> Self {
         self.frame = clock.to_lane();

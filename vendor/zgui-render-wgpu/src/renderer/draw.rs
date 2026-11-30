@@ -309,11 +309,6 @@ impl Renderer for WgpuRenderer {
             counter::bump(Counter::VectorFramesDropped);
         }
         self.groups.release_all();
-        for &(tile_id, valid_local, has_vectors) in &plan.captured_tiles {
-            if !(dropped && has_vectors) {
-                self.surface_tiles.mark_captured(tile_id, valid_local);
-            }
-        }
         if plan.deferred > 0 {
             tracing::debug!(
                 composites = plan.deferred,
@@ -420,12 +415,11 @@ impl Renderer for WgpuRenderer {
             // composed target it *is* releasable: a window that stops scrolling never needs it
             // again, and it is the size of one.
             resident: self.groups.bytes()
-                + self.surface_tiles.bytes()
                 + self
                     .shift_scratch
                     .as_ref()
                     .map_or(0, crate::frame::shift::ShiftScratch::bytes),
-            lent: self.groups.lent_bytes() + self.surface_tiles.pinned_bytes(),
+            lent: self.groups.lent_bytes(),
             leases: self.groups.leases(),
         }
     }
@@ -437,15 +431,11 @@ impl Renderer for WgpuRenderer {
             .map_or(0, |held| crate::frame::shift::ShiftScratch::bytes(&held));
         // A kept bind group holds its view, so a target is freed only once those are dropped too.
         self.buffers.forget_view_binds();
-        self.groups.release_unused()
-            + self.surface_tiles.release_unused()
-            + scratch
-            + self.marks_scratch.release()
+        self.groups.release_unused() + scratch + self.marks_scratch.release()
     }
 
     fn release_idle_resources(&mut self) -> u64 {
         let mut freed = self.release_cached_targets();
-        freed += self.surface_tiles.clear();
         freed += self.buffers.release_idle(&self.gpu);
         freed += self.atlas.release_idle();
         if let Some(vectors) = self.vectors.as_mut() {
@@ -465,7 +455,7 @@ impl Renderer for WgpuRenderer {
         // and one number would hide whichever of the two is spending the headroom.
         let own = MemoryReport {
             fixed: 0,
-            targets: self.composed.bytes() + self.groups.bytes() + self.surface_tiles.bytes(),
+            targets: self.composed.bytes() + self.groups.bytes(),
             scratch: self.marks_scratch.bytes(),
             atlases: self.atlas.bytes(),
             buffers: self.buffers.bytes() + self.atlas.staging_bytes(),
@@ -474,56 +464,6 @@ impl Renderer for WgpuRenderer {
             Some(raster) => own.plus(raster.memory()),
             None => own,
         }
-    }
-
-    fn surface_cache_supported(&self) -> bool {
-        true
-    }
-
-    fn surface_cache_begin_frame(&mut self) {
-        self.surface_tiles.begin_frame();
-    }
-
-    fn surface_cache_epoch(&self, surface_id: u64) -> Option<zgui_render::SurfaceGridEpoch> {
-        self.surface_tiles.epoch(surface_id)
-    }
-
-    fn set_surface_cache_epoch(&mut self, surface_id: u64, epoch: zgui_render::SurfaceGridEpoch) {
-        self.surface_tiles.set_epoch(surface_id, epoch);
-    }
-
-    fn lookup_surface_tile(
-        &mut self,
-        surface_id: u64,
-        content_gen: u64,
-        tx: i32,
-        ty: i32,
-    ) -> Option<zgui_render::SurfaceTileInfo> {
-        self.surface_tiles.lookup(surface_id, content_gen, tx, ty)
-    }
-
-    fn pin_surface_tile(&mut self, id: zgui_scene::SurfaceTileId) -> bool {
-        self.surface_tiles.pin(id)
-    }
-
-    fn reserve_surface_tile(
-        &mut self,
-        spec: zgui_render::SurfaceTileSpec,
-    ) -> Option<zgui_scene::SurfaceTileId> {
-        self.surface_tiles
-            .reserve(&self.gpu, self.composed.format(), spec)
-    }
-
-    fn retire_surface_cache(&mut self, surface_id: u64) {
-        self.surface_tiles.retire_surface(surface_id);
-    }
-
-    fn surface_cache_stats(&self) -> zgui_render::SurfaceCacheStats {
-        self.surface_tiles.stats()
-    }
-
-    fn set_surface_cache_budget(&mut self, bytes: u64) {
-        self.surface_tiles.set_budget(bytes);
     }
 }
 
@@ -694,7 +634,6 @@ impl WgpuRenderer {
             atlas: &self.atlas,
             pool: &self.groups,
             composed: &self.composed,
-            surface_tiles: &self.surface_tiles,
             sampler: &self.sampler,
             externals: &self.externals,
             vectors: self.vectors.as_deref(),

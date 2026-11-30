@@ -33,7 +33,6 @@ pub mod scroll;
 mod secure;
 mod select;
 mod sheets;
-pub(crate) mod surface_cache;
 mod surface_focus;
 pub mod text_aa;
 mod value;
@@ -87,7 +86,9 @@ use crate::wake::FrameGate;
 /// unbounded cache never frees, and a cache freeing to no stated level frees for no reason. A
 /// window that wants a different number sets it through
 /// [`ContentCache::set_soft_bytes`](zgui_paint::ContentCache::set_soft_bytes).
-pub const ATLAS_SOFT_BYTES: u64 = 64 * 1024 * 1024;
+/// Sized so multi-artboard design canvases keep base overview textures resident across pan/zoom
+/// without evicting and re-decoding offscreen boards every gesture.
+pub const ATLAS_SOFT_BYTES: u64 = 256 * 1024 * 1024;
 
 /// How many textures one atlas pool may hold simultaneously.
 ///
@@ -270,8 +271,6 @@ pub struct Window {
     scene: Scene,
     /// The paint stage's state between frames.
     painter: Painter,
-    /// Per-window container GPU surface-cache invalidation and post-settle refresh state.
-    surface_cache: crate::window::surface_cache::SurfaceCacheTracker,
     /// Whether every replayed range is checked against the cache holding the rasters it draws.
     ///
     /// See [`Window::set_verify_replays`]. It is read once per frame and passed into the walk,
@@ -855,7 +854,6 @@ impl Window {
             hold_due: None,
             scene: Scene::new(),
             painter: Painter::new(),
-            surface_cache: crate::window::surface_cache::SurfaceCacheTracker::default(),
             verify_replays: zgui_layout::invariants::enabled(),
             check_spatial_dependencies: zgui_scene::invariant::enabled(),
             content: ContentCache::new(atlas_limits.with_soft_bytes(ATLAS_SOFT_BYTES)),

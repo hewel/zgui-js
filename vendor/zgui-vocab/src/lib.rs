@@ -52,6 +52,7 @@
 
 pub mod a11y;
 pub mod event;
+pub mod layout;
 pub mod modifiers;
 pub mod prop;
 pub mod state;
@@ -78,6 +79,7 @@ pub use crate::event::{
     DefaultAction, EventKind, ListenerOptions, Listeners, Path, Payload, PayloadKind, Phase,
     Propagation, RouteStep, UnknownEventKind, route,
 };
+pub use crate::layout::LayoutMetrics;
 pub use crate::modifiers::Modifiers;
 pub use crate::prop::{PropKey, PropValue};
 pub use crate::state::UiState;

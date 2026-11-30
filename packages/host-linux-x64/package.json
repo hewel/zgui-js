@@ -1,7 +1,7 @@
 {
   "name": "@hewel/zgui-host-linux-x64",
   "version": "0.1.4",
-  "description": "Prebuilt zgui-js zgui-host binary for Linux x64 glibc (ubuntu-24.04, glibc >= 2.39 baseline)",
+  "description": "Prebuilt zgui-host and zgui-static-render binaries for Linux x64 (glibc >= 2.39)",
   "license": "Apache-2.0",
   "type": "module",
   "publishConfig": {
@@ -47,7 +47,8 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "bin",
+    "bin/zgui-host",
+    "bin/zgui-static-render",
     "host-manifest.json",
     "index.js",
     "index.d.ts",

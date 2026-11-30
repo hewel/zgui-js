@@ -182,6 +182,15 @@ export function loadImagePixels(
   return releaseWithOwner(registerImagePixels(bytes, width, height, options));
 }
 
+/** An immutable raster delivered without bringing its pixels into JavaScript. */
+export interface RawImageDelivery {
+  readonly ticket: string;
+  readonly rasterKey: string;
+  readonly width: number;
+  readonly height: number;
+  readonly handle: ImageHandle;
+}
+
 /** Callbacks and wire framing for an allowed Unix domain socket. */
 export interface UnixSocketOptions {
   /** LF-delimited UTF-8, or a big-endian u32 count including the kind byte and data. */
@@ -193,6 +202,10 @@ export interface UnixSocketOptions {
   readonly acceptFrameStreams?: boolean | undefined;
   /** Called once per stream; dimensions are read from the current frame. */
   readonly onFrameStream?: ((stream: FrameStreamHandle) => void) | undefined;
+  /** Admit kind 0x04 sealed raw images on this length-framed connection. */
+  readonly acceptRawImages?: boolean | undefined;
+  /** Release the delivered image handle explicitly when it is no longer needed. */
+  readonly onRawImage?: ((delivery: RawImageDelivery) => void) | undefined;
   /** Called on peer EOF or failure, but not on explicit close. */
   onClose?(error: HostServiceError | null): void;
 }

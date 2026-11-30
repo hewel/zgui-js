@@ -1,8 +1,8 @@
 //! One type, and one constant, per event.
 
 use zgui_vocab::{
-    AnimationEvent, DropEvent, EventKind, FocusEvent, ImeEvent, KeyEvent, Payload, PointerEvent,
-    ScrollEvent, TextEvent, TransitionEvent, ValueEvent, WheelEvent,
+    AnimationEvent, DropEvent, EventKind, FocusEvent, ImeEvent, KeyEvent, Payload, PinchEvent,
+    PointerEvent, ScrollEvent, TextEvent, TransitionEvent, ValueEvent, WheelEvent,
 };
 
 use crate::event::{EventType, EventView};
@@ -70,6 +70,8 @@ events! {
 
     WHEEL: Wheel => Wheel, WheelEvent, as_wheel,
         "A wheel or scroll gesture asked to scroll over the element.";
+    PINCH: Pinch => Pinch, PinchEvent, as_pinch,
+        "A pinch gesture began, updated, ended, or was cancelled.";
 
     KEY_DOWN: KeyDown => KeyDown, KeyEvent, as_key,
         "A key went down while the element had focus.";

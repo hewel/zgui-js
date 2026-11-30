@@ -99,24 +99,8 @@ fn numeric<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<Option<f6
 }
 
 fn validate_svg(ctx: &Ctx<'_>, source: &str) -> rquickjs::Result<()> {
-    const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
-    if source.trim().is_empty() { return Ok(()); }
-    // roxmltree's default disables DTDs. The painter's parser has an ambient image resolver.
-    let document = roxmltree::Document::parse(source)
-        .map_err(|_| Exception::throw_type(ctx, "svg must be well-formed XML without a DTD"))?;
-    let root = document.root_element();
-    let root_tag = root.tag_name();
-    if root_tag.name() != "svg" || !matches!(root_tag.namespace(), None | Some(SVG_NAMESPACE)) {
-        return Err(Exception::throw_type(ctx, "svg must have an SVG root element"));
-    }
-    if root.descendants().filter(|node| node.is_element()).any(|node| {
-        let tag = node.tag_name();
-        matches!(tag.namespace(), None | Some(SVG_NAMESPACE))
-            && matches!(tag.name(), "image" | "feImage")
-    }) {
-        return Err(Exception::throw_type(ctx, "svg drawing does not support image elements"));
-    }
-    Ok(())
+    zgui_static_core::validate_drawing(source)
+        .map_err(|error| Exception::throw_type(ctx, &error.to_string()))
 }
 
 impl Mutation {

@@ -1,7 +1,12 @@
 # `@hewel/zgui-host-linux-x64`
 
-Prebuilt `zgui-host` native runtime binary for `zgui-js` on Linux x64 (`x86_64`, glibc).
+Prebuilt `zgui-host` runtime and `zgui-static-render` layout and rasterization
+binaries for `zgui-js` on Linux x64 (`x86_64`, glibc).
 Installed automatically as an optional dependency of `@hewel/zgui-cli`.
+
+Use `resolveHostBinary()` or `resolveStaticRenderBinary()` to locate the
+packaged executable. The static renderer speaks the
+[v1 control protocol](https://github.com/hewel/zgui-js/blob/main/crates/zgui-static-render/PROTOCOL.md).
 
 ## Runtime Baseline
 
@@ -11,9 +16,10 @@ Installed automatically as an optional dependency of `@hewel/zgui-cli`.
 
 ## Staging Locally
 
-To stage a locally compiled binary into this package before packing:
+Build both binaries into the same directory, then stage them before packing:
 
 ```sh
+cargo build --release -p zgui-static-render -p zgui-host
 bun tools/stage-host-package.ts --platform linux-x64 --binary target/release/zgui-host
 ```
 

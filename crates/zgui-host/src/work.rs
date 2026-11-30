@@ -68,7 +68,7 @@ enum Mode {
 #[derive(Clone, Copy)]
 enum ImageLease {
     Package,
-    Socket(usize),
+    Socket(external::SocketImageKind, usize),
     Direct(u32),
 }
 
@@ -84,13 +84,7 @@ impl ImageLease {
     fn update(self, work: &Work, charge: bool) {
         match self {
             Self::Package => {}
-            Self::Socket(bytes) => {
-                if charge {
-                    work.external.charge_image(bytes);
-                } else {
-                    work.external.release_image(bytes);
-                }
-            }
+            Self::Socket(kind, bytes) => work.external.update_image_budget(kind, bytes, charge),
             Self::Direct(bytes) => {
                 let mut budget = work.direct_images.get();
                 if charge {

@@ -49,6 +49,7 @@ use zgui_dom::host::replaced::{Intrinsic, ReplacedId};
 use zgui_dom::{Document, NodeKey};
 use zgui_geom::{CssPx, Device, Size};
 use zgui_layout::tree::store::LayoutStore;
+use zgui_layout::metrics::image_demand as demand_of;
 use zgui_paint::ContentCache;
 
 use crate::replaced::IntrinsicTable;
@@ -150,20 +151,6 @@ impl SourceKey {
 
 /// A decode target: the long edge a variant is decoded to, in device pixels.
 type Class = u32;
-
-/// The classes a demand is rounded up to.
-///
-/// Steps rather than exact sizes, so a box that grows by a pixel reuses the variant it has. A
-/// demand over the last step decodes at the source's own long edge, capped by the decode limit.
-const LADDER: [Class; 6] = [64, 128, 256, 512, 1024, 2048];
-
-/// The long edge above which a variant gets a texture of its own, with levels of detail.
-///
-/// Below it, a variant shares an atlas page and its shrink stays within the band bilinear
-/// filtering handles well, because the decode was sized by the box. Above it, the tile would
-/// dominate a shared page anyway, and a page cannot carry levels of detail — so the variant is
-/// cached standalone and its mip chain is what keeps a further shrink alias-free.
-const STANDALONE_LONG_EDGE: u32 = 512;
 
 /// One finished decode: the texels, and their levels of detail when the variant is large.
 struct DecodedVariant {
@@ -305,18 +292,8 @@ impl Entry {
     /// `max_dimension` so crisp edges never pay raster-upscale limits or downsampling blur.
     fn target_class(&self, max_dimension: u32) -> Option<Class> {
         let demand = self.demanded?;
-        if self.scalable {
-            return Some(demand.max(1).min(max_dimension));
-        }
-        let step = LADDER
-            .into_iter()
-            .find(|step| *step >= demand)
-            .unwrap_or(max_dimension);
-        let mut target = step.min(max_dimension);
-        if let Some(native) = self.intrinsic {
-            target = target.min(native.width.max(native.height).max(1).min(max_dimension));
-        }
-        Some(target)
+        let native = self.intrinsic.map(|size| size.width.max(size.height));
+        Some(zgui_static_core::image_decode_class(demand, native, self.scalable, max_dimension))
     }
 
     /// The class that should be attached: the smallest attachable one that satisfies the target,
@@ -742,6 +719,40 @@ impl ImageLoader {
                     probe: Probe::Failed,
                     failure: Some(error),
                     ..Entry::probing()
+                };
+            }
+            if matches!(key, SourceKey::Blob(_))
+                && let input::Input::RawRgba(blob) = self.completed.input(&key)
+            {
+                // Raw RGBA blobs are already decoded in memory: attach synchronously in this
+                // settle pass so swapping viewport raster crops never flashes a blank frame.
+                self.next_generation += 1;
+                self.next_handle += 1;
+                let decoded = input::decode_raw_rgba(blob);
+                let size = decoded.size;
+                let class = size.width.max(size.height).max(1);
+                let mips = zgui_static_core::image_mips(&decoded);
+                let mut variants = FxHashMap::default();
+                variants.insert(
+                    class,
+                    Variant {
+                        handle: self.next_handle,
+                        uploaded: false,
+                        state: VariantState::Ready(DecodedVariant { decoded, mips }),
+                    },
+                );
+                return Entry {
+                    intrinsic: Some(size),
+                    scalable: false,
+                    probe: Probe::Done,
+                    variants,
+                    active: None,
+                    demanded: None,
+                    nodes: FxHashSet::default(),
+                    attach_owed: true,
+                    orphaned_at: 0,
+                    generation: self.next_generation,
+                    failure: None,
                 };
             }
             self.kicked += 1;
@@ -1337,70 +1348,6 @@ fn ensure_variant(
     );
 }
 
-/// The longest edge any of `node`'s fragments asks the picture to have, in whole device pixels.
-///
-/// The box's `object-fit` is part of the question: `fill`, `contain` and `scale-down` show no
-/// more texels than the box has pixels, `cover` shows the whole scaled picture's worth even
-/// though the box crops it, and `none` shows source texels one-to-one, so its demand is the
-/// source itself at the device's scale.
-fn demand_of(
-    layout: &LayoutStore,
-    node: NodeKey,
-    native: Option<Size<u32, Device>>,
-    scale: f32,
-) -> u32 {
-    use zgui_css::values::size::ObjectFitValue;
-    let native_long = |native: Size<u32, Device>| native.width.max(native.height).max(1) as f32;
-    let mut long = 0.0f32;
-    for box_ in layout.boxes_of(node) {
-        if layout.node(*box_).style.get_inherited_box().visibility
-            != zgui_css::values::size::VisibilityValue::Visible
-        {
-            continue;
-        }
-        for fragment in layout.fragments_of_box(*box_) {
-            let Some(fragment) = layout.fragment(*fragment) else {
-                continue;
-            };
-            let size = fragment.content_box().size;
-            let (width, height) = (size.width.0, size.height.0);
-            if width <= 0.0 || height <= 0.0 {
-                continue;
-            }
-            let fit = layout.node(*box_).style.get_position().object_fit;
-            let demanded = match (fit, native) {
-                (ObjectFitValue::Contain, Some(native))
-                    if native.width > 0 && native.height > 0 =>
-                {
-                    let factor = (width / native.width as f32).min(height / native.height as f32);
-                    native_long(native) * factor
-                }
-                (ObjectFitValue::Cover, Some(native)) if native.width > 0 && native.height > 0 => {
-                    // The box's device pixels over the source's own, so the factor carries the
-                    // display scale with it; the crop shows the scaled picture's long edge.
-                    let factor = (width / native.width as f32).max(height / native.height as f32);
-                    native_long(native) * factor
-                }
-                (ObjectFitValue::ScaleDown, Some(native))
-                    if native.width > 0 && native.height > 0 =>
-                {
-                    let natural_w = native.width as f32 * scale;
-                    let natural_h = native.height as f32 * scale;
-                    let factor = (width / natural_w).min(height / natural_h).min(1.0);
-                    native_long(native) * scale * factor
-                }
-                (ObjectFitValue::None, Some(native)) => native_long(native) * scale,
-                _ => width.max(height),
-            };
-            long = long.max(demanded);
-        }
-    }
-    if long > 0.0 {
-        ((long - 1e-4).max(0.0).ceil() as u32).max(1)
-    } else {
-        0
-    }
-}
 
 /// The intrinsic one probe reports: the source's pixel count, read as CSS pixels.
 ///
@@ -1454,8 +1401,7 @@ fn kick_probe(
 
 /// Starts one decode off the frame thread, landing its result in `completed`.
 ///
-/// A variant whose long edge lands over [`STANDALONE_LONG_EDGE`] gets its levels of detail built
-/// on the same worker, so the frame thread never runs the filter.
+/// Mip levels for large variants are built on the worker, not on the frame thread.
 fn kick_decode(
     key: SourceKey,
     generation: u64,
@@ -1465,11 +1411,7 @@ fn kick_decode(
     limits: zgui_image::Limits,
 ) {
     let with_levels = |decoded: zgui_image::Decoded| {
-        let mips = if decoded.size.width.max(decoded.size.height) > STANDALONE_LONG_EDGE {
-            zgui_image::mip_chain(&decoded)
-        } else {
-            Vec::new()
-        };
+        let mips = zgui_static_core::image_mips(&decoded);
         DecodedVariant { decoded, mips }
     };
     if !completed.restricted()
@@ -1784,5 +1726,66 @@ mod tests {
             Some(2048),
             "max_dimension still bounds scalable rasterization"
         );
+    }
+
+    #[test]
+    fn raw_rgba_blobs_attach_synchronously_in_a_single_settle_without_blank_frames() {
+        let blobs = crate::ImageBlobs::new(1);
+        let first = blobs
+            .register_raw_rgba(2, 2, Arc::from([255, 0, 0, 255].repeat(4)), true)
+            .unwrap();
+        let second = blobs
+            .register_raw_rgba(3, 2, Arc::from([0, 0, 255, 255].repeat(6)), true)
+            .unwrap();
+
+        let document = Rc::new(RefCell::new(Document::new()));
+        let node = {
+            let doc = document.borrow();
+            let index = doc
+                .edit(&zgui_dom::EverythingMatters, |edit| {
+                    let root = edit.create_element(zgui_interned::ElementName::new("box"));
+                    edit.insert_before(doc.document_index(), root, None);
+                    let img = edit.create_element(zgui_interned::ElementName::new("image"));
+                    edit.insert_before(root, img, None);
+                    img
+                })
+                .unwrap();
+            doc.store().key_of(index)
+        };
+
+        let mut loader = ImageLoader::new(IntrinsicTable::new(), 4096);
+        loader.configure(crate::ImagePolicy::package_assets([]).with_blobs(blobs.clone()));
+        let mut content = ContentCache::new(zgui_atlas::AtlasLimits::default());
+
+        loader.pending.borrow_mut().push((node, Some(first.clone())));
+        assert!(
+            !loader.settle(&document, &mut content),
+            "RawRgba must settle synchronously without kicking background tasks"
+        );
+        assert_eq!(loader.kicked, 0);
+        assert_eq!(
+            &loader.decoded_texels_for_tests(&first).unwrap()[..4],
+            &[255, 0, 0, 255]
+        );
+        let first_entry = loader.entries.get(&SourceKey::of(&first)).unwrap();
+        assert_eq!(first_entry.active, Some(2));
+        assert!(!first_entry.attach_owed);
+        assert_eq!(content.image_bytes(), 16);
+
+        // Swapping to a new RawRgba crop attaches immediately in the same settle pass.
+        loader
+            .pending
+            .borrow_mut()
+            .push((node, Some(second.clone())));
+        assert!(!loader.settle(&document, &mut content));
+        assert_eq!(loader.kicked, 0);
+        assert_eq!(
+            &loader.decoded_texels_for_tests(&second).unwrap()[..4],
+            &[0, 0, 255, 255]
+        );
+        let second_entry = loader.entries.get(&SourceKey::of(&second)).unwrap();
+        assert_eq!(second_entry.active, Some(3));
+        assert!(!second_entry.attach_owed);
+        assert_eq!(content.image_bytes(), 24);
     }
 }

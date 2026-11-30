@@ -250,14 +250,10 @@ pub(crate) struct Remap {
     pub(crate) marks: Vec<u32>,
     /// Textures the renderer did not draw.
     pub(crate) externals: Vec<u32>,
-    /// Cached container surface tile composites.
-    pub(crate) surface_tiles: Vec<u32>,
     /// Filters over the composite beneath them.
     pub(crate) backdrops: Vec<u32>,
     /// Group start and end markers.
     pub(crate) groups: Vec<u32>,
-    /// Surface-cache capture start and end markers.
-    pub(crate) surface_captures: Vec<u32>,
 }
 
 impl Remap {
@@ -272,10 +268,8 @@ impl Remap {
         self.color_sprites.clear();
         self.marks.clear();
         self.externals.clear();
-        self.surface_tiles.clear();
         self.backdrops.clear();
         self.groups.clear();
-        self.surface_captures.clear();
     }
 }
 
@@ -290,10 +284,6 @@ struct Markers {
     starts: Vec<u32>,
     /// Positions of the group end markers, in draw order.
     ends: Vec<u32>,
-    /// Positions of the surface-cache capture start markers, in draw order.
-    capture_starts: Vec<u32>,
-    /// Positions of the surface-cache capture end markers, in draw order.
-    capture_ends: Vec<u32>,
 }
 
 impl Markers {
@@ -301,22 +291,11 @@ impl Markers {
     fn clear(&mut self) {
         self.starts.clear();
         self.ends.clear();
-        self.capture_starts.clear();
-        self.capture_ends.clear();
     }
 
     /// The group marker list for one direction.
     fn stream(&self, is_start: bool) -> &[u32] {
         if is_start { &self.starts } else { &self.ends }
-    }
-
-    /// The surface-capture marker list for one direction.
-    fn capture_stream(&self, is_start: bool) -> &[u32] {
-        if is_start {
-            &self.capture_starts
-        } else {
-            &self.capture_ends
-        }
     }
 }
 

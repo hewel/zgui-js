@@ -14,7 +14,6 @@ use crate::prim::{
 };
 use crate::scene::Scene;
 use crate::spatial::SpatialId;
-use crate::surface_cache::{SurfaceCaptureBoundary, SurfaceTileQuad};
 use crate::vector::VectorItem;
 
 /// Appends one primitive to the open chunk capture, before the cull and before the order.
@@ -417,43 +416,6 @@ impl Scene {
         );
         self.primitives.externals.push(external);
         Some(order)
-    }
-
-    /// Pushes a cached container surface tile quad, returning the order it took or `None` if culled.
-    pub fn push_surface_tile(&mut self, mut tile: SurfaceTileQuad) -> Option<DrawOrder> {
-        let order = self.assign_order(tile.ink(), tile.clip, tile.transform.index())?;
-        tile.order = order;
-        let space = Some(tile.transform);
-        self.record(
-            PrimitiveKind::SurfaceTile,
-            self.primitives.surface_tiles.len(),
-            space,
-        );
-        self.primitives.surface_tiles.push(tile);
-        Some(order)
-    }
-
-    /// Pushes a surface-cache capture start or end marker, which is never culled.
-    ///
-    /// Both start and end raise the order floor so nothing outside the capture can sort inside it
-    /// and nothing inside the capture can sort ahead of its opening marker.
-    pub fn push_surface_capture(&mut self, mut boundary: SurfaceCaptureBoundary) -> DrawOrder {
-        let placed = self.on_device(
-            boundary.transform.unwrap_or(SpatialId::VIEWPORT).index(),
-            boundary.bounds,
-        );
-        let order = self.order.insert_above_all(placed);
-        boundary.order = order;
-        let kind = if boundary.is_start {
-            PrimitiveKind::SurfaceCaptureStart
-        } else {
-            PrimitiveKind::SurfaceCaptureEnd
-        };
-        let space = boundary.transform;
-        self.record(kind, self.primitives.surface_captures.len(), space);
-        self.primitives.surface_captures.push(boundary);
-        self.order.set_order_floor(order + 1);
-        order
     }
 
     /// Pushes a backdrop filter, returning the order it took or `None` if it was culled.

@@ -9,9 +9,6 @@ use crate::memory::MemoryReport;
 use crate::outcome::{FrameOutcome, SkipReason};
 use crate::pool::TargetPoolReport;
 use crate::shift::ScrollShift;
-use crate::surface_cache::{
-    SurfaceCacheStats, SurfaceGridEpoch, SurfaceTileInfo, SurfaceTileSpec,
-};
 use crate::target::RenderTarget;
 use crate::texture::{ExternalTexture, TextureHandle};
 use crate::vector::VectorStatus;
@@ -206,78 +203,5 @@ pub trait Renderer {
     /// applies: a wrapper forwards it, or answers with itself when it is the type being asked for.
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         None
-    }
-
-    /// Whether this renderer supports persistent GPU container surface-cache tiles.
-    ///
-    /// False by default so headless capture/mock renderers fall back cleanly to direct painting.
-    fn surface_cache_supported(&self) -> bool {
-        false
-    }
-
-    /// Marks the start of a new paint/draw frame for surface-cache tile pinning and LRU tracking.
-    fn surface_cache_begin_frame(&mut self) {}
-
-    /// Returns the active tile-grid epoch for `surface_id`, if any.
-    fn surface_cache_epoch(&self, surface_id: u64) -> Option<SurfaceGridEpoch> {
-        let _ = surface_id;
-        None
-    }
-
-    /// Replaces the active tile-grid epoch for `surface_id`, retiring tiles from earlier epochs.
-    fn set_surface_cache_epoch(&mut self, surface_id: u64, epoch: SurfaceGridEpoch) {
-        let _ = (surface_id, epoch);
-    }
-
-    /// Probes a renderer-confirmed resident tile for `(surface_id, content_gen, tx, ty)` without
-    /// pinning it.
-    ///
-    /// Call [`pin_surface_tile`](Renderer::pin_surface_tile) once the caller confirms the tile's
-    /// coverage and commits to compositing it this frame so rejected partial tiles never block
-    /// re-reservation of the same grid slot.
-    fn lookup_surface_tile(
-        &mut self,
-        surface_id: u64,
-        content_gen: u64,
-        tx: i32,
-        ty: i32,
-    ) -> Option<SurfaceTileInfo> {
-        let _ = (surface_id, content_gen, tx, ty);
-        None
-    }
-
-    /// Pins a previously probed tile for the current frame so it cannot be evicted before command
-    /// submission, returning `false` if the tile is no longer resident or valid.
-    fn pin_surface_tile(&mut self, id: zgui_scene::SurfaceTileId) -> bool {
-        let _ = id;
-        false
-    }
-
-    /// Reserves (or reuses) a GPU tile texture matching `spec`, pinning it for the current frame.
-    ///
-    /// Returns `None` if the renderer does not support surface caching or the byte budget is full
-    /// with active tiles pinned for this frame.
-    fn reserve_surface_tile(
-        &mut self,
-        spec: SurfaceTileSpec,
-    ) -> Option<zgui_scene::SurfaceTileId> {
-        let _ = spec;
-        None
-    }
-
-    /// Immediately retires every cached tile belonging to `surface_id`.
-    fn retire_surface_cache(&mut self, surface_id: u64) {
-        let _ = surface_id;
-    }
-
-    /// Residency and memory statistics for the container surface-cache tile store.
-    fn surface_cache_stats(&self) -> SurfaceCacheStats {
-        SurfaceCacheStats::default()
-    }
-
-    /// Updates the soft byte budget for the container surface-cache tile store, evicting unpinned
-    /// tiles as needed.
-    fn set_surface_cache_budget(&mut self, bytes: u64) {
-        let _ = bytes;
     }
 }

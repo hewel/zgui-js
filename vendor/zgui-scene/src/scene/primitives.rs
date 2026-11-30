@@ -7,7 +7,6 @@ use crate::prim::{
     ColorSprite, Decoration, ExternalQuad, MarkItem, MarkPayload, MonoSprite, Quad, ShadedQuad,
     Shadow, SubpixelSprite,
 };
-use crate::surface_cache::{SurfaceCaptureBoundary, SurfaceTileQuad};
 use crate::vector::VectorItem;
 
 /// A frame's primitives, one contiguous array per kind.
@@ -39,14 +38,10 @@ pub struct Primitives {
     pub vectors: Vec<VectorItem>,
     /// Textures the renderer did not draw.
     pub externals: Vec<ExternalQuad>,
-    /// Cached container surface tile composites.
-    pub surface_tiles: Vec<SurfaceTileQuad>,
     /// Filters over the composite beneath them.
     pub backdrops: Vec<BackdropFilter>,
     /// Group start and end markers.
     pub groups: Vec<GroupBoundary>,
-    /// Surface-cache capture start and end markers.
-    pub surface_captures: Vec<SurfaceCaptureBoundary>,
 }
 
 impl Primitives {
@@ -63,10 +58,8 @@ impl Primitives {
         self.mark_payloads.clear();
         self.vectors.clear();
         self.externals.clear();
-        self.surface_tiles.clear();
         self.backdrops.clear();
         self.groups.clear();
-        self.surface_captures.clear();
     }
 
     /// How many primitives there are, across every array.
@@ -81,10 +74,8 @@ impl Primitives {
             + self.marks.len()
             + self.vectors.len()
             + self.externals.len()
-            + self.surface_tiles.len()
             + self.backdrops.len()
             + self.groups.len()
-            + self.surface_captures.len()
     }
 
     /// Whether there are no primitives at all.

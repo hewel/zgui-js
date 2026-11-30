@@ -85,7 +85,6 @@ export {
   getSelection,
   getTextContent,
   getWindowRect,
-  invalidateSurfaceCache,
   isAnimating,
   lockScroll,
   mountStylesheet,
@@ -100,7 +99,6 @@ export {
   setDocumentSelection,
   setReducedMotion,
   setSelection,
-  setSurfaceCache,
   setTransformOverride,
   trapFocus,
 } from "./nodes.js";

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { chmod, copyFile, mkdtemp, rm, stat } from "node:fs/promises";
+import { chmod, copyFile, lstat, mkdtemp, rm, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,8 +11,10 @@ const pkgJson = JSON.parse(readFileSync(path.join(pkgDir, "package.json"), "utf8
   version: string;
 };
 
+const binaries = ["bin/zgui-host", "bin/zgui-static-render"];
+
 const requiredFiles = [
-  "bin/zgui-host",
+  ...binaries,
   "host-manifest.json",
   "index.js",
   "index.d.ts",
@@ -28,6 +30,13 @@ for (const rel of requiredFiles) {
     throw new Error(
       `Refusing to pack ${pkgJson.name}: missing required file ${rel}. Stage a compiled binary first via tools/stage-host-package.ts.`,
     );
+  }
+}
+
+for (const rel of binaries) {
+  const info = await lstat(path.join(pkgDir, rel));
+  if (!info.isFile() || (info.mode & 0o111) === 0) {
+    throw new Error(`Refusing to pack ${pkgJson.name}: ${rel} is not an executable file.`);
   }
 }
 

@@ -930,6 +930,10 @@ impl FixtureRuntime {
                     unix_socket::Event::Image(bytes) => {
                         json!({"requestId":id,"event":"image","byteLength":bytes.len()})
                     }
+                    unix_socket::Event::RawImage(image) => {
+                        json!({"requestId":id,"event":"rawImage","ticket":image.ticket,
+                            "rasterKey":image.raster_key,"width":image.width,"height":image.height})
+                    }
                     unix_socket::Event::FrameStream(stream_id) => {
                         json!({"requestId":id,"event":"frameStream","streamId":stream_id})
                     }

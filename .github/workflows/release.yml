@@ -117,20 +117,23 @@ jobs:
           bun run typecheck
           bun run test:build
 
-      - name: Fetch Cargo dependencies and build release zgui-host binary (linux-x64 glibc)
+      - name: Fetch Cargo dependencies and build release binaries (linux-x64 glibc)
         run: |
           cargo fetch --locked
-          cargo build --release -j 4 -p zgui-host --locked --offline
+          cargo build --release -j 4 -p zgui-host -p zgui-static-render --locked --offline
 
-      - name: Audit zgui-host dynamic library dependencies and glibc baseline
+      - name: Audit native binary dependencies and glibc baseline
         run: |
           ldd --version | head -n 1
-          ldd target/release/zgui-host
-          if ldd target/release/zgui-host | grep -q "not found"; then
-            echo "ERROR: Unresolved shared library dependency in target/release/zgui-host" >&2
-            exit 1
-          fi
-          objdump -T target/release/zgui-host | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -Vu | tail -n 5
+          for binary in target/release/zgui-host target/release/zgui-static-render; do
+            dependencies=$(ldd "$binary")
+            printf '%s\n' "$dependencies"
+            if grep -q "not found" <<< "$dependencies"; then
+              echo "ERROR: Unresolved shared library dependency in $binary" >&2
+              exit 1
+            fi
+            objdump -T "$binary" | grep -oE 'GLIBC_[0-9]+\.[0-9]+(\.[0-9]+)?' | sort -Vu | tail -n 5
+          done
 
       - name: Stage linux-x64 host package and pack audited release tarballs
         run: |

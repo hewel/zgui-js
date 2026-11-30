@@ -23,11 +23,7 @@ pub fn under(scene: &Scene, node: SpatialId) -> Option<Rect<DevicePx, Device>> {
         // coordinate system at all.
         if matches!(
             op.kind,
-            PrimitiveKind::GroupStart
-                | PrimitiveKind::GroupEnd
-                | PrimitiveKind::SurfaceCaptureStart
-                | PrimitiveKind::SurfaceCaptureEnd
-                | PrimitiveKind::Backdrop
+            PrimitiveKind::GroupStart | PrimitiveKind::GroupEnd | PrimitiveKind::Backdrop
         ) {
             continue;
         }

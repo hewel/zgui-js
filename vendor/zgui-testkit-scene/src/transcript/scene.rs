@@ -215,36 +215,11 @@ fn write_batch(writer: &mut Writer, scene: &Scene, batch: &Batch) {
         Batch::External(index) => {
             writer.line(&primitive::external(scene, &primitives.externals[*index]));
         }
-        Batch::SurfaceTile(index) => {
-            let tile = &primitives.surface_tiles[*index];
-            writer.line(&format!(
-                "surface_tile order={} tile={} bounds=({:.2},{:.2},{:.2}x{:.2}) opacity={:.3} clip={} transform={}",
-                tile.order,
-                tile.tile.0,
-                tile.bounds.origin.x.0,
-                tile.bounds.origin.y.0,
-                tile.bounds.size.width.0,
-                tile.bounds.size.height.0,
-                tile.opacity,
-                tile.clip.0,
-                tile.transform.index(),
-            ));
-        }
         Batch::Backdrop(index) => {
             writer.line(&primitive::backdrop(scene, &primitives.backdrops[*index]));
         }
         Batch::Group(index) => {
             writer.line(&primitive::group(scene, &primitives.groups[*index]));
-        }
-        Batch::SurfaceCapture(index) => {
-            let capture = &primitives.surface_captures[*index];
-            let dir = if capture.is_start { "start" } else { "end" };
-            writer.line(&format!(
-                "surface_capture_{dir} order={} surface={} tiles={}",
-                capture.order,
-                capture.surface_id,
-                capture.tiles.len(),
-            ));
         }
         Batch::Vector(index) => write_composite(writer, scene, *index),
     }

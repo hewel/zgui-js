@@ -1,9 +1,8 @@
 //! Assembling a frame's segments, before any pass is opened.
 
-use zgui_geom::{Device, DevicePx, Rect, Size};
+use zgui_geom::{Device, Point, Rect, Size};
 
 use zgui_render::SubpixelOrder;
-use zgui_scene::SurfaceTileId;
 
 use crate::bind::globals::Globals;
 use crate::buffer::slots::SlotBuffer;
@@ -35,9 +34,6 @@ pub struct FramePlan {
     /// The rectangles of the composed target the frame redraws, widened to cover every backdrop
     /// read.
     pub rects: Vec<Rect<i32, Device>>,
-    /// Surface-cache tiles populated by this plan, paired with their validly rasterised local
-    /// rectangle and whether they depend on vector rasterisation rounds.
-    pub captured_tiles: Vec<(SurfaceTileId, Rect<DevicePx, Device>, bool)>,
 }
 
 impl FramePlan {
@@ -60,8 +56,8 @@ impl FramePlan {
     }
 }
 
-/// What decides a per-target block: the kind of target, its origin bits and the region it covers.
-type GlobalsKey = (usize, [u32; 2], Size<i32, Device>);
+/// What decides a per-target block: the kind of target, its origin and the region it covers.
+type GlobalsKey = (usize, Point<i32, Device>, Size<i32, Device>);
 
 /// Builds a [`FramePlan`], lending targets and staging blocks as it goes.
 ///
@@ -113,8 +109,6 @@ pub struct PlanBuilder<'gpu> {
     lent: Vec<GroupSlot>,
     /// Targets lent but not yet written into, which the first pass on each has to discard.
     unwritten: Vec<GroupSlot>,
-    /// Surface-cache tiles reserved for capture whose first pass must clear the attachment.
-    unwritten_tiles: Vec<SurfaceTileId>,
     /// The vector round whose passes are in the scratch at this point of the plan.
     round: usize,
 }
@@ -160,7 +154,6 @@ impl<'gpu> PlanBuilder<'gpu> {
             open: None,
             lent: Vec::new(),
             unwritten: Vec::new(),
-            unwritten_tiles: Vec::new(),
             round: 0,
         }
     }
@@ -168,38 +161,6 @@ impl<'gpu> PlanBuilder<'gpu> {
     /// The device-pixel region of the surface.
     pub fn region(&self) -> Size<i32, Device> {
         self.region
-    }
-
-    /// The texture format of the composed target (and of cached container surface tiles).
-    pub fn composed_format(&self) -> wgpu::TextureFormat {
-        self.composed_format
-    }
-
-    /// Marks a surface-cache tile as owing its initial transparent clear pass.
-    pub fn note_surface_tile_capture(&mut self, id: SurfaceTileId) {
-        if !self.unwritten_tiles.contains(&id) {
-            self.unwritten_tiles.push(id);
-        }
-    }
-
-    /// Records that `id` was populated by this plan with valid local coverage `valid_local`.
-    pub fn mark_tile_captured(
-        &mut self,
-        id: SurfaceTileId,
-        valid_local: Rect<DevicePx, Device>,
-        has_vectors: bool,
-    ) {
-        self.plan.captured_tiles.push((id, valid_local, has_vectors));
-    }
-
-    /// Number of deferred draws accumulated so far in this plan.
-    pub fn deferred_count(&self) -> u32 {
-        self.plan.deferred
-    }
-
-    /// Number of unisolated group/backdrop fallbacks accumulated so far in this plan.
-    pub fn unisolated_count(&self) -> u32 {
-        self.plan.unisolated
     }
 
     /// The texel extent of whatever `target` is.
@@ -211,14 +172,7 @@ impl<'gpu> PlanBuilder<'gpu> {
             TargetRef::Composed => self.composed_extent,
             TargetRef::Pool(slot) => slot.allocated(),
             TargetRef::MarksPage(_) => self.mark_extent,
-            TargetRef::SurfaceTile(tile) => tile.extent,
         }
-    }
-
-    /// Overrides the scratch pool's device-space clamp bounds while capturing offscreen surface
-    /// tiles that may extend outside the window viewport, or restores default surface bounds.
-    pub fn set_pool_bounds(&mut self, bounds: Option<Rect<i32, Device>>) {
-        self.pool.set_active_bounds(bounds);
     }
 
     /// Lends a target for isolated content at `scale` covering `region`, or reports that the pool
@@ -263,10 +217,9 @@ impl<'gpu> PlanBuilder<'gpu> {
 
     /// What a target holds.
     pub fn format_of(&self, target: TargetRef) -> wgpu::TextureFormat {
-        match target {
-            TargetRef::Pool(slot) => slot.format(),
-            TargetRef::SurfaceTile(tile) => tile.format,
-            TargetRef::Composed | TargetRef::MarksPage(_) => self.composed_format,
+        match target.slot() {
+            Some(slot) => slot.format(),
+            None => self.composed_format,
         }
     }
 
@@ -402,36 +355,30 @@ impl<'gpu> PlanBuilder<'gpu> {
 
     /// The offset of the block describing `target`, staging it the first time.
     fn globals_for(&mut self, target: TargetRef) -> u32 {
-        let (kind, region, origin_f32) = match target {
-            TargetRef::MarksPage(_) => (2, self.mark_extent, [0.0, 0.0]),
-            TargetRef::Composed => (0, self.region, [0.0, 0.0]),
-            TargetRef::Pool(slot) => {
-                let origin = slot.origin();
-                (
-                    usize::from(slot.scale() == TargetScale::Half),
-                    slot.covered(),
-                    [origin.x as f32, origin.y as f32],
-                )
-            }
-            TargetRef::SurfaceTile(tile) => (0, tile.extent, tile.origin_f32()),
+        let (kind, region) = match target {
+            TargetRef::MarksPage(_) => (2, self.mark_extent),
+            TargetRef::Composed => (0, self.region),
+            TargetRef::Pool(slot) => (
+                usize::from(slot.scale() == TargetScale::Half),
+                slot.covered(),
+            ),
         };
-        let origin_bits = [origin_f32[0].to_bits(), origin_f32[1].to_bits()];
-        let is_zero = origin_f32[0] == 0.0 && origin_f32[1] == 0.0;
-        if is_zero
+        let origin = target.origin();
+        if origin == Point::ORIGIN
             && let Some((held, offset)) = self.staged_globals[kind]
             && held == region
         {
             return offset;
         }
-        let key = (kind, origin_bits, region);
+        let key = (kind, origin, region);
         if let Some(&(_, offset)) = self.staged_other.iter().find(|(held, _)| *held == key) {
             return offset;
         }
         let block = Globals::for_target(region, target.scale(), self.subpixel_order)
             .with_frame(self.frame_clock)
-            .with_origin_f32(origin_f32[0], origin_f32[1]);
+            .with_origin(origin);
         let offset = self.globals.stage(&block);
-        if is_zero && self.staged_globals[kind].is_none() {
+        if origin == Point::ORIGIN && self.staged_globals[kind].is_none() {
             self.staged_globals[kind] = Some((region, offset));
         } else {
             self.staged_other.push((key, offset));
@@ -446,10 +393,6 @@ impl<'gpu> PlanBuilder<'gpu> {
         let load = match target {
             TargetRef::Pool(slot) if self.unwritten.contains(&slot) => {
                 self.unwritten.retain(|held| *held != slot);
-                PassLoad::Discard
-            }
-            TargetRef::SurfaceTile(tile) if self.unwritten_tiles.contains(&tile.id) => {
-                self.unwritten_tiles.retain(|held| *held != tile.id);
                 PassLoad::Discard
             }
             // A bin page holds only this frame's coverage.
@@ -485,17 +428,13 @@ impl<'gpu> PlanBuilder<'gpu> {
         let Some(pass) = self.open.take() else {
             return;
         };
-        let keep_empty_tile_clear =
-            pass.load == PassLoad::Discard && pass.target.surface_tile().is_some();
-        if (pass.draws.is_empty() && !keep_empty_tile_clear) || pass.scissor.is_empty() {
+        if pass.draws.is_empty() || pass.scissor.is_empty() {
             // A pass that is not recorded did not discard anything either, and the lease still
             // owes its first clear to whichever pass writes it next.
-            if pass.load == PassLoad::Discard {
-                if let Some(slot) = pass.target.slot() {
-                    self.unwritten.push(slot);
-                } else if let Some(tile) = pass.target.surface_tile() {
-                    self.unwritten_tiles.push(tile.id);
-                }
+            if pass.load == PassLoad::Discard
+                && let Some(slot) = pass.target.slot()
+            {
+                self.unwritten.push(slot);
             }
             return;
         }

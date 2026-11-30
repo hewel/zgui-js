@@ -157,46 +157,6 @@ impl ClipTable {
         links
     }
 
-    /// Rebuilds the suffix of `id` strictly inside `prefix`, rooted at [`ClipId::ROOT`].
-    ///
-    /// Used when capturing a cached container into offscreen tiles so ancestor clips outside the
-    /// container (such as a viewport clip) are applied dynamically when compositing the tiles
-    /// rather than baked permanently into offscreen texels. If `prefix` is [`ClipId::ROOT`] or
-    /// does not appear in `id`'s ancestor chain, `id` is returned unchanged.
-    pub fn strip_prefix(&mut self, id: ClipId, prefix: ClipId) -> ClipId {
-        if prefix == ClipId::ROOT || id == ClipId::ROOT {
-            return id;
-        }
-        if id == prefix {
-            return ClipId::ROOT;
-        }
-        let mut suffix: Vec<(ClipLink, Size<DevicePx, Device>)> = Vec::new();
-        let mut cursor = id;
-        let mut found = false;
-        while let Some(ClipNode::Link {
-            link,
-            parent,
-            shift,
-            ..
-        }) = self.get(cursor)
-        {
-            suffix.push((*link, *shift));
-            if *parent == prefix {
-                found = true;
-                break;
-            }
-            cursor = *parent;
-        }
-        if !found {
-            return id;
-        }
-        let mut rebuilt = ClipId::ROOT;
-        for (link, shift) in suffix.into_iter().rev() {
-            rebuilt = self.push_shifted(rebuilt, link, shift);
-        }
-        rebuilt
-    }
-
     /// The chain flattened into what a single draw call binds.
     ///
     /// A chain of more than two rounded links keeps the tests that change pixels inside its

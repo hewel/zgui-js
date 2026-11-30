@@ -72,9 +72,8 @@ impl Scene {
                         }
                     }
                 }
-                // Everything past the first group or surface capture is drawn somewhere this
-                // cannot answer for.
-                Batch::Group(_) | Batch::SurfaceCapture(_) => return,
+                // Everything past the first group is drawn somewhere this cannot answer for.
+                Batch::Group(_) => return,
                 _ => {}
             }
         }
@@ -120,10 +119,9 @@ impl Scene {
             // fill hides of them is decided the same way. A mark can never be a cover: the payload
             // says what to draw and not what it covers.
             Batch::Marks(ref range) => kept(PrimitiveKind::Marks, range).then_some(batch),
-            // A group or surface-capture marker is never dropped: the scan that found the cover
-            // stopped at the first one, so no marker is under it, and dropping half a pair would
-            // leave a target open.
-            Batch::Group(_) | Batch::SurfaceCapture(_) => Some(batch),
+            // The scan that found the cover stopped at the first group, so no marker is under
+            // it, and dropping half a pair would leave a target open.
+            Batch::Group(_) => Some(batch),
             Batch::Vector(index) => self
                 .primitives
                 .vectors
@@ -133,12 +131,6 @@ impl Scene {
             Batch::External(index) => self
                 .primitives
                 .externals
-                .get(index)
-                .is_none_or(|held| held.order >= cover.order)
-                .then_some(batch),
-            Batch::SurfaceTile(index) => self
-                .primitives
-                .surface_tiles
                 .get(index)
                 .is_none_or(|held| held.order >= cover.order)
                 .then_some(batch),

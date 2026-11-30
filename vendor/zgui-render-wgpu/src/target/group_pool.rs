@@ -201,11 +201,8 @@ impl GroupPrecision {
 /// ([`GroupPool::acquire_exact`]).
 #[derive(Debug)]
 pub struct GroupPool {
-    /// The device-pixel region of the surface, which every lease is cut to by default.
+    /// The device-pixel region of the surface, which every lease is cut to.
     region: Size<i32, Device>,
-    /// Temporary device-space clip bounds overriding `region` while capturing an offscreen
-    /// surface-cache tile that extends past the window viewport.
-    active_bounds: Option<Rect<i32, Device>>,
     /// How many device pixels further above and to the left every lease starts.
     ///
     /// Zero, unless the test mode [`GroupPool::POISON_ORIGIN`] sets it.
@@ -281,7 +278,6 @@ impl GroupPool {
     pub fn new(region: Size<i32, Device>, budget: u64) -> Self {
         Self {
             region: region.non_negative(),
-            active_bounds: None,
             margin: poison_margin(),
             entries: Vec::new(),
             budget,
@@ -448,7 +444,6 @@ impl GroupPool {
     /// alone would hold them until it is full. Then frees targets, the longest idle and largest
     /// first, until the pool is within its budget again.
     pub fn release_all(&mut self) {
-        self.active_bounds = None;
         for held in &mut self.entries {
             let Some(entry) = held else {
                 continue;
@@ -791,16 +786,9 @@ impl GroupPool {
         Rect::new(Point::new(0, 0), self.region)
     }
 
-    /// Overrides the device-space clamp bounds for subsequent leases, or restores the default
-    /// window surface bounds when `None`.
-    pub fn set_active_bounds(&mut self, bounds: Option<Rect<i32, Device>>) {
-        self.active_bounds = bounds;
-    }
-
     /// The device pixels a lease for `region` covers.
     fn cover(&self, region: Rect<i32, Device>) -> Rect<i32, Device> {
-        let bounds = self.active_bounds.unwrap_or_else(|| self.surface());
-        cover_for_bounds(region, bounds, self.margin)
+        cover_for(region, self.region, self.margin)
     }
 }
 
@@ -818,22 +806,12 @@ fn cover_for(
     surface: Size<i32, Device>,
     margin: i32,
 ) -> Rect<i32, Device> {
-    cover_for_bounds(region, Rect::new(Point::new(0, 0), surface), margin)
-}
-
-fn cover_for_bounds(
-    region: Rect<i32, Device>,
-    bounds: Rect<i32, Device>,
-    margin: i32,
-) -> Rect<i32, Device> {
-    // Half-resolution pool targets require an even device-pixel origin; floor the active clamp
-    // bounds to an even corner so odd-origin offscreen tiles never pull a lease onto an odd pixel.
     let even_floor_sub = |edge: i32| (edge.div_euclid(2) * 2).saturating_sub(margin);
     let limit = Rect::from_corners(
-        Point::new(even_floor_sub(bounds.left()), even_floor_sub(bounds.top())),
+        Point::new(-margin, -margin),
         Point::new(
-            bounds.right().saturating_add(GroupPool::GUARD),
-            bounds.bottom().saturating_add(GroupPool::GUARD),
+            surface.width.saturating_add(GroupPool::GUARD),
+            surface.height.saturating_add(GroupPool::GUARD),
         ),
     );
     let guarded = Rect::from_corners(
@@ -1054,41 +1032,5 @@ mod tests {
     fn a_region_off_the_surface_gets_the_whole_surface() {
         let cover = cover_for(rect(5000, 5000, 10, 10), Size::new(1000, 600), 0);
         assert_eq!(cover, rect(0, 0, 1002, 602));
-    }
-
-    #[test]
-    fn active_bounds_cover_offscreen_surface_cache_tiles_past_viewport_edges() {
-        let mut pool = GroupPool::new(Size::new(1440, 900), GroupPool::BUDGET);
-        // A partially off-screen tile extending below y=900 and left of x=0.
-        let tile = rect(-64, 520, 360, 460);
-        pool.set_active_bounds(Some(tile));
-        let region = rect(-40, 880, 180, 80);
-        let cover = pool.cover(region);
-        assert!(
-            cover.contains_rect(region),
-            "off-viewport tile backdrop must not be clipped to main surface: {cover:?}"
-        );
-        assert!(cover.left() <= -40 && cover.bottom() >= 960);
-        pool.release_all();
-        assert_eq!(pool.cover(rect(5000, 5000, 10, 10)), rect(0, 0, 1442, 902));
-    }
-
-    #[test]
-    fn active_bounds_with_odd_origin_still_produce_even_origins_for_half_scale_targets() {
-        let mut pool = GroupPool::new(Size::new(1440, 900), GroupPool::BUDGET);
-        for (tile, region) in [
-            (rect(1841, 2076, 360, 240), rect(1841, 2076, 120, 80)),
-            (rect(-13, -7, 256, 256), rect(-13, -7, 64, 48)),
-            (rect(1841, 2075, 200, 200), rect(9000, 9000, 20, 20)),
-        ] {
-            pool.set_active_bounds(Some(tile));
-            let cover = pool.cover(region);
-            assert_eq!(cover.origin.x.rem_euclid(2), 0, "odd x origin: {cover:?}");
-            assert_eq!(cover.origin.y.rem_euclid(2), 0, "odd y origin: {cover:?}");
-            if tile.contains_rect(region) {
-                assert!(cover.contains_rect(region), "{cover:?} must cover {region:?}");
-            }
-            let _ = TargetScale::Half.texels_at(region, cover.origin);
-        }
     }
 }

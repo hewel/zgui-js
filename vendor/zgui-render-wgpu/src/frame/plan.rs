@@ -13,8 +13,8 @@ use crate::filter::{self, Filtered};
 use crate::frame::build::{FramePlan, PlanBuilder};
 use crate::frame::damage;
 use crate::frame::reach::{self, Reached};
-use crate::frame::segment::{EncoderOp, PlannedDraw};
-use crate::frame::target::{SurfaceTileTarget, TargetRef};
+use crate::frame::segment::PlannedDraw;
+use crate::frame::target::TargetRef;
 use crate::frame::vector;
 use crate::pipeline::composite::CompositeParams;
 use crate::pipeline::external::ExternalParams;
@@ -93,18 +93,6 @@ pub fn plan_segments(
     } else {
         backdrop_reach(scene, &batches)
     };
-    if !scene.primitives.surface_captures.is_empty() {
-        plan_surface_captures(
-            &mut builder,
-            scene,
-            &batches,
-            &nested,
-            marks,
-            used,
-            externals,
-            vectors,
-        );
-    }
     // What this frame replaces outright, which is what decides whether a rectangle needs erasing.
     // A cover is its fill inset by a pixel, so no cover contains the whole surface, and a frame
     // that redraws everything does not look for one.
@@ -270,9 +258,6 @@ fn plan_rect(
     let mut stack: Vec<OpenGroup> = Vec::new();
     let mut current = TargetRef::Composed;
     let mut scissor = rect;
-    // How many groups are open, whether the pool lent them a target or not.
-    let mut depth = 0usize;
-    let mut capture_skip = 0usize;
 
     builder.begin_pass(current, scissor);
     // Where something the frame draws replaces every pixel of the rectangle by itself — a page
@@ -292,19 +277,6 @@ fn plan_rect(
     }
 
     for Reached { batch, reach } in batches {
-        if let Batch::SurfaceCapture(index) = *batch {
-            if let Some(boundary) = scene.primitives.surface_captures.get(index) {
-                if boundary.is_start {
-                    capture_skip += 1;
-                } else {
-                    capture_skip = capture_skip.saturating_sub(1);
-                }
-            }
-            continue;
-        }
-        if capture_skip > 0 {
-            continue;
-        }
         // What the covering fill hides of this batch is not drawn. Quads are cut exactly, because
         // the fill is one of them; a batch of another kind goes whole or not at all.
         let cut = hidden.map_or_else(
@@ -314,22 +286,98 @@ fn plan_rect(
         let Some(batch) = cut.as_ref() else {
             continue;
         };
-        plan_batch(
-            builder,
-            scene,
-            batch,
-            *reach,
-            nested,
-            marks,
-            rect,
-            used,
-            externals,
-            vectors,
-            &mut stack,
-            &mut current,
-            &mut scissor,
-            &mut depth,
-        );
+        match batch {
+            Batch::Group(index) => {
+                let Some(boundary) = scene.primitives.groups.get(*index) else {
+                    continue;
+                };
+                if boundary.is_start {
+                    let reach = nested.get(*index).copied().unwrap_or(0);
+                    let plain = stack.is_empty() && is_plain(boundary);
+                    let (group, unisolated) =
+                        begin_group(builder, scene, boundary, current, scissor, used, reach, plain);
+                    if unisolated {
+                        builder.note_unisolated();
+                    }
+                    scissor = group.region;
+                    current = group.target.unwrap_or(current);
+                    stack.push(group);
+                } else {
+                    let Some(group) = stack.pop() else {
+                        continue;
+                    };
+                    scissor = stack.last().map_or(rect, |outer| outer.region);
+                    if let Some(target) = group.target {
+                        end_group(builder, &group, target, scissor);
+                    }
+                    current = group.parent;
+                }
+                builder.begin_pass(current, scissor);
+            }
+            // A culled group cannot write pixels but must still advance vector rounds.
+            Batch::Vector(index) if scissor.is_empty() => {
+                if let Some(pass) = vectors.and_then(|plan| plan.passes.get(*index)) {
+                    builder.round(pass.round);
+                }
+            }
+            _ if scissor.is_empty() => {}
+            Batch::Backdrop(index) => {
+                let Some(backdrop) = scene.primitives.backdrops.get(*index) else {
+                    continue;
+                };
+                plan_backdrop(builder, scene, backdrop, current, scissor, used);
+                builder.begin_pass(current, scissor);
+            }
+            Batch::External(index) => {
+                let Some(quad) = scene.primitives.externals.get(*index) else {
+                    continue;
+                };
+                let Some(texture) = externals(quad.texture) else {
+                    builder.defer();
+                    continue;
+                };
+                let block = ExternalParams::of(quad, &texture);
+                if let Some((params, mask)) =
+                    stage_masked_external(builder, scene, block, quad.clip, quad.transform)
+                {
+                    builder.draw(PlannedDraw::External {
+                        texture: quad.texture,
+                        mask,
+                        params,
+                    });
+                }
+            }
+            Batch::Vector(index) => {
+                match vectors.and_then(|plan| plan.passes.get(*index).map(|pass| (plan, pass))) {
+                    Some((plan, pass)) => {
+                        builder.round(pass.round);
+                        let (first, count) = builder.stage_vector(vector::instances_of(plan, pass));
+                        if count == 0 {
+                            builder.defer();
+                        } else {
+                            builder.draw(PlannedDraw::Vector {
+                                target: pass.target,
+                                first,
+                                count,
+                            });
+                        }
+                    }
+                    None => builder.defer(),
+                }
+            }
+            Batch::Marks(range) => {
+                plan_marks(builder, scene, marks, range.clone(), current, scissor);
+            }
+            _ if reach.is_some_and(|reach| !reach.intersects(scissor)) => builder.note_culled(),
+            Batch::SubpixelSprites { .. } if current.slot().is_some() => {
+                debug_assert!(
+                    false,
+                    "per-channel coverage is drawn into an isolated target"
+                );
+                builder.defer();
+            }
+            _ => builder.draw(PlannedDraw::Batch(batch.clone())),
+        }
     }
 
     // A group whose end marker never arrived would leave a target open. Markers are matched pairs
@@ -343,434 +391,6 @@ fn plan_rect(
         builder.begin_pass(group.parent, enclosing);
     }
     builder.end_pass();
-}
-
-/// Populates every surface-cache tile capture once per frame, ahead of damage-rect replays.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "surface-cache capture replays inner batches against the same frame inputs as plan_rect"
-)]
-fn plan_surface_captures(
-    builder: &mut PlanBuilder<'_>,
-    scene: &Scene,
-    batches: &[Reached],
-    nested: &[i32],
-    marks: &MarkPlan,
-    used: Rect<i32, Device>,
-    externals: &dyn Fn(zgui_scene::ExternalTextureId) -> Option<ExternalTexture>,
-    vectors: Option<&zgui_render::VectorPlan>,
-) {
-    let mut index = 0usize;
-    while index < batches.len() {
-        let Batch::SurfaceCapture(start_slot) = batches[index].batch else {
-            index += 1;
-            continue;
-        };
-        let Some(boundary) = scene.primitives.surface_captures.get(start_slot) else {
-            index += 1;
-            continue;
-        };
-        if !boundary.is_start {
-            index += 1;
-            continue;
-        }
-        let inner_start = index + 1;
-        let mut cursor = inner_start;
-        let mut nest = 1usize;
-        while cursor < batches.len() && nest > 0 {
-            if let Batch::SurfaceCapture(slot) = batches[cursor].batch
-                && let Some(marker) = scene.primitives.surface_captures.get(slot)
-            {
-                if marker.is_start {
-                    nest += 1;
-                } else {
-                    nest -= 1;
-                    if nest == 0 {
-                        break;
-                    }
-                }
-            }
-            cursor += 1;
-        }
-        let inner_end = cursor;
-        index = if cursor < batches.len() {
-            cursor + 1
-        } else {
-            batches.len()
-        };
-        if boundary.tiles.is_empty() {
-            continue;
-        }
-        let inner = &batches[inner_start..inner_end];
-        let (ops_has_vectors, ops_has_marks) =
-            capture_has_viewport_bounded_ops(scene, start_slot);
-        let mut has_vectors = ops_has_vectors;
-        let mut viewport_bounded = ops_has_vectors || ops_has_marks;
-        let mut raw_seam_margin = 0i32;
-        for Reached { batch, .. } in inner {
-            match *batch {
-                Batch::Group(slot) => {
-                    if let Some(group) = scene.primitives.groups.get(slot)
-                        && group.is_start
-                    {
-                        raw_seam_margin = raw_seam_margin.max(
-                            chain_reach(&group.filters)
-                                .saturating_add(nested.get(slot).copied().unwrap_or(0)),
-                        );
-                    }
-                }
-                Batch::Backdrop(slot) => {
-                    if let Some(backdrop) = scene.primitives.backdrops.get(slot)
-                        && !backdrop.reads_only_what_it_writes()
-                    {
-                        let (written, read) = on_device(scene, backdrop);
-                        let outset = (written.left().0 - read.left().0)
-                            .max(written.top().0 - read.top().0)
-                            .max(read.right().0 - written.right().0)
-                            .max(read.bottom().0 - written.bottom().0)
-                            .max(0.0);
-                        let needed = (outset + STEP_SLACK + RESAMPLE_SLACK).ceil() as i32;
-                        raw_seam_margin = raw_seam_margin.max(needed);
-                    }
-                }
-                Batch::Vector(_) => {
-                    has_vectors = true;
-                    viewport_bounded = true;
-                }
-                Batch::Marks(_) => {
-                    viewport_bounded = true;
-                }
-                _ => {}
-            }
-        }
-        let seam_margin = raw_seam_margin.min(128);
-
-        for capture_tile in &boundary.tiles {
-            let tile_target = SurfaceTileTarget::new(
-                capture_tile.tile,
-                capture_tile.dev_origin,
-                capture_tile.pixel_size,
-                builder.composed_format(),
-            );
-            let tile_rect = Rect::new(tile_target.origin_px, tile_target.extent);
-            let integer_origin = capture_tile.dev_origin[0] == tile_target.origin_px.x as f32
-                && capture_tile.dev_origin[1] == tile_target.origin_px.y as f32;
-            let expanded = tile_rect.outset(Edges::uniform(seam_margin));
-            let capture_bounds = if seam_margin > 0 && integer_origin {
-                expanded
-            } else {
-                tile_rect
-            };
-            let deferred_before = builder.deferred_count();
-            let unisolated_before = builder.unisolated_count();
-            builder.set_pool_bounds(Some(capture_bounds));
-            let padded_slot = if seam_margin > 0 && integer_origin {
-                builder.acquire_like(TargetRef::SurfaceTile(tile_target), expanded)
-            } else {
-                None
-            };
-
-            if let Some(slot) = padded_slot {
-                plan_capture_into(
-                    builder,
-                    scene,
-                    inner,
-                    nested,
-                    marks,
-                    TargetRef::Pool(slot),
-                    expanded,
-                    expanded,
-                    externals,
-                    vectors,
-                );
-                if builder.is_unwritten(slot) {
-                    builder.note_surface_tile_capture(capture_tile.tile);
-                    builder.begin_pass(TargetRef::SurfaceTile(tile_target), tile_rect);
-                    builder.end_pass();
-                } else {
-                    builder.encoder(EncoderOp::Capture {
-                        source: TargetRef::Pool(slot),
-                        destination: TargetRef::SurfaceTile(tile_target),
-                        region: tile_rect,
-                    });
-                }
-                builder.release(slot);
-            } else {
-                builder.note_surface_tile_capture(capture_tile.tile);
-                plan_capture_into(
-                    builder,
-                    scene,
-                    inner,
-                    nested,
-                    marks,
-                    TargetRef::SurfaceTile(tile_target),
-                    tile_rect,
-                    tile_rect,
-                    externals,
-                    vectors,
-                );
-            }
-            builder.set_pool_bounds(None);
-
-            // Never certify a tile into persistent cache if any required halo, isolated group, or
-            // external/vector draw was omitted during capture.
-            let capture_complete = builder.deferred_count() == deferred_before
-                && builder.unisolated_count() == unisolated_before
-                && raw_seam_margin <= 128
-                && (seam_margin == 0 || padded_slot.is_some());
-            if capture_complete {
-                let valid_local = if !viewport_bounded || used.contains_rect(tile_rect) {
-                    capture_tile.local_bounds
-                } else if let Some(visible) = tile_rect.intersection(used) {
-                    subrect_local(tile_rect, visible, capture_tile.local_bounds)
-                } else {
-                    Rect::ZERO
-                };
-                if !valid_local.is_empty() {
-                    builder.mark_tile_captured(capture_tile.tile, valid_local, has_vectors);
-                }
-            }
-        }
-    }
-}
-
-/// Scans `scene.ops()` inside the capture boundary opened at `start_slot` to detect whether any
-/// vector or mark primitive was emitted, even if presentation/viewport culling dropped its batch.
-fn capture_has_viewport_bounded_ops(scene: &Scene, start_slot: usize) -> (bool, bool) {
-    let mut inside = false;
-    let mut nest = 0usize;
-    let mut has_vectors = false;
-    let mut has_marks = false;
-    for op in scene.ops() {
-        match op.kind {
-            PrimitiveKind::SurfaceCaptureStart => {
-                if !inside {
-                    if op.index as usize == start_slot {
-                        inside = true;
-                        nest = 1;
-                    }
-                } else {
-                    nest += 1;
-                }
-            }
-            PrimitiveKind::SurfaceCaptureEnd if inside => {
-                nest = nest.saturating_sub(1);
-                if nest == 0 {
-                    break;
-                }
-            }
-            PrimitiveKind::Vector if inside => has_vectors = true,
-            PrimitiveKind::Marks if inside => has_marks = true,
-            _ => {}
-        }
-    }
-    (has_vectors, has_marks)
-}
-
-/// Maps `visible` (a sub-rectangle of `tile_rect`) back into proportional local coordinates.
-fn subrect_local(
-    tile_rect: Rect<i32, Device>,
-    visible: Rect<i32, Device>,
-    local: Rect<DevicePx, Device>,
-) -> Rect<DevicePx, Device> {
-    if tile_rect.size.width <= 0 || tile_rect.size.height <= 0 || visible.is_empty() {
-        return Rect::ZERO;
-    }
-    let sx = local.size.width.0 / tile_rect.size.width as f32;
-    let sy = local.size.height.0 / tile_rect.size.height as f32;
-    Rect::new(
-        zgui_geom::Point::new(
-            DevicePx(local.origin.x.0 + (visible.origin.x - tile_rect.origin.x) as f32 * sx),
-            DevicePx(local.origin.y.0 + (visible.origin.y - tile_rect.origin.y) as f32 * sy),
-        ),
-        zgui_geom::Size::new(
-            DevicePx(visible.size.width as f32 * sx),
-            DevicePx(visible.size.height as f32 * sy),
-        ),
-    )
-}
-
-/// Replays `inner` batches of a surface capture into `root_target` under `root_scissor`.
-#[allow(clippy::too_many_arguments)]
-fn plan_capture_into(
-    builder: &mut PlanBuilder<'_>,
-    scene: &Scene,
-    inner: &[Reached],
-    nested: &[i32],
-    marks: &MarkPlan,
-    root_target: TargetRef,
-    root_scissor: Rect<i32, Device>,
-    used: Rect<i32, Device>,
-    externals: &dyn Fn(zgui_scene::ExternalTextureId) -> Option<ExternalTexture>,
-    vectors: Option<&zgui_render::VectorPlan>,
-) {
-    let mut stack: Vec<OpenGroup> = Vec::new();
-    let mut current = root_target;
-    let mut scissor = root_scissor;
-    let mut depth = 1usize;
-    builder.begin_pass(current, scissor);
-    for Reached { batch, reach } in inner {
-        plan_batch(
-            builder,
-            scene,
-            batch,
-            *reach,
-            nested,
-            marks,
-            root_scissor,
-            used,
-            externals,
-            vectors,
-            &mut stack,
-            &mut current,
-            &mut scissor,
-            &mut depth,
-        );
-    }
-    while let Some(group) = stack.pop() {
-        let enclosing = stack.last().map_or(root_scissor, |outer| outer.region);
-        if let Some(target) = group.target {
-            end_group(builder, &group, target, enclosing);
-        }
-        builder.begin_pass(group.parent, enclosing);
-    }
-    builder.end_pass();
-}
-
-/// Plans one batch into the active target stack.
-#[allow(clippy::too_many_arguments)]
-fn plan_batch(
-    builder: &mut PlanBuilder<'_>,
-    scene: &Scene,
-    batch: &Batch,
-    reach: Option<Rect<i32, Device>>,
-    nested: &[i32],
-    marks: &MarkPlan,
-    root_rect: Rect<i32, Device>,
-    used: Rect<i32, Device>,
-    externals: &dyn Fn(zgui_scene::ExternalTextureId) -> Option<ExternalTexture>,
-    vectors: Option<&zgui_render::VectorPlan>,
-    stack: &mut Vec<OpenGroup>,
-    current: &mut TargetRef,
-    scissor: &mut Rect<i32, Device>,
-    depth: &mut usize,
-) {
-    match *batch {
-        Batch::Group(index) => {
-            let Some(boundary) = scene.primitives.groups.get(index) else {
-                return;
-            };
-            if boundary.is_start {
-                let reach = nested.get(index).copied().unwrap_or(0);
-                let plain = *depth == 0 && is_plain(boundary);
-                *depth += 1;
-                let (group, unisolated) = begin_group(
-                    builder, scene, boundary, *current, *scissor, used, reach, plain,
-                );
-                if unisolated {
-                    builder.note_unisolated();
-                }
-                *scissor = group.region;
-                *current = group.target.unwrap_or(*current);
-                stack.push(group);
-                builder.begin_pass(*current, *scissor);
-            } else {
-                *depth = depth.saturating_sub(1);
-                let Some(group) = stack.pop() else {
-                    return;
-                };
-                *scissor = stack.last().map_or(root_rect, |outer| outer.region);
-                if let Some(target) = group.target {
-                    end_group(builder, &group, target, *scissor);
-                }
-                *current = group.parent;
-                builder.begin_pass(*current, *scissor);
-            }
-        }
-        // Any non-group primitive inside a culled group (`scissor == Rect::ZERO`) cannot write a
-        // pixel; preserve vector round sequencing without emitting draws or spurious `defer()`s.
-        Batch::Vector(index) if scissor.is_empty() => {
-            if let Some(pass) = vectors.and_then(|plan| plan.passes.get(index)) {
-                builder.round(pass.round);
-            }
-        }
-        _ if scissor.is_empty() => {}
-        Batch::Backdrop(index) => {
-            let Some(backdrop) = scene.primitives.backdrops.get(index) else {
-                return;
-            };
-            plan_backdrop(builder, scene, backdrop, *current, *scissor, used);
-            builder.begin_pass(*current, *scissor);
-        }
-        Batch::External(index) => {
-            let Some(quad) = scene.primitives.externals.get(index) else {
-                return;
-            };
-            match externals(quad.texture) {
-                Some(texture) => {
-                    let block = ExternalParams::of(quad, &texture);
-                    if let Some((params, mask)) =
-                        stage_masked_external(builder, scene, block, quad.clip, quad.transform)
-                    {
-                        builder.draw(PlannedDraw::External {
-                            texture: quad.texture,
-                            mask,
-                            params,
-                        });
-                    }
-                }
-                None => builder.defer(),
-            }
-        }
-        Batch::SurfaceTile(index) => {
-            let Some(quad) = scene.primitives.surface_tiles.get(index) else {
-                return;
-            };
-            let block = ExternalParams::of_surface_tile(quad);
-            if let Some((params, mask)) =
-                stage_masked_external(builder, scene, block, quad.clip, quad.transform)
-            {
-                builder.draw(PlannedDraw::SurfaceTile {
-                    tile: quad.tile,
-                    mask,
-                    params,
-                });
-            }
-        }
-        Batch::SurfaceCapture(_) => {}
-        Batch::Vector(index) => {
-            match vectors.and_then(|plan| plan.passes.get(index).map(|pass| (plan, pass))) {
-                Some((plan, pass)) => {
-                    builder.round(pass.round);
-                    let (first, count) = builder.stage_vector(vector::instances_of(plan, pass));
-                    if count == 0 {
-                        builder.defer();
-                    } else {
-                        builder.draw(PlannedDraw::Vector {
-                            target: pass.target,
-                            first,
-                            count,
-                        });
-                    }
-                }
-                None => builder.defer(),
-            }
-        }
-        Batch::Marks(ref range) => {
-            plan_marks(builder, scene, marks, range.clone(), *current, *scissor);
-        }
-        _ if reach.is_some_and(|reach| !reach.intersects(*scissor)) => builder.note_culled(),
-        Batch::SubpixelSprites { .. }
-            if current.slot().is_some() || current.surface_tile().is_some() =>
-        {
-            debug_assert!(
-                false,
-                "per-channel coverage is drawn into an isolated target"
-            );
-            builder.defer();
-        }
-        _ => builder.draw(PlannedDraw::Batch(batch.clone())),
-    }
 }
 
 /// Applies an optional raster shape mask from `clip` to `block` and stages it.

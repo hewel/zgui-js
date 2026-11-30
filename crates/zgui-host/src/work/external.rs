@@ -36,6 +36,8 @@ const MAX_ARG_BYTES: usize = 64 * 1024;
 const MAX_PROGRAM_BYTES: usize = 4096;
 const MAX_SOCKET_IMAGES: usize = 64;
 const MAX_SOCKET_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RAW_SOCKET_IMAGES: usize = 128;
+const MAX_RAW_SOCKET_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 
 type Callback = Persistent<Function<'static>>;
 
@@ -64,6 +66,7 @@ enum Registration {
         can_handoff: bool,
         message: Callback,
         image: Option<Callback>,
+        raw_image: Option<Callback>,
         frame_stream: Option<Callback>,
         close: Option<Callback>,
     },
@@ -110,6 +113,12 @@ pub(crate) struct Counts {
     pub(crate) listeners: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum SocketImageKind {
+    Encoded,
+    Raw,
+}
+
 #[derive(Clone, Copy, Default)]
 struct SocketImageBudget {
     handles: usize,
@@ -125,6 +134,7 @@ pub(super) struct External {
     ready: RefCell<Option<Event>>,
     control: RefCell<VecDeque<(u64, Inbound)>>,
     images: Cell<SocketImageBudget>,
+    raw_images: Cell<SocketImageBudget>,
 }
 
 impl External {
@@ -145,26 +155,37 @@ impl External {
             ready: RefCell::new(None),
             control: RefCell::new(VecDeque::new()),
             images: Cell::default(),
+            raw_images: Cell::default(),
         }
     }
 
-    fn can_receive_image(&self, bytes: usize) -> bool {
-        let budget = self.images.get();
-        budget.handles < MAX_SOCKET_IMAGES && bytes <= MAX_SOCKET_IMAGE_BYTES - budget.bytes
+    fn image_budget(&self, kind: SocketImageKind) -> &Cell<SocketImageBudget> {
+        match kind {
+            SocketImageKind::Encoded => &self.images,
+            SocketImageKind::Raw => &self.raw_images,
+        }
     }
 
-    pub(super) fn charge_image(&self, bytes: usize) {
-        let mut budget = self.images.get();
-        budget.handles += 1;
-        budget.bytes += bytes;
-        self.images.set(budget);
+    fn can_receive_image(&self, kind: SocketImageKind, bytes: usize) -> bool {
+        let budget = self.image_budget(kind).get();
+        let (max_handles, max_bytes) = match kind {
+            SocketImageKind::Encoded => (MAX_SOCKET_IMAGES, MAX_SOCKET_IMAGE_BYTES),
+            SocketImageKind::Raw => (MAX_RAW_SOCKET_IMAGES, MAX_RAW_SOCKET_IMAGE_BYTES),
+        };
+        budget.handles < max_handles && bytes <= max_bytes - budget.bytes
     }
 
-    pub(super) fn release_image(&self, bytes: usize) {
-        let mut budget = self.images.get();
-        budget.handles -= 1;
-        budget.bytes -= bytes;
-        self.images.set(budget);
+    pub(super) fn update_image_budget(&self, kind: SocketImageKind, bytes: usize, charge: bool) {
+        let cell = self.image_budget(kind);
+        let mut budget = cell.get();
+        if charge {
+            budget.handles += 1;
+            budget.bytes += bytes;
+        } else {
+            budget.handles -= 1;
+            budget.bytes -= bytes;
+        }
+        cell.set(budget);
     }
 
     fn listener(&self) -> Option<u64> {
@@ -546,6 +567,19 @@ impl Work {
                 "frame streams require length framing and explicit opt-in",
             ));
         }
+        let accept_raw_images = options
+            .get::<_, Option<bool>>("acceptRawImages")?
+            .unwrap_or(false);
+        let raw_image = self.optional_callback(ctx, &options, "onRawImage")?;
+        if (accept_raw_images && framing != Framing::Length)
+            || (raw_image.is_some() && !accept_raw_images)
+        {
+            return Err(self.invalid_external(
+                ctx,
+                "InvalidArgument",
+                "raw images require length framing and explicit opt-in",
+            ));
+        }
         let close = self.optional_callback(ctx, &options, "onClose")?;
         if self
             .external
@@ -601,11 +635,14 @@ impl Work {
                     path.into(),
                     self.frame_streams.budget.clone(),
                     self.frame_streams.modifiers(),
+                    accept_raw_images,
                     Arc::new(move || {
                         changed.store(true, std::sync::atomic::Ordering::Release);
                         wake();
                     }),
                 )
+            } else if accept_raw_images {
+                unix_socket::Socket::connect_raw_images(path.into(), self.wake.clone())
             } else {
                 unix_socket::Socket::connect(path.into(), framing, self.wake.clone())
             };
@@ -619,6 +656,7 @@ impl Work {
                 can_handoff: self.resolved.allows_descriptor_socket(path),
                 message,
                 image,
+                raw_image,
                 frame_stream,
                 close,
             },
@@ -1186,16 +1224,44 @@ impl Work {
                     _ => return Ok(()),
                 };
                 let len = bytes.len();
-                if !self.external.can_receive_image(len) {
-                    let error = ServiceError {
-                        code: "TooLarge",
-                        message: "release socket image handles before receiving more images".into(),
-                    };
-                    self.frame_streams.close(id);
-                    return self.finish_socket(ctx, self.external.cancel(id), Some(error));
+                let kind = SocketImageKind::Encoded;
+                if !self.external.can_receive_image(kind, len) {
+                    return self.socket_image_limit(ctx, id);
                 }
                 let callback = callback.restore(ctx)?;
-                callback.call::<_, ()>((self.image_handle(ctx, bytes, ImageLease::Socket(len))?,))
+                callback.call::<_, ()>((
+                    self.image_handle(ctx, bytes, ImageLease::Socket(kind, len))?,
+                ))
+            }
+            unix_socket::Event::RawImage(image) => {
+                let callback = match self.external.registrations.borrow().get(&id) {
+                    Some(Registration::Socket {
+                        raw_image: Some(callback),
+                        ..
+                    }) => callback.clone(),
+                    _ => return Ok(()),
+                };
+                let len = image.pixels.len();
+                let kind = SocketImageKind::Raw;
+                if !self.external.can_receive_image(kind, len) {
+                    return self.socket_image_limit(ctx, id);
+                }
+                let callback = callback.restore(ctx)?;
+                let delivery = Object::new(ctx.clone())?;
+                delivery.prop("ticket", data_property(image.ticket.as_str()))?;
+                delivery.prop("rasterKey", data_property(image.raster_key.as_str()))?;
+                delivery.prop("width", data_property(image.width))?;
+                delivery.prop("height", data_property(image.height))?;
+                let handle = self.create_image_handle(ctx, ImageLease::Socket(kind, len), || {
+                    self.image_blobs.register_raw_rgba(
+                        image.width,
+                        image.height,
+                        image.pixels,
+                        image.premultiplied,
+                    )
+                })?;
+                delivery.prop("handle", data_property(handle))?;
+                callback.call::<_, ()>((delivery,))
             }
             unix_socket::Event::FrameStream(stream_id) => {
                 let (stream, callback) = {
@@ -1226,6 +1292,18 @@ impl Work {
                 self.finish_socket(ctx, registration, error)
             }
         }
+    }
+
+    fn socket_image_limit(&self, ctx: &Ctx<'_>, id: u64) -> rquickjs::Result<()> {
+        self.frame_streams.close(id);
+        self.finish_socket(
+            ctx,
+            self.external.cancel(id),
+            Some(ServiceError {
+                code: "TooLarge",
+                message: "release socket image handles before receiving more images".into(),
+            }),
+        )
     }
 
     fn deliver_frame(

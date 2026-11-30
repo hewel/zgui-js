@@ -4900,12 +4900,12 @@ name = "ui-bridge"
 version = "0.1.4"
 dependencies = [
  "js-runtime",
- "roxmltree 0.21.2",
  "rquickjs",
  "serde_json",
  "zgui",
  "zgui-dom",
  "zgui-profile",
+ "zgui-static-core",
  "zgui-style",
  "zgui-ui",
  "zgui-ui-icons",
@@ -6733,11 +6733,7 @@ dependencies = [
 name = "zgui-runtime"
 version = "0.1.0"
 dependencies = [
- "cssparser",
- "resvg",
- "roxmltree 0.21.2",
  "rustc-hash 2.1.3",
- "rustix 1.1.6",
  "thiserror 2.0.21",
  "tracing",
  "web-time",
@@ -6761,6 +6757,7 @@ dependencies = [
  "zgui-render",
  "zgui-scene",
  "zgui-scroll",
+ "zgui-static-core",
  "zgui-style",
  "zgui-text",
  "zgui-text-style",
@@ -6825,6 +6822,53 @@ dependencies = [
  "quote",
  "syn 2.0.119",
  "zgui-wgsl",
+]
+
+[[package]]
+name = "zgui-static-core"
+version = "0.1.4"
+dependencies = [
+ "cssparser",
+ "resvg",
+ "roxmltree 0.21.2",
+ "rustix 1.1.6",
+ "zgui-geom",
+ "zgui-image",
+ "zgui-text",
+]
+
+[[package]]
+name = "zgui-static-render"
+version = "0.1.4"
+dependencies = [
+ "base64",
+ "host-services",
+ "parley",
+ "png 0.18.1",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tracing",
+ "zgui-atlas",
+ "zgui-bits",
+ "zgui-color",
+ "zgui-dom",
+ "zgui-edit",
+ "zgui-geom",
+ "zgui-image",
+ "zgui-interned",
+ "zgui-layout",
+ "zgui-paint",
+ "zgui-render",
+ "zgui-render-vector-vello",
+ "zgui-render-wgpu",
+ "zgui-scene",
+ "zgui-static-core",
+ "zgui-style",
+ "zgui-text",
+ "zgui-text-parley",
+ "zgui-vocab",
 ]
 
 [[package]]

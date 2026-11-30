@@ -1952,28 +1952,6 @@ impl UiBridge {
             Ok::<(), rquickjs::Error>(())
         }))?;
         let weak = Rc::downgrade(self);
-        api.set("setSurfaceCache", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>, enabled: bool| {
-            let bridge = owner(&weak, &ctx)?;
-            let handle = node.borrow().handle;
-            let (dom, native) = {
-                let registry = bridge.registry.borrow();
-                (registry.dom_handle(), registry.native(handle).map_err(|e| host_error(&ctx, e))?)
-            };
-            dom.set_surface_cache(native, enabled);
-            Ok::<(), rquickjs::Error>(())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("invalidateSurfaceCache", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>| {
-            let bridge = owner(&weak, &ctx)?;
-            let handle = node.borrow().handle;
-            let (dom, native) = {
-                let registry = bridge.registry.borrow();
-                (registry.dom_handle(), registry.native(handle).map_err(|e| host_error(&ctx, e))?)
-            };
-            dom.invalidate_surface_cache(native);
-            Ok::<(), rquickjs::Error>(())
-        }))?;
-        let weak = Rc::downgrade(self);
         api.set("clearRoot", Func::from(move |ctx: Ctx<'js>, root: Class<'js, NativeNode>| {
             let bridge = owner(&weak, &ctx)?;
             bridge.require_turn(&ctx)?;

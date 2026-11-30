@@ -166,11 +166,6 @@ impl Scene {
             |external| (external.order, 0, 0),
         );
         sort_lane(
-            &mut self.remap.surface_tiles,
-            &self.primitives.surface_tiles,
-            |tile| (tile.order, 0, 0),
-        );
-        sort_lane(
             &mut self.remap.backdrops,
             &self.primitives.backdrops,
             |backdrop| (backdrop.order, 0, 0),
@@ -180,11 +175,6 @@ impl Scene {
         sort_lane(&mut self.remap.groups, &self.primitives.groups, |group| {
             (group.order, u32::from(!group.is_start), 0)
         });
-        sort_lane(
-            &mut self.remap.surface_captures,
-            &self.primitives.surface_captures,
-            |capture| (capture.order, u32::from(!capture.is_start), 0),
-        );
         // Vector items keep their emission order: the pass policy sweeps them in it, and their
         // composites are ordered by the pass plan rather than by any array.
 
@@ -202,13 +192,6 @@ impl Scene {
                 self.markers.starts.push(position);
             } else {
                 self.markers.ends.push(position);
-            }
-        }
-        for &position in &self.remap.surface_captures {
-            if self.primitives.surface_captures[position as usize].is_start {
-                self.markers.capture_starts.push(position);
-            } else {
-                self.markers.capture_ends.push(position);
             }
         }
     }
@@ -252,12 +235,8 @@ impl Scene {
                 // A group marker is where the renderer changes target, which a pass may not span.
                 // It is emphatically not an occluder: what a group covers is irrelevant to the
                 // question, and treating it as one let a pass run straight through the boundary.
-                PrimitiveKind::GroupStart | PrimitiveKind::SurfaceCaptureStart => {
-                    Event::Boundary { opens: true }
-                }
-                PrimitiveKind::GroupEnd | PrimitiveKind::SurfaceCaptureEnd => {
-                    Event::Boundary { opens: false }
-                }
+                PrimitiveKind::GroupStart => Event::Boundary { opens: true },
+                PrimitiveKind::GroupEnd => Event::Boundary { opens: false },
                 _ => {
                     let ink = self.ink_of(*op);
                     Event::Occluder(placed(placements, self.space_of_op(*op), ink).unwrap_or(ink))
@@ -265,41 +244,15 @@ impl Scene {
             })
             .collect();
 
-        let capture_damage = (!self.primitives.surface_captures.is_empty()).then(|| {
-            let mut widened = damage.clone();
-            for boundary in &self.primitives.surface_captures {
-                if !boundary.is_start {
-                    continue;
-                }
-                for tile in &boundary.tiles {
-                    let rect = zgui_geom::Rect::new(
-                        zgui_geom::Point::new(
-                            zgui_geom::DevicePx(tile.dev_origin[0]),
-                            zgui_geom::DevicePx(tile.dev_origin[1]),
-                        ),
-                        zgui_geom::Size::new(
-                            zgui_geom::DevicePx(tile.pixel_size.width as f32),
-                            zgui_geom::DevicePx(tile.pixel_size.height as f32),
-                        ),
-                    );
-                    widened.absorb(crate::place::ink::whole(rect));
-                }
-            }
-            widened
-        });
-        let vector_damage = capture_damage.as_ref().unwrap_or(damage);
-
         coalesce::plan(
             Input {
                 events: &events,
                 vectors: &self.primitives.vectors,
-                damage: vector_damage,
+                damage,
                 viewport: self.viewport,
-                // A backdrop or surface-tile capture widens what the renderer redraws past frame
-                // damage, and a cut pass would leave that widened region unpainted.
-                cut: if self.primitives.backdrops.is_empty()
-                    && self.primitives.surface_captures.is_empty()
-                {
+                // A backdrop widens what the renderer redraws past frame damage, and a cut pass
+                // would leave that widened region unpainted.
+                cut: if self.primitives.backdrops.is_empty() {
                     damage.bounds()
                 } else {
                     None

@@ -213,7 +213,7 @@ pub(crate) fn no_background_image(style: &ComputedStyle) -> bool {
 ///
 /// Inset shadows are painted inside the padding box and never reach outside it, so they contribute
 /// nothing here.
-fn shadow_extent(
+pub fn shadow_extent(
     style: &ComputedStyle,
     border_box: Rect<DevicePx, Device>,
     scale: f32,

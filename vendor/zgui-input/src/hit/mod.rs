@@ -20,6 +20,7 @@ use zgui_layout::scroll_region::ScrollbarMode;
 use zgui_layout::{FragKey, FragmentKind, HitIndex, LayoutStore};
 use zgui_scene::{ClipTable, SpatialTree};
 
+pub use zgui_layout::fragment::hit::element_of;
 pub use crate::hit::chain::HitChain;
 pub use crate::hit::scrollbar::{
     AllScrollbarsInteractive, Press as ScrollbarPress, ScrollbarHitFilter,
@@ -97,27 +98,6 @@ pub fn at_with_scrollbar_filter(
             node,
             chain,
         });
-    }
-    None
-}
-
-/// The element a fragment belongs to, following box parents through anonymous boxes.
-///
-/// A fragment records its element directly when it has one. When it does not — an anonymous
-/// wrapper, a line box, a generated marker — the answer is the nearest box above it that does,
-/// which is the element a person would say they had clicked on.
-pub fn element_of(layout: &LayoutStore, fragment: FragKey) -> Option<NodeKey> {
-    let fragment = layout.fragment(fragment)?;
-    if let Some(node) = fragment.node {
-        return Some(node);
-    }
-    let mut box_ = Some(fragment.box_);
-    while let Some(key) = box_ {
-        let node = layout.get(key)?;
-        if let Some(source) = node.source {
-            return Some(source);
-        }
-        box_ = node.parent;
     }
     None
 }

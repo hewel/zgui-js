@@ -15,7 +15,7 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { chmod, copyFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { chmod, copyFile, lstat, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { constants } from "node:os";
 import path from "node:path";
@@ -648,6 +648,13 @@ export async function stageHostPackage({
   if (!existsSync(sourceBinary)) {
     throw hostFailure(`Source zgui-host binary not found: ${sourceBinary}`);
   }
+  const staticRenderSource =
+    platform === "linux-x64"
+      ? path.join(path.dirname(sourceBinary), "zgui-static-render")
+      : undefined;
+  if (staticRenderSource && !statSync(staticRenderSource, { throwIfNoEntry: false })?.isFile()) {
+    throw hostFailure(`Source zgui-static-render binary not found: ${staticRenderSource}`);
+  }
   const targetDir = path.resolve(
     packageDir ?? path.join(workspaceRoot, `packages/host-${platform}`),
   );
@@ -685,6 +692,11 @@ export async function stageHostPackage({
   await mkdir(binDir, { recursive: true });
   await copyFile(sourceBinary, destBinary);
   await chmod(destBinary, 0o755);
+  if (staticRenderSource) {
+    const destination = path.join(binDir, "zgui-static-render");
+    await copyFile(staticRenderSource, destination);
+    await chmod(destination, 0o755);
+  }
 
   const info = await stat(destBinary);
   const manifest: StagedHostManifest = {
@@ -724,6 +736,13 @@ export async function verifyHostPackage(
   const expectedPlatform = Object.entries(SUPPORTED_HOST_PACKAGES).find(
     ([, name]) => name === pkgJson.name,
   )?.[0];
+  if (expectedPlatform === "linux-x64") {
+    const renderer = path.join(dir, "bin", "zgui-static-render");
+    const info = await lstat(renderer).catch(() => undefined);
+    if (!info?.isFile() || (info.mode & 0o111) === 0) {
+      throw hostFailure(`Missing or non-executable staged binary: ${renderer}`);
+    }
+  }
   validateStagedManifest({
     manifest,
     binaryPath,

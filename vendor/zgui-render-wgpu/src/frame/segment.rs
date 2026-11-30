@@ -3,7 +3,7 @@
 use core::ops::Range;
 
 use zgui_geom::{Device, Rect};
-use zgui_scene::{Batch, ExternalTextureId, SurfaceTileId};
+use zgui_scene::{Batch, ExternalTextureId};
 
 use crate::frame::target::TargetRef;
 
@@ -49,15 +49,6 @@ pub enum PlannedDraw {
     External {
         /// Which texture.
         texture: ExternalTextureId,
-        /// The atlas page containing this quad's CSS shape, if any.
-        mask: Option<zgui_atlas::TextureId>,
-        /// The dynamic offset of its block.
-        params: u32,
-    },
-    /// A rectangle compositing one cached container GPU surface tile.
-    SurfaceTile {
-        /// Which cached tile texture to sample.
-        tile: SurfaceTileId,
         /// The atlas page containing this quad's CSS shape, if any.
         mask: Option<zgui_atlas::TextureId>,
         /// The dynamic offset of its block.
