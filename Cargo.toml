@@ -27,6 +27,7 @@ exclude = [
   "vendor/zgui-scroll",
   "vendor/zgui-render",
   "vendor/zgui-scene",
+  "vendor/zgui-testkit-scene",
   "vendor/zgui-vocab",
 ]
 

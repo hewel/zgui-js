@@ -29,6 +29,7 @@ Judgement-call engineering standards for code review and authoring. Mechanical r
 
 - **Document every vendor patch**: Record non-trivial upstream fixes in `vendor/README.md` with the root cause and regression gate (`tests/build/vendor-suites.test.mjs` checks that cited test files are registered in `tools/test-vendor.mjs`).
 - **Atlas tile residency**: Any new derived `AtlasKey` namespace for shared images in `vendor/zgui-paint` must register residency in `ContentCache::image_tile_resident` and clean up in `remove_shared_tile` and `clear`, so preview asset readiness does not time out (`E_ASSET_TIMEOUT`).
+- **Half-resolution GPU target alignment & `RawRgba` synchronous attach**: Keep half-resolution render targets in `vendor/zgui-render-wgpu` anchored on even device-pixel origins so odd-pixel pan/zoom placements never panic in `target/scale.rs`. Attach already-decoded in-memory `RawRgba` `zgui-blob://` sources synchronously in `vendor/zgui-runtime/src/images.rs` (`ImageLoader::set_source`) and preserve standalone atlas budget headroom (`ATLAS_SOFT_BYTES`) so rapid raster crop replacements never flash blank frames.
 - **Reuse shared runtime test harnesses**: Prefer extending `vendor/zgui-runtime/tests/support/mod.rs` (such as `support::capture` and `support::FrameRecorder`) over duplicating `Renderer`/`Platform` trait stubs in new integration tests.
 
 ## Verification Depth

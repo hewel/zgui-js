@@ -91,6 +91,10 @@ const SUITES = [
     args: ["--lib"],
   },
   {
+    crate: "zgui-testkit-scene",
+    args: ["--lib"],
+  },
+  {
     crate: "zgui-render",
     args: ["--lib"],
   },

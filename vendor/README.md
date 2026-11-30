@@ -10,7 +10,7 @@ Upgrading the pin from `80baa3c7` to `ee29c7dc66206eb04ba7bcf514058a278c9070ba` 
 
 - **Retired**: `AppHandler::monitors_changed` (replaced by upstream `WakeReason::MonitorsChanged`), bespoke `LayerPlacement` struct literals (adopted upstream builders, `ExclusiveZone::{Ignore, Avoid, Reserve}`, and `MonitorTarget`), bespoke `PopupPlacement::grab: bool` (adopted upstream `Option<InputSerial>` populated from `parent.input_serial()`), and ad-hoc startup without a primary window (adopted `App::without_primary_window().with_exit_policy(ExitPolicy::Explicit)`).
 - **Disambiguated coexistence**: Immediate-commit shell input regions use `Surface::set_shell_input_region(&InputRegion)` alongside upstream frame-staged `Surface::set_input_region(Option<&[Rect<CssPx, Css>]>)` (sharing one wire encoder). Fail-closed session unlock uses `PlatformCx::try_unlock_session() -> Result<(), PlatformError>` alongside upstream `PlatformCx::unlock_session() -> ()`, both operating on the **single** lock owner (`driver/session_lock.rs` + `surface/role/lock.rs` on Wayland, `Desktop.session_lock` on headless; upstream `zgui-platform-wayland/src/lock.rs` is intentionally excluded).
-- **Retained**: All 13 vendored crates remain patched for our contracts below, including `fontique 0.11.1` from `ee29c7dc`, `#76` per-contour synthetic bold winding (now preserving `#70` `STRIPE_OFFSETS` subpixel AA) and `>= 600` weight threshold, `#48/#52` `ImagePolicy` / SVG `fontdb`, `#56/#68` `doc_select`, `#67` outbound Copy DnD, `LayerPatch` + atomic stretch-axis reconfiguration, `PopupPlacement` `offset`/`reactive`/`geometry_insets` (`xdg_surface.set_window_geometry` paired with buffer commits, nested anchor translation, and visual auto-height settling), probe-gated `CompletedFrame::phases` alongside upstream `FrameReport`, and `ViewHost::is_rtl` reading inherited CSS `direction`.
+- **Retained**: All 20 vendored crates remain patched for our contracts below, including `fontique 0.11.1` from `ee29c7dc`, `#76` per-contour synthetic bold winding (now preserving `#70` `STRIPE_OFFSETS` subpixel AA) and `>= 600` weight threshold, `#48/#52` `ImagePolicy` / SVG `fontdb`, `#56/#68` `doc_select`, `#67` outbound Copy DnD, `LayerPatch` + atomic stretch-axis reconfiguration, `PopupPlacement` `offset`/`reactive`/`geometry_insets` (`xdg_surface.set_window_geometry` paired with buffer commits, nested anchor translation, and visual auto-height settling), probe-gated `CompletedFrame::phases` alongside upstream `FrameReport`, and `ViewHost::is_rtl` reading inherited CSS `direction`.
 
 ## Static layout and capture
 
@@ -341,7 +341,7 @@ Regression gates:
 ```sh
 cargo test --manifest-path vendor/zgui-runtime/Cargo.toml --test geometry_observation --test damage --test shared_text
 cargo test --manifest-path vendor/zgui-paint/Cargo.toml --lib walk::replay
-ZGUI_KEEP_PREVIEW_OUTPUT=1 node --test tests/preview/geometry.test.mjs
+ZGUI_KEEP_PREVIEW_OUTPUT=1 bun test --isolate tests/preview/geometry.test.mjs
 ```
 
 Remove each local patch only when an upgraded pinned upstream revision implements its contract and passes the corresponding gate. Do not silently drop patches on dependency updates.
@@ -354,10 +354,10 @@ Raw text items in Flex and Grid own text-change marks while inheriting their par
 
 Regression gates:
 
-    cargo test -p zgui-runtime --test damage raw_
-    ZGUI_REPAINT_WALK=off cargo test -p zgui-runtime --test damage raw_
-    ZGUI_REPAINT_WALK=shadow cargo test -p zgui-runtime --test damage raw_
-    ZGUI_KEEP_PREVIEW_OUTPUT=1 node --test tests/preview/disclosure.test.mjs
+    cargo test --manifest-path vendor/zgui-runtime/Cargo.toml --test damage raw_ --offline
+    ZGUI_REPAINT_WALK=off cargo test --manifest-path vendor/zgui-runtime/Cargo.toml --test damage raw_ --offline
+    ZGUI_REPAINT_WALK=shadow cargo test --manifest-path vendor/zgui-runtime/Cargo.toml --test damage raw_ --offline
+    ZGUI_KEEP_PREVIEW_OUTPUT=1 bun test --isolate tests/preview/disclosure.test.mjs
 
 The recording renderer checks every incremental frame; the last frame alone can contain no glyphs when its damage is empty.
 
@@ -369,10 +369,10 @@ Cross-parent insertion marks the old parent for child-list rebuilding, layout, r
 
 Regression gates:
 
-    cargo test -p zgui-runtime --test damage raw_portal_
-    ZGUI_REPAINT_WALK=off cargo test -p zgui-runtime --test damage raw_portal_
-    ZGUI_REPAINT_WALK=shadow cargo test -p zgui-runtime --test damage raw_portal_
-    ZGUI_KEEP_PREVIEW_OUTPUT=1 node --test tests/preview/portal.test.mjs
+    cargo test --manifest-path vendor/zgui-runtime/Cargo.toml --test damage raw_portal_ --offline
+    ZGUI_REPAINT_WALK=off cargo test --manifest-path vendor/zgui-runtime/Cargo.toml --test damage raw_portal_ --offline
+    ZGUI_REPAINT_WALK=shadow cargo test --manifest-path vendor/zgui-runtime/Cargo.toml --test damage raw_portal_ --offline
+    ZGUI_KEEP_PREVIEW_OUTPUT=1 bun test --isolate tests/preview/portal.test.mjs
 
 ## Focus restoration after native defaults
 
@@ -393,9 +393,9 @@ scan.
 
 Regression gates:
 
-    cargo test -p zgui-runtime --test anim_lifecycle
-    cargo test -p zgui-style --lib driver::animations
-    ZGUI_KEEP_PREVIEW_OUTPUT=1 node --test tests/preview/animation.test.mjs
+    cargo test --manifest-path vendor/zgui-runtime/Cargo.toml --test anim_lifecycle --offline
+    cargo test --manifest-path vendor/zgui-style/Cargo.toml --lib driver::animations --offline
+    ZGUI_KEEP_PREVIEW_OUTPUT=1 bun test --isolate tests/preview/animation.test.mjs
 
 ## Frozen elastic scrolling
 
@@ -407,7 +407,7 @@ Regression gates:
 
     cargo test --manifest-path vendor/zgui-scroll/Cargo.toml --lib
     cargo test --manifest-path vendor/zgui-runtime/Cargo.toml --test scroll_root --test scroll_touchpad --test scroll_owed
-    ZGUI_KEEP_PREVIEW_OUTPUT=1 node --test tests/preview/scroll-lock.test.mjs
+    ZGUI_KEEP_PREVIEW_OUTPUT=1 bun test --isolate tests/preview/scroll-lock.test.mjs
 
 ## StyleX stylesheet preflight and revisions
 
@@ -437,9 +437,9 @@ Regression gates:
 
 Regression gates:
 
+    bun run test:vendor zgui-text-parley
     cargo test -j 4 -p zgui-host package:: --offline
     cargo test -j 4 -p zgui-host session_host::tests --offline
-    node --test --test-concurrency=1 tests/preview/stylex.test.mjs
 
 ## Compositor session lock
 
@@ -679,3 +679,11 @@ Regression gates:
     bun run test:vendor zgui-vocab zgui-scene zgui-render zgui-render-wgpu zgui-paint zgui-layout zgui-runtime zgui-platform zgui-platform-wayland zgui-dom zgui-view zgui-view-dom
     cargo test -p ui-bridge -p zgui-host --offline
     bun test --isolate tests/preview/transform-replay.test.mjs
+
+## Synchronous `RawRgba` attachment and expanded standalone atlas budget
+
+`vendor/zgui-runtime/src/images.rs` attaches in-memory `RawRgba` `zgui-blob://` sources synchronously inside `ImageLoader::set_source` (instead of deferring decoded pixels to a background worker round-trip) so rapid raster crop replacements never paint an intermediate blank frame. `vendor/zgui-runtime/src/window/mod.rs` raises `ATLAS_SOFT_BYTES` to `256 MiB` and lifts the standalone image per-pool texture ceiling so multi-artboard pan/zoom sessions retain resident surfaces without eviction flicker.
+
+Regression gates:
+
+    bun run test:vendor zgui-runtime

@@ -22,6 +22,7 @@
   "scripts": {
     "prepare": "git config core.hooksPath .githooks 2>/dev/null || true; bun tools/build-packages.ts --quiet",
     "build:packages": "bun tools/build-packages.ts",
+    "build:downstream": "bun run build:packages && cargo build --release -j 4 -p zgui-host -p zgui-static-render --locked --offline",
     "release:check": "bun tools/release.ts check",
     "release:version": "bun tools/release.ts version",
     "release:pack": "bun tools/release.ts pack",

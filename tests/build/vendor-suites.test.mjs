@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
 import { workspaceRoot } from "../../packages/build/src/build.ts";
@@ -48,14 +48,26 @@ test("tools/test-vendor.mjs stays in parity with Cargo.toml excludes, vendor/*/t
     }
   }
 
-  // 2. Every excluded vendor/* crate in Cargo.toml must have at least one suite in tools/test-vendor.mjs.
+  // 2. Every vendor/* crate directory on disk must appear in Cargo.toml [workspace] exclude
+  //    and have at least one suite in tools/test-vendor.mjs.
   const excludeMatch = cargoToml.match(/exclude\s*=\s*\[([^\]]+)\]/s);
   assert.ok(excludeMatch, "Cargo.toml must declare [workspace] exclude");
+  const excludedCrates = new Set();
   for (const entry of excludeMatch[1].matchAll(/"vendor\/([^"]+)"/g)) {
     const crate = entry[1];
+    excludedCrates.add(crate);
     assert.ok(
       registeredCrates.has(crate),
       `Vendored crate vendor/${crate} is missing from tools/test-vendor.mjs`,
+    );
+  }
+  const vendorEntries = await readdir(path.join(workspaceRoot, "vendor"), { withFileTypes: true });
+  for (const entry of vendorEntries) {
+    if (!entry.isDirectory()) continue;
+    if (!existsSync(path.join(workspaceRoot, "vendor", entry.name, "Cargo.toml"))) continue;
+    assert.ok(
+      excludedCrates.has(entry.name),
+      `Vendored crate directory vendor/${entry.name} is missing from Cargo.toml [workspace] exclude`,
     );
   }
   // The media renderer has its own public Vulkan acceptance seam, not a runtime substitute.
@@ -87,6 +99,28 @@ test("tools/test-vendor.mjs stays in parity with Cargo.toml excludes, vendor/*/t
         (covered.has("*") ||
           (filter !== "*" && [...covered].some(prefix => filter.startsWith(prefix)))),
       `vendor/README.md documents \`--lib${filter === "*" ? "" : ` ${filter}`}\` for ${crate}, which is not covered in tools/test-vendor.mjs`,
+    );
+  }
+
+  // 5. Keep vendor/README.md runnable: forbid broken `cargo test -p <excluded-vendor-crate>`,
+  //    retired `node --test` invocations, and references to missing preview suites.
+  for (const match of vendorReadme.matchAll(/cargo\s+test[^\n]*?-p\s+(zgui-[a-z0-9-]+)/g)) {
+    const crate = match[1];
+    assert.ok(
+      !excludedCrates.has(crate),
+      `vendor/README.md invokes \`cargo test -p ${crate}\`, which fails because vendor/${crate} is excluded from the workspace; use --manifest-path vendor/${crate}/Cargo.toml or bun run test:vendor ${crate}`,
+    );
+  }
+  assert.doesNotMatch(
+    vendorReadme,
+    /\bnode\s+--test\b/,
+    "vendor/README.md still references retired `node --test`; use `bun test --isolate` instead",
+  );
+  for (const match of vendorReadme.matchAll(/tests\/preview\/([a-z0-9_-]+\.test\.mjs)/g)) {
+    const previewFile = path.join(workspaceRoot, "tests/preview", match[1]);
+    assert.ok(
+      existsSync(previewFile),
+      `vendor/README.md references missing preview test: tests/preview/${match[1]}`,
     );
   }
 });

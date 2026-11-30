@@ -35,6 +35,8 @@ test("llms.txt covers every @hewel/zgui/components, @hewel/zgui/primitives, @hew
   const [
     llms,
     jsxRuntime,
+    eventsDts,
+    manifestPolicy,
     uiIndex,
     shellHostIndex,
     componentsIndex,
@@ -44,6 +46,8 @@ test("llms.txt covers every @hewel/zgui/components, @hewel/zgui/primitives, @hew
   ] = await Promise.all([
     readFile(llmsPath, "utf8"),
     readFile(path.join(workspaceRoot, "packages/ui/src/jsx-runtime.ts"), "utf8"),
+    readFile(path.join(workspaceRoot, "packages/ui/src/events.d.ts"), "utf8"),
+    readFile(path.join(workspaceRoot, "packages/build/src/manifest-policy.ts"), "utf8"),
     readFile(path.join(workspaceRoot, "packages/ui/src/index.ts"), "utf8"),
     readFile(path.join(workspaceRoot, "packages/ui/src/shell-host.ts"), "utf8"),
     readFile(path.join(workspaceRoot, "packages/ui/src/components/index.ts"), "utf8"),
@@ -114,15 +118,46 @@ test("llms.txt covers every @hewel/zgui/components, @hewel/zgui/primitives, @hew
     /--op tree\|profile/,
     "llms.txt must document `--op tree|profile` flag grammar rather than positional tree|profile",
   );
+
+  // Every top-level `zgui.capabilities` key handled by `parseCapabilities` must stay documented.
+  const parseCapBlock = manifestPolicy.match(/function parseCapabilities\([\s\S]*?^\}/m);
+  assert.ok(parseCapBlock, "manifest-policy.ts must define parseCapabilities");
+  const capabilityKeys = new Set();
+  for (const match of parseCapBlock[0].matchAll(/^\s{6}case\s+"([A-Za-z][A-Za-z0-9]*)":/gm)) {
+    capabilityKeys.add(match[1]);
+  }
+  assert.ok(capabilityKeys.size > 0, "parseCapabilities must declare top-level capability cases");
+  const missingCapabilities = [...capabilityKeys]
+    .filter(key => !documented.has(key) && !new RegExp(`\\b${key}\\b`).test(llms))
+    .sort();
+  assert.deepEqual(
+    missingCapabilities,
+    [],
+    `llms.txt is missing zgui.capabilities keys: ${missingCapabilities.join(", ")}`,
+  );
+
+  if (/\bonPinch\s*:/.test(eventsDts)) {
+    assert.match(llms, /\bonPinch\b/, "llms.txt must document onPinch event prop");
+    assert.match(llms, /\bNativePinchEvent\b/, "llms.txt must document NativePinchEvent");
+  }
+  assert.match(llms, /`zgui-static-render`/, "llms.txt must document zgui-static-render");
+  assert.match(
+    llms,
+    /`crates\/zgui-static-render\/PROTOCOL\.md`/,
+    "llms.txt must link crates/zgui-static-render/PROTOCOL.md",
+  );
+  assert.match(llms, /`1 MiB`/, "llms.txt must document the 1 MiB preview JSON input limit");
 });
 
-test("active agent entry docs (AGENTS.md and README.md) reference only existing local paths", async () => {
-  for (const doc of ["AGENTS.md", "README.md"]) {
-    const content = await readFile(path.join(workspaceRoot, doc), "utf8");
+test("active agent entry docs (AGENTS.md, README.md, and crate-map.md) reference only existing local paths", async () => {
+  for (const doc of ["AGENTS.md", "README.md", "docs/development/crate-map.md"]) {
+    const docPath = path.join(workspaceRoot, doc);
+    const docDir = path.dirname(docPath);
+    const content = await readFile(docPath, "utf8");
     for (const match of content.matchAll(/\]\(([^)]+)\)/g)) {
       const target = match[1].split("#")[0];
       if (!target || /^(?:https?:|mailto:|file:)/.test(target)) continue;
-      const resolved = path.resolve(workspaceRoot, target);
+      const resolved = path.resolve(docDir, target);
       assert.ok(existsSync(resolved), `${doc} references missing local path: ${target}`);
     }
   }
