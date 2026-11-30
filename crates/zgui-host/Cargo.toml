@@ -44,6 +44,7 @@ zgui-text-style = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206
 accesskit = "=0.24.1"
 accesskit_consumer = "=0.38.0"
 zgui-render-vector-vello = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206eb04ba7bcf514058a278c9070ba", version = "0.1.0" }
+zgui-profile = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206eb04ba7bcf514058a278c9070ba" }
 
 [build-dependencies]
 sha2.workspace = true

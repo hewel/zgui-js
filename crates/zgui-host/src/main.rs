@@ -1348,7 +1348,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         "zgui=ee29c7dc rquickjs=73fcd606 QuickJS-NG=6d46d07d fontique=patched platform-selection={platform_label}",
     );
     let result = if headless {
-        headless_runtime::run(application, headless_scale, pure_shell)
+        zgui_profile::latency::start_epoch();
+        let result = headless_runtime::run(application, headless_scale, pure_shell);
+        zgui_profile::latency::flush();
+        result
     } else {
         let handler: Box<dyn AppHandler> = match layer_config {
             Some(config) => Box::new(shell::LayerHost::new(application, config)),

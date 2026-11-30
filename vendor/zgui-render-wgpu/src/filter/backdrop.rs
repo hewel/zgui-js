@@ -2,33 +2,41 @@
 
 use zgui_geom::{Device, Rect};
 
-use crate::filter::chain::Chain;
-use crate::filter::{self, Filtered};
+use crate::filter::chain::{Chain, Step};
+use crate::filter::{self, Filtered, blur};
 use crate::frame::build::PlanBuilder;
 use crate::frame::segment::{EncoderOp, PlannedDraw};
 use crate::frame::target::TargetRef;
 
-/// Captures what lies beneath `region` in `beneath` and plans `chain` over the copy.
+/// Filters the backdrop and returns any scratch copy that must survive until the composite.
 ///
-/// The capture is a copy rather than a read, because a fragment shader cannot read the attachment
-/// it is writing. It is also the reason a backdrop is the one primitive whose correctness depends
-/// on the damage set: what it filters is the composite so far, so every pixel it samples has to be
-/// one *this* frame has already drawn. Sampling a pixel the frame did not redraw reads the
-/// previous frame's composite — which already contains this filter's own output, so a frosted
-/// panel smears a little further every frame until the whole panel is fog.
+/// A blur's downsample produces its own source for the later passes, so a blur of the composed
+/// target can read the freshly drawn scene directly. A filter that composites its original input
+/// (or a nested target that may only partly cover the read region) still needs a separate copy.
+/// The damage must cover everything the backdrop reads in either path.
 ///
-/// Returns the filtered result and the copy. The chain never releases its own input, so the caller
-/// releases the copy after the composite unless the result still names it.
-///
-/// Returns `None` when the pool could not lend a target for the copy, in which case the region is
-/// left as it is: an unfiltered backdrop is the content it was meant to frost, which is a visible
-/// degradation and not a wrong picture.
+/// Returns `None` when the pool cannot lend the targets needed to filter the backdrop.
 pub fn plan(
     builder: &mut PlanBuilder<'_>,
     beneath: TargetRef,
     chain: &Chain,
     region: Rect<i32, Device>,
-) -> Option<(Filtered, TargetRef)> {
+) -> Option<(Filtered, Option<TargetRef>)> {
+    let (steps, matrix) = chain.split();
+    if beneath == TargetRef::Composed
+        && let [Step::Blur(deviation)] = steps
+        && let Some(blurred) = blur::plan(builder, beneath, region, region, *deviation)
+    {
+        return Some((
+            Filtered {
+                target: blurred.target,
+                matrix,
+                shadows: Vec::new(),
+            },
+            None,
+        ));
+    }
+
     let slot = builder.acquire_like(beneath, region)?;
     let captured = TargetRef::Pool(slot);
     if let Some(under) = beneath.slot()
@@ -48,6 +56,6 @@ pub fn plan(
     });
     Some((
         filter::plan(builder, chain, captured, region, region),
-        captured,
+        Some(captured),
     ))
 }

@@ -308,7 +308,7 @@ struct WalkScratch {
     decorations: Decorations,
     text_fills: TextFills,
     named: Vec<AtlasKey>,
-    shapes: rustc_hash::FxHashMap<zgui_scene::SpatialId, u64>,
+    shapes: rustc_hash::FxHashMap<zgui_scene::SpatialId, ShapePlacement>,
     spaces: rustc_hash::FxHashMap<zgui_scene::SpatialId, Option<zgui_geom::Affine2>>,
 }
 
@@ -560,20 +560,24 @@ struct Pass<'a, 'b> {
     /// The rasters the fragment currently being encoded has named, reused between fragments.
     named: Vec<AtlasKey>,
     /// The fingerprint of what each coordinate system does to shapes, by name, for this frame.
-    shapes: rustc_hash::FxHashMap<zgui_scene::SpatialId, u64>,
+    shapes: rustc_hash::FxHashMap<zgui_scene::SpatialId, ShapePlacement>,
     /// What each coordinate system resolves to in the plane, by name, for this frame.
     spaces: rustc_hash::FxHashMap<zgui_scene::SpatialId, Option<zgui_geom::Affine2>>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ShapePlacement {
+    hash: u64,
+    preserves_box_order: bool,
+}
+
 impl Pass<'_, '_> {
-    /// A fingerprint of what the matrix `space` resolves to does to shapes.
+    /// What the matrix does to shapes and to the overlap of local-space rectangles.
     ///
-    /// The translation is left out. A recording holds its instances in their own space and the
-    /// renderer places them through the matrix at draw time, so what a recording depends on is
-    /// the scale, the turn and the projection it was encoded under: the density a drawing is
-    /// rasterised at and whether a run of text stays upright. A pan moves only the translation,
-    /// and every recording under it replays.
-    fn shape_hash(&mut self, space: zgui_scene::SpatialId) -> u64 {
+    /// Translation does not affect either answer. A positive axis-aligned scale preserves
+    /// overlaps inside a chunk; rotations and projections can change device AABB overlap and
+    /// require re-encoding even when all primitives are local-space boxes.
+    fn shape_placement(&mut self, space: zgui_scene::SpatialId) -> ShapePlacement {
         if let Some(&held) = self.shapes.get(&space) {
             return held;
         }
@@ -583,6 +587,9 @@ impl Pass<'_, '_> {
             .spatial
             .resolve(space)
             .unwrap_or(zgui_geom::Matrix4::IDENTITY);
+        let preserves_box_order = matrix.to_affine2().is_some_and(|a| {
+            a.b == 0.0 && a.c == 0.0 && a.a > 0.0 && a.d > 0.0 && a.a.is_finite() && a.d.is_finite()
+        });
         matrix.columns[3][0] = 0.0;
         matrix.columns[3][1] = 0.0;
         matrix.columns[3][2] = 0.0;
@@ -594,8 +601,12 @@ impl Pass<'_, '_> {
         if matrix != zgui_geom::Matrix4::IDENTITY && self.scene.travels(space) {
             hash ^= IN_MOTION;
         }
-        self.shapes.insert(space, hash);
-        hash
+        let placement = ShapePlacement {
+            hash: hash.max(1),
+            preserves_box_order,
+        };
+        self.shapes.insert(space, placement);
+        placement
     }
     /// The sixteenth-pixel phase of a drawing fragment's origin on the device, and `None` for every
     /// other fragment.
@@ -1060,11 +1071,26 @@ impl Pass<'_, '_> {
         let decorations = self.decorations.faded(self.alpha());
         let text_fill = self.text_fills.in_force().cloned();
         let overlay_bar = self.overlay_bar_visual(fragment);
+        let clip_path = self.clip_path_signature(fragment);
+        let shape = self.shape_placement(transform);
+        let draws_text = matches!(
+            fragment.kind,
+            FragmentKind::Line { .. } | FragmentKind::TextRun { .. } | FragmentKind::Custom
+        );
         let painted = Painted {
             style: style_ref,
             clip,
             transform,
-            transform_hash: self.shape_hash(transform),
+            // Plain decorations are drawn from local-space quads and shadows. Replay keeps
+            // their encode-time relative order, so it also needs a matrix that preserves it.
+            transform_hash: if fragment.kind == FragmentKind::Box
+                && clip_path == 0
+                && shape.preserves_box_order
+            {
+                0
+            } else {
+                shape.hash
+            },
             custom: match fragment.kind {
                 zgui_layout::FragmentKind::Custom => self
                     .input
@@ -1095,15 +1121,16 @@ impl Pass<'_, '_> {
             scale: self.input.scale.to_bits(),
             decorations: decorate::signature(&decorations),
             text_fill: fill::signature(text_fill.as_ref()),
-            clip_path: self.clip_path_signature(fragment),
+            clip_path,
             anim,
             alpha: self.alpha().to_bits(),
-            subpixel: crate::emit::text::keeps_subpixel(
-                self.scene,
-                transform,
-                self.input.capabilities.subpixel_text,
-                self.opaque(),
-            ),
+            subpixel: draws_text
+                && crate::emit::text::keeps_subpixel(
+                    self.scene,
+                    transform,
+                    self.input.capabilities.subpixel_text,
+                    self.opaque(),
+                ),
             corners: corners::signature(crate::lower::border::radii_of(
                 &store.node(fragment.box_).style,
                 fragment.border_box,

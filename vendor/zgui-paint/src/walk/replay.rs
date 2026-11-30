@@ -65,7 +65,7 @@ pub struct Painted {
     pub clip: ClipId,
     /// The coordinate system it is drawn in.
     pub transform: SpatialId,
-    /// A fingerprint of what the matrix that coordinate system resolved to does to shapes.
+    /// A fingerprint of the matrix's shape, or zero for scale-independent box decorations.
     ///
     /// The name above is structural: it is the same name on the first frame of a movement and on
     /// the last, which is what makes moving something a write rather than a new identity. It is

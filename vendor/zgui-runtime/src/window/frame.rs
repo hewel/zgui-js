@@ -542,6 +542,7 @@ impl Window {
         mark("f.boxes");
         let layout_start = probed.then(Instant::now);
         self.build_boxes();
+        mark("f.boxes.done");
         zgui_profile::latency::note_with("d.prelayout", || {
             format!(
                 "full={} n={} area={:?} rects={:?}",
@@ -553,6 +554,7 @@ impl Window {
         });
         mark("f.layout");
         self.lay_out();
+        mark("f.layout.done");
         let layout_us = layout_start.map_or(0, |t| t.elapsed().as_micros() as u64);
         zgui_profile::latency::note_with("d.postlayout", || {
             format!(
@@ -578,6 +580,7 @@ impl Window {
         self.dispatch_scroll(timestamp);
         mark("f.observe");
         let observed = self.deliver_observations();
+        mark("f.observe.done");
         self.forget_carried_scrolls();
         // A second settle, for what the scroll and observation deliveries produced: both flush
         // and relayout mid-frame precisely so a virtualised list renders this frame's rows, and
@@ -1974,6 +1977,7 @@ impl Window {
                     &self.host.placements(),
                 );
             }
+            mark("p.expand.done");
             self.scene.begin_frame(viewport);
             // What this frame's application effects are told about it. Nothing the framework draws
             // reads any of it, so a document with no effect in it pays three floats.
@@ -2296,6 +2300,7 @@ impl Window {
             self.renderer.shift_composed(shift);
         }
         let outcome = self.renderer.draw(&self.scene, &self.damage);
+        mark("p.draw.done");
         match outcome {
             FrameOutcome::Presented(_) => {
                 self.surface.finalize_presented_blur();

@@ -12,6 +12,7 @@ workspace = true
 zgui.workspace = true
 rquickjs.workspace = true
 roxmltree.workspace = true
+zgui-profile = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206eb04ba7bcf514058a278c9070ba" }
 
 [dev-dependencies]
 zgui-style = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206eb04ba7bcf514058a278c9070ba" }

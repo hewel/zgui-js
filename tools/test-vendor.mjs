@@ -74,6 +74,8 @@ const SUITES = [
       "blur_region",
       "--test",
       "layout_metrics",
+      "--test",
+      "a11y",
     ],
   },
   {
@@ -121,7 +123,7 @@ const SUITES = [
   },
   {
     crate: "zgui-paint",
-    args: ["--lib", "--test", "vector", "--test", "scrollbar_style"],
+    args: ["--lib", "--test", "vector", "--test", "scrollbar_style", "--test", "acceptance"],
   },
   {
     crate: "zgui-scroll",
@@ -177,7 +179,7 @@ const SUITES = [
   },
   {
     crate: "zgui-render-wgpu",
-    args: ["--lib", "--test", "dmabuf_import"],
+    args: ["--lib", "--test", "dmabuf_import", "--test", "plan", "--test", "filters"],
   },
 ];
 

@@ -710,7 +710,8 @@ fn plan_backdrop(
     }
     // The copy is the chain's input, which the chain keeps. Holding it to the end of the frame
     // holds one target per backdrop, and every damage rectangle replays the backdrop.
-    if let Some(slot) = captured.slot()
+    if let Some(captured) = captured
+        && let Some(slot) = captured.slot()
         && captured != filtered.target
         && !filtered
             .shadows

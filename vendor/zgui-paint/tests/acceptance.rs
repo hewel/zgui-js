@@ -194,6 +194,25 @@ fn a_full_window_blur_escalates_to_a_full_redraw() {
 }
 
 #[test]
+fn damage_already_past_the_full_redraw_threshold_does_not_expand_filters() {
+    let mut harness = Harness::sized(
+        Element::new("root").children(vec![Element::new("fog")]),
+        "root { display: block; width: 200px; height: 200px }
+         fog { display: block; height: 200px; backdrop-filter: blur(8px) }",
+        200.0,
+        200.0,
+    );
+    harness.paint_everything();
+    harness.clear_damage();
+    harness.damage.absorb(rect(0, 0, 120, 200));
+
+    let expansion = harness.expand();
+    assert!(harness.damage.is_full());
+    assert!(expansion.escalated);
+    assert_eq!(expansion.passes, 0, "the redraw was already full");
+}
+
+#[test]
 fn a_removed_subtree_damages_the_area_it_occupied() {
     // The one rectangle no living fragment can report: what compares output between frames only
     // ever sees output that still exists.

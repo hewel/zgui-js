@@ -12,6 +12,18 @@ Upgrading the pin from `80baa3c7` to `ee29c7dc66206eb04ba7bcf514058a278c9070ba` 
 - **Disambiguated coexistence**: Immediate-commit shell input regions use `Surface::set_shell_input_region(&InputRegion)` alongside upstream frame-staged `Surface::set_input_region(Option<&[Rect<CssPx, Css>]>)` (sharing one wire encoder). Fail-closed session unlock uses `PlatformCx::try_unlock_session() -> Result<(), PlatformError>` alongside upstream `PlatformCx::unlock_session() -> ()`, both operating on the **single** lock owner (`driver/session_lock.rs` + `surface/role/lock.rs` on Wayland, `Desktop.session_lock` on headless; upstream `zgui-platform-wayland/src/lock.rs` is intentionally excluded).
 - **Retained**: All 13 vendored crates remain patched for our contracts below, including `fontique 0.11.1` from `ee29c7dc`, `#76` per-contour synthetic bold winding (now preserving `#70` `STRIPE_OFFSETS` subpixel AA) and `>= 600` weight threshold, `#48/#52` `ImagePolicy` / SVG `fontdb`, `#56/#68` `doc_select`, `#67` outbound Copy DnD, `LayerPatch` + atomic stretch-axis reconfiguration, `PopupPlacement` `offset`/`reactive`/`geometry_insets` (`xdg_surface.set_window_geometry` paired with buffer commits, nested anchor translation, and visual auto-height settling), probe-gated `CompletedFrame::phases` alongside upstream `FrameReport`, and `ViewHost::is_rtl` reading inherited CSS `direction`.
 
+## Pan and zoom painting
+
+`zgui-paint` keeps local-space box-decoration chunks across positive axis-aligned zooms. Text,
+vectors and clip-path painting still invalidate on shape changes. `zgui-render-wgpu` samples the
+composed scene in the downsample pass of a backdrop blur, rather than copying a region before
+downsampling it. Backdrops that mix the original input into their final composite still capture
+it. Both paths use the same expanded damage and filter read bounds. If damage already passes the
+full-redraw threshold, expansion does not walk the filter registry.
+
+Regression gates: `bun tools/test-vendor.mjs zgui-paint zgui-render-wgpu zgui-runtime` and
+`bun test --isolate tests/preview/transform-replay.test.mjs`.
+
 ## Disabled activation
 
 Upstream `Router::key` keeps the focused node after it becomes disabled. Its default activation is computed before event listeners, and `Window::carry_out_default` previously synthesized Click without rechecking current state. Real Wayland input reproduced Enter/Space activation of a disabled, already-focused control.

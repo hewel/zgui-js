@@ -67,7 +67,7 @@ fn plan_with_vectors(
 }
 
 /// A scene of one quad, optionally wrapped in a group and optionally under a frosted panel.
-fn scene_of(group: Option<Vec<Filter>>, backdrop: Option<f32>) -> Scene {
+fn scene_of(group: Option<Vec<Filter>>, backdrop: Option<Filter>) -> Scene {
     let mut scene = Scene::new();
     scene.begin_frame(Size::new(SIDE, SIDE));
     let paint = scene
@@ -93,10 +93,10 @@ fn scene_of(group: Option<Vec<Filter>>, backdrop: Option<f32>) -> Scene {
             scene.push_group(boundary.end());
         }
     }
-    if let Some(deviation) = backdrop {
+    if let Some(filter) = backdrop {
         scene.push_backdrop(BackdropFilter::new(
             rect(32.0, 32.0, 48.0, 48.0),
-            [Filter::Blur(deviation)].into_iter().collect(),
+            [filter].into_iter().collect(),
         ));
     }
     scene.finish(&DamageSet::full());
@@ -292,7 +292,7 @@ fn a_backdrop_capture_is_the_one_thing_that_needs_the_encoder_and_no_pass_is_ope
     };
     let planned = plan(
         renderer.gpu(),
-        &scene_of(None, Some(4.0)),
+        &scene_of(None, Some(Filter::Saturate(1.5))),
         &DamageSet::full(),
     );
     let captures: Vec<usize> = planned
@@ -314,6 +314,30 @@ fn a_backdrop_capture_is_the_one_thing_that_needs_the_encoder_and_no_pass_is_ope
         planned.segments[at + 1].pass().is_some(),
         "and the filtering that follows opens a pass of its own"
     );
+}
+
+#[test]
+fn a_backdrop_blur_samples_the_scene_in_its_first_pass() {
+    let Some(renderer) = plain_renderer() else {
+        return;
+    };
+    let planned = plan(
+        renderer.gpu(),
+        &scene_of(None, Some(Filter::Blur(4.0))),
+        &DamageSet::full(),
+    );
+    let source = planned
+        .passes()
+        .flat_map(|pass| planned.draws_of(pass))
+        .find_map(|draw| match draw {
+            PlannedDraw::Blur {
+                source,
+                downsample: true,
+                ..
+            } => Some(*source),
+            _ => None,
+        });
+    assert_eq!(source, Some(TargetRef::Composed));
 }
 
 #[test]

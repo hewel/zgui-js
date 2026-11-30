@@ -910,6 +910,59 @@ fn composed_origin(harness: &Harness<Runtime>, target: NodeId) -> (f64, f64) {
     (composed.x0, composed.y0)
 }
 
+#[test]
+fn a_control_follows_inline_pan_and_zoom_in_the_accessibility_consumer() {
+    let transform = RwSignal::new_local("translate(0px, 0px) scale(1)");
+    let button = NodeRef::new();
+    let mut harness = support::app(
+        "root { display: block; width: 400px; height: 300px }
+         .stage { display: block; width: 240px; height: 160px; transform-origin: 0 0 }
+         .card { display: block; margin-left: 20px; margin-top: 10px; width: 60px; height: 40px;
+                 border-radius: 8px; background: #def; box-shadow: 0 2px 4px #0006 }",
+        move |cx: &mut zgui_view::BuildCx<'_>| {
+            Box::new(
+                zgui_elements::column()
+                    .class("root")
+                    .child(
+                        zgui_elements::column()
+                            .class("stage")
+                            .style_property("transform", move || Some(transform.get().to_owned()))
+                            .child(
+                                zgui_elements::control()
+                                    .class("card")
+                                    .node_ref(button)
+                                    .a11y(A11yBinding::new(Role::Button).label("Card")),
+                            ),
+                    )
+                    .into_view()
+                    .build(cx),
+            )
+        },
+    );
+    harness.settle(8);
+    let target = bound_id(button);
+    for (value, expected) in [
+        ("translate(0px, 0px) scale(1)", [20.0, 10.0, 60.0, 40.0]),
+        ("translate(30px, 40px) scale(1)", [50.0, 50.0, 60.0, 40.0]),
+        ("translate(30px, 40px) scale(2)", [70.0, 60.0, 120.0, 80.0]),
+    ] {
+        transform.set(value);
+        harness.settle(8);
+        let tree = support::a11y_tree(&harness);
+        let bounds = tree
+            .state()
+            .node_by_tree_local_id(target, TreeId::ROOT)
+            .expect("card stays in the accessibility tree across transforms")
+            .bounding_box()
+            .expect("visible card has bounds");
+        assert_eq!(
+            [bounds.x0, bounds.y0, bounds.width(), bounds.height()],
+            expected,
+            "{value}"
+        );
+    }
+}
+
 /// A plain box whose sibling grows moves, and the control inside it changes in the same frame.
 ///
 /// The box declares nothing, and its accessibility node carries the transform the control is

@@ -682,6 +682,7 @@ impl WgpuRenderer {
 
     /// Submits a frame's encoder, with the timing and arena bookkeeping that follows a submission.
     fn submit_frame(&mut self, mut encoder: wgpu::CommandEncoder) {
+        zgui_profile::latency::mark("sub.in");
         if let Some(timer) = &mut self.timer {
             timer.finish(&mut encoder);
         }

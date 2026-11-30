@@ -89,6 +89,12 @@ pub fn expand(
     // The passes that can grow, and the pass that finds nothing left to absorb.
     let bound = registry.len() + 1;
     let area = f64::from(surface.width.max(0)) * f64::from(surface.height.max(0));
+    // Expansion only grows damage. If it already warrants a full redraw, walking the
+    // filters cannot change that decision.
+    if promote(damage, area) {
+        report.escalated = true;
+        return report;
+    }
     for pass in 1..=bound {
         report.passes = pass;
         let mut grew = false;
@@ -109,7 +115,8 @@ pub fn expand(
             grew = true;
         }
         if !grew {
-            return finish(damage, area, report);
+            report.escalated = promote(damage, area);
+            return report;
         }
     }
     // Every pass grew something, so the fixpoint was not reached inside the bound.
@@ -123,15 +130,15 @@ pub fn expand(
 }
 
 /// Escalates to a full redraw when the set has grown past what is worth scissoring to.
-fn finish(damage: &mut DamageSet, area: f64, mut report: Expansion) -> Expansion {
-    if area > 0.0
-        && let Some(covered) = damage.area()
-        && covered as f64 > area * FULL_DAMAGE_SHARE
-    {
+fn promote(damage: &mut DamageSet, area: f64) -> bool {
+    let full = area > 0.0
+        && damage
+            .area()
+            .is_some_and(|covered| covered as f64 > area * FULL_DAMAGE_SHARE);
+    if full {
         damage.set_full();
-        report.escalated = true;
     }
-    report
+    full
 }
 
 /// Whether one rectangle of the set already contains all of `rect`.

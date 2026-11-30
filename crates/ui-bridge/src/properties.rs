@@ -567,6 +567,7 @@ fn commit_style<'a>(dom: &DomHandle, node: NodeId, defaults: &Style, application
             }
         }
     }
+    zgui_profile::latency::mark("bridge.style");
     let count = |style: &Style| match style { Style::Empty => 0, Style::Text(_) => 1, Style::Object(properties) => properties.len() };
     let mut entries = Vec::with_capacity(count(defaults) + count(application) + count(invariants) + direct.size_hint().1.unwrap_or(0));
     append(&mut entries, defaults, false);
@@ -575,8 +576,9 @@ fn commit_style<'a>(dom: &DomHandle, node: NodeId, defaults: &Style, application
         if let Some(value) = value { entries.push(InlineStyle::Declaration(key, value, false)); }
     }
     append(&mut entries, invariants, true);
-    dom.replace_inline_style(node, &entries)
-        .map_err(|message| crate::StyleDiagnostic { code: "STYLE_PARSE_INVALID", message })
+    let result = dom.replace_inline_style(node, &entries);
+    zgui_profile::latency::mark("bridge.style.done");
+    result.map_err(|message| crate::StyleDiagnostic { code: "STYLE_PARSE_INVALID", message })
 }
 
 fn normalize_name<'js>(ctx: &Ctx<'js>, key: String) -> rquickjs::Result<String> {
