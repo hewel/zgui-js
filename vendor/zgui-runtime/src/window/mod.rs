@@ -88,6 +88,14 @@ use crate::wake::FrameGate;
 /// [`ContentCache::set_soft_bytes`](zgui_paint::ContentCache::set_soft_bytes).
 pub const ATLAS_SOFT_BYTES: u64 = 64 * 1024 * 1024;
 
+/// How many textures one atlas pool may hold simultaneously.
+///
+/// Images above `STANDALONE_LONG_EDGE` each allocate a standalone mipped texture in the color
+/// pool rather than packing into a shared shelf page, so a canvas or gallery showing dozens of
+/// large images at once easily exceeds `zgui_atlas::AtlasLimits::default()`'s 16-texture glyph
+/// page ceiling. Cold texture memory remains bounded by [`ATLAS_SOFT_BYTES`].
+pub const ATLAS_MAX_TEXTURES_PER_POOL: u32 = 512;
+
 /// What a window should be when it is opened.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
@@ -708,6 +716,7 @@ impl Window {
         // hold is cached whole rather than clamped to the smallest supported device's limit.
         let atlas_limits = zgui_atlas::AtlasLimits {
             max_texture_size: renderer.capabilities().max_texture_size,
+            max_textures_per_pool: ATLAS_MAX_TEXTURES_PER_POOL,
             ..zgui_atlas::AtlasLimits::default()
         };
         // The `- 2` keeps a maximal decode allocatable once the atlas pads the tile.

@@ -455,18 +455,56 @@ fn package_and_inline_css_resource_references_fail_closed_including_escapes() {
 }
 
 #[test]
-fn real_atlas_allocation_refusal_cannot_certify_decoded_images_as_ready() {
-    // Every image is on-screen and decoded through the real loader. Mips require standalone
-    // textures, deliberately exhausting the pinned native atlas's default 16-texture pool.
+fn many_standalone_images_exceeding_legacy_16_texture_pool_all_upload_ready() {
+    // Regression: multi-artboard overview canvases routinely show dozens of >512px standalone
+    // images simultaneously; every visible image must upload rather than blanking past 16 slots.
+    let count = 48usize;
     let bytes = raster(1024);
-    let assets = (0..17).map(|index| (format!("image-{index}.png"), Arc::clone(&bytes)));
+    let assets = (0..count).map(|index| (format!("image-{index}.png"), Arc::clone(&bytes)));
+    let css = format!(
+        "column {{ display:flex; flex-direction:column; width:1024px; height:{count}px }} image {{ display:block; width:1024px; height:1px; flex-shrink:0 }}"
+    );
     let handler = App::new().with_size(1100.0, 100.0)
-        .with_stylesheet("column { display:flex; flex-direction:column; width:1024px; height:17px } image { display:block; width:1024px; height:1px; flex-shrink:0 }")
+        .with_stylesheet(&css)
         .with_renderer(Box::new(support::capture))
         .with_image_policy(ImagePolicy::package_only(assets))
-        .into_handler(|cx: &mut BuildCx<'_>| {
+        .into_handler(move |cx: &mut BuildCx<'_>| {
             let mut pictures = zgui_elements::column();
-            for index in 0..17 {
+            for index in 0..count {
+                pictures = pictures.child(zgui_elements::image().src(Some(format!("image-{index}.png"))));
+            }
+            Box::new(pictures.into_view().build(cx))
+        }).unwrap();
+    let mut app = Harness::new(handler);
+    app.settle(8);
+    publish(&mut app);
+    let snapshot = app.app().windows()[0].image_resources();
+    assert_eq!(snapshot.resources.len(), count);
+    assert!(snapshot.graphics_failure.is_none());
+    assert!(
+        snapshot.resources.iter().all(|image| image.visible && image.state == ImageState::Ready && image.uploaded && image.failure.is_none()),
+        "all 48 standalone images must upload ready: {snapshot:?}"
+    );
+    app.shut_down();
+}
+
+#[test]
+fn real_atlas_allocation_refusal_cannot_certify_decoded_images_as_ready() {
+    // Every image is on-screen and decoded through the real loader. Mips require standalone
+    // textures, deliberately exhausting the window's per-pool texture ceiling.
+    let count = zgui_runtime::window::ATLAS_MAX_TEXTURES_PER_POOL as usize + 1;
+    let bytes = raster(1024);
+    let assets = (0..count).map(|index| (format!("image-{index}.png"), Arc::clone(&bytes)));
+    let css = format!(
+        "column {{ display:flex; flex-direction:column; width:1024px; height:{count}px }} image {{ display:block; width:1024px; height:1px; flex-shrink:0 }}"
+    );
+    let handler = App::new().with_size(1100.0, (count + 32) as f32)
+        .with_stylesheet(&css)
+        .with_renderer(Box::new(support::capture))
+        .with_image_policy(ImagePolicy::package_only(assets))
+        .into_handler(move |cx: &mut BuildCx<'_>| {
+            let mut pictures = zgui_elements::column();
+            for index in 0..count {
                 pictures = pictures.child(zgui_elements::image().src(Some(format!("image-{index}.png"))));
             }
             Box::new(pictures.into_view().build(cx))
@@ -474,7 +512,7 @@ fn real_atlas_allocation_refusal_cannot_certify_decoded_images_as_ready() {
     let mut app = Harness::new(handler);
     app.settle(8);
     let loading = app.app().windows()[0].image_resources();
-    assert_eq!(loading.resources.len(), 17);
+    assert_eq!(loading.resources.len(), count);
     assert!(loading.resources.iter().all(|image| image.state == ImageState::Loading && image.failure.is_none()));
     let refused_before = zgui_profile::counter::get(zgui_profile::Counter::ImageInsertFailed);
     publish(&mut app);
