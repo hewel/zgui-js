@@ -6,7 +6,7 @@ use std::{
     fs,
     path::PathBuf,
     sync::{
-        atomic::AtomicU64,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver},
     },
 };
@@ -467,14 +467,13 @@ fn stopping_rejects_new_work_but_existing_cancellation_is_idempotent() {
     "#,
     );
     let completion = session.completion();
-    let cancellation = session
+    let slot = *session
         .work
-        .requests
+        .asset_slots
         .borrow()
         .get(&completion.request_id)
-        .unwrap()
-        .cancelled
-        .clone();
+        .unwrap();
+    let cancellation = session.work.slots.cancelled_flag(slot).unwrap();
     session.work.begin_stop();
     assert!(cancellation.load(Ordering::Acquire));
     assert_eq!(session.script(r#"

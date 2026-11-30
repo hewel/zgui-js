@@ -2,6 +2,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
+    ops::Bound::{Excluded, Included, Unbounded},
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -13,12 +14,19 @@ use host_services::sqlite::{
     SqliteTransaction, is_valid_database_name, resolve_database_path,
 };
 use rquickjs::{
-    Array, Ctx, Exception, Function, IntoJs, Object, Persistent, TypedArray, Value,
+    Array, Ctx, Exception, IntoJs, Object, TypedArray, Value,
     function::{Func, Opt},
 };
 
-use super::{Mode, Work, data_property, owner, service_error};
-use crate::{assets::{AssetSource, fixture::FixtureRuntime}, package::Package};
+use super::{
+    Mode, Work,
+    coordinator::{ClockTag, PromiseSlot, SlotGroup, SlotSpec},
+    data_property, owner, service_error,
+};
+use crate::{
+    assets::{AssetSource, fixture::FixtureRuntime},
+    package::Package,
+};
 
 const MAX_OPEN_DATABASES: usize = 16;
 const MAX_PENDING_SQL_OPS: usize = 256;
@@ -32,13 +40,7 @@ struct OpenDb {
 struct ActiveTx {
     db_id: u64,
     tx: SqliteTransaction,
-    timeout_reject: Option<Persistent<Function<'static>>>,
-}
-
-struct PendingSqlOp {
-    db_id: u64,
-    resolve: Persistent<Function<'static>>,
-    reject: Persistent<Function<'static>>,
+    timeout_slot: Option<PromiseSlot>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -55,8 +57,9 @@ pub(super) struct SqliteState {
     seeded_memory_dbs: RefCell<std::collections::HashSet<String>>,
     databases: RefCell<BTreeMap<u64, OpenDb>>,
     transactions: RefCell<BTreeMap<u64, ActiveTx>>,
-    pending: RefCell<HashMap<u64, PendingSqlOp>>,
+    pending: RefCell<HashMap<u64, PromiseSlot>>,
     ready: RefCell<Option<(u64, SqliteEvent)>>,
+    db_cursor: Cell<u64>,
     next_id: Cell<u64>,
 }
 
@@ -79,6 +82,7 @@ impl SqliteState {
             transactions: RefCell::new(BTreeMap::new()),
             pending: RefCell::new(HashMap::new()),
             ready: RefCell::new(None),
+            db_cursor: Cell::new(0),
             next_id: Cell::new(1),
         }
     }
@@ -99,17 +103,18 @@ impl SqliteState {
         }
     }
 
-    pub(super) fn pending_count(&self) -> usize {
-        self.pending.borrow().len()
-    }
-
-    fn take_event(&self) -> Option<(u64, SqliteEvent)> {
+    pub(super) fn take_event(&self) -> Option<(u64, SqliteEvent)> {
         if let Some(ev) = self.ready.borrow_mut().take() {
             return Some(ev);
         }
+        let cursor = self.db_cursor.get();
         let databases = self.databases.borrow();
-        for (&db_id, open) in databases.iter() {
+        for (&db_id, open) in databases
+            .range((Excluded(cursor), Unbounded))
+            .chain(databases.range((Unbounded, Included(cursor))))
+        {
             if let Some(ev) = open.db.try_recv() {
+                self.db_cursor.set(db_id);
                 return Some((db_id, ev));
             }
         }
@@ -127,6 +132,11 @@ impl SqliteState {
         false
     }
 
+    pub(super) fn stop_pending(&self) {
+        self.pending.borrow_mut().clear();
+        self.ready.borrow_mut().take();
+    }
+
     pub(super) fn clear(&self) {
         for (_, tx) in std::mem::take(&mut *self.transactions.borrow_mut()) {
             tx.tx.abort();
@@ -134,8 +144,7 @@ impl SqliteState {
         for (_, open) in std::mem::take(&mut *self.databases.borrow_mut()) {
             open.db.close();
         }
-        self.pending.borrow_mut().clear();
-        self.ready.borrow_mut().take();
+        self.stop_pending();
     }
 }
 
@@ -162,13 +171,6 @@ impl Work {
                 },
             )),
         )
-    }
-
-    pub(crate) fn next_sqlite_event(&self) -> Option<(u64, SqliteEvent)> {
-        if self.mode.get() != Mode::Mounted {
-            return None;
-        }
-        self.sqlite.take_event()
     }
 
     fn open_sqlite_database<'js>(
@@ -203,7 +205,9 @@ impl Work {
             return Err(throw_service_error(
                 ctx,
                 "E_CAPABILITY",
-                &format!("SQLite database {name:?} is not declared in capabilities.sqlite.databases"),
+                &format!(
+                    "SQLite database {name:?} is not declared in capabilities.sqlite.databases"
+                ),
             ));
         }
         if self.sqlite.databases.borrow().len() >= MAX_OPEN_DATABASES {
@@ -227,7 +231,10 @@ impl Work {
                 self.wake.clone(),
             );
             if opened.is_ok() && needs_seed {
-                self.sqlite.seeded_memory_dbs.borrow_mut().insert(name.clone());
+                self.sqlite
+                    .seeded_memory_dbs
+                    .borrow_mut()
+                    .insert(name.clone());
             }
             opened
         } else {
@@ -280,9 +287,11 @@ impl Work {
         let weak = Rc::downgrade(self);
         handle.prop(
             "__beginTransaction",
-            data_property(Func::from(move |ctx: Ctx<'js>, options: Opt<Value<'js>>| {
-                owner(&weak, &ctx)?.sqlite_begin_transaction(&ctx, db_id, options.0)
-            })),
+            data_property(Func::from(
+                move |ctx: Ctx<'js>, options: Opt<Value<'js>>| {
+                    owner(&weak, &ctx)?.sqlite_begin_transaction(&ctx, db_id, options.0)
+                },
+            )),
         )?;
 
         let weak = Rc::downgrade(self);
@@ -313,29 +322,20 @@ impl Work {
             ));
         }
         let op_id = self.sqlite.alloc_id(ctx)?;
-        let (promise, resolve, reject) = ctx.promise()?;
-        let object = Object::new(ctx.clone())?;
-        object.prop("promise", data_property(promise))?;
         let weak = Rc::downgrade(self);
-        object.prop(
-            "cancel",
-            data_property(Func::from(move |ctx: Ctx<'js>| {
-                owner(&weak, &ctx)?.cancel_sqlite_op(&ctx, op_id)
-            })),
-        )?;
+        let spec = SlotSpec::host_request(ClockTag::WallClock)
+            .with_group(SlotGroup::SqliteDb(db_id))
+            .with_on_cancel(move |_| {
+                if let Some(work) = weak.upgrade() {
+                    work.sqlite.pending.borrow_mut().remove(&op_id);
+                }
+            });
+        let (slot, _, object) = self.admit_slot_request(ctx, spec, "SQLite request cancelled")?;
         if let Err(err) = submit(op_id) {
-            let js_err = service_error(ctx, err.code, &err.message)?;
-            reject.call::<_, ()>((js_err,))?;
+            self.reject_slot_error(ctx, slot, err.code, &err.message)?;
             return Ok(object);
         }
-        self.sqlite.pending.borrow_mut().insert(
-            op_id,
-            PendingSqlOp {
-                db_id,
-                resolve: Persistent::save(ctx, resolve),
-                reject: Persistent::save(ctx, reject),
-            },
-        );
+        self.sqlite.pending.borrow_mut().insert(op_id, slot);
         Ok(object)
     }
 
@@ -403,7 +403,10 @@ impl Work {
         for idx in 0..len {
             let item: Value = array.get(idx)?;
             let obj = item.into_object().ok_or_else(|| {
-                Exception::throw_type(ctx, "each SQL batch entry must be an object { sql, params? }")
+                Exception::throw_type(
+                    ctx,
+                    "each SQL batch entry must be an object { sql, params? }",
+                )
             })?;
             let sql_val: Value = obj.get("sql")?;
             let sql = read_bounded_utf8(ctx, sql_val, MAX_SQL_BYTES, "SQL batch statement")?;
@@ -439,8 +442,6 @@ impl Work {
         }
         let op_id = self.sqlite.alloc_id(ctx)?;
         let tx_id = self.sqlite.alloc_id(ctx)?;
-        let (begin_promise, begin_resolve, begin_reject) = ctx.promise()?;
-        let (timeout_promise, _timeout_resolve, timeout_reject) = ctx.promise()?;
 
         let tx_handle = {
             let dbs = self.sqlite.databases.borrow();
@@ -456,22 +457,28 @@ impl Work {
                 .map_err(|err| throw_service_error(ctx, err.code, &err.message))?
         };
 
+        let weak = Rc::downgrade(self);
+        let begin_spec = SlotSpec::host_request(ClockTag::WallClock)
+            .with_group(SlotGroup::SqliteDb(db_id))
+            .with_on_cancel(move |_| {
+                if let Some(work) = weak.upgrade() {
+                    work.sqlite.pending.borrow_mut().remove(&op_id);
+                }
+            });
+        let (begin_slot, begin_promise, _) = self.slots.alloc(ctx, begin_spec)?;
+        let (timeout_slot, timeout_promise) = self
+            .slots
+            .alloc_reject_only(ctx, SlotSpec::covered(ClockTag::Virtual))?;
+
         self.sqlite.transactions.borrow_mut().insert(
             tx_id,
             ActiveTx {
                 db_id,
                 tx: tx_handle,
-                timeout_reject: Some(Persistent::save(ctx, timeout_reject)),
+                timeout_slot: Some(timeout_slot),
             },
         );
-        self.sqlite.pending.borrow_mut().insert(
-            op_id,
-            PendingSqlOp {
-                db_id,
-                resolve: Persistent::save(ctx, begin_resolve),
-                reject: Persistent::save(ctx, begin_reject),
-            },
-        );
+        self.sqlite.pending.borrow_mut().insert(op_id, begin_slot);
 
         let tx_obj = Object::new(ctx.clone())?;
         tx_obj.prop("beginPromise", data_property(begin_promise))?;
@@ -485,7 +492,8 @@ impl Work {
                       sql: Value<'js>,
                       params: Opt<Value<'js>>,
                       options: Opt<Value<'js>>| {
-                    owner(&weak, &ctx)?.sqlite_tx_query(&ctx, db_id, tx_id, sql, params.0, options.0)
+                    owner(&weak, &ctx)?
+                        .sqlite_tx_query(&ctx, db_id, tx_id, sql, params.0, options.0)
                 },
             )),
         )?;
@@ -523,6 +531,9 @@ impl Work {
                 if let Some(work) = weak.upgrade()
                     && let Some(active) = work.sqlite.transactions.borrow_mut().remove(&tx_id)
                 {
+                    if let Some(slot) = active.timeout_slot {
+                        work.slots.drop_silently(slot, &work.images);
+                    }
                     active.tx.abort();
                 }
             })),
@@ -600,16 +611,6 @@ impl Work {
         })
     }
 
-    fn cancel_sqlite_op<'js>(&self, ctx: &Ctx<'js>, op_id: u64) -> rquickjs::Result<()> {
-        let Some(pending) = self.sqlite.pending.borrow_mut().remove(&op_id) else {
-            return Ok(());
-        };
-        pending
-            .reject
-            .restore(ctx)?
-            .call::<_, ()>((service_error(ctx, "Cancelled", "SQLite request cancelled")?,))
-    }
-
     fn close_sqlite_database<'js>(&self, ctx: &Ctx<'js>, db_id: u64) -> rquickjs::Result<()> {
         let tx_ids: Vec<u64> = self
             .sqlite
@@ -620,26 +621,16 @@ impl Work {
             .collect();
         for tx_id in tx_ids {
             if let Some(active) = self.sqlite.transactions.borrow_mut().remove(&tx_id) {
+                if let Some(slot) = active.timeout_slot {
+                    self.slots.drop_silently(slot, &self.images);
+                }
                 active.tx.abort();
             }
         }
         if let Some(open) = self.sqlite.databases.borrow_mut().remove(&db_id) {
             open.db.close();
         }
-        let op_ids: Vec<u64> = self
-            .sqlite
-            .pending
-            .borrow()
-            .iter()
-            .filter_map(|(&op_id, op)| (op.db_id == db_id).then_some(op_id))
-            .collect();
-        for op_id in op_ids {
-            if let Some(pending) = self.sqlite.pending.borrow_mut().remove(&op_id) {
-                let err = service_error(ctx, "Cancelled", "SQLite database closed")?;
-                let _ = pending.reject.restore(ctx)?.call::<_, ()>((err,));
-            }
-        }
-        Ok(())
+        self.cancel_slot_group(ctx, SlotGroup::SqliteDb(db_id), "SQLite database closed")
     }
 
     pub(crate) fn settle_sqlite<'js>(
@@ -653,50 +644,57 @@ impl Work {
         }
         match event {
             SqliteEvent::Query { op_id, result } => {
-                let Some(pending) = self.sqlite.pending.borrow_mut().remove(&op_id) else {
+                let Some(slot) = self.sqlite.pending.borrow_mut().remove(&op_id) else {
                     return Ok(());
                 };
                 match result {
                     Ok(rows) => {
-                        let js_rows = sql_rows_to_js(ctx, rows)?;
-                        pending.resolve.restore(ctx)?.call::<_, ()>((js_rows,))
+                        self.resolve_slot_with(ctx, slot, |ctx| {
+                            sql_rows_to_js(ctx, rows).map(Array::into_value)
+                        })?;
+                        Ok(())
                     }
                     Err(err) => {
-                        let js_err = service_error(ctx, err.code, &err.message)?;
-                        pending.reject.restore(ctx)?.call::<_, ()>((js_err,))
+                        self.reject_slot_error(ctx, slot, err.code, &err.message)?;
+                        Ok(())
                     }
                 }
             }
             SqliteEvent::Execute { op_id, result } => {
-                let Some(pending) = self.sqlite.pending.borrow_mut().remove(&op_id) else {
+                let Some(slot) = self.sqlite.pending.borrow_mut().remove(&op_id) else {
                     return Ok(());
                 };
                 match result {
                     Ok(exec) => {
-                        let js_exec = sql_execute_to_js(ctx, exec)?;
-                        pending.resolve.restore(ctx)?.call::<_, ()>((js_exec,))
+                        self.resolve_slot_with(ctx, slot, |ctx| {
+                            sql_execute_to_js(ctx, exec).map(Object::into_value)
+                        })?;
+                        Ok(())
                     }
                     Err(err) => {
-                        let js_err = service_error(ctx, err.code, &err.message)?;
-                        pending.reject.restore(ctx)?.call::<_, ()>((js_err,))
+                        self.reject_slot_error(ctx, slot, err.code, &err.message)?;
+                        Ok(())
                     }
                 }
             }
             SqliteEvent::Batch { op_id, result } => {
-                let Some(pending) = self.sqlite.pending.borrow_mut().remove(&op_id) else {
+                let Some(slot) = self.sqlite.pending.borrow_mut().remove(&op_id) else {
                     return Ok(());
                 };
                 match result {
                     Ok(results) => {
-                        let array = Array::new(ctx.clone())?;
-                        for (idx, exec) in results.into_iter().enumerate() {
-                            array.set(idx, sql_execute_to_js(ctx, exec)?)?;
-                        }
-                        pending.resolve.restore(ctx)?.call::<_, ()>((array,))
+                        self.resolve_slot_with(ctx, slot, |ctx| {
+                            let array = Array::new(ctx.clone())?;
+                            for (idx, exec) in results.into_iter().enumerate() {
+                                array.set(idx, sql_execute_to_js(ctx, exec)?)?;
+                            }
+                            Ok(array.into_value())
+                        })?;
+                        Ok(())
                     }
                     Err(err) => {
-                        let js_err = service_error(ctx, err.code, &err.message)?;
-                        pending.reject.restore(ctx)?.call::<_, ()>((js_err,))
+                        self.reject_slot_error(ctx, slot, err.code, &err.message)?;
+                        Ok(())
                     }
                 }
             }
@@ -705,20 +703,23 @@ impl Work {
                 tx_id,
                 result,
             } => {
-                if result.is_err() {
-                    self.sqlite.transactions.borrow_mut().remove(&tx_id);
+                if result.is_err()
+                    && let Some(active) = self.sqlite.transactions.borrow_mut().remove(&tx_id)
+                    && let Some(slot) = active.timeout_slot
+                {
+                    self.slots.drop_silently(slot, &self.images);
                 }
-                let Some(pending) = self.sqlite.pending.borrow_mut().remove(&op_id) else {
+                let Some(slot) = self.sqlite.pending.borrow_mut().remove(&op_id) else {
                     return Ok(());
                 };
                 match result {
-                    Ok(()) => pending
-                        .resolve
-                        .restore(ctx)?
-                        .call::<_, ()>((Value::new_undefined(ctx.clone()),)),
+                    Ok(()) => {
+                        self.resolve_slot_value(ctx, slot, Value::new_undefined(ctx.clone()))?;
+                        Ok(())
+                    }
                     Err(err) => {
-                        let js_err = service_error(ctx, err.code, &err.message)?;
-                        pending.reject.restore(ctx)?.call::<_, ()>((js_err,))
+                        self.reject_slot_error(ctx, slot, err.code, &err.message)?;
+                        Ok(())
                     }
                 }
             }
@@ -727,31 +728,35 @@ impl Work {
                 tx_id,
                 result,
             } => {
-                self.sqlite.transactions.borrow_mut().remove(&tx_id);
-                let Some(pending) = self.sqlite.pending.borrow_mut().remove(&op_id) else {
+                if let Some(active) = self.sqlite.transactions.borrow_mut().remove(&tx_id)
+                    && let Some(slot) = active.timeout_slot
+                {
+                    self.slots.drop_silently(slot, &self.images);
+                }
+                let Some(slot) = self.sqlite.pending.borrow_mut().remove(&op_id) else {
                     return Ok(());
                 };
                 match result {
-                    Ok(()) => pending
-                        .resolve
-                        .restore(ctx)?
-                        .call::<_, ()>((Value::new_undefined(ctx.clone()),)),
+                    Ok(()) => {
+                        self.resolve_slot_value(ctx, slot, Value::new_undefined(ctx.clone()))?;
+                        Ok(())
+                    }
                     Err(err) => {
-                        let js_err = service_error(ctx, err.code, &err.message)?;
-                        pending.reject.restore(ctx)?.call::<_, ()>((js_err,))
+                        self.reject_slot_error(ctx, slot, err.code, &err.message)?;
+                        Ok(())
                     }
                 }
             }
             SqliteEvent::TxTimedOut { tx_id } => {
                 if let Some(active) = self.sqlite.transactions.borrow_mut().remove(&tx_id)
-                    && let Some(reject) = active.timeout_reject
+                    && let Some(slot) = active.timeout_slot
                 {
-                    let js_err = service_error(
+                    self.reject_slot_error(
                         ctx,
+                        slot,
                         "E_TX_TIMEOUT",
                         "SQLite transaction timed out and was rolled back",
                     )?;
-                    return reject.restore(ctx)?.call::<_, ()>((js_err,));
                 }
                 Ok(())
             }
@@ -934,7 +939,10 @@ fn sql_execute_to_js<'js>(ctx: &Ctx<'js>, exec: SqlExecuteResult) -> rquickjs::R
     obj.prop("rowsAffected", data_property(exec.rows_affected as f64))?;
     match exec.last_insert_rowid {
         Some(rowid) => obj.prop("lastInsertRowid", data_property(rowid as f64))?,
-        None => obj.prop("lastInsertRowid", data_property(Value::new_null(ctx.clone())))?,
+        None => obj.prop(
+            "lastInsertRowid",
+            data_property(Value::new_null(ctx.clone())),
+        )?,
     }
     Ok(obj)
 }

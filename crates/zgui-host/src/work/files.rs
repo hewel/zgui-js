@@ -2,6 +2,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap, VecDeque},
+    ops::Bound::{Excluded, Included, Unbounded},
     path::{Path, PathBuf},
     rc::Rc,
     sync::mpsc::{self, Receiver, SyncSender},
@@ -35,7 +36,11 @@ use rquickjs::{
     function::{Func, Opt},
 };
 
-use super::{Mode, Work, data_property, owner, service_error};
+use super::{
+    Mode, Work,
+    coordinator::{ClockTag, PromiseSlot, Settled, SlotSpec},
+    data_property, owner, service_error,
+};
 use crate::{
     assets::{AssetSource, fixture::FixtureRuntime},
     package::Package,
@@ -62,11 +67,6 @@ pub(crate) struct OpenHandle {
     path: String,
     mode: FileMode,
     dropped: bool,
-}
-
-struct PendingFileOp {
-    resolve: Persistent<Function<'static>>,
-    reject: Persistent<Function<'static>>,
 }
 
 enum ActiveWatcher {
@@ -160,8 +160,9 @@ pub(super) struct FilesState {
     grant_ceiling: WorkspaceGrantCeiling,
     handles: RefCell<BTreeMap<u64, OpenHandle>>,
     watchers: RefCell<BTreeMap<u64, WatcherEntry>>,
-    pending: RefCell<HashMap<u64, PendingFileOp>>,
+    pending: RefCell<HashMap<u64, PromiseSlot>>,
     ready: RefCell<Option<FileEvent>>,
+    watch_cursor: Cell<u64>,
     next_id: Cell<u64>,
 }
 
@@ -197,6 +198,7 @@ impl FilesState {
             watchers: RefCell::new(BTreeMap::new()),
             pending: RefCell::new(HashMap::new()),
             ready: RefCell::new(None),
+            watch_cursor: Cell::new(0),
             next_id: Cell::new(1),
         }
     }
@@ -217,10 +219,6 @@ impl FilesState {
         }
     }
 
-    pub(super) fn pending_count(&self) -> usize {
-        self.pending.borrow().len()
-    }
-
     fn take_event(&self) -> Option<FileEvent> {
         if let Some(ev) = self.ready.borrow_mut().take() {
             return Some(ev);
@@ -237,8 +235,16 @@ impl FilesState {
                 }
             }
         }
-        // Poll active watchers.
-        let watcher_ids: Vec<u64> = self.watchers.borrow().keys().copied().collect();
+        // Poll active watchers fairly in round-robin order.
+        let cursor = self.watch_cursor.get();
+        let watcher_ids: Vec<u64> = {
+            let watchers = self.watchers.borrow();
+            watchers
+                .range((Excluded(cursor), Unbounded))
+                .chain(watchers.range((Unbounded, Included(cursor))))
+                .map(|(&id, _)| id)
+                .collect()
+        };
         for watcher_id in watcher_ids {
             let events = {
                 let watchers = self.watchers.borrow();
@@ -257,6 +263,7 @@ impl FilesState {
                 }
             };
             if let Some(events) = events {
+                self.watch_cursor.set(watcher_id);
                 return Some(FileEvent::Watch { watcher_id, events });
             }
         }
@@ -274,6 +281,14 @@ impl FilesState {
         false
     }
 
+    pub(super) fn stop_pending(&self) {
+        self.pending.borrow_mut().clear();
+        self.ready.borrow_mut().take();
+        if let FilesBackend::Preview { queue, .. } = &self.backend {
+            queue.borrow_mut().clear();
+        }
+    }
+
     pub(super) fn clear(&self) {
         let watchers = std::mem::take(&mut *self.watchers.borrow_mut());
         for (_, entry) in watchers {
@@ -287,11 +302,7 @@ impl FilesState {
             }
         }
         self.handles.borrow_mut().clear();
-        self.pending.borrow_mut().clear();
-        self.ready.borrow_mut().take();
-        if let FilesBackend::Preview { queue, .. } = &self.backend {
-            queue.borrow_mut().clear();
-        }
+        self.stop_pending();
     }
 }
 
@@ -432,23 +443,14 @@ impl Work {
             ));
         }
         let op_id = self.files.alloc_id(ctx)?;
-        let (promise, resolve, reject) = ctx.promise()?;
-        let object = Object::new(ctx.clone())?;
-        object.prop("promise", data_property(promise))?;
         let weak = Rc::downgrade(self);
-        object.prop(
-            "cancel",
-            data_property(Func::from(move |ctx: Ctx<'js>| {
-                owner(&weak, &ctx)?.cancel_file_op(&ctx, op_id)
-            })),
-        )?;
-        self.files.pending.borrow_mut().insert(
-            op_id,
-            PendingFileOp {
-                resolve: Persistent::save(ctx, resolve),
-                reject: Persistent::save(ctx, reject),
-            },
-        );
+        let spec = SlotSpec::host_request(ClockTag::WallClock).with_on_cancel(move |_| {
+            if let Some(work) = weak.upgrade() {
+                work.files.pending.borrow_mut().remove(&op_id);
+            }
+        });
+        let (slot, _, object) = self.admit_slot_request(ctx, spec, "file operation cancelled")?;
+        self.files.pending.borrow_mut().insert(op_id, slot);
         Ok((op_id, object))
     }
 
@@ -1649,17 +1651,6 @@ impl Work {
         })
     }
 
-    fn cancel_file_op<'js>(&self, ctx: &Ctx<'js>, op_id: u64) -> rquickjs::Result<()> {
-        let Some(pending) = self.files.pending.borrow_mut().remove(&op_id) else {
-            return Ok(());
-        };
-        pending.reject.restore(ctx)?.call::<_, ()>((service_error(
-            ctx,
-            "Cancelled",
-            "file operation cancelled",
-        )?,))
-    }
-
     pub(crate) fn settle_file_event<'js>(
         self: &Rc<Self>,
         ctx: &Ctx<'js>,
@@ -1670,10 +1661,10 @@ impl Work {
         }
         match event {
             FileEvent::Completion { op_id, result } => {
-                let Some(pending) = self.files.pending.borrow_mut().remove(&op_id) else {
+                let Some(slot) = self.files.pending.borrow_mut().remove(&op_id) else {
                     return Ok(());
                 };
-                match result {
+                self.settle_slot_with(ctx, slot, |work, ctx, _| match result {
                     Ok(value) => {
                         let js_val = match value {
                             FileCompletionValue::Void => Value::new_undefined(ctx.clone()),
@@ -1691,20 +1682,21 @@ impl Work {
                             }
                             FileCompletionValue::Handle(None) => Value::new_null(ctx.clone()),
                             FileCompletionValue::Handle(Some(h)) => {
-                                self.register_handle(ctx, h)?.into_value()
+                                work.register_handle(ctx, h)?.into_value()
                             }
                             FileCompletionValue::BookmarkToken(tok) => tok.into_js(ctx)?,
                             FileCompletionValue::Grants(list) => {
                                 grants_to_js(ctx, list)?.into_value()
                             }
                         };
-                        pending.resolve.restore(ctx)?.call::<_, ()>((js_val,))
+                        Ok(Settled::Resolve(js_val))
                     }
-                    Err(err) => {
-                        let js_err = service_error(ctx, err.code, &err.message)?;
-                        pending.reject.restore(ctx)?.call::<_, ()>((js_err,))
-                    }
-                }
+                    Err(err) => Ok(Settled::Reject {
+                        code: err.code,
+                        message: err.message,
+                    }),
+                })?;
+                Ok(())
             }
             FileEvent::Watch { watcher_id, events } => {
                 let callback = self

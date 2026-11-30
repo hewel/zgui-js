@@ -1,4 +1,4 @@
-import { getOwner, onCleanup } from "#solid";
+import { host, owned } from "./lifecycle.js";
 
 /** Error payload reported by an isolated compute worker. */
 export interface WorkerErrorEvent {
@@ -33,51 +33,34 @@ export interface WorkerHandle {
   readonly terminated: boolean;
 }
 
-interface NativeWorkerHandle {
-  postMessage(payload: unknown): void;
-  onMessage(handler: (payload: unknown) => void): () => void;
-  onError(handler: (error: WorkerErrorEvent) => void): () => void;
-  terminate(): void;
-  isTerminated(): boolean;
-}
-
-interface NativeWorkerServices {
-  spawnWorker(name: string, options?: WorkerOptions): NativeWorkerHandle;
-}
-
-function nativeWorkerServices(): NativeWorkerServices {
-  return (globalThis as unknown as { readonly __zguiServices: NativeWorkerServices })
-    .__zguiServices;
-}
-
 /**
  * Spawn an isolated background JavaScript compute worker declared in `package.json` `zgui.workers`.
  * Automatically terminates on Solid owner cleanup when called inside an owner scope.
  */
 export function spawnWorker(name: string, options?: WorkerOptions): WorkerHandle {
-  const native = nativeWorkerServices().spawnWorker(name, options);
+  const native = host().spawnWorker(name, options);
   let closed = false;
   const terminate = (): void => {
     if (closed) return;
     closed = true;
     native.terminate();
   };
-  if (getOwner()) {
-    onCleanup(terminate);
-  }
-  return {
-    postMessage(payload: unknown): void {
-      native.postMessage(payload);
+  return owned(
+    {
+      postMessage(payload: unknown): void {
+        native.postMessage(payload);
+      },
+      onMessage(handler: (payload: unknown) => void): () => void {
+        return native.onMessage(handler);
+      },
+      onError(handler: (error: WorkerErrorEvent) => void): () => void {
+        return native.onError(handler);
+      },
+      terminate,
+      get terminated(): boolean {
+        return closed || native.isTerminated();
+      },
     },
-    onMessage(handler: (payload: unknown) => void): () => void {
-      return native.onMessage(handler);
-    },
-    onError(handler: (error: WorkerErrorEvent) => void): () => void {
-      return native.onError(handler);
-    },
-    terminate,
-    get terminated(): boolean {
-      return closed || native.isTerminated();
-    },
-  };
+    handle => handle.terminate(),
+  );
 }

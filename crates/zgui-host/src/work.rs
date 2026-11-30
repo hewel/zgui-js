@@ -17,10 +17,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry},
     fmt::Write,
     rc::{Rc, Weak},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 use zgui::{
@@ -34,6 +31,7 @@ use zgui::{
 };
 
 mod clipboard;
+mod coordinator;
 mod external;
 mod files;
 mod fonts;
@@ -45,6 +43,10 @@ mod sqlite;
 mod system_files;
 mod workers;
 
+use coordinator::{
+    CancelOrigin, ClockTag, ImageLedger, ImagePool, PromiseSlot, PromiseSlots, SlotSpec,
+};
+pub(crate) use coordinator::{StopStage, WorkPhase};
 pub(crate) use files::DroppedEntries;
 pub(crate) use invocation::Launch;
 pub(crate) use node_capture::{CaptureTargetError, ResolvedCaptureTarget};
@@ -66,51 +68,11 @@ enum Mode {
     Disposed,
 }
 #[derive(Clone, Copy)]
-enum ImageLease {
-    Package,
-    Socket(external::SocketImageKind, usize),
-    Direct(u32),
-}
-
-impl ImageLease {
-    fn charge(self, work: &Work) {
-        self.update(work, true);
-    }
-
-    fn release(self, work: &Work) {
-        self.update(work, false);
-    }
-
-    fn update(self, work: &Work, charge: bool) {
-        match self {
-            Self::Package => {}
-            Self::Socket(kind, bytes) => work.external.update_image_budget(kind, bytes, charge),
-            Self::Direct(bytes) => {
-                let mut budget = work.direct_images.get();
-                if charge {
-                    budget.handles += 1;
-                    budget.bytes += bytes;
-                } else {
-                    budget.handles -= 1;
-                    budget.bytes -= bytes;
-                }
-                work.direct_images.set(budget);
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct DirectImageBudget {
-    handles: u32,
-    bytes: u32,
-}
-#[derive(Clone, Copy)]
-pub(crate) enum Arguments {
+pub(super) enum Arguments {
     Timer,
     Frame(f64),
 }
-pub(crate) struct ScheduledCall {
+pub(super) struct ScheduledCall {
     id: u64,
     pub callback: Persistent<Function<'static>>,
     pub arguments: Arguments,
@@ -126,11 +88,6 @@ enum NativeRegistration {
 struct Registration {
     native: NativeRegistration,
     callback: Persistent<Function<'static>>,
-}
-struct Pending {
-    resolve: Persistent<Function<'static>>,
-    reject: Persistent<Function<'static>>,
-    cancelled: Arc<AtomicBool>,
 }
 
 struct FrameHostEntry {
@@ -159,7 +116,8 @@ pub(crate) struct WorkSession {
 pub(crate) struct Work {
     registrations: RefCell<HashMap<u64, Registration>>,
     ready: RefCell<VecDeque<ScheduledCall>>,
-    requests: RefCell<HashMap<u64, Pending>>,
+    slots: PromiseSlots,
+    asset_slots: RefCell<HashMap<u64, PromiseSlot>>,
     mode: Cell<Mode>,
     cleanup_shell: OnceCell<Rc<Shell>>,
     gesture_source: OnceCell<Rc<ui_bridge::BridgeGroup>>,
@@ -169,7 +127,9 @@ pub(crate) struct Work {
     provider: Box<dyn AssetProvider>,
     image_blobs: ImageBlobs,
     pub(crate) frame_streams: Rc<crate::frame_stream::Streams>,
-    direct_images: Cell<DirectImageBudget>,
+    images: ImageLedger,
+    fast_cursor: Cell<u8>,
+    io_cursor: Cell<u8>,
     clipboard: clipboard::ClipboardState,
     fonts: fonts::FontsState,
     node_capture: node_capture::NodeCaptureState,
@@ -236,8 +196,10 @@ impl Work {
         let allow_clipboard_read = capabilities.clipboard.read;
         let allow_offscreen_capture = capabilities.offscreen_capture;
         let fonts = fonts::FontsState::new(app_fonts, &assets);
-        let node_capture =
-            node_capture::NodeCaptureState::new(allow_offscreen_capture, offscreen_capture_supported);
+        let node_capture = node_capture::NodeCaptureState::new(
+            allow_offscreen_capture,
+            offscreen_capture_supported,
+        );
         let files = files::FilesState::new(
             package.as_deref(),
             capabilities.files.workspace_grant_ceiling(),
@@ -264,7 +226,8 @@ impl Work {
         Rc::new(Self {
             registrations: RefCell::new(HashMap::new()),
             ready: RefCell::new(VecDeque::new()),
-            requests: RefCell::new(HashMap::new()),
+            slots: PromiseSlots::default(),
+            asset_slots: RefCell::new(HashMap::new()),
             mode: Cell::new(Mode::Loading),
             cleanup_shell: OnceCell::new(),
             gesture_source: OnceCell::new(),
@@ -274,7 +237,9 @@ impl Work {
             provider: assets.bind(package, generation, wake.clone()),
             image_blobs: ImageBlobs::new(generation),
             frame_streams: Rc::new(crate::frame_stream::Streams::new(generation)),
-            direct_images: Cell::default(),
+            images: ImageLedger::default(),
+            fast_cursor: Cell::new(0),
+            io_cursor: Cell::new(0),
             clipboard: clipboard::ClipboardState::new(allow_clipboard_read),
             fonts,
             node_capture,
@@ -511,7 +476,7 @@ impl Work {
     /// Reclaim image storage after the retiring session has counted leaked handles.
     pub(crate) fn clear_images(&self) {
         self.image_blobs.clear();
-        self.direct_images.set(DirectImageBudget::default());
+        self.images.clear();
     }
 
     /// Returns the path grants used by service admission and native images.
@@ -552,9 +517,10 @@ impl Work {
     pub(crate) fn mounted(&self) {
         self.mode.set(Mode::Mounted);
     }
-    pub(crate) fn next_call(&self) -> Option<ScheduledCall> {
+    pub(super) fn next_call(&self) -> Option<ScheduledCall> {
         self.ready.borrow_mut().pop_front()
     }
+    #[cfg(test)]
     pub(crate) fn next_completion(&self) -> Option<Completion> {
         if self.mode.get() != Mode::Mounted {
             return None;
@@ -563,17 +529,11 @@ impl Work {
     }
     pub(crate) fn has_deliverable_work(&self) -> bool {
         self.mode.get() == Mode::Mounted
-            && (!self.ready.borrow().is_empty()
-                || self.provider.has_completions()
+            && (self.has_phase_work(WorkPhase::FastCompletions)
+                || self.has_phase_work(WorkPhase::ScheduledCalls)
                 || self.clipboard.has_ops()
-                || self.clipboard.has_completions()
-                || self.fonts.has_completions()
-                || self.node_capture.has_completions()
-                || self.has_external()
-                || self.sqlite.has_events()
-                || self.files.has_events()
-                || self.system_files.has_events()
-                || self.network.has_events(self.generation)
+                || self.has_phase_work(WorkPhase::HostIo)
+                || self.has_phase_work(WorkPhase::Network)
                 || self.workers.has_events())
     }
 
@@ -582,24 +542,17 @@ impl Work {
     /// quanta are deliberately not part of this barrier.
     pub(crate) fn has_inflight_host_ops(&self) -> bool {
         self.mode.get() == Mode::Mounted
-            && (self.sqlite.pending_count() != 0
-                || self.files.pending_count() != 0
-                || self.fonts.has_inflight()
-                || self.system_files.has_inflight())
+            && self
+                .slots
+                .has_inflight_wall_clock(self.system_files.has_preview_worker())
     }
 
     /// Owner-visible backlog. Live worker mailboxes contribute once an event
     /// has been selected for delivery; idle registrations are not queued work.
     pub(crate) fn pending_count(&self) -> usize {
         self.ready.borrow().len()
-            + self.requests.borrow().len()
-            + self.clipboard.pending_count()
-            + self.fonts.pending_count()
-            + self.node_capture.pending_count()
+            + self.slots.counted_requests()
             + self.invocations.pending()
-            + self.sqlite.pending_count()
-            + self.files.pending_count()
-            + self.system_files.pending_count()
             + self.network.pending_count(self.generation)
             + self.workers.pending_count()
             + self.external.pending_count(self.generation)
@@ -618,13 +571,7 @@ impl Work {
         (
             timers,
             registrations.len() + ready.len() - timers,
-            self.requests.borrow().len()
-                + self.clipboard.pending_count()
-                + self.fonts.pending_count()
-                + self.node_capture.pending_count()
-                + self.sqlite.pending_count()
-                + self.files.pending_count()
-                + self.system_files.pending_count(),
+            self.slots.counted_requests(),
         )
     }
 
@@ -632,7 +579,7 @@ impl Work {
         let external = self.external.counts();
         let sqlite = self.sqlite.counts();
         let files = self.files.counts();
-        let system_files = self.system_files.counts();
+        let system_files = self.system_files.counts(&self.slots);
         let network = self.network.counts();
         ResourceCounts {
             image_handles: self.image_blobs.len(),
@@ -777,7 +724,7 @@ impl Work {
                         .provider
                         .image_asset(&path)
                         .map_err(|error| owner.asset_error(&ctx, error))?;
-                    owner.image_handle(&ctx, bytes, ImageLease::Package)
+                    owner.lease_encoded_image(&ctx, ImagePool::Package, bytes)
                 },
             ),
         )?;
@@ -826,12 +773,15 @@ impl Work {
                     // Options can run JS getters. Read them before taking a view of the buffer
                     // or checking the remaining budget.
                     let premultiplied = raw_image_premultiplied(&ctx, options.0)?;
-                    let (pixels, lease) = owner.direct_image_bytes(&ctx, bytes, Some(len))?;
-                    owner.create_image_handle(&ctx, lease, || {
-                        owner
-                            .image_blobs
-                            .register_raw_rgba(width, height, pixels, premultiplied)
-                    })
+                    let pixels = owner.direct_image_bytes(&ctx, bytes, Some(len))?;
+                    owner.lease_raw_rgba_image(
+                        &ctx,
+                        ImagePool::Direct,
+                        width,
+                        height,
+                        pixels,
+                        premultiplied,
+                    )
                 },
             ),
         )?;
@@ -870,14 +820,18 @@ impl Work {
             Ok(array)
         };
         let snapshot = Object::new(ctx.clone())?;
-        let named_paths = |paths: &BTreeMap<String, Option<String>>| -> rquickjs::Result<Object<'js>> {
-            let named = Object::new(ctx.clone())?;
-            named.set_prototype(None)?;
-            for (name, path) in paths {
-                named.prop(name.as_str(), data_property(path_value(ctx, path.as_deref())?))?;
-            }
-            Ok(named)
-        };
+        let named_paths =
+            |paths: &BTreeMap<String, Option<String>>| -> rquickjs::Result<Object<'js>> {
+                let named = Object::new(ctx.clone())?;
+                named.set_prototype(None)?;
+                for (name, path) in paths {
+                    named.prop(
+                        name.as_str(),
+                        data_property(path_value(ctx, path.as_deref())?),
+                    )?;
+                }
+                Ok(named)
+            };
         snapshot.prop(
             "imagePrefixes",
             data_property(paths(self.resolved.image_prefixes())?),
@@ -1026,37 +980,34 @@ impl Work {
         path: String,
     ) -> rquickjs::Result<Object<'js>> {
         self.provider
-            .validate_request(&path, self.can_create_work(), self.requests.borrow().len())
+            .validate_request(
+                &path,
+                self.can_create_work(),
+                self.asset_slots.borrow().len(),
+            )
             .map_err(|error| self.asset_error(ctx, error))?;
         let id = self.id(ctx)?;
-        let (promise, resolve, reject) = ctx.promise()?;
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let object = Object::new(ctx.clone())?;
-        object.set("promise", promise)?;
         let weak = Rc::downgrade(self);
-        object.set(
-            "cancel",
-            Func::from(move |ctx: Ctx<'js>| owner(&weak, &ctx)?.cancel_request(&ctx, id)),
-        )?;
-        // The owner cannot drain a completion until this JS turn returns, so
-        // submitting before the Pending entry exists cannot lose a result.
-        match self
-            .provider
-            .submit(id, path, cancelled.clone())
-            .map_err(|error| self.asset_error(ctx, error))?
-        {
-            Some(error) => {
-                reject.call::<_, ()>((service_error(ctx, error.code, &error.message)?,))?;
+        let spec = SlotSpec::host_request(ClockTag::Virtual).with_on_cancel(move |origin| {
+            if let Some(work) = weak.upgrade() {
+                work.asset_slots.borrow_mut().remove(&id);
+                if origin == CancelOrigin::Explicit {
+                    work.provider.cancel(id);
+                }
             }
-            None => {
-                self.requests.borrow_mut().insert(
-                    id,
-                    Pending {
-                        resolve: Persistent::save(ctx, resolve),
-                        reject: Persistent::save(ctx, reject),
-                        cancelled,
-                    },
-                );
+        });
+        let (slot, cancelled, object) =
+            self.admit_slot_request(ctx, spec, "asset request cancelled")?;
+        match self.provider.submit(id, path, cancelled) {
+            Ok(Some(error)) => {
+                self.reject_slot_error(ctx, slot, error.code, &error.message)?;
+            }
+            Ok(None) => {
+                self.asset_slots.borrow_mut().insert(id, slot);
+            }
+            Err(error) => {
+                self.slots.drop_silently(slot, &self.images);
+                return Err(self.asset_error(ctx, error));
             }
         }
         Ok(object)
@@ -1067,8 +1018,8 @@ impl Work {
         ctx: &Ctx<'js>,
         value: Value<'js>,
     ) -> rquickjs::Result<Object<'js>> {
-        let (bytes, lease) = self.direct_image_bytes(ctx, value, None)?;
-        self.image_handle(ctx, bytes, lease)
+        let bytes = self.direct_image_bytes(ctx, value, None)?;
+        self.lease_encoded_image(ctx, ImagePool::Direct, bytes)
     }
 
     fn direct_image_bytes<'js>(
@@ -1076,31 +1027,29 @@ impl Work {
         ctx: &Ctx<'js>,
         value: Value<'js>,
         expected_len: Option<usize>,
-    ) -> rquickjs::Result<(Arc<[u8]>, ImageLease)> {
+    ) -> rquickjs::Result<Arc<[u8]>> {
         let view = TypedArray::<u8>::from_value(value)
             .map_err(|_| Exception::throw_type(ctx, "image bytes must be a Uint8Array"))?;
         // Use the intrinsic view length: TypedArray::len reads a shadowable JS property.
         let raw = view.as_raw().ok_or_else(|| {
             Exception::throw_type(ctx, "image bytes view is detached or out of bounds")
         })?;
-        let len = match u32::try_from(raw.len()) {
-            Ok(len) if (1..=MAX_DIRECT_IMAGE_BYTES).contains(&len) => len,
+        match u32::try_from(raw.len()) {
+            Ok(len) if (1..=MAX_DIRECT_IMAGE_BYTES).contains(&len) => {}
             _ => {
                 return Err(Exception::throw_range(
                     ctx,
                     "image bytes must contain between 1 byte and 8 MiB",
                 ));
             }
-        };
+        }
         if expected_len.is_some_and(|expected| expected != raw.len()) {
             return Err(Exception::throw_range(
                 ctx,
                 "RGBA8 image bytes must contain exactly four bytes per pixel",
             ));
         }
-        let budget = self.direct_images.get();
-        if budget.handles >= MAX_DIRECT_IMAGES || len > MAX_DIRECT_BYTES_PER_SESSION - budget.bytes
-        {
+        if !self.images.can_admit(ImagePool::Direct, raw.len()) {
             return Err(Exception::throw_range(
                 ctx,
                 "session direct image budget exceeded",
@@ -1108,65 +1057,7 @@ impl Work {
         }
         // SAFETY: the view keeps the backing buffer alive. Arc::from copies the
         // slice before any JS can run and mutate, resize, or detach the buffer.
-        let bytes = Arc::from(unsafe { raw.as_ref() });
-        Ok((bytes, ImageLease::Direct(len)))
-    }
-
-    fn image_handle<'js>(
-        self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        bytes: Arc<[u8]>,
-        lease: ImageLease,
-    ) -> rquickjs::Result<Object<'js>> {
-        self.create_image_handle(ctx, lease, || self.register_image_bytes(bytes))
-    }
-
-    fn create_image_handle<'js>(
-        self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        lease: ImageLease,
-        register: impl FnOnce() -> std::io::Result<String>,
-    ) -> rquickjs::Result<Object<'js>> {
-        let object = Object::new(ctx.clone())?;
-        let src = register().map_err(|error| Exception::throw_range(ctx, &error.to_string()))?;
-        let initialized = (|| {
-            object.prop("src", data_property(src.as_str()))?;
-            let id = src.clone();
-            let weak = Rc::downgrade(self);
-            object.prop(
-                "release",
-                data_property(Func::from(move || {
-                    if let Some(owner) = weak.upgrade()
-                        && owner.image_blobs.release(&id)
-                    {
-                        lease.release(&owner);
-                        if owner.mode.get() == Mode::Mounted {
-                            (owner.wake)();
-                        }
-                    }
-                })),
-            )
-        })();
-        if let Err(error) = initialized {
-            self.image_blobs.release(&src);
-            return Err(error);
-        }
-        lease.charge(self);
-        Ok(object)
-    }
-
-    fn cancel_request<'js>(&self, ctx: &Ctx<'js>, id: u64) -> rquickjs::Result<()> {
-        let pending = self.requests.borrow_mut().remove(&id);
-        let Some(pending) = pending else {
-            return Ok(());
-        };
-        pending.cancelled.store(true, Ordering::Release);
-        self.provider.cancel(id);
-        pending.reject.restore(ctx)?.call::<_, ()>((service_error(
-            ctx,
-            "Cancelled",
-            "asset request cancelled",
-        )?,))
+        Ok(Arc::from(unsafe { raw.as_ref() }))
     }
 
     pub(crate) fn settle<'js>(
@@ -1181,8 +1072,8 @@ impl Work {
             );
             return Ok(());
         }
-        let pending = self.requests.borrow_mut().remove(&completion.request_id);
-        let Some(pending) = pending else {
+        let slot = self.asset_slots.borrow_mut().remove(&completion.request_id);
+        let Some(slot) = slot.filter(|&slot| self.slots.contains(slot)) else {
             self.provider.settled(
                 completion.request_id,
                 Delivery::Ignored("request already settled or cancelled"),
@@ -1197,69 +1088,26 @@ impl Work {
         );
         match completion.result {
             Ok(text) => {
-                let js_text = js_runtime::alloc_string(ctx, &text)?;
-                pending.resolve.restore(ctx)?.call::<_, ()>((js_text,))
+                self.resolve_slot_with(ctx, slot, |ctx| {
+                    js_runtime::alloc_string(ctx, &text).map(rquickjs::String::into_value)
+                })?;
+                Ok(())
             }
-            Err(error) => pending.reject.restore(ctx)?.call::<_, ()>((service_error(
-                ctx,
-                error.code,
-                &error.message,
-            )?,)),
+            Err(error) => {
+                self.reject_slot_error(ctx, slot, error.code, &error.message)?;
+                Ok(())
+            }
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn begin_stop(&self) {
-        if matches!(self.mode.get(), Mode::Stopping | Mode::Disposed) {
-            return;
-        }
-        self.mode.set(Mode::Stopping);
-        for pending in self
-            .requests
-            .borrow_mut()
-            .drain()
-            .map(|(_, pending)| pending)
-        {
-            pending.cancelled.store(true, Ordering::Release);
-        }
-        self.clipboard.clear();
-        self.fonts.clear();
-        self.node_capture.clear();
-        self.system_files.stop(self);
-        self.workers.stop_all();
-        self.provider.stop();
+        let _ = self.stop(StopStage::Begin);
     }
+
     /// Account for service leases left by app cleanup before forcibly releasing them.
     pub(crate) fn finish_stop(&self) -> ResourceCounts {
-        if self.mode.get() == Mode::Disposed {
-            return ResourceCounts::default();
-        }
-        self.begin_stop();
-        self.system_files.wait_for_shutdown();
-        let leaked = self.service_resources();
-        for registration in self
-            .registrations
-            .borrow_mut()
-            .drain()
-            .map(|(_, registration)| registration)
-        {
-            self.cancel_native(registration.native);
-        }
-        self.ready.borrow_mut().clear();
-        self.frame_hosts.borrow_mut().clear();
-        self.clipboard.clear();
-        self.fonts.clear();
-        self.node_capture.clear();
-        self.files.clear();
-        self.system_files.clear();
-        self.invocations.clear();
-        self.network.clear(self.generation);
-        self.sqlite.clear();
-        self.workers.clear();
-        self.frame_streams.clear();
-        self.external.clear(self.generation);
-        self.error_stack_getter.borrow_mut().take();
-        self.mode.set(Mode::Disposed);
-        leaked
+        self.stop(StopStage::Finish).unwrap_or_default()
     }
 
     pub(crate) fn error_stack_getter<'js>(&self, ctx: &Ctx<'js>) -> Option<Function<'js>> {
@@ -1333,13 +1181,18 @@ fn raw_image_premultiplied<'js>(
     let object = value
         .as_object()
         .filter(|object| !object.is_array() && !object.is_function())
-        .ok_or_else(|| Exception::throw_type(ctx, "registerImagePixels options must be an object"))?;
+        .ok_or_else(|| {
+            Exception::throw_type(ctx, "registerImagePixels options must be an object")
+        })?;
     let flag: Value<'js> = object.get("premultiplied")?;
     if flag.is_undefined() {
         return Ok(false);
     }
     flag.as_bool().ok_or_else(|| {
-        Exception::throw_type(ctx, "registerImagePixels options.premultiplied must be a boolean")
+        Exception::throw_type(
+            ctx,
+            "registerImagePixels options.premultiplied must be a boolean",
+        )
     })
 }
 

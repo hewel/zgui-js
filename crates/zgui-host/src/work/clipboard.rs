@@ -9,7 +9,7 @@ use std::{
 
 use host_services::files::FileMode;
 use rquickjs::{
-    Array, Ctx, Exception, Function, IntoJs, Object, Persistent, TypedArray, Value,
+    Array, Ctx, Exception, Object, TypedArray, Value,
     function::{Func, Opt},
 };
 use zgui::platform::{
@@ -18,8 +18,9 @@ use zgui::platform::{
 };
 
 use super::{
-    ImageLease, MAX_DIRECT_BYTES_PER_SESSION, MAX_DIRECT_IMAGE_BYTES, MAX_DIRECT_IMAGES, Mode,
-    Work, data_property, owner, service_error,
+    MAX_DIRECT_IMAGE_BYTES, Mode, Work,
+    coordinator::{ClockTag, ImagePool, PromiseSlot, Settled, SlotSpec},
+    data_property, owner, service_error,
 };
 
 const MAX_CLIPBOARD_REQUESTS: usize = 64;
@@ -32,12 +33,6 @@ enum ClipboardRequestKind {
     ReadImage,
     ReadFiles,
     Write,
-}
-
-struct PendingClipboard {
-    kind: ClipboardRequestKind,
-    resolve: Persistent<Function<'static>>,
-    reject: Persistent<Function<'static>>,
 }
 
 enum ClipboardOp {
@@ -67,7 +62,7 @@ pub(crate) struct ClipboardCompletion {
 
 pub(super) struct ClipboardState {
     allow_read: bool,
-    pending: RefCell<HashMap<u64, PendingClipboard>>,
+    active: RefCell<HashMap<u64, (ClipboardRequestKind, PromiseSlot)>>,
     ops: RefCell<VecDeque<ClipboardOp>>,
     completions: RefCell<VecDeque<ClipboardCompletion>>,
     in_flight_reads: RefCell<HashMap<ClipboardSerial, u64>>,
@@ -77,15 +72,11 @@ impl ClipboardState {
     pub(super) fn new(allow_read: bool) -> Self {
         Self {
             allow_read,
-            pending: RefCell::new(HashMap::new()),
+            active: RefCell::new(HashMap::new()),
             ops: RefCell::new(VecDeque::new()),
             completions: RefCell::new(VecDeque::new()),
             in_flight_reads: RefCell::new(HashMap::new()),
         }
-    }
-
-    pub(super) fn pending_count(&self) -> usize {
-        self.pending.borrow().len()
     }
 
     pub(super) fn has_ops(&self) -> bool {
@@ -104,7 +95,7 @@ impl ClipboardState {
         self.ops.borrow_mut().clear();
         self.completions.borrow_mut().clear();
         self.in_flight_reads.borrow_mut().clear();
-        self.pending.borrow_mut().clear();
+        self.active.borrow_mut().clear();
     }
 }
 
@@ -225,31 +216,22 @@ impl Work {
         kind: ClipboardRequestKind,
         op: impl FnOnce(u64) -> ClipboardOp,
     ) -> rquickjs::Result<Object<'js>> {
-        if self.clipboard.pending.borrow().len() >= MAX_CLIPBOARD_REQUESTS {
+        if self.clipboard.active.borrow().len() >= MAX_CLIPBOARD_REQUESTS {
             return Err(Exception::throw_range(
                 ctx,
                 "concurrent clipboard request limit reached",
             ));
         }
         let id = self.id(ctx)?;
-        let (promise, resolve, reject) = ctx.promise()?;
-        let object = Object::new(ctx.clone())?;
-        object.prop("promise", data_property(promise))?;
         let weak = Rc::downgrade(self);
-        object.prop(
-            "cancel",
-            data_property(Func::from(move |ctx: Ctx<'js>| {
-                owner(&weak, &ctx)?.cancel_clipboard_request(&ctx, id)
-            })),
-        )?;
-        self.clipboard.pending.borrow_mut().insert(
-            id,
-            PendingClipboard {
-                kind,
-                resolve: Persistent::save(ctx, resolve),
-                reject: Persistent::save(ctx, reject),
-            },
-        );
+        let spec = SlotSpec::host_request(ClockTag::Virtual).with_on_cancel(move |_| {
+            if let Some(work) = weak.upgrade() {
+                work.cleanup_clipboard_id(id);
+            }
+        });
+        let (slot, _, object) =
+            self.admit_slot_request(ctx, spec, "clipboard request cancelled")?;
+        self.clipboard.active.borrow_mut().insert(id, (kind, slot));
         self.clipboard.ops.borrow_mut().push_back(op(id));
         (self.wake)();
         Ok(object)
@@ -421,10 +403,8 @@ impl Work {
         })
     }
 
-    fn cancel_clipboard_request<'js>(&self, ctx: &Ctx<'js>, id: u64) -> rquickjs::Result<()> {
-        let Some(pending) = self.clipboard.pending.borrow_mut().remove(&id) else {
-            return Ok(());
-        };
+    fn cleanup_clipboard_id(&self, id: u64) {
+        self.clipboard.active.borrow_mut().remove(&id);
         self.clipboard.ops.borrow_mut().retain(|op| match op {
             ClipboardOp::Read { id: other, .. } | ClipboardOp::Write { id: other, .. } => {
                 *other != id
@@ -438,13 +418,9 @@ impl Work {
             .in_flight_reads
             .borrow_mut()
             .retain(|_, other| *other != id);
-        pending.reject.restore(ctx)?.call::<_, ()>((service_error(
-            ctx,
-            "Cancelled",
-            "clipboard request cancelled",
-        )?,))
     }
 
+    #[cfg(test)]
     pub(crate) fn next_clipboard_completion(&self) -> Option<ClipboardCompletion> {
         if self.mode.get() != Mode::Mounted {
             return None;
@@ -458,7 +434,7 @@ impl Work {
         while let Some(op) = self.clipboard.ops.borrow_mut().pop_front() {
             match op {
                 ClipboardOp::Write { id, data, options } => {
-                    if !self.clipboard.pending.borrow().contains_key(&id) {
+                    if !self.clipboard.active.borrow().contains_key(&id) {
                         continue;
                     }
                     let result = match clipboard.write(ClipboardKind::Standard, data, options) {
@@ -472,7 +448,7 @@ impl Work {
                     produced_completion = true;
                 }
                 ClipboardOp::Read { id, format } => {
-                    if !self.clipboard.pending.borrow().contains_key(&id) {
+                    if !self.clipboard.active.borrow().contains_key(&id) {
                         continue;
                     }
                     let serial = clipboard.read(ClipboardKind::Standard, format);
@@ -504,8 +480,8 @@ impl Work {
         let Some(id) = self.clipboard.in_flight_reads.borrow_mut().remove(&serial) else {
             return;
         };
-        let kind = match self.clipboard.pending.borrow().get(&id) {
-            Some(pending) => pending.kind,
+        let kind = match self.clipboard.active.borrow().get(&id) {
+            Some(&(kind, _)) => kind,
             None => return,
         };
         let mapped = match (kind, result) {
@@ -560,70 +536,46 @@ impl Work {
         if self.mode.get() != Mode::Mounted {
             return Ok(());
         }
-        let Some(pending) = self.clipboard.pending.borrow_mut().remove(&completion.id) else {
+        let Some((_, slot)) = self.clipboard.active.borrow_mut().remove(&completion.id) else {
             return Ok(());
         };
-        match completion.result {
-            ClipboardResult::Void => pending
-                .resolve
-                .restore(ctx)?
-                .call::<_, ()>((Value::new_undefined(ctx.clone()),)),
-            ClipboardResult::Text(Some(text)) => {
-                let js_text = js_runtime::alloc_string(ctx, &text)?;
-                pending.resolve.restore(ctx)?.call::<_, ()>((js_text,))
+        self.settle_slot_with(ctx, slot, |work, ctx, _| match completion.result {
+            ClipboardResult::Void => Ok(Settled::Resolve(Value::new_undefined(ctx.clone()))),
+            ClipboardResult::Text(Some(text)) => Ok(Settled::Resolve(
+                js_runtime::alloc_string(ctx, &text)?.into_value(),
+            )),
+            ClipboardResult::Text(None) | ClipboardResult::Image(None) => {
+                Ok(Settled::Resolve(Value::new_null(ctx.clone())))
             }
-            ClipboardResult::Text(None) | ClipboardResult::Image(None) => pending
-                .resolve
-                .restore(ctx)?
-                .call::<_, ()>((Value::new_null(ctx.clone()),)),
             ClipboardResult::Files { paths, cut } => {
                 if paths.is_empty() {
-                    return pending
-                        .resolve
-                        .restore(ctx)?
-                        .call::<_, ()>((Value::new_null(ctx.clone()),));
+                    return Ok(Settled::Resolve(Value::new_null(ctx.clone())));
                 }
-                match self.redeem_system_paths(ctx, &paths) {
-                    Ok(entries) => {
-                        let value = Object::new(ctx.clone())?;
-                        value.prop("action", data_property(if cut { "cut" } else { "copy" }))?;
-                        value.prop("entries", data_property(entries))?;
-                        pending.resolve.restore(ctx)?.call::<_, ()>((value,))
-                    }
-                    Err(error) if error.is_exception() => {
-                        pending.reject.restore(ctx)?.call::<_, ()>((ctx.catch(),))
-                    }
-                    Err(error) => Err(error),
-                }
+                let entries = work.redeem_system_paths(ctx, &paths)?;
+                let value = Object::new(ctx.clone())?;
+                value.prop("action", data_property(if cut { "cut" } else { "copy" }))?;
+                value.prop("entries", data_property(entries))?;
+                Ok(Settled::Resolve(value.into_value()))
             }
             ClipboardResult::Image(Some(bytes)) => {
-                let len = match u32::try_from(bytes.len()) {
-                    Ok(len) if (1..=MAX_DIRECT_IMAGE_BYTES).contains(&len) => len,
-                    _ => {
-                        let error =
-                            service_error(ctx, "TooLarge", "clipboard image exceeds 8 MiB limit")?;
-                        return pending.reject.restore(ctx)?.call::<_, ()>((error,));
-                    }
-                };
-                let budget = self.direct_images.get();
-                if budget.handles >= MAX_DIRECT_IMAGES
-                    || len > MAX_DIRECT_BYTES_PER_SESSION - budget.bytes
-                {
-                    let error =
-                        service_error(ctx, "TooLarge", "session direct image budget exceeded")?;
-                    return pending.reject.restore(ctx)?.call::<_, ()>((error,));
+                if !(1..=MAX_DIRECT_IMAGE_BYTES as usize).contains(&bytes.len()) {
+                    return Ok(Settled::Reject {
+                        code: "TooLarge",
+                        message: "clipboard image exceeds 8 MiB limit".into(),
+                    });
                 }
-                let handle = self.image_handle(ctx, bytes, ImageLease::Direct(len))?;
-                pending
-                    .resolve
-                    .restore(ctx)?
-                    .call::<_, ()>((handle.into_js(ctx)?,))
+                if !work.images.can_admit(ImagePool::Direct, bytes.len()) {
+                    return Ok(Settled::Reject {
+                        code: "TooLarge",
+                        message: "session direct image budget exceeded".into(),
+                    });
+                }
+                let handle = work.lease_encoded_image(ctx, ImagePool::Direct, bytes)?;
+                Ok(Settled::Resolve(handle.into_value()))
             }
-            ClipboardResult::Err { code, message } => {
-                let error = service_error(ctx, code, &message)?;
-                pending.reject.restore(ctx)?.call::<_, ()>((error,))
-            }
-        }
+            ClipboardResult::Err { code, message } => Ok(Settled::Reject { code, message }),
+        })?;
+        Ok(())
     }
 }
 

@@ -5,6 +5,7 @@ mod worker;
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::{BTreeMap, VecDeque},
+    ops::Bound::{Excluded, Included, Unbounded},
     os::fd::OwnedFd,
     path::{Path, PathBuf},
     rc::Rc,
@@ -43,8 +44,9 @@ use super::files::{
     parse_dialog_options, parse_watch_options, read_bounded_utf8, throw_file_error,
 };
 use super::{
-    ImageLease, MAX_DIRECT_BYTES_PER_SESSION, MAX_DIRECT_IMAGE_BYTES, MAX_DIRECT_IMAGES, Mode,
-    Work, data_property, owner, service_error,
+    MAX_DIRECT_IMAGE_BYTES, Mode, Work,
+    coordinator::{ClockTag, ImageCommit, ImagePool, PromiseSlot, PromiseSlots, Settled, SlotSpec},
+    data_property, owner,
 };
 use crate::{
     assets::{AssetSource, fixture::FixtureRuntime},
@@ -122,13 +124,11 @@ fn throw(ctx: &Ctx<'_>, error: ServiceError) -> rquickjs::Error {
 }
 
 struct Pending {
-    resolve: Persistent<Function<'static>>,
-    reject: Persistent<Function<'static>>,
+    slot: PromiseSlot,
     on_progress: Option<Persistent<Function<'static>>>,
     on_conflict: Option<Persistent<Function<'static>>>,
     control: Arc<Control>,
     job: bool,
-    image_reservation: Option<ImageLease>,
 }
 
 type JobCallbacks<'js> = (Option<Function<'js>>, Option<Function<'js>>);
@@ -167,6 +167,7 @@ pub(super) struct SystemFilesState {
     watches: RefCell<BTreeMap<u64, Watch>>,
     directory_watches: RefCell<BTreeMap<u64, DirectoryWatch>>,
     workers: RefCell<Vec<Background>>,
+    watch_cursor: Cell<u64>,
     next: Cell<u64>,
     tx: SyncSender<Event>,
     rx: Receiver<Event>,
@@ -194,6 +195,7 @@ impl SystemFilesState {
             watches: RefCell::default(),
             directory_watches: RefCell::default(),
             workers: RefCell::default(),
+            watch_cursor: Cell::new(0),
             next: Cell::new(1),
             external_tokens: RefCell::default(),
             tx,
@@ -323,13 +325,8 @@ impl SystemFilesState {
         self.pending.borrow().len()
     }
 
-    pub(super) fn has_inflight(&self) -> bool {
-        let pending = self.pending.borrow();
-        let paused = self.preview_worker.get().is_some()
-            && pending.values().any(|request| request.control.waiting());
-        pending
-            .values()
-            .any(|request| !(paused && request.job) && !request.control.waiting())
+    pub(super) fn has_preview_worker(&self) -> bool {
+        self.preview_worker.get().is_some()
     }
 
     pub(super) fn has_events(&self) -> bool {
@@ -352,17 +349,21 @@ impl SystemFilesState {
     }
 
     fn poll_event(&self) -> Option<Event> {
-        self.rx.try_recv().ok().or_else(|| {
-            self.directory_watches
-                .borrow()
-                .iter()
-                .find_map(|(&id, watch)| {
-                    watch
-                        .watcher
-                        .try_recv()
-                        .map(|batch| Event::Directory(id, batch))
-                })
-        })
+        if let Ok(event) = self.rx.try_recv() {
+            return Some(event);
+        }
+        let cursor = self.watch_cursor.get();
+        let watches = self.directory_watches.borrow();
+        for (&id, watch) in watches
+            .range((Excluded(cursor), Unbounded))
+            .chain(watches.range((Unbounded, Included(cursor))))
+        {
+            if let Some(batch) = watch.watcher.try_recv() {
+                self.watch_cursor.set(id);
+                return Some(Event::Directory(id, batch));
+            }
+        }
+        None
     }
 
     fn watch_count(&self) -> usize {
@@ -383,12 +384,9 @@ impl SystemFilesState {
             .retain(|_, watch| watch.directory != id);
     }
 
-    pub(super) fn stop(&self, work: &Work) {
+    pub(super) fn stop(&self) {
         for pending in std::mem::take(&mut *self.pending.borrow_mut()).into_values() {
             pending.control.cancel();
-            if let Some(lease) = pending.image_reservation {
-                lease.release(work);
-            }
         }
         if let Some(worker) = self.preview_worker.get() {
             worker.stop();
@@ -410,17 +408,12 @@ impl SystemFilesState {
             + self.preview_worker.get().map_or(0, PreviewWorker::jobs)
     }
 
-    pub(super) fn counts(&self) -> Counts {
+    pub(super) fn counts(&self, slots: &PromiseSlots) -> Counts {
         self.reap();
         Counts {
             handles: self.roots.borrow().len(),
             jobs: self.job_count(),
-            conflicts: self
-                .pending
-                .borrow()
-                .values()
-                .filter(|request| request.control.waiting())
-                .count(),
+            conflicts: slots.paused_count(),
             watchers: self.watch_count(),
         }
     }
@@ -656,32 +649,22 @@ impl Work {
                 let Some(pending) = self.system_files.pending.borrow_mut().remove(&id) else {
                     return Ok(());
                 };
-                if let Some(lease) = pending.image_reservation {
-                    lease.release(self);
-                }
-                match result.and_then(|value| {
-                    if pending.control.cancelled() && !pending.job {
-                        Err(cancelled())
-                    } else {
-                        Ok(value)
-                    }
-                }) {
-                    Ok(value) => {
-                        let value = self.system_value(ctx, value);
-                        match value {
-                            Ok(value) => pending.resolve.restore(ctx)?.call::<_, ()>((value,)),
-                            Err(error) if error.is_exception() => {
-                                pending.reject.restore(ctx)?.call::<_, ()>((ctx.catch(),))
-                            }
-                            Err(error) => Err(error),
+                self.settle_slot_with(ctx, pending.slot, |work, ctx, commit| {
+                    match result.and_then(|value| {
+                        if pending.control.cancelled() && !pending.job {
+                            Err(cancelled())
+                        } else {
+                            Ok(value)
                         }
+                    }) {
+                        Ok(value) => work.system_value(ctx, commit, value).map(Settled::Resolve),
+                        Err(error) => Ok(Settled::Reject {
+                            code: error.code,
+                            message: error.message,
+                        }),
                     }
-                    Err(error) => pending.reject.restore(ctx)?.call::<_, ()>((service_error(
-                        ctx,
-                        error.code,
-                        &error.message,
-                    )?,)),
-                }
+                })?;
+                Ok(())
             }
             Event::Progress(id, progress) => {
                 let callback = self
@@ -784,6 +767,7 @@ impl Work {
     fn system_value<'js>(
         self: &Rc<Self>,
         ctx: &Ctx<'js>,
+        commit: &mut ImageCommit<'_>,
         value: Completed,
     ) -> rquickjs::Result<Value<'js>> {
         match value {
@@ -798,22 +782,13 @@ impl Work {
             }
             Completed::Directory(None) | Completed::Image(None) => Ok(Value::new_null(ctx.clone())),
             Completed::Image(Some(bytes)) => {
-                let len = u32::try_from(bytes.len())
+                u32::try_from(bytes.len())
                     .ok()
                     .filter(|len| *len <= MAX_DIRECT_IMAGE_BYTES)
                     .ok_or_else(|| {
                         Exception::throw_range(ctx, "thumbnail exceeds the direct image limit")
                     })?;
-                let budget = self.direct_images.get();
-                if budget.handles >= MAX_DIRECT_IMAGES
-                    || len > MAX_DIRECT_BYTES_PER_SESSION - budget.bytes
-                {
-                    return Err(Exception::throw_range(
-                        ctx,
-                        "session direct image budget exceeded",
-                    ));
-                }
-                self.image_handle(ctx, bytes, ImageLease::Direct(len))
+                self.lease_committed_image(ctx, commit, bytes)
                     .map(Object::into_value)
             }
             Completed::External { uri, token_present } => {
@@ -834,6 +809,16 @@ impl Work {
         callbacks: Option<JobCallbacks<'js>>,
         job: bool,
     ) -> rquickjs::Result<(u64, Arc<Control>, Object<'js>)> {
+        self.system_request_reserved(ctx, callbacks, job, None)
+    }
+
+    fn system_request_reserved<'js>(
+        self: &Rc<Self>,
+        ctx: &Ctx<'js>,
+        callbacks: Option<JobCallbacks<'js>>,
+        job: bool,
+        reservation: Option<(ImagePool, usize)>,
+    ) -> rquickjs::Result<(u64, Arc<Control>, Object<'js>)> {
         self.require_creation(ctx)?;
         let state = &self.system_files;
         if state.pending_count() >= MAX_OPERATIONS {
@@ -846,44 +831,81 @@ impl Work {
         let (on_progress, on_conflict) = callbacks.unwrap_or_default();
         let id = state.id();
         let control = Arc::new(Control::default());
-        let (promise, resolve, reject) = ctx.promise()?;
-        let request = Object::new(ctx.clone())?;
-        request.prop("promise", data_property(promise))?;
-        let weak = Rc::downgrade(self);
-        request.prop(
-            "cancel",
-            data_property(Func::from(move |ctx: Ctx<'js>| {
-                if let Some(work) = weak.upgrade() {
-                    let requests = &work.system_files.pending;
-                    if job {
-                        if let Some(pending) = requests.borrow().get(&id) {
+        let pause_ctl = Arc::clone(&control);
+        let cancel_ctl = Arc::clone(&control);
+        let weak_hook = Rc::downgrade(self);
+        let mut spec = SlotSpec::host_request(ClockTag::WallClock)
+            .with_serial_preview_job(job)
+            .with_pause_probe(move || pause_ctl.waiting())
+            .with_on_cancel(move |_| {
+                cancel_ctl.cancel();
+                if let Some(work) = weak_hook.upgrade() {
+                    work.system_files.pending.borrow_mut().remove(&id);
+                }
+            });
+        if let Some((pool, bytes)) = reservation {
+            if !self.images.try_reserve(pool, bytes) {
+                return Err(Exception::throw_range(
+                    ctx,
+                    "session direct image budget exceeded",
+                ));
+            }
+            spec = spec.with_image_reservation(pool, bytes);
+        }
+
+        let (slot, request) = if job {
+            let (slot, promise, _) = match self.slots.alloc(ctx, spec) {
+                Ok(allocated) => allocated,
+                Err(err) => {
+                    if let Some((pool, bytes)) = reservation {
+                        self.images.refund_reservation(pool, bytes);
+                    }
+                    return Err(err);
+                }
+            };
+            let initialized = (|| {
+                let request = Object::new(ctx.clone())?;
+                request.prop("promise", data_property(promise))?;
+                let weak = Rc::downgrade(self);
+                request.prop(
+                    "cancel",
+                    data_property(Func::from(move || {
+                        if let Some(work) = weak.upgrade()
+                            && let Some(pending) = work.system_files.pending.borrow().get(&id)
+                        {
                             pending.control.cancel();
                         }
-                    } else if let Some(pending) = requests.borrow_mut().remove(&id) {
-                        pending.control.cancel();
-                        if let Some(lease) = pending.image_reservation {
-                            lease.release(&work);
-                        }
-                        pending.reject.restore(&ctx)?.call::<_, ()>((service_error(
-                            &ctx,
-                            "Cancelled",
-                            "system files request cancelled",
-                        )?,))?;
-                    }
+                    })),
+                )?;
+                Ok(request)
+            })();
+            match initialized {
+                Ok(request) => (slot, request),
+                Err(err) => {
+                    self.slots.drop_silently(slot, &self.images);
+                    return Err(err);
                 }
-                Ok::<(), rquickjs::Error>(())
-            })),
-        )?;
+            }
+        } else {
+            match self.admit_slot_request(ctx, spec, "system files request cancelled") {
+                Ok((slot, _, request)) => (slot, request),
+                Err(err) => {
+                    if let Some((pool, bytes)) = reservation {
+                        self.images.refund_reservation(pool, bytes);
+                    }
+                    return Err(err);
+                }
+            }
+        };
+
         state.pending.borrow_mut().insert(
             id,
             Pending {
-                resolve: Persistent::save(ctx, resolve),
-                reject: Persistent::save(ctx, reject),
+                slot,
                 on_progress: on_progress.map(|cb| Persistent::save(ctx, cb)),
                 on_conflict: on_conflict.map(|cb| Persistent::save(ctx, cb)),
                 control: control.clone(),
                 job,
-                image_reservation: None,
             },
         );
         Ok((id, control, request))
@@ -1739,24 +1761,21 @@ impl Work {
         entry: Object<'js>,
     ) -> rquickjs::Result<Object<'js>> {
         let entry = self.readable_system_entry(ctx, &entry)?;
-        let budget = self.direct_images.get();
-        if budget.handles >= MAX_DIRECT_IMAGES
-            || MAX_DIRECT_IMAGE_BYTES > MAX_DIRECT_BYTES_PER_SESSION - budget.bytes
+        if !self
+            .images
+            .can_admit(ImagePool::Direct, MAX_DIRECT_IMAGE_BYTES as usize)
         {
             return Err(Exception::throw_range(
                 ctx,
                 "session direct image budget exceeded",
             ));
         }
-        let (id, control, request) = self.system_request(ctx, None, false)?;
-        let reservation = ImageLease::Direct(MAX_DIRECT_IMAGE_BYTES);
-        reservation.charge(self);
-        self.system_files
-            .pending
-            .borrow_mut()
-            .get_mut(&id)
-            .expect("just admitted system image request")
-            .image_reservation = Some(reservation);
+        let (id, control, request) = self.system_request_reserved(
+            ctx,
+            None,
+            false,
+            Some((ImagePool::Direct, MAX_DIRECT_IMAGE_BYTES as usize)),
+        )?;
         self.dispatch_system_read(id, control, move |preview| {
             let bytes = read_bytes(preview, &entry, 0, MAX_DIRECT_IMAGE_BYTES as usize + 1)?;
             if bytes.len() > MAX_DIRECT_IMAGE_BYTES as usize {

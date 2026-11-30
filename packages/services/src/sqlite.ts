@@ -1,5 +1,5 @@
-import { getOwner, onCleanup } from "#solid";
 import type { HostRequest, JsonValue } from "./index.js";
+import { host, owned } from "./lifecycle.js";
 
 /** A primitive value that can cross the SQLite parameter and result boundary. */
 export type SqlValue = null | number | string | Uint8Array;
@@ -111,22 +111,8 @@ export interface RawSqliteDatabase {
   close(): void;
 }
 
-interface HostSqliteBinding {
-  openDatabase(name: string): RawSqliteDatabase;
-}
-
-function hostSqlite(): HostSqliteBinding {
-  return (globalThis as unknown as { readonly __zguiServices: HostSqliteBinding }).__zguiServices;
-}
-
-/**
- * Open a manifest-declared app-scoped SQLite database.
- * Live databases persist under `$XDG_DATA_HOME/<appId>/<name>.sqlite3` in WAL mode;
- * preview databases always run in-memory with zero host disk access.
- * Automatically closes on Solid owner cleanup when called inside an active owner.
- */
 export function openDatabase(name: string): SqliteDatabase {
-  const raw = hostSqlite().openDatabase(name);
+  const raw = host().openDatabase(name);
   const db: SqliteDatabase = {
     get name() {
       return raw.name;
@@ -193,10 +179,7 @@ export function openDatabase(name: string): SqliteDatabase {
       raw.close();
     },
   };
-  if (getOwner()) {
-    onCleanup(() => db.close());
-  }
-  return db;
+  return owned(db, handle => handle.close());
 }
 
 function escapeLikePrefix(prefix: string): string {

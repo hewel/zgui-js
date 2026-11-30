@@ -14,6 +14,9 @@ Native applications and repeatable previews of their behavior.
 
 **Generation**: A monotonically increasing identity for a session incarnation, including incarnations that fail to mount.
 
+**Host request**: A generation-scoped, idempotently cancellable asynchronous host operation whose outcome settles only during an active bridge turn before session retirement.
+_Avoid_: Background promise, ambient async call
+
 **Last successful build**: The latest package that completed mounting and remains eligible for an explicit retry after a failure.
 
 **Integration harness**: The native baseline and exercise workflow used to verify JavaScript updates, scheduling, and external wakes.

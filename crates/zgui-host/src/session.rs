@@ -1,8 +1,8 @@
 pub(crate) mod activation;
 pub(crate) mod window_control;
 
-use crate::runtime_capabilities::{ResolvedCapabilities, RuntimeBindings};
 use crate::dev_banner::BannerSeverity;
+use crate::runtime_capabilities::{ResolvedCapabilities, RuntimeBindings};
 use crate::{
     assets::{AssetSource, ContractFailure, MAX_SAFE_ID},
     bytecode_cache::BytecodeCache,
@@ -17,7 +17,7 @@ use crate::{
     package::Package,
     session_host::MountRegion,
     shell::{Authority, ContractPolicy, Monitor, Shell, ShellConfig},
-    work::{Arguments, Work, WorkSession},
+    work::{StopStage, Work, WorkPhase, WorkSession},
 };
 use activation::ActivationTokens;
 use js_runtime::{JsRuntime, RejectionPolicy, RuntimeLimits};
@@ -280,7 +280,8 @@ impl SessionPolicy {
     }
 
     pub(crate) fn package_preflight() -> Self {
-        let environment = Environment::new(Arc::new(zgui::platform::VirtualClock::new()), Some(0), 1);
+        let environment =
+            Environment::new(Arc::new(zgui::platform::VirtualClock::new()), Some(0), 1);
         let fixtures = crate::assets::fixture::FixtureRuntime::new(
             crate::assets::fixture::FixtureDefinition::package_preflight(),
             Rc::clone(&environment),
@@ -681,6 +682,7 @@ pub(crate) struct Session {
     reduced_motion: Cell<bool>,
     background_blur_supported: Cell<bool>,
     checkpoint_cursor: Cell<usize>,
+    phase0_cursor: Cell<bool>,
     waker: Arc<dyn Waker>,
     notifications_after: Cell<u32>,
 }
@@ -757,7 +759,10 @@ impl Session {
             match &policy.assets {
                 AssetSource::Live(_) => ResolvedCapabilities::live(
                     &effective_capabilities,
-                    policy.bindings.as_deref().unwrap_or(&RuntimeBindings::default()),
+                    policy
+                        .bindings
+                        .as_deref()
+                        .unwrap_or(&RuntimeBindings::default()),
                     |key| std::env::var_os(key),
                 ),
                 AssetSource::Fixture(fixture) => {
@@ -1036,11 +1041,13 @@ impl Session {
                 reduced_motion: Cell::new(initial_reduced_motion),
                 background_blur_supported: Cell::new(false),
                 checkpoint_cursor: Cell::new(0),
+                phase0_cursor: Cell::new(false),
                 waker,
                 notifications_after: Cell::new(0),
             }
         });
-        let result = session.mark_reported(session.bootstrap(&mut engine, extension_module_provider));
+        let result =
+            session.mark_reported(session.bootstrap(&mut engine, extension_module_provider));
         if let Err(error) = result {
             // No root disposer ran: the only budget-relevant sample is the rejected runtime's peak.
             if let Some(retired) = &session.policy.retired_telemetry {
@@ -1071,11 +1078,9 @@ impl Session {
             }
             if let Some(primary) = &self.primary {
                 let api = primary.bridge.api(&ctx)?;
-                self
-                    .work
+                self.work
                     .install_region_frame_api(&api, primary.region.host.clone())?;
-                self
-                    .window_controls
+                self.window_controls
                     .install_region_window_api(&api, primary.surface, true)?;
                 ctx.globals().set("__zgui", api)?;
                 ctx.globals().set("mountRoot", primary.bridge.root(&ctx)?)?;
@@ -1164,7 +1169,10 @@ impl Session {
         Ok(())
     }
 
-    fn check_bootstrap_result<T>(&self, result: std::result::Result<T, js_runtime::Diagnostic>) -> Result<()> {
+    fn check_bootstrap_result<T>(
+        &self,
+        result: std::result::Result<T, js_runtime::Diagnostic>,
+    ) -> Result<()> {
         // Preview needs the provider's typed failure. Package preflight instead
         // reports the thrown JS diagnostic (including its source location).
         if !self.policy.package_preflight {
@@ -1968,7 +1976,9 @@ impl Session {
         let needs_wake = self.fault.borrow().is_some()
             || self.contract_failure().is_some()
             || self.dev_warning.borrow().is_some()
-            || self.deliverable_work(engine.is_job_pending()).unwrap_or(true);
+            || self
+                .deliverable_work(engine.is_job_pending())
+                .unwrap_or(true);
         if needs_wake {
             self.wake_owner();
         }
@@ -2069,65 +2079,47 @@ impl Session {
             }
             let attempted = match phase {
                 0 => {
-                    if self.activation.has_ready() {
-                        self.bridges
-                            .run(engine.turn(), |js| {
-                                js.with_context(|ctx| self.settle_next_activation_token(&ctx))
-                            })
-                            .map_err(|error| self.diagnostic(error))?;
-                        true
-                    } else if let Some(completion) = self.work.next_completion() {
-                        self.bridges
-                            .run(engine.turn(), |js| {
-                                js.with_context(|ctx| self.work.settle(&ctx, completion))
-                            })
-                            .map_err(|error| self.diagnostic(error))?;
-                        true
-                    } else if let Some(completion) = self.work.next_clipboard_completion() {
-                        self.bridges
-                            .run(engine.turn(), |js| {
-                                js.with_context(|ctx| self.work.settle_clipboard(&ctx, completion))
-                            })
-                            .map_err(|error| self.diagnostic(error))?;
-                        true
-                    } else if let Some(completion) = self.work.next_font_completion() {
-                        self.bridges
+                    let activation_ready = self.activation.has_ready();
+                    let fast_ready = self.work.has_phase_work(WorkPhase::FastCompletions);
+                    let run_activation = match (activation_ready, fast_ready) {
+                        (true, false) => Some(true),
+                        (false, true) => Some(false),
+                        (true, true) => {
+                            let prefer_activation = !self.phase0_cursor.get();
+                            self.phase0_cursor.set(prefer_activation);
+                            Some(prefer_activation)
+                        }
+                        (false, false) => None,
+                    };
+                    match run_activation {
+                        Some(true) => {
+                            self.bridges
+                                .run(engine.turn(), |js| {
+                                    js.with_context(|ctx| self.settle_next_activation_token(&ctx))
+                                })
+                                .map_err(|error| self.diagnostic(error))?;
+                            true
+                        }
+                        Some(false) => self
+                            .bridges
                             .run(engine.turn(), |js| {
                                 js.with_context(|ctx| {
-                                    self.work.settle_font_completion(&ctx, completion)
+                                    self.work.step_phase(WorkPhase::FastCompletions, &ctx)
                                 })
                             })
-                            .map_err(|error| self.diagnostic(error))?;
-                        true
-                    } else if let Some(completion) = self.work.next_node_capture_completion() {
-                        self.bridges
-                            .run(engine.turn(), |js| {
-                                js.with_context(|ctx| {
-                                    self.work.settle_node_capture(&ctx, completion)
-                                })
-                            })
-                            .map_err(|error| self.diagnostic(error))?;
-                        true
-                    } else {
-                        false
+                            .map_err(|error| self.diagnostic(error))?,
+                        None => false,
                     }
                 }
                 1 => {
-                    if let Some(call) = self.work.next_call() {
+                    if self.work.has_phase_work(WorkPhase::ScheduledCalls) {
                         self.bridges
                             .run(engine.turn(), |js| {
                                 js.with_context(|ctx| {
-                                    let callback = call.callback.restore(&ctx)?;
-                                    match call.arguments {
-                                        Arguments::Timer => callback.call::<_, ()>(()),
-                                        Arguments::Frame(timestamp) => {
-                                            callback.call::<_, ()>((timestamp,))
-                                        }
-                                    }
+                                    self.work.step_phase(WorkPhase::ScheduledCalls, &ctx)
                                 })
                             })
-                            .map_err(|error| self.diagnostic(error))?;
-                        true
+                            .map_err(|error| self.diagnostic(error))?
                     } else {
                         false
                     }
@@ -2175,48 +2167,25 @@ impl Session {
                     }
                 }
                 4 => {
-                    if let Some(event) = self.work.next_external() {
+                    if self.work.has_phase_work(WorkPhase::HostIo) {
                         self.bridges
                             .run(engine.turn(), |js| {
-                                js.with_context(|ctx| self.work.settle_external(&ctx, event))
+                                js.with_context(|ctx| self.work.step_phase(WorkPhase::HostIo, &ctx))
                             })
-                            .map_err(|error| self.diagnostic(error))?;
-                        true
-                    } else if let Some((db_id, event)) = self.work.next_sqlite_event() {
-                        self.bridges
-                            .run(engine.turn(), |js| {
-                                js.with_context(|ctx| self.work.settle_sqlite(&ctx, db_id, event))
-                            })
-                            .map_err(|error| self.diagnostic(error))?;
-                        true
-                    } else if let Some(event) = self.work.next_file_event() {
-                        self.bridges
-                            .run(engine.turn(), |js| {
-                                js.with_context(|ctx| self.work.settle_file_event(&ctx, event))
-                            })
-                            .map_err(|error| self.diagnostic(error))?;
-                        true
-                    } else if let Some(event) = self.work.next_system_file_event() {
-                        self.bridges
-                            .run(engine.turn(), |js| {
-                                js.with_context(|ctx| {
-                                    self.work.settle_system_file_event(&ctx, event)
-                                })
-                            })
-                            .map_err(|error| self.diagnostic(error))?;
-                        true
+                            .map_err(|error| self.diagnostic(error))?
                     } else {
                         false
                     }
                 }
                 5 => {
-                    if let Some(event) = self.work.next_network_event() {
+                    if self.work.has_phase_work(WorkPhase::Network) {
                         self.bridges
                             .run(engine.turn(), |js| {
-                                js.with_context(|ctx| self.work.settle_network_event(&ctx, event))
+                                js.with_context(|ctx| {
+                                    self.work.step_phase(WorkPhase::Network, &ctx)
+                                })
                             })
-                            .map_err(|error| self.diagnostic(error))?;
-                        true
+                            .map_err(|error| self.diagnostic(error))?
                     } else {
                         false
                     }
@@ -2860,7 +2829,7 @@ impl Session {
         self.hide_lock_ui();
         self.bridges.begin_stop();
         self.shell.begin_stop();
-        self.work.begin_stop();
+        let _ = self.work.stop(StopStage::Begin);
         self.fault.borrow_mut().take();
         let mut cleanup_error = None;
         for id in popups_in_close_order {
@@ -2902,7 +2871,7 @@ impl Session {
             shell_host.clear_roots();
         }
         self.platform_surfaces.borrow_mut().clear();
-        let leaked_work = self.work.finish_stop();
+        let leaked_work = self.work.stop(StopStage::Finish).unwrap_or_default();
         // Report remaining leases before forced disposal releases the native scenes.
         let canvas_scenes = self
             .primary
@@ -2967,7 +2936,9 @@ impl Session {
             return self.telemetry.get();
         };
         Some(RuntimeTelemetry {
-            js_heap_bytes: self.telemetry.get().map_or(engine.js_heap_bytes, |mount| mount.js_heap_bytes.max(engine.js_heap_bytes)),
+            js_heap_bytes: self.telemetry.get().map_or(engine.js_heap_bytes, |mount| {
+                mount.js_heap_bytes.max(engine.js_heap_bytes)
+            }),
             ..engine
         })
     }
@@ -3095,12 +3066,15 @@ impl Session {
                 );
                 if self.policy.dev_state_enabled()
                     && let Some(telemetry) = report.telemetry
-                    && telemetry.js_heap_post_dispose_bytes > telemetry.js_memory_limit_bytes as u64 / 4
+                    && telemetry.js_heap_post_dispose_bytes
+                        > telemetry.js_memory_limit_bytes as u64 / 4
                 {
                     eprintln!(
                         "dev-memory-leak-warning: generation={} post_dispose_bytes={} limit_bytes={} resources={:?}",
-                        self.generation, telemetry.js_heap_post_dispose_bytes,
-                        telemetry.js_memory_limit_bytes, report.counts
+                        self.generation,
+                        telemetry.js_heap_post_dispose_bytes,
+                        telemetry.js_memory_limit_bytes,
+                        report.counts
                     );
                 }
             }
@@ -3116,7 +3090,8 @@ impl Session {
     pub(crate) fn take_dev_warning(&self) -> Option<(MountRegion, DevWarning)> {
         let mut pending = self.dev_warning.borrow_mut();
         pending.as_ref()?;
-        let region = self.primary
+        let region = self
+            .primary
             .iter()
             .chain(self.layers.borrow().values())
             .find(|owned| !owned.is_lock_surface())
@@ -3134,15 +3109,27 @@ impl Session {
         let limit = engine.memory_limit_bytes() as u64;
         let watermark = self.dev_heap_watermark.get();
         let next = if peak >= (limit / 20) * 17 && watermark < DevHeapWatermark::Critical85 {
-            Some((DevHeapWatermark::Critical85, BannerSeverity::Error, "critical", "Critical QuickJS heap"))
+            Some((
+                DevHeapWatermark::Critical85,
+                BannerSeverity::Error,
+                "critical",
+                "Critical QuickJS heap",
+            ))
         } else if peak >= (limit / 4) * 3 && watermark < DevHeapWatermark::Warning75 {
-            Some((DevHeapWatermark::Warning75, BannerSeverity::Warning, "warning", "High QuickJS heap"))
+            Some((
+                DevHeapWatermark::Warning75,
+                BannerSeverity::Warning,
+                "warning",
+                "High QuickJS heap",
+            ))
         } else {
             None
         };
         if let Some((watermark, severity, label, title)) = next {
             self.dev_heap_watermark.set(watermark);
-            let resources = self.counts_with_work(self.work.resources()).warning_detail();
+            let resources = self
+                .counts_with_work(self.work.resources())
+                .warning_detail();
             let live = engine.memory_usage_bytes();
             eprintln!(
                 "dev-memory-warning: severity={label} generation={} heap_bytes={live} peak_bytes={peak} limit_bytes={limit} {resources}",
@@ -3152,7 +3139,12 @@ impl Session {
             self.dev_warning.replace(Some(DevWarning {
                 severity,
                 title,
-                detail: format!("{:.1} MiB peak / {:.1} MiB limit ({:.1} MiB live); {resources}", peak as f64 / MIB, limit as f64 / MIB, live as f64 / MIB),
+                detail: format!(
+                    "{:.1} MiB peak / {:.1} MiB limit ({:.1} MiB live); {resources}",
+                    peak as f64 / MIB,
+                    limit as f64 / MIB,
+                    live as f64 / MIB
+                ),
             }));
         }
         if let Some(warning) = self.bridges.take_large_children_warning() {

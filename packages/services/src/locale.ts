@@ -80,54 +80,26 @@ export interface CollatorOptions {
   readonly sensitivity?: "base" | "accent" | "case" | "variant" | undefined;
 }
 
-interface HostLocaleBinding {
-  readonly compareStrings: (a: string, b: string, options?: CollatorOptions) => number;
-  readonly collatorSortIndices: (
-    values: readonly string[],
-    options?: CollatorOptions,
-  ) => Uint32Array<ArrayBuffer>;
-  readonly getSystemTimeZone: () => string;
-  readonly getSystemLocale: () => string;
-  readonly isValidTimeZone: (timeZone: string) => boolean;
-  readonly toZonedDateTime: (epochMs: number, timeZone?: string) => ZonedDateTimeParts;
-  readonly fromZonedDateTime: (
-    parts: CivilDateTimeInput,
-    timeZone?: string,
-    options?: ZonedDisambiguationOptions,
-  ) => number;
-  readonly addZonedDuration: (
-    epochMs: number,
-    duration: ZonedDurationInput,
-    options?: AddZonedDurationOptions,
-  ) => number;
-  readonly formatDateTime: (epochMs: number, options?: FormatDateTimeOptions) => string;
-  readonly getCalendarLabels: (options?: CalendarLabelsOptions) => CalendarLabels;
-}
-
-function hostLocale(): HostLocaleBinding {
-  // Native installs this binding before any application module is evaluated.
-  const runtime = globalThis as unknown as { readonly __zguiServices: HostLocaleBinding };
-  return runtime.__zguiServices;
-}
+import { host } from "./lifecycle.js";
 
 /** Active session's IANA timezone. Call within mount, an effect, or a handler. */
 export function getSystemTimeZone(): string {
-  return hostLocale().getSystemTimeZone();
+  return host().getSystemTimeZone();
 }
 
 /** Active session's canonical BCP-47 locale. Call within mount, an effect, or a handler. */
 export function getSystemLocale(): string {
-  return hostLocale().getSystemLocale();
+  return host().getSystemLocale();
 }
 
 /** Whether this IANA zone (or alias) is available. Fixed offsets are not zone names. */
 export function isValidTimeZone(timeZone: string): boolean {
-  return hostLocale().isValidTimeZone(timeZone);
+  return host().isValidTimeZone(timeZone);
 }
 
 /** Convert whole epoch milliseconds in `timeZone` (defaults to the session zone). */
 export function toZonedDateTime(epochMs: number, timeZone?: string): ZonedDateTimeParts {
-  return hostLocale().toZonedDateTime(epochMs, timeZone);
+  return host().toZonedDateTime(epochMs, timeZone);
 }
 
 /** Convert a civil time to epoch milliseconds. Missing clock fields are zero. Invalid dates and rejected gaps/folds throw RangeError. */
@@ -136,7 +108,7 @@ export function fromZonedDateTime(
   timeZone?: string,
   options?: ZonedDisambiguationOptions,
 ): number {
-  return hostLocale().fromZonedDateTime(parts, timeZone, options);
+  return host().fromZonedDateTime(parts, timeZone, options);
 }
 
 /** Add calendar units as local time, then clock units as elapsed time. */
@@ -145,22 +117,22 @@ export function addZonedDuration(
   duration: ZonedDurationInput,
   options?: AddZonedDurationOptions,
 ): number {
-  return hostLocale().addZonedDuration(epochMs, duration, options);
+  return host().addZonedDuration(epochMs, duration, options);
 }
 
 /** Format in the requested locale and zone, defaulting to the session. With no styles both are medium; with one style only that part is shown. */
 export function formatDateTime(epochMs: number, options?: FormatDateTimeOptions): string {
-  return hostLocale().formatDateTime(epochMs, options);
+  return host().formatDateTime(epochMs, options);
 }
 
 /** Localized labels for a Gregorian calendar, defaulting to the session locale and long width. */
 export function getCalendarLabels(options?: CalendarLabelsOptions): CalendarLabels {
-  return hostLocale().getCalendarLabels(options);
+  return host().getCalendarLabels(options);
 }
 
 /** Compare two strings with the session's locale unless overridden. Returns -1, 0, or 1. */
 export function compareStrings(a: string, b: string, options?: CollatorOptions): number {
-  return hostLocale().compareStrings(a, b, options);
+  return host().compareStrings(a, b, options);
 }
 
 /** Return original indices in stable collation order; accepts at most 100,000 strings and 8 MiB of UTF-8. */
@@ -168,5 +140,5 @@ export function collatorSortIndices(
   values: readonly string[],
   options?: CollatorOptions,
 ): Uint32Array<ArrayBuffer> {
-  return hostLocale().collatorSortIndices(values, options);
+  return host().collatorSortIndices(values, options);
 }

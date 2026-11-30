@@ -1,7 +1,11 @@
 //! Session-owned external endpoints and their bounded Bridge-turn deliveries.
 use super::files::throw_file_error;
 use super::system_files::{DescriptorInput, parse_array};
-use super::{ImageLease, Mode, Work, data_property, owner, path_value, service_error};
+use super::{
+    Mode, Work,
+    coordinator::{ClockTag, ImagePool, PromiseSlot, SlotSpec},
+    data_property, owner, path_value, service_error,
+};
 use crate::{
     assets::{
         AssetError, AssetSource,
@@ -34,10 +38,6 @@ const MAX_CONTROL_QUEUE: usize = 16;
 const MAX_COMMAND_ARGS: u32 = 64;
 const MAX_ARG_BYTES: usize = 64 * 1024;
 const MAX_PROGRAM_BYTES: usize = 4096;
-const MAX_SOCKET_IMAGES: usize = 64;
-const MAX_SOCKET_IMAGE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_RAW_SOCKET_IMAGES: usize = 128;
-const MAX_RAW_SOCKET_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 
 type Callback = Persistent<Function<'static>>;
 
@@ -47,10 +47,7 @@ enum Endpoint<T> {
 }
 
 enum CommandCallbacks {
-    Buffered {
-        resolve: Callback,
-        reject: Callback,
-    },
+    Buffered(PromiseSlot),
     Streaming {
         stdout: Option<Callback>,
         stderr: Option<Callback>,
@@ -113,18 +110,6 @@ pub(crate) struct Counts {
     pub(crate) listeners: usize,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum SocketImageKind {
-    Encoded,
-    Raw,
-}
-
-#[derive(Clone, Copy, Default)]
-struct SocketImageBudget {
-    handles: usize,
-    bytes: usize,
-}
-
 pub(super) struct External {
     package: Option<Rc<Package>>,
     capabilities: Arc<crate::package::Capabilities>,
@@ -133,8 +118,6 @@ pub(super) struct External {
     cursor: Cell<u64>,
     ready: RefCell<Option<Event>>,
     control: RefCell<VecDeque<(u64, Inbound)>>,
-    images: Cell<SocketImageBudget>,
-    raw_images: Cell<SocketImageBudget>,
 }
 
 impl External {
@@ -154,38 +137,7 @@ impl External {
             cursor: Cell::new(0),
             ready: RefCell::new(None),
             control: RefCell::new(VecDeque::new()),
-            images: Cell::default(),
-            raw_images: Cell::default(),
         }
-    }
-
-    fn image_budget(&self, kind: SocketImageKind) -> &Cell<SocketImageBudget> {
-        match kind {
-            SocketImageKind::Encoded => &self.images,
-            SocketImageKind::Raw => &self.raw_images,
-        }
-    }
-
-    fn can_receive_image(&self, kind: SocketImageKind, bytes: usize) -> bool {
-        let budget = self.image_budget(kind).get();
-        let (max_handles, max_bytes) = match kind {
-            SocketImageKind::Encoded => (MAX_SOCKET_IMAGES, MAX_SOCKET_IMAGE_BYTES),
-            SocketImageKind::Raw => (MAX_RAW_SOCKET_IMAGES, MAX_RAW_SOCKET_IMAGE_BYTES),
-        };
-        budget.handles < max_handles && bytes <= max_bytes - budget.bytes
-    }
-
-    pub(super) fn update_image_budget(&self, kind: SocketImageKind, bytes: usize, charge: bool) {
-        let cell = self.image_budget(kind);
-        let mut budget = cell.get();
-        if charge {
-            budget.handles += 1;
-            budget.bytes += bytes;
-        } else {
-            budget.handles -= 1;
-            budget.bytes -= bytes;
-        }
-        cell.set(budget);
     }
 
     fn listener(&self) -> Option<u64> {
@@ -515,7 +467,10 @@ impl Work {
     ) -> rquickjs::Result<Function<'js>> {
         let weak = Rc::downgrade(self);
         Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-            owner(&weak, &ctx)?.cancel_external(&ctx, id)
+            if let Some(work) = weak.upgrade() {
+                work.cancel_external(&ctx, id)?;
+            }
+            Ok::<(), rquickjs::Error>(())
         })
     }
 
@@ -928,33 +883,19 @@ impl Work {
             false
         };
         let id = self.id(ctx)?;
-        let object = Object::new(ctx.clone())?;
-        let cancel = self.zero_arg_handle(ctx, id)?;
-        object.prop("cancel", data_property(cancel.clone()))?;
-        let (mode, callbacks) = match settings.as_ref().filter(|_| streaming) {
-            Some(options) => {
-                object.prop("kill", data_property(cancel))?;
-                (
-                    command::Mode::Stream,
-                    CommandCallbacks::Streaming {
-                        stdout: self.optional_callback(ctx, options, "onStdout")?,
-                        stderr: self.optional_callback(ctx, options, "onStderr")?,
-                        exit: self.optional_callback(ctx, options, "onExit")?,
-                        error: self.optional_callback(ctx, options, "onError")?,
-                    },
-                )
-            }
-            None => {
-                let (promise, resolve, reject) = ctx.promise()?;
-                object.prop("promise", data_property(promise))?;
-                (
-                    command::Mode::Buffered,
-                    CommandCallbacks::Buffered {
-                        resolve: Persistent::save(ctx, resolve),
-                        reject: Persistent::save(ctx, reject),
-                    },
-                )
-            }
+        let streaming_callbacks = match settings.as_ref().filter(|_| streaming) {
+            Some(options) => Some(CommandCallbacks::Streaming {
+                stdout: self.optional_callback(ctx, options, "onStdout")?,
+                stderr: self.optional_callback(ctx, options, "onStderr")?,
+                exit: self.optional_callback(ctx, options, "onExit")?,
+                error: self.optional_callback(ctx, options, "onError")?,
+            }),
+            None => None,
+        };
+        let mode = if streaming_callbacks.is_some() {
+            command::Mode::Stream
+        } else {
+            command::Mode::Buffered
         };
         let mut specs = Vec::new();
         if let Some(settings) = settings {
@@ -1036,6 +977,25 @@ impl Work {
                 .map_err(|error| thrown(ctx, &error.into()))?,
             )
         };
+        let object = Object::new(ctx.clone())?;
+        let cancel = self.zero_arg_handle(ctx, id)?;
+        object.prop("cancel", data_property(cancel.clone()))?;
+        let callbacks = match streaming_callbacks {
+            Some(callbacks) => {
+                object.prop("kill", data_property(cancel))?;
+                callbacks
+            }
+            None => {
+                let (slot, promise, _) = self
+                    .slots
+                    .alloc(ctx, SlotSpec::covered(ClockTag::Virtual))?;
+                if let Err(err) = object.prop("promise", data_property(promise)) {
+                    self.slots.drop_silently(slot, &self.images);
+                    return Err(err);
+                }
+                CommandCallbacks::Buffered(slot)
+            }
+        };
         self.external.registrations.borrow_mut().insert(
             id,
             Registration::Command {
@@ -1098,14 +1058,10 @@ impl Work {
             }) => socket.retire(),
             Some(Registration::Command {
                 endpoint,
-                callbacks: CommandCallbacks::Buffered { reject, .. },
+                callbacks: CommandCallbacks::Buffered(slot),
             }) => {
                 drop(endpoint);
-                reject.restore(ctx)?.call::<_, ()>((service_error(
-                    ctx,
-                    "Cancelled",
-                    "command cancelled",
-                )?,))?;
+                self.cancel_slot(ctx, slot, "command cancelled")?;
             }
             _ => {}
         }
@@ -1223,15 +1179,15 @@ impl Work {
                     }) => callback.clone(),
                     _ => return Ok(()),
                 };
-                let len = bytes.len();
-                let kind = SocketImageKind::Encoded;
-                if !self.external.can_receive_image(kind, len) {
+                if !self.images.can_admit(ImagePool::SocketEncoded, bytes.len()) {
                     return self.socket_image_limit(ctx, id);
                 }
                 let callback = callback.restore(ctx)?;
-                callback.call::<_, ()>((
-                    self.image_handle(ctx, bytes, ImageLease::Socket(kind, len))?,
-                ))
+                callback.call::<_, ()>((self.lease_encoded_image(
+                    ctx,
+                    ImagePool::SocketEncoded,
+                    bytes,
+                )?,))
             }
             unix_socket::Event::RawImage(image) => {
                 let callback = match self.external.registrations.borrow().get(&id) {
@@ -1241,9 +1197,10 @@ impl Work {
                     }) => callback.clone(),
                     _ => return Ok(()),
                 };
-                let len = image.pixels.len();
-                let kind = SocketImageKind::Raw;
-                if !self.external.can_receive_image(kind, len) {
+                if !self
+                    .images
+                    .can_admit(ImagePool::SocketRaw, image.pixels.len())
+                {
                     return self.socket_image_limit(ctx, id);
                 }
                 let callback = callback.restore(ctx)?;
@@ -1252,14 +1209,14 @@ impl Work {
                 delivery.prop("rasterKey", data_property(image.raster_key.as_str()))?;
                 delivery.prop("width", data_property(image.width))?;
                 delivery.prop("height", data_property(image.height))?;
-                let handle = self.create_image_handle(ctx, ImageLease::Socket(kind, len), || {
-                    self.image_blobs.register_raw_rgba(
-                        image.width,
-                        image.height,
-                        image.pixels,
-                        image.premultiplied,
-                    )
-                })?;
+                let handle = self.lease_raw_rgba_image(
+                    ctx,
+                    ImagePool::SocketRaw,
+                    image.width,
+                    image.height,
+                    image.pixels,
+                    image.premultiplied,
+                )?;
                 delivery.prop("handle", data_property(handle))?;
                 callback.call::<_, ()>((delivery,))
             }
@@ -1456,22 +1413,30 @@ impl Work {
         terminal: command::Event,
     ) -> rquickjs::Result<()> {
         match (callbacks, terminal) {
-            (CommandCallbacks::Buffered { resolve, .. }, command::Event::Output(output)) => {
-                let result = Object::new(ctx.clone())?;
-                result.prop("status", data_property(status_value(ctx, output.status)))?;
-                result.prop(
-                    "stdout",
-                    data_property(js_runtime::alloc_string(ctx, &output.stdout)?),
-                )?;
-                result.prop(
-                    "stderr",
-                    data_property(js_runtime::alloc_string(ctx, &output.stderr)?),
-                )?;
-                resolve.restore(ctx)?.call::<_, ()>((result,))
+            (CommandCallbacks::Buffered(slot), command::Event::Output(output)) => {
+                self.resolve_slot_with(ctx, slot, |ctx| {
+                    let result = Object::new(ctx.clone())?;
+                    result.prop("status", data_property(status_value(ctx, output.status)))?;
+                    result.prop(
+                        "stdout",
+                        data_property(js_runtime::alloc_string(ctx, &output.stdout)?),
+                    )?;
+                    result.prop(
+                        "stderr",
+                        data_property(js_runtime::alloc_string(ctx, &output.stderr)?),
+                    )?;
+                    Ok(result.into_value())
+                })?;
+                Ok(())
             }
-            (CommandCallbacks::Buffered { reject, .. }, command::Event::Error(error)) => reject
-                .restore(ctx)?
-                .call::<_, ()>((service_error(ctx, error.code, &error.message)?,)),
+            (CommandCallbacks::Buffered(slot), command::Event::Error(error)) => {
+                self.reject_slot_error(ctx, slot, error.code, &error.message)?;
+                Ok(())
+            }
+            (CommandCallbacks::Buffered(slot), _) => {
+                self.slots.drop_silently(slot, &self.images);
+                Ok(())
+            }
             (
                 CommandCallbacks::Streaming {
                     exit: Some(callback),

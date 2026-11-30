@@ -32,6 +32,7 @@ impl NetworkErrorFixture {
             "E_LIMIT" => "E_LIMIT",
             "E_BACKPRESSURE" => "E_BACKPRESSURE",
             "E_PROTOCOL" => "E_PROTOCOL",
+            "Cancelled" => "Cancelled",
             "E_CANCELLED" => "E_CANCELLED",
             "E_CLOSED" => "E_CLOSED",
             "E_FIXTURE_UNMATCHED" => "E_FIXTURE_UNMATCHED",

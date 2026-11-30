@@ -1,5 +1,5 @@
-import { getOwner, onCleanup } from "#solid";
 import type { HostRequest } from "./index.js";
+import { host, owned, ownedRequest } from "./lifecycle.js";
 
 /** Access level granted to a file or directory capability handle. */
 export type FileAccessMode = "read" | "readwrite";
@@ -126,41 +126,30 @@ export interface DirHandle {
   close(): void;
 }
 
-interface HostFilesBinding {
-  openFileDialog(options?: OpenFileDialogOptions): HostRequest<FileHandle | null>;
-  saveFileDialog(options?: SaveFileDialogOptions): HostRequest<FileHandle | null>;
-  openDirectoryDialog(options?: OpenDirectoryDialogOptions): HostRequest<DirHandle | null>;
-  openAuthorizedDirectory(path: string): DirHandle;
-  persistHandle(handle: FileHandle | DirHandle): HostRequest<BookmarkToken>;
-  restoreBookmark(token: BookmarkToken): HostRequest<FileHandle | DirHandle>;
-  listBookmarks(): HostRequest<readonly BookmarkInfo[]>;
-  revokeBookmark(token: BookmarkToken): HostRequest<boolean>;
-  watchDirectory(
-    dir: DirHandle,
-    options: WatchDirectoryOptions | undefined,
-    callback: (events: readonly WatchEvent[]) => void,
-  ): () => void;
-}
-
-function hostFiles(): HostFilesBinding {
-  return (globalThis as unknown as { readonly __zguiServices: HostFilesBinding }).__zguiServices;
-}
-
-/** Open a native file picker dialog (requires an active user interaction gesture). */
+/**
+ * Open a native file picker dialog (requires an active user interaction gesture).
+ * Automatically cancels or closes on Solid owner cleanup when called inside an active owner.
+ */
 export function openFileDialog(options?: OpenFileDialogOptions): HostRequest<FileHandle | null> {
-  return hostFiles().openFileDialog(options);
+  return ownedRequest(host().openFileDialog(options), file => file.close());
 }
 
-/** Open a native save-file dialog (requires an active user interaction gesture). */
+/**
+ * Open a native save-file dialog (requires an active user interaction gesture).
+ * Automatically cancels or closes on Solid owner cleanup when called inside an active owner.
+ */
 export function saveFileDialog(options?: SaveFileDialogOptions): HostRequest<FileHandle | null> {
-  return hostFiles().saveFileDialog(options);
+  return ownedRequest(host().saveFileDialog(options), file => file.close());
 }
 
-/** Open a native directory picker dialog (requires an active user interaction gesture). */
+/**
+ * Open a native directory picker dialog (requires an active user interaction gesture).
+ * Automatically cancels or closes on Solid owner cleanup when called inside an active owner.
+ */
 export function openDirectoryDialog(
   options?: OpenDirectoryDialogOptions,
 ): HostRequest<DirHandle | null> {
-  return hostFiles().openDirectoryDialog(options);
+  return ownedRequest(host().openDirectoryDialog(options), dir => dir.close());
 }
 
 /**
@@ -168,31 +157,30 @@ export function openDirectoryDialog(
  * Automatically closes on Solid owner cleanup when called inside an active owner.
  */
 export function openAuthorizedDirectory(path: string): DirHandle {
-  const dir = hostFiles().openAuthorizedDirectory(path);
-  if (getOwner()) {
-    onCleanup(() => dir.close());
-  }
-  return dir;
+  return owned(host().openAuthorizedDirectory(path), dir => dir.close());
 }
 
 /** Persist an authorized `FileHandle` or `DirHandle` into the app's bookmark store. */
 export function persistHandle(handle: FileHandle | DirHandle): HostRequest<BookmarkToken> {
-  return hostFiles().persistHandle(handle);
+  return host().persistHandle(handle);
 }
 
-/** Restore a previously persisted bookmark token into a live `FileHandle` or `DirHandle`. */
+/**
+ * Restore a previously persisted bookmark token into a live `FileHandle` or `DirHandle`.
+ * Automatically cancels or closes on Solid owner cleanup when called inside an active owner.
+ */
 export function restoreBookmark(token: BookmarkToken): HostRequest<FileHandle | DirHandle> {
-  return hostFiles().restoreBookmark(token);
+  return ownedRequest(host().restoreBookmark(token), handle => handle.close());
 }
 
 /** List persisted bookmark metadata owned by this application. */
 export function listBookmarks(): HostRequest<readonly BookmarkInfo[]> {
-  return hostFiles().listBookmarks();
+  return host().listBookmarks();
 }
 
 /** Revoke a persisted bookmark token. Resolves to `true` if the token existed. */
 export function revokeBookmark(token: BookmarkToken): HostRequest<boolean> {
-  return hostFiles().revokeBookmark(token);
+  return host().revokeBookmark(token);
 }
 
 /**
@@ -218,9 +206,5 @@ export function watchDirectory(
   if (typeof callback !== "function") {
     throw new TypeError("watchDirectory requires a callback function");
   }
-  const stop = hostFiles().watchDirectory(dir, options, callback);
-  if (getOwner()) {
-    onCleanup(stop);
-  }
-  return stop;
+  return owned(host().watchDirectory(dir, options, callback));
 }

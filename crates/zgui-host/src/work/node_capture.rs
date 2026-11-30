@@ -11,12 +11,16 @@ use std::{
 };
 
 use rquickjs::{
-    Class, Ctx, Exception, Function, Object, Persistent, Value,
+    Class, Ctx, Exception, Object, TypedArray, Value,
     function::{Func, Opt},
 };
 use zgui::view::{DocumentId, NodeId};
 
-use super::{Work, data_property, owner, service_error};
+use super::{
+    Work,
+    coordinator::{ClockTag, PromiseSlot, SlotSpec},
+    data_property, owner, service_error,
+};
 
 const MAX_PENDING_NODE_CAPTURES: usize = 64;
 const MIN_CAPTURE_SCALE: f64 = 0.25;
@@ -38,12 +42,6 @@ pub(crate) type CaptureTargetResolver = Rc<
     dyn Fn(&Class<'_, ui_bridge::NativeNode>) -> Result<ResolvedCaptureTarget, CaptureTargetError>,
 >;
 
-struct PendingCapture {
-    resolve: Persistent<Function<'static>>,
-    reject: Persistent<Function<'static>>,
-    cancelled: Arc<AtomicBool>,
-}
-
 #[derive(Clone)]
 pub(crate) struct NodeCaptureOp {
     pub id: u64,
@@ -63,7 +61,7 @@ pub(super) struct NodeCaptureState {
     allow_capture: bool,
     offscreen_supported: bool,
     resolver: std::cell::OnceCell<CaptureTargetResolver>,
-    pending: RefCell<HashMap<u64, PendingCapture>>,
+    active: RefCell<HashMap<u64, PromiseSlot>>,
     ops: RefCell<VecDeque<NodeCaptureOp>>,
     completions: RefCell<VecDeque<NodeCaptureCompletion>>,
 }
@@ -74,7 +72,7 @@ impl NodeCaptureState {
             allow_capture,
             offscreen_supported,
             resolver: std::cell::OnceCell::new(),
-            pending: RefCell::new(HashMap::new()),
+            active: RefCell::new(HashMap::new()),
             ops: RefCell::new(VecDeque::new()),
             completions: RefCell::new(VecDeque::new()),
         }
@@ -82,10 +80,6 @@ impl NodeCaptureState {
 
     pub fn set_resolver(&self, resolver: CaptureTargetResolver) {
         let _ = self.resolver.set(resolver);
-    }
-
-    pub fn pending_count(&self) -> usize {
-        self.pending.borrow().len()
     }
 
     pub fn has_ops(&self) -> bool {
@@ -101,9 +95,7 @@ impl NodeCaptureState {
     }
 
     pub fn clear(&self) {
-        for (_, pending) in self.pending.borrow_mut().drain() {
-            pending.cancelled.store(true, Ordering::Release);
-        }
+        self.active.borrow_mut().clear();
         self.ops.borrow_mut().clear();
         self.completions.borrow_mut().clear();
     }
@@ -124,7 +116,7 @@ impl Work {
 
     pub(crate) fn requeue_node_capture_op(&self, op: NodeCaptureOp) {
         if !op.cancelled.load(Ordering::Acquire)
-            && self.node_capture.pending.borrow().contains_key(&op.id)
+            && self.node_capture.active.borrow().contains_key(&op.id)
         {
             self.node_capture.ops.borrow_mut().push_back(op);
         }
@@ -135,7 +127,7 @@ impl Work {
         id: u64,
         result: Result<Vec<u8>, (&'static str, String)>,
     ) {
-        if !self.node_capture.pending.borrow().contains_key(&id) {
+        if !self.node_capture.active.borrow().contains_key(&id) {
             return;
         }
         self.node_capture
@@ -228,7 +220,7 @@ impl Work {
             return Err(ctx.throw(err.into()));
         }
 
-        if self.node_capture.pending.borrow().len() >= MAX_PENDING_NODE_CAPTURES {
+        if self.node_capture.active.borrow().len() >= MAX_PENDING_NODE_CAPTURES {
             return Err(Exception::throw_range(
                 ctx,
                 "offscreen node capture request limit reached",
@@ -236,16 +228,20 @@ impl Work {
         }
 
         let id = self.id(ctx)?;
-        let (promise, resolve, reject) = ctx.promise()?;
-        let cancelled = Arc::new(AtomicBool::new(false));
-        self.node_capture.pending.borrow_mut().insert(
-            id,
-            PendingCapture {
-                resolve: Persistent::save(ctx, resolve),
-                reject: Persistent::save(ctx, reject),
-                cancelled: Arc::clone(&cancelled),
-            },
-        );
+        let weak = Rc::downgrade(self);
+        let spec = SlotSpec::host_request(ClockTag::Virtual).with_on_cancel(move |_| {
+            if let Some(work) = weak.upgrade() {
+                work.node_capture.active.borrow_mut().remove(&id);
+                work.node_capture.ops.borrow_mut().retain(|op| op.id != id);
+                work.node_capture
+                    .completions
+                    .borrow_mut()
+                    .retain(|entry| entry.id != id);
+            }
+        });
+        let (slot, cancelled, request) =
+            self.admit_slot_request(ctx, spec, "node capture request cancelled")?;
+        self.node_capture.active.borrow_mut().insert(id, slot);
 
         if !self.node_capture.offscreen_supported {
             self.node_capture
@@ -271,41 +267,7 @@ impl Work {
             (self.wake)();
         }
 
-        let weak = Rc::downgrade(self);
-        let cancel = Func::from(move |ctx: Ctx<'js>| {
-            if let Some(work) = weak.upgrade() {
-                work.cancel_node_capture_request(&ctx, id)?;
-            }
-            Ok::<(), rquickjs::Error>(())
-        });
-        let request = Object::new(ctx.clone())?;
-        request.prop("promise", data_property(promise))?;
-        request.prop("cancel", data_property(cancel))?;
         Ok(request)
-    }
-
-    fn cancel_node_capture_request<'js>(&self, ctx: &Ctx<'js>, id: u64) -> rquickjs::Result<()> {
-        let Some(pending) = self.node_capture.pending.borrow_mut().remove(&id) else {
-            return Ok(());
-        };
-        pending.cancelled.store(true, Ordering::Release);
-        self.node_capture
-            .ops
-            .borrow_mut()
-            .retain(|op| op.id != id);
-        self.node_capture
-            .completions
-            .borrow_mut()
-            .retain(|entry| entry.id != id);
-        let error = service_error(ctx, "Cancelled", "node capture request cancelled")?;
-        pending.reject.restore(ctx)?.call::<_, ()>((error,))
-    }
-
-    pub(crate) fn next_node_capture_completion(&self) -> Option<NodeCaptureCompletion> {
-        if self.mode.get() != super::Mode::Mounted {
-            return None;
-        }
-        self.node_capture.next_completion()
     }
 
     pub(crate) fn settle_node_capture<'js>(
@@ -313,24 +275,19 @@ impl Work {
         ctx: &Ctx<'js>,
         completion: NodeCaptureCompletion,
     ) -> rquickjs::Result<()> {
-        let Some(pending) = self.node_capture.pending.borrow_mut().remove(&completion.id) else {
+        let Some(slot) = self.node_capture.active.borrow_mut().remove(&completion.id) else {
             return Ok(());
         };
-        if pending.cancelled.load(Ordering::Acquire) {
-            return Ok(());
-        }
         match completion.result {
             Ok(bytes) => {
-                let array = js_runtime::alloc_bytes(ctx, &bytes)?;
-                pending
-                    .resolve
-                    .restore(ctx)?
-                    .call::<_, Value<'js>>((array,))?;
+                self.resolve_slot_with(ctx, slot, |ctx| {
+                    js_runtime::alloc_bytes(ctx, &bytes).map(TypedArray::into_value)
+                })?;
                 Ok(())
             }
             Err((code, message)) => {
-                let error = service_error(ctx, code, &message)?;
-                pending.reject.restore(ctx)?.call::<_, ()>((error,))
+                self.reject_slot_error(ctx, slot, code, &message)?;
+                Ok(())
             }
         }
     }

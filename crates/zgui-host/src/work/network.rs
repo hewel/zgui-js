@@ -1,6 +1,10 @@
 //! Owner-thread origin-allowlisted HTTP, SSE, and WebSocket bindings with staged deferral
 //! and fair per-registration checkpoint delivery.
-use super::{Mode, Work, data_property, owner, service_error};
+use super::{
+    Mode, Work,
+    coordinator::{ClockTag, PromiseSlot, SlotSpec},
+    data_property, owner, service_error,
+};
 use crate::assets::{
     AssetSource,
     fixture::{FixtureRuntime, NetworkDelivery},
@@ -48,11 +52,6 @@ enum NetworkBackend {
     },
 }
 
-struct PendingPromise {
-    resolve: Persistent<Function<'static>>,
-    reject: Persistent<Function<'static>>,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BodyDrainKind {
     Bytes,
@@ -63,12 +62,12 @@ enum BodyDrainKind {
 struct PendingBodyDrain {
     kind: BodyDrainKind,
     accumulated: Vec<u8>,
-    promise: PendingPromise,
+    slot: PromiseSlot,
 }
 
 struct HttpEntry {
-    head: Option<PendingPromise>,
-    chunk: Option<PendingPromise>,
+    head: Option<PromiseSlot>,
+    chunk: Option<PromiseSlot>,
     drain: Option<PendingBodyDrain>,
     content_length: Option<u64>,
     handle: Option<HttpHandle>,
@@ -105,19 +104,73 @@ enum StagedOp {
 }
 
 pub(crate) enum NetworkEvent {
-    HttpHead { generation: u64, id: u64, head: HttpResponseHead },
-    HttpChunk { generation: u64, id: u64, data: Vec<u8> },
-    HttpEnd { generation: u64, id: u64 },
-    HttpError { generation: u64, id: u64, error: NetworkError },
-    SseOpen { generation: u64, id: u64, status: u16, url: String, headers: Vec<(String, String)> },
-    SseMessage { generation: u64, id: u64, message: SseMessage },
-    SseError { generation: u64, id: u64, error: NetworkError },
-    SseClose { generation: u64, id: u64 },
-    WsOpen { generation: u64, id: u64, url: String, protocol: Option<String> },
-    WsText { generation: u64, id: u64, text: String },
-    WsBinary { generation: u64, id: u64, data: Vec<u8> },
-    WsError { generation: u64, id: u64, error: NetworkError },
-    WsClose { generation: u64, id: u64, code: u16, reason: String },
+    HttpHead {
+        generation: u64,
+        id: u64,
+        head: HttpResponseHead,
+    },
+    HttpChunk {
+        generation: u64,
+        id: u64,
+        data: Vec<u8>,
+    },
+    HttpEnd {
+        generation: u64,
+        id: u64,
+    },
+    HttpError {
+        generation: u64,
+        id: u64,
+        error: NetworkError,
+    },
+    SseOpen {
+        generation: u64,
+        id: u64,
+        status: u16,
+        url: String,
+        headers: Vec<(String, String)>,
+    },
+    SseMessage {
+        generation: u64,
+        id: u64,
+        message: SseMessage,
+    },
+    SseError {
+        generation: u64,
+        id: u64,
+        error: NetworkError,
+    },
+    SseClose {
+        generation: u64,
+        id: u64,
+    },
+    WsOpen {
+        generation: u64,
+        id: u64,
+        url: String,
+        protocol: Option<String>,
+    },
+    WsText {
+        generation: u64,
+        id: u64,
+        text: String,
+    },
+    WsBinary {
+        generation: u64,
+        id: u64,
+        data: Vec<u8>,
+    },
+    WsError {
+        generation: u64,
+        id: u64,
+        error: NetworkError,
+    },
+    WsClose {
+        generation: u64,
+        id: u64,
+        code: u16,
+        reason: String,
+    },
 }
 
 pub(super) struct NetworkState {
@@ -135,10 +188,7 @@ pub(super) struct NetworkState {
 
 impl NetworkState {
     pub(super) fn new(capabilities: &crate::package::Capabilities, source: &AssetSource) -> Self {
-        let policy = capabilities
-            .network
-            .to_origin_policy()
-            .unwrap_or_default();
+        let policy = capabilities.network.to_origin_policy().unwrap_or_default();
         let backend = match source {
             AssetSource::Fixture(fixture) => NetworkBackend::Preview {
                 fixture: fixture.clone(),
@@ -235,11 +285,13 @@ impl NetworkState {
                         }
                     }
                     Err(error) => {
-                        self.local_events.borrow_mut().push_back(NetworkEvent::HttpError {
-                            generation,
-                            id,
-                            error,
-                        });
+                        self.local_events
+                            .borrow_mut()
+                            .push_back(NetworkEvent::HttpError {
+                                generation,
+                                id,
+                                error,
+                            });
                     }
                 }
             }
@@ -252,11 +304,13 @@ impl NetworkState {
                     &spec.body,
                     spec.max_response_bytes,
                 ) {
-                    self.local_events.borrow_mut().push_back(NetworkEvent::HttpError {
-                        generation,
-                        id,
-                        error: NetworkError::new(failure.code, failure.message),
-                    });
+                    self.local_events
+                        .borrow_mut()
+                        .push_back(NetworkEvent::HttpError {
+                            generation,
+                            id,
+                            error: NetworkError::new(failure.code, failure.message),
+                        });
                 } else if let Some(entry) = self.http.borrow_mut().get_mut(&id) {
                     let pulls = entry.staged_pulls;
                     entry.staged_pulls = 0;
@@ -293,28 +347,33 @@ impl NetworkState {
         match &self.backend {
             NetworkBackend::Live { runtime, budget } => {
                 let rt = runtime.get_or_init(NetworkRuntime::new);
-                match rt.open_event_stream(spec, self.policy.clone(), budget.clone(), wake.clone()) {
+                match rt.open_event_stream(spec, self.policy.clone(), budget.clone(), wake.clone())
+                {
                     Ok(handle) => {
                         if let Some(entry) = self.sse.borrow_mut().get_mut(&id) {
                             entry.handle = Some(handle);
                         }
                     }
                     Err(error) => {
-                        self.local_events.borrow_mut().push_back(NetworkEvent::SseError {
-                            generation,
-                            id,
-                            error,
-                        });
+                        self.local_events
+                            .borrow_mut()
+                            .push_back(NetworkEvent::SseError {
+                                generation,
+                                id,
+                                error,
+                            });
                     }
                 }
             }
             NetworkBackend::Preview { fixture } => {
                 if let Err(failure) = fixture.start_sse_fixture(generation, id, &spec.url) {
-                    self.local_events.borrow_mut().push_back(NetworkEvent::SseError {
-                        generation,
-                        id,
-                        error: NetworkError::new(failure.code, failure.message),
-                    });
+                    self.local_events
+                        .borrow_mut()
+                        .push_back(NetworkEvent::SseError {
+                            generation,
+                            id,
+                            error: NetworkError::new(failure.code, failure.message),
+                        });
                 }
             }
         }
@@ -330,28 +389,33 @@ impl NetworkState {
         match &self.backend {
             NetworkBackend::Live { runtime, budget } => {
                 let rt = runtime.get_or_init(NetworkRuntime::new);
-                match rt.connect_websocket(spec, self.policy.clone(), budget.clone(), wake.clone()) {
+                match rt.connect_websocket(spec, self.policy.clone(), budget.clone(), wake.clone())
+                {
                     Ok(handle) => {
                         if let Some(entry) = self.ws.borrow_mut().get_mut(&id) {
                             entry.handle = Some(handle);
                         }
                     }
                     Err(error) => {
-                        self.local_events.borrow_mut().push_back(NetworkEvent::WsError {
-                            generation,
-                            id,
-                            error,
-                        });
+                        self.local_events
+                            .borrow_mut()
+                            .push_back(NetworkEvent::WsError {
+                                generation,
+                                id,
+                                error,
+                            });
                     }
                 }
             }
             NetworkBackend::Preview { fixture } => {
                 if let Err(failure) = fixture.start_ws_fixture(generation, id, &spec.url) {
-                    self.local_events.borrow_mut().push_back(NetworkEvent::WsError {
-                        generation,
-                        id,
-                        error: NetworkError::new(failure.code, failure.message),
-                    });
+                    self.local_events
+                        .borrow_mut()
+                        .push_back(NetworkEvent::WsError {
+                            generation,
+                            id,
+                            error: NetworkError::new(failure.code, failure.message),
+                        });
                 }
             }
         }
@@ -409,7 +473,8 @@ impl NetworkState {
     }
 
     pub(super) fn pending_count(&self, generation: u64) -> usize {
-        self.staged_ops.borrow().len() + self.local_events.borrow().len()
+        self.staged_ops.borrow().len()
+            + self.local_events.borrow().len()
             + usize::from(self.ready.borrow().is_some())
             + match &self.backend {
                 NetworkBackend::Preview { fixture } => {
@@ -473,7 +538,11 @@ impl NetworkState {
 
     /// Fair per-registration round-robin poll across active HTTP, SSE, and WebSocket handles.
     fn poll_live_round_robin(&self, generation: u64) -> Option<NetworkEvent> {
-        enum PollKind { Http, Sse, Ws }
+        enum PollKind {
+            Http,
+            Sse,
+            Ws,
+        }
 
         let after = self.poll_cursor.get();
         let http = self.http.borrow();
@@ -492,7 +561,9 @@ impl NetworkState {
                 .into_iter()
                 .flatten()
                 .min_by_key(|&(id, _)| id);
-                let Some((id, kind)) = next else { break; };
+                let Some((id, kind)) = next else {
+                    break;
+                };
                 let event = match kind {
                     PollKind::Http => http
                         .next()
@@ -712,7 +783,10 @@ fn throw_network_error(ctx: &Ctx<'_>, err: &NetworkError) -> rquickjs::Error {
     }
 }
 
-fn parse_headers<'js>(ctx: &Ctx<'js>, value: Option<Value<'js>>) -> rquickjs::Result<Vec<(String, String)>> {
+fn parse_headers<'js>(
+    ctx: &Ctx<'js>,
+    value: Option<Value<'js>>,
+) -> rquickjs::Result<Vec<(String, String)>> {
     let Some(value) = value else {
         return Ok(Vec::new());
     };
@@ -727,7 +801,10 @@ fn parse_headers<'js>(ctx: &Ctx<'js>, value: Option<Value<'js>>) -> rquickjs::Re
                 Exception::throw_type(ctx, "headers array entries must be [name, value] tuples")
             })?;
             if pair.len() != 2 {
-                return Err(Exception::throw_type(ctx, "headers tuple must have length 2"));
+                return Err(Exception::throw_type(
+                    ctx,
+                    "headers tuple must have length 2",
+                ));
             }
             let k: String = pair.get(0)?;
             let v: String = pair.get(1)?;
@@ -743,7 +820,10 @@ fn parse_headers<'js>(ctx: &Ctx<'js>, value: Option<Value<'js>>) -> rquickjs::Re
             out.push((k, s));
         }
     } else {
-        return Err(Exception::throw_type(ctx, "headers must be an object or array of [name, value] pairs"));
+        return Err(Exception::throw_type(
+            ctx,
+            "headers must be an object or array of [name, value] pairs",
+        ));
     }
     Ok(out)
 }
@@ -764,7 +844,10 @@ fn parse_body(ctx: &Ctx<'_>, value: Option<Value<'_>>) -> rquickjs::Result<Vec<u
         // SAFETY: `ta` keeps the JS backing buffer alive during this copy.
         unsafe { raw.as_ref().to_vec() }
     } else {
-        return Err(Exception::throw_type(ctx, "request body must be a string or Uint8Array"));
+        return Err(Exception::throw_type(
+            ctx,
+            "request body must be a string or Uint8Array",
+        ));
     };
     if bytes.len() > MAX_REQUEST_BODY_BYTES {
         return Err(throw_network_error(
@@ -778,7 +861,10 @@ fn parse_body(ctx: &Ctx<'_>, value: Option<Value<'_>>) -> rquickjs::Result<Vec<u
     Ok(bytes)
 }
 
-fn headers_to_js<'js>(ctx: &Ctx<'js>, headers: &[(String, String)]) -> rquickjs::Result<Object<'js>> {
+fn headers_to_js<'js>(
+    ctx: &Ctx<'js>,
+    headers: &[(String, String)],
+) -> rquickjs::Result<Object<'js>> {
     let obj = Object::new(ctx.clone())?;
     for (k, v) in headers {
         obj.prop(k.as_str(), data_property(v.as_str()))?;
@@ -792,7 +878,8 @@ impl Work {
     }
 
     pub(crate) fn commit_staged_network(&self) {
-        self.network.commit_staged_mount(self.generation, &self.wake);
+        self.network
+            .commit_staged_mount(self.generation, &self.wake);
     }
 
     pub(crate) fn next_network_event(&self) -> Option<NetworkEvent> {
@@ -802,7 +889,10 @@ impl Work {
         self.network.next_event(self.generation)
     }
 
-    pub(super) fn install_network<'js>(self: &Rc<Self>, services: &Object<'js>) -> rquickjs::Result<()> {
+    pub(super) fn install_network<'js>(
+        self: &Rc<Self>,
+        services: &Object<'js>,
+    ) -> rquickjs::Result<()> {
         let weak = Rc::downgrade(self);
         services.prop(
             "httpRequest",
@@ -831,7 +921,11 @@ impl Work {
         Ok(())
     }
 
-    fn start_http<'js>(self: &Rc<Self>, ctx: &Ctx<'js>, options: Object<'js>) -> rquickjs::Result<Object<'js>> {
+    fn start_http<'js>(
+        self: &Rc<Self>,
+        ctx: &Ctx<'js>,
+        options: Object<'js>,
+    ) -> rquickjs::Result<Object<'js>> {
         self.require_creation(ctx)?;
         if self.network.http.borrow().len() >= MAX_CONCURRENT_HTTP {
             return Err(throw_network_error(
@@ -865,7 +959,9 @@ impl Work {
             .map_err(|err| throw_network_error(ctx, &err))?;
 
         let id = self.id(ctx)?;
-        let (head_promise, resolve, reject) = ctx.promise()?;
+        let (head_slot, head_promise, _) = self
+            .slots
+            .alloc(ctx, SlotSpec::covered(ClockTag::Virtual))?;
         let spec = HttpRequestSpec {
             method,
             url,
@@ -878,10 +974,7 @@ impl Work {
         self.network.http.borrow_mut().insert(
             id,
             HttpEntry {
-                head: Some(PendingPromise {
-                    resolve: Persistent::save(ctx, resolve),
-                    reject: Persistent::save(ctx, reject),
-                }),
+                head: Some(head_slot),
                 chunk: None,
                 drain: None,
                 content_length: None,
@@ -895,7 +988,8 @@ impl Work {
                 .borrow_mut()
                 .push_back(StagedOp::StartHttp { id, spec });
         } else {
-            self.network.dispatch_http(self.generation, id, spec, &self.wake);
+            self.network
+                .dispatch_http(self.generation, id, spec, &self.wake);
         }
 
         let handle_obj = Object::new(ctx.clone())?;
@@ -918,7 +1012,10 @@ impl Work {
         handle_obj.prop(
             "cancel",
             data_property(Func::from(move |ctx: Ctx<'js>| {
-                owner(&weak, &ctx)?.cancel_http(&ctx, id)
+                if let Some(owner) = weak.upgrade() {
+                    owner.cancel_http(&ctx, id)?;
+                }
+                Ok::<(), rquickjs::Error>(())
             })),
         )?;
         Ok(handle_obj)
@@ -934,14 +1031,16 @@ impl Work {
         if entry.chunk.is_some() || entry.drain.is_some() {
             return Err(throw_network_error(
                 ctx,
-                &NetworkError::new("E_PROTOCOL", "concurrent readChunk calls on the same HTTP response are not allowed"),
+                &NetworkError::new(
+                    "E_PROTOCOL",
+                    "concurrent readChunk calls on the same HTTP response are not allowed",
+                ),
             ));
         }
-        let (promise, resolve, reject) = ctx.promise()?;
-        entry.chunk = Some(PendingPromise {
-            resolve: Persistent::save(ctx, resolve),
-            reject: Persistent::save(ctx, reject),
-        });
+        let (chunk_slot, promise, _) = self
+            .slots
+            .alloc(ctx, SlotSpec::covered(ClockTag::Virtual))?;
+        entry.chunk = Some(chunk_slot);
         if self.network.staging.get() {
             entry.staged_pulls += 1;
             drop(map);
@@ -1010,6 +1109,9 @@ impl Work {
         {
             let removed = map.remove(&id).expect("entry exists");
             drop(map);
+            if let Some(head) = removed.head {
+                self.slots.drop_silently(head, &self.images);
+            }
             if let Some(handle) = removed.handle {
                 handle.cancel();
             }
@@ -1027,14 +1129,13 @@ impl Work {
             reject.call::<_, ()>((js_err,))?;
             return Ok(promise.into_value());
         }
-        let (promise, resolve, reject) = ctx.promise()?;
+        let (drain_slot, promise, _) = self
+            .slots
+            .alloc(ctx, SlotSpec::covered(ClockTag::Virtual))?;
         entry.drain = Some(PendingBodyDrain {
             kind,
             accumulated: Vec::new(),
-            promise: PendingPromise {
-                resolve: Persistent::save(ctx, resolve),
-                reject: Persistent::save(ctx, reject),
-            },
+            slot: drain_slot,
         });
         if self.network.staging.get() {
             entry.staged_pulls += 1;
@@ -1061,15 +1162,14 @@ impl Work {
         if let NetworkBackend::Preview { fixture } = &self.network.backend {
             fixture.cancel_network_fixture(id);
         }
-        let err = service_error(ctx, "E_CANCELLED", "HTTP request cancelled")?;
         if let Some(head) = entry.head {
-            let _ = head.reject.restore(ctx)?.call::<_, ()>((err.clone(),));
+            self.cancel_slot(ctx, head, "HTTP request cancelled")?;
         }
         if let Some(chunk) = entry.chunk {
-            let _ = chunk.reject.restore(ctx)?.call::<_, ()>((err.clone(),));
+            self.cancel_slot(ctx, chunk, "HTTP request cancelled")?;
         }
         if let Some(drain) = entry.drain {
-            let _ = drain.promise.reject.restore(ctx)?.call::<_, ()>((err,));
+            self.cancel_slot(ctx, drain.slot, "HTTP request cancelled")?;
         }
         Ok(())
     }
@@ -1138,18 +1238,18 @@ impl Work {
                 .borrow_mut()
                 .push_back(StagedOp::StartSse { id, spec });
         } else {
-            self.network.dispatch_sse(self.generation, id, spec, &self.wake);
+            self.network
+                .dispatch_sse(self.generation, id, spec, &self.wake);
         }
 
         let handle_obj = Object::new(ctx.clone())?;
         let weak = Rc::downgrade(self);
         handle_obj.prop(
             "close",
-            data_property(Func::from(move |ctx: Ctx<'js>| {
-                if let Ok(owner) = owner(&weak, &ctx) {
+            data_property(Func::from(move || {
+                if let Some(owner) = weak.upgrade() {
                     owner.close_sse(id);
                 }
-                Ok::<(), rquickjs::Error>(())
             })),
         )?;
         Ok(handle_obj)
@@ -1238,7 +1338,8 @@ impl Work {
                 .borrow_mut()
                 .push_back(StagedOp::StartWs { id, spec });
         } else {
-            self.network.dispatch_ws(self.generation, id, spec, &self.wake);
+            self.network
+                .dispatch_ws(self.generation, id, spec, &self.wake);
         }
 
         let handle_obj = Object::new(ctx.clone())?;
@@ -1259,16 +1360,16 @@ impl Work {
         let weak = Rc::downgrade(self);
         handle_obj.prop(
             "close",
-            data_property(Func::from(
-                move |ctx: Ctx<'js>, code: Opt<f64>, reason: Opt<String>| {
-                    if let Ok(owner) = owner(&weak, &ctx) {
-                        let code = code.0.map(|n| n.clamp(1000.0, 4999.0) as u16).unwrap_or(1000);
-                        let reason = reason.0.unwrap_or_default();
-                        owner.ws_close(id, code, reason);
-                    }
-                    Ok::<(), rquickjs::Error>(())
-                },
-            )),
+            data_property(Func::from(move |code: Opt<f64>, reason: Opt<String>| {
+                if let Some(owner) = weak.upgrade() {
+                    let code = code
+                        .0
+                        .map(|n| n.clamp(1000.0, 4999.0) as u16)
+                        .unwrap_or(1000);
+                    let reason = reason.0.unwrap_or_default();
+                    owner.ws_close(id, code, reason);
+                }
+            })),
         )?;
         Ok(handle_obj)
     }
@@ -1277,7 +1378,10 @@ impl Work {
         if self.network.staging.get() {
             let mut map = self.network.ws.borrow_mut();
             let Some(entry) = map.get_mut(&id) else {
-                return Err(throw_network_error(ctx, &NetworkError::new("E_CLOSED", "WebSocket is closed")));
+                return Err(throw_network_error(
+                    ctx,
+                    &NetworkError::new("E_CLOSED", "WebSocket is closed"),
+                ));
             };
             if entry.staged_bytes.saturating_add(text.len()) > entry.max_outbound_bytes {
                 return Err(throw_network_error(
@@ -1310,7 +1414,10 @@ impl Work {
         if self.network.staging.get() {
             let mut map = self.network.ws.borrow_mut();
             let Some(entry) = map.get_mut(&id) else {
-                return Err(throw_network_error(ctx, &NetworkError::new("E_CLOSED", "WebSocket is closed")));
+                return Err(throw_network_error(
+                    ctx,
+                    &NetworkError::new("E_CLOSED", "WebSocket is closed"),
+                ));
             };
             if entry.staged_bytes.saturating_add(bytes.len()) > entry.max_outbound_bytes {
                 return Err(throw_network_error(
@@ -1346,7 +1453,7 @@ impl Work {
     /// Settles one network event, checking session generation and live registration
     /// immediately before invoking JS so retired or cancelled streams receive zero callbacks.
     pub(crate) fn settle_network_event<'js>(
-        &self,
+        self: &Rc<Self>,
         ctx: &Ctx<'js>,
         event: NetworkEvent,
     ) -> rquickjs::Result<()> {
@@ -1354,7 +1461,11 @@ impl Work {
             return Ok(());
         }
         match event {
-            NetworkEvent::HttpHead { generation, id, head } => {
+            NetworkEvent::HttpHead {
+                generation,
+                id,
+                head,
+            } => {
                 if generation != self.generation {
                     return Ok(());
                 }
@@ -1363,7 +1474,7 @@ impl Work {
                     .iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
                     .and_then(|(_, v)| v.trim().parse::<u64>().ok());
-                let pending = self
+                let slot = self
                     .network
                     .http
                     .borrow_mut()
@@ -1372,24 +1483,31 @@ impl Work {
                         entry.content_length = content_length;
                         entry.head.take()
                     });
-                let Some(pending) = pending else {
+                let Some(slot) = slot else {
                     return Ok(());
                 };
-                let obj = Object::new(ctx.clone())?;
-                obj.prop("status", data_property(head.status as i32))?;
-                obj.prop("statusText", data_property(head.status_text.as_str()))?;
-                obj.prop("url", data_property(head.url.as_str()))?;
-                obj.prop("redirected", data_property(head.redirected))?;
-                obj.prop("headers", data_property(headers_to_js(ctx, &head.headers)?))?;
-                pending.resolve.restore(ctx)?.call::<_, ()>((obj,))
+                self.resolve_slot_with(ctx, slot, |ctx| {
+                    let obj = Object::new(ctx.clone())?;
+                    obj.prop("status", data_property(head.status as i32))?;
+                    obj.prop("statusText", data_property(head.status_text.as_str()))?;
+                    obj.prop("url", data_property(head.url.as_str()))?;
+                    obj.prop("redirected", data_property(head.redirected))?;
+                    obj.prop("headers", data_property(headers_to_js(ctx, &head.headers)?))?;
+                    Ok(obj.into_value())
+                })?;
+                Ok(())
             }
-            NetworkEvent::HttpChunk { generation, id, data } => {
+            NetworkEvent::HttpChunk {
+                generation,
+                id,
+                data,
+            } => {
                 if generation != self.generation {
                     return Ok(());
                 }
                 enum ChunkAction {
                     None,
-                    ResolveChunk(PendingPromise),
+                    ResolveChunk(PromiseSlot),
                     ContinueDrain,
                     OverflowDrain(Box<HttpEntry>),
                 }
@@ -1417,16 +1535,18 @@ impl Work {
                             }
                         }
                         Some(entry) => match entry.chunk.take() {
-                            Some(pending) => ChunkAction::ResolveChunk(pending),
+                            Some(slot) => ChunkAction::ResolveChunk(slot),
                             None => ChunkAction::None,
                         },
                     }
                 };
                 match action {
                     ChunkAction::None => Ok(()),
-                    ChunkAction::ResolveChunk(pending) => {
-                        let array = js_runtime::alloc_bytes(ctx, &data)?;
-                        pending.resolve.restore(ctx)?.call::<_, ()>((array,))
+                    ChunkAction::ResolveChunk(slot) => {
+                        self.resolve_slot_with(ctx, slot, |ctx| {
+                            js_runtime::alloc_bytes(ctx, &data).map(TypedArray::into_value)
+                        })?;
+                        Ok(())
                     }
                     ChunkAction::ContinueDrain => {
                         self.network.dispatch_http_pull(id);
@@ -1439,19 +1559,21 @@ impl Work {
                         if let NetworkBackend::Preview { fixture } = &self.network.backend {
                             fixture.cancel_network_fixture(id);
                         }
+                        if let Some(head) = entry.head {
+                            self.slots.drop_silently(head, &self.images);
+                        }
+                        if let Some(chunk) = entry.chunk {
+                            self.slots.drop_silently(chunk, &self.images);
+                        }
                         if let Some(drain) = entry.drain {
-                            let js_err = service_error(
+                            self.reject_slot_error(
                                 ctx,
+                                drain.slot,
                                 "E_LIMIT",
                                 &format!(
                                     "HTTP whole-body materialization exceeds {MAX_MATERIALIZED_RESPONSE_BYTES} bytes; consume large responses incrementally with readChunk()"
                                 ),
                             )?;
-                            drain
-                                .promise
-                                .reject
-                                .restore(ctx)?
-                                .call::<_, ()>((js_err,))?;
                         }
                         Ok(())
                     }
@@ -1465,58 +1587,48 @@ impl Work {
                 let Some(entry) = removed else {
                     return Ok(());
                 };
+                if let Some(head) = entry.head {
+                    self.slots.drop_silently(head, &self.images);
+                }
                 if let Some(chunk) = entry.chunk {
-                    chunk
-                        .resolve
-                        .restore(ctx)?
-                        .call::<_, ()>((Value::new_null(ctx.clone()),))?;
+                    self.resolve_slot_value(ctx, chunk, Value::new_null(ctx.clone()))?;
                 }
                 if let Some(drain) = entry.drain {
                     match drain.kind {
                         BodyDrainKind::Bytes => {
-                            let array = js_runtime::alloc_bytes(ctx, &drain.accumulated)?;
-                            drain
-                                .promise
-                                .resolve
-                                .restore(ctx)?
-                                .call::<_, ()>((array,))?;
+                            self.resolve_slot_with(ctx, drain.slot, |ctx| {
+                                js_runtime::alloc_bytes(ctx, &drain.accumulated)
+                                    .map(TypedArray::into_value)
+                            })?;
                         }
                         BodyDrainKind::Text => {
-                            let decoded = String::from_utf8_lossy(&drain.accumulated);
-                            let text = js_runtime::alloc_string(ctx, &decoded)?;
-                            drain.promise.resolve.restore(ctx)?.call::<_, ()>((text,))?;
+                            self.resolve_slot_with(ctx, drain.slot, |ctx| {
+                                let decoded = String::from_utf8_lossy(&drain.accumulated);
+                                js_runtime::alloc_string(ctx, &decoded)
+                                    .map(rquickjs::String::into_value)
+                            })?;
                         }
                         BodyDrainKind::Json => {
-                            let parsed = match std::str::from_utf8(&drain.accumulated) {
-                                Ok(_) => js_runtime::parse_json_bytes(ctx, &drain.accumulated),
-                                Err(_) => {
-                                    let decoded = String::from_utf8_lossy(&drain.accumulated);
-                                    js_runtime::parse_json_bytes(ctx, decoded.as_bytes())
-                                }
-                            };
-                            match parsed {
-                                Ok(val) => {
-                                    drain.promise.resolve.restore(ctx)?.call::<_, ()>((val,))?;
-                                }
-                                Err(rquickjs::Error::Exception) => {
-                                    let caught = ctx.catch();
-                                    if js_runtime::is_oom_exception(&caught) {
-                                        return Err(ctx.throw(caught));
+                            self.settle_slot_with(ctx, drain.slot, |_, ctx, _| {
+                                let parsed = match std::str::from_utf8(&drain.accumulated) {
+                                    Ok(_) => js_runtime::parse_json_bytes(ctx, &drain.accumulated),
+                                    Err(_) => {
+                                        let decoded = String::from_utf8_lossy(&drain.accumulated);
+                                        js_runtime::parse_json_bytes(ctx, decoded.as_bytes())
                                     }
-                                    drain
-                                        .promise
-                                        .reject
-                                        .restore(ctx)?
-                                        .call::<_, ()>((caught,))?;
-                                }
-                                Err(other) => return Err(other),
-                            }
+                                };
+                                parsed.map(super::coordinator::Settled::Resolve)
+                            })?;
                         }
                     }
                 }
                 Ok(())
             }
-            NetworkEvent::HttpError { generation, id, error } => {
+            NetworkEvent::HttpError {
+                generation,
+                id,
+                error,
+            } => {
                 if generation != self.generation {
                     return Ok(());
                 }
@@ -1524,37 +1636,35 @@ impl Work {
                 let Some(entry) = removed else {
                     return Ok(());
                 };
-                let js_err = service_error(ctx, error.code, &error.message)?;
                 if let Some(head) = entry.head {
-                    head.reject.restore(ctx)?.call::<_, ()>((js_err.clone(),))?;
+                    self.reject_slot_error(ctx, head, error.code, &error.message)?;
                 }
                 if let Some(chunk) = entry.chunk {
-                    chunk
-                        .reject
-                        .restore(ctx)?
-                        .call::<_, ()>((js_err.clone(),))?;
+                    self.reject_slot_error(ctx, chunk, error.code, &error.message)?;
                 }
                 if let Some(drain) = entry.drain {
-                    let drain_err = if error.code == "E_LIMIT" {
-                        service_error(
+                    if error.code == "E_LIMIT" {
+                        self.reject_slot_error(
                             ctx,
+                            drain.slot,
                             "E_LIMIT",
                             &format!(
                                 "HTTP whole-body materialization exceeds {MAX_MATERIALIZED_RESPONSE_BYTES} bytes; pass maxResponseBytes and consume large responses incrementally with readChunk()"
                             ),
-                        )?
+                        )?;
                     } else {
-                        js_err
-                    };
-                    drain
-                        .promise
-                        .reject
-                        .restore(ctx)?
-                        .call::<_, ()>((drain_err,))?;
+                        self.reject_slot_error(ctx, drain.slot, error.code, &error.message)?;
+                    }
                 }
                 Ok(())
             }
-            NetworkEvent::SseOpen { generation, id, status, url, headers } => {
+            NetworkEvent::SseOpen {
+                generation,
+                id,
+                status,
+                url,
+                headers,
+            } => {
                 if generation != self.generation {
                     return Ok(());
                 }
@@ -1574,7 +1684,11 @@ impl Work {
                 info.prop("headers", data_property(headers_to_js(ctx, &headers)?))?;
                 cb.call::<_, ()>((info,))
             }
-            NetworkEvent::SseMessage { generation, id, message } => {
+            NetworkEvent::SseMessage {
+                generation,
+                id,
+                message,
+            } => {
                 if generation != self.generation {
                     return Ok(());
                 }
@@ -1590,7 +1704,10 @@ impl Work {
                 };
                 let obj = Object::new(ctx.clone())?;
                 obj.prop("event", data_property(message.event.as_str()))?;
-                obj.prop("data", data_property(js_runtime::alloc_string(ctx, &message.data)?))?;
+                obj.prop(
+                    "data",
+                    data_property(js_runtime::alloc_string(ctx, &message.data)?),
+                )?;
                 if let Some(ev_id) = message.id {
                     obj.prop("id", data_property(ev_id.as_str()))?;
                 }
@@ -1599,7 +1716,11 @@ impl Work {
                 }
                 cb.call::<_, ()>((obj,))
             }
-            NetworkEvent::SseError { generation, id, error } => {
+            NetworkEvent::SseError {
+                generation,
+                id,
+                error,
+            } => {
                 if generation != self.generation {
                     return Ok(());
                 }
@@ -1626,7 +1747,12 @@ impl Work {
                 }
                 Ok(())
             }
-            NetworkEvent::WsOpen { generation, id, url, protocol } => {
+            NetworkEvent::WsOpen {
+                generation,
+                id,
+                url,
+                protocol,
+            } => {
                 if generation != self.generation {
                     return Ok(());
                 }
@@ -1649,7 +1775,11 @@ impl Work {
                 info.prop("protocol", data_property(proto))?;
                 cb.call::<_, ()>((info,))
             }
-            NetworkEvent::WsText { generation, id, text } => {
+            NetworkEvent::WsText {
+                generation,
+                id,
+                text,
+            } => {
                 if generation != self.generation {
                     return Ok(());
                 }
@@ -1669,7 +1799,11 @@ impl Work {
                 msg.prop("data", data_property(data))?;
                 cb.call::<_, ()>((msg,))
             }
-            NetworkEvent::WsBinary { generation, id, data } => {
+            NetworkEvent::WsBinary {
+                generation,
+                id,
+                data,
+            } => {
                 if generation != self.generation {
                     return Ok(());
                 }
@@ -1689,7 +1823,11 @@ impl Work {
                 msg.prop("data", data_property(bytes))?;
                 cb.call::<_, ()>((msg,))
             }
-            NetworkEvent::WsError { generation, id, error } => {
+            NetworkEvent::WsError {
+                generation,
+                id,
+                error,
+            } => {
                 if generation != self.generation {
                     return Ok(());
                 }
@@ -1703,7 +1841,12 @@ impl Work {
                 }
                 Ok(())
             }
-            NetworkEvent::WsClose { generation, id, code, reason } => {
+            NetworkEvent::WsClose {
+                generation,
+                id,
+                code,
+                reason,
+            } => {
                 if generation != self.generation {
                     return Ok(());
                 }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createHost, moduleFor } from "./native-fixture.mjs";
+import { createConformanceHost } from "./services-conformance-host.mjs";
 
 const fixture = `
 import { renderApp, type NativeNode } from "@hewel/zgui";
@@ -17,14 +18,14 @@ export function mount(root: NativeNode) {
 `;
 
 test("captureNodePng and listFontFamilies resolve globalThis.__zguiServices lazily and forward HostRequests", async t => {
-  const harness = createHost();
-  const calls = [];
+  const uiHarness = createHost();
   const fakePng = new Uint8Array([137, 80, 78, 71]);
   const fakeFonts = [{ family: "Inter", faces: [{ weight: 400, style: "normal", stretch: 1 }] }];
 
-  assert.equal(globalThis.__zguiServices, undefined);
+  const servicesHarness = createConformanceHost();
+  const handle = servicesHarness.install(t, "preflight-trap");
   const mod = await moduleFor(t, fixture);
-  assert.equal(calls.length, 0);
+  handle.mount();
 
   let dispose;
   t.after(() => {
@@ -32,34 +33,25 @@ test("captureNodePng and listFontFamilies resolve globalThis.__zguiServices lazi
       dispose?.();
     } finally {
       delete globalThis.__zgui;
-      delete globalThis.__zguiServices;
     }
   });
 
-  globalThis.__zgui = harness.host;
-  globalThis.__zguiServices = {
-    captureNodePng(node, options) {
-      calls.push({ op: "capture", node, options });
-      return { promise: Promise.resolve(fakePng), cancel() {} };
-    },
-    listFontFamilies() {
-      calls.push({ op: "fonts" });
-      return { promise: Promise.resolve(fakeFonts), cancel() {} };
-    },
-  };
+  globalThis.__zgui = uiHarness.host;
+  const capSlot = servicesHarness.scriptRequest("captureNodePng");
+  const fontSlot = servicesHarness.scriptRequest("listFontFamilies");
 
-  const root = harness.makeNode("root");
+  const root = uiHarness.makeNode("root");
   dispose = mod.mount(root);
   const box = root.children[0];
 
   const capReq = mod.runCapture({ scale: 2, opaque: false });
+  capSlot.control.resolve(fakePng);
   assert.equal(await capReq.promise, fakePng);
 
   const fontReq = mod.runListFonts();
+  fontSlot.control.resolve(fakeFonts);
   assert.equal(await fontReq.promise, fakeFonts);
 
-  assert.deepEqual(calls, [
-    { op: "capture", node: box, options: { scale: 2, opaque: false } },
-    { op: "fonts" },
-  ]);
+  assert.deepEqual(capSlot.args, [box, { scale: 2, opaque: false }]);
+  assert.deepEqual(fontSlot.args, []);
 });

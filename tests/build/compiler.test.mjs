@@ -618,7 +618,8 @@ test("native services bundle lazily with one Solid runtime and declared text ass
     1,
   );
   const code = await readFile(path.join(dist, manifest.entry), "utf8");
-  assert.match(code, /globalThis\.__zguiServices\.readTextAsset/);
+  assert.match(code, /globalThis\.__zguiServices/);
+  assert.match(code, /\.readTextAsset\(/);
   validateModule(code, { bundled: true, entry: true });
   assert.equal(globalThis.__zguiServices, undefined);
   const module = await import(pathToFileURL(path.join(await realpath(dist), manifest.entry)));

@@ -2342,3 +2342,118 @@ fn residual_heap_is_logged_once_and_only_in_dev() {
         session.retire();
     }
 }
+
+#[test]
+fn strict_session_retirement_silences_pending_requests_before_disposer_cleanup() {
+    let caps: crate::package::Capabilities = serde_json::from_value(serde_json::json!({
+        "sqlite": { "databases": ["app"] },
+        "network": { "origins": ["https://api.example.com", "wss://api.example.com"] },
+        "unixSockets": ["/run/peer"],
+        "commands": ["slow-cmd"],
+        "controlChannel": true
+    }))
+    .unwrap();
+    let fixture = Fixture::new(
+        r#"
+        export const hostApiVersion = 1;
+        export function mount() {
+            const s = __zguiServices;
+            const asset = s.readTextAsset('test.txt');
+            const http = s.httpRequest({ url: 'https://api.example.com/slow', method: 'GET' });
+            const sse = s.openEventStream({ url: 'https://api.example.com/sse' }, { onMessage() {} });
+            const ws = s.connectWebSocket({ url: 'wss://api.example.com/ws' }, { onMessage() {} });
+            const sock = s.connectUnixSocket('/run/peer', { framing: 'line', onMessage() {} });
+            const cmd = s.spawnCommand('slow-cmd', []);
+            const unsub = s.onControlMessage(() => 'ok');
+            const db = s.openDatabase('app');
+            const query = db.query('SELECT 1');
+            const img = s.registerImagePixels(new Uint8Array([255, 0, 0, 255]), 1, 1);
+            return () => {
+                asset.cancel();
+                http.cancel();
+                sse.close();
+                ws.close(1000, 'dispose');
+                sock.close();
+                cmd.cancel();
+                unsub();
+                query.cancel();
+                db.close();
+                img.release();
+            };
+        }
+        "#,
+        "",
+    )
+    .with_capabilities(caps);
+
+    let definition: crate::assets::fixture::FixtureDefinition =
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "id": "strict-retire-two-stage",
+            "events": [],
+            "services": {
+                "assets": {
+                    "provider": "mock-text-assets-v1",
+                    "latencyMs": 5000,
+                    "initialState": { "assets": { "test.txt": {} } }
+                },
+                "network": {
+                    "http": [{
+                        "method": "GET",
+                        "url": "https://api.example.com/slow",
+                        "atMs": 5000,
+                        "status": 200,
+                        "responseBody": "later"
+                    }],
+                    "sse": [{
+                        "url": "https://api.example.com/sse",
+                        "atMs": 5000,
+                        "status": 200,
+                        "events": []
+                    }],
+                    "websockets": [{
+                        "url": "wss://api.example.com/ws",
+                        "atMs": 5000,
+                        "events": []
+                    }]
+                },
+                "sockets": [{
+                    "path": "/run/peer",
+                    "framing": "line",
+                    "send": [],
+                    "events": []
+                }],
+                "control": {},
+                "commands": [{
+                    "program": "slow-cmd",
+                    "args": [],
+                    "mode": "buffered",
+                    "events": [{ "kind": "output", "atMs": 5000, "status": 0, "stdout": "", "stderr": "" }]
+                }]
+            }
+        }))
+        .unwrap();
+
+    let native = Native::new();
+    let environment = Environment::new(Arc::new(zgui::platform::VirtualClock::new()), Some(0), 1);
+    let fixtures = crate::assets::fixture::FixtureRuntime::new(definition, environment.clone());
+    let deadline = Rc::new(Cell::new(Instant::now() + Duration::from_secs(5)));
+    let session = Session::prepare(
+        native.region.clone(),
+        SessionModule::package(fixture.package()),
+        1,
+        native.waker.clone(),
+        SurfaceId::new(7),
+        SessionPolicy::preview(RuntimeLimits::default(), deadline, environment, fixtures),
+    )
+    .unwrap();
+    session.mount().unwrap();
+
+    let report = session.retire();
+    assert!(
+        report.failure.is_none(),
+        "unexpected strict retirement failure: {:?}",
+        report.failure
+    );
+    assert_eq!(report.counts, ResourceCounts::default());
+}

@@ -1,5 +1,11 @@
-import { getOwner, onCleanup } from "#solid";
 import type { HostRequest, HostServiceError } from "./index.js";
+import {
+  host,
+  owned,
+  ownedRequest,
+  type NativeHttpHandle,
+  type NativeHttpHead,
+} from "./lifecycle.js";
 
 /** HTTP request headers accepted by `httpRequest` and `createScopedFetch`. */
 export type HttpHeadersInit =
@@ -158,37 +164,6 @@ export interface ScopedFetchInit {
 /** Explicit opt-in fetch-like function backed by `httpRequest` (no cookies, no `clone()`). */
 export type ScopedFetch = (input: string, init?: ScopedFetchInit) => Promise<HttpResponse>;
 
-interface NativeHttpHead {
-  readonly status: number;
-  readonly statusText: string;
-  readonly url: string;
-  readonly redirected: boolean;
-  readonly headers: Readonly<Record<string, string>>;
-}
-
-interface NativeHttpHandle {
-  readonly headPromise: Promise<NativeHttpHead>;
-  readChunk(): Promise<Uint8Array | null>;
-  drainBody(kind: "bytes" | "text" | "json"): Promise<unknown>;
-  cancel(): void;
-}
-
-interface NativeWebSocketHandle {
-  sendText(text: string): void;
-  sendBinary(data: Uint8Array): void;
-  close(code?: number, reason?: string): void;
-}
-
-interface NativeNetworkBridge {
-  httpRequest(options: HttpRequestOptions): NativeHttpHandle;
-  openEventStream(options: EventStreamOptions, callbacks: EventStreamCallbacks): EventStream;
-  connectWebSocket(options: WebSocketOptions, callbacks: WebSocketCallbacks): NativeWebSocketHandle;
-}
-
-function nativeServices(): NativeNetworkBridge {
-  return (globalThis as unknown as { readonly __zguiServices: NativeNetworkBridge }).__zguiServices;
-}
-
 function createHttpResponse(head: NativeHttpHead, native: NativeHttpHandle): HttpResponse {
   let bodyUsed = false;
   let closed = false;
@@ -243,18 +218,16 @@ function createHttpResponse(head: NativeHttpHead, native: NativeHttpHandle): Htt
  * Automatically cancels on Solid owner cleanup when called inside an owner scope.
  */
 export function httpRequest(options: HttpRequestOptions): HostRequest<HttpResponse> {
-  const native = nativeServices().httpRequest(options);
-  const promise = native.headPromise.then(head => createHttpResponse(head, native));
-  const cancel = (): void => {
-    native.cancel();
-  };
-  if (getOwner()) {
-    onCleanup(() => {
-      void promise.catch(() => {});
-      cancel();
-    });
-  }
-  return { promise, cancel };
+  const native = host().httpRequest(options);
+  return ownedRequest(
+    {
+      promise: native.headPromise.then(head => createHttpResponse(head, native)),
+      cancel(): void {
+        native.cancel();
+      },
+    },
+    response => response.close(),
+  );
 }
 
 /**
@@ -265,11 +238,7 @@ export function openEventStream(
   options: EventStreamOptions,
   callbacks: EventStreamCallbacks,
 ): EventStream {
-  const stream = nativeServices().openEventStream(options, callbacks);
-  if (getOwner()) {
-    onCleanup(() => stream.close());
-  }
-  return stream;
+  return owned(host().openEventStream(options, callbacks), stream => stream.close());
 }
 
 /**
@@ -280,7 +249,7 @@ export function connectWebSocket(
   options: WebSocketOptions,
   callbacks: WebSocketCallbacks,
 ): WebSocketConnection {
-  const native = nativeServices().connectWebSocket(options, callbacks);
+  const native = host().connectWebSocket(options, callbacks);
   const connection: WebSocketConnection = {
     send(data: string | Uint8Array): void {
       if (typeof data === "string") {
@@ -293,10 +262,7 @@ export function connectWebSocket(
       native.close(code, reason);
     },
   };
-  if (getOwner()) {
-    onCleanup(() => connection.close(1000, "owner cleanup"));
-  }
-  return connection;
+  return owned(connection, handle => handle.close(1000, "owner cleanup"));
 }
 
 function normalizeHeaderEntries(headers: HttpHeadersInit | undefined): [string, string][] {
@@ -342,7 +308,7 @@ export function createScopedFetch(defaults: ScopedFetchDefaults = {}): ScopedFet
   return (input: string, init?: ScopedFetchInit): Promise<HttpResponse> => {
     if (init?.signal?.aborted) {
       return Promise.reject(
-        Object.assign(new Error("HTTP request cancelled"), { code: "E_CANCELLED" }),
+        Object.assign(new Error("HTTP request cancelled"), { code: "Cancelled" }),
       );
     }
     const headers = mergeHeaders(defaults.headers, init?.headers);

@@ -161,7 +161,7 @@ fn system_file_bridge_reads_ranges_reserves_images_publishes_thumbnails_and_rena
     assert_eq!(result["invalidImage"]["error"], "UnsupportedFormat");
     assert_eq!(result["cancel7"]["error"], "Cancelled");
     assert_eq!(result["cached"], true);
-    assert_eq!(session.work.direct_images.get().bytes, 0);
+    assert_eq!(session.work.images.direct_total_bytes(), 0);
     session.script(
         r#"
         track('renamed', s.startFileJob({operation:'rename', directory: {dir}, items:[
@@ -240,7 +240,14 @@ fn directory_watches_deliver_terminal_batches_and_follow_disposer_and_handle_lif
             {"events":[],"rescan":false,"invalidated":true},
         ])
     );
-    assert_eq!(session.work.system_files.counts().watchers, 0);
+    assert_eq!(
+        session
+            .work
+            .system_files
+            .counts(&session.work.slots)
+            .watchers,
+        0
+    );
     session.script("dir.close(); 'closed'");
 }
 
@@ -340,7 +347,14 @@ fn activation_and_clipboard_redeem_scoped_handles_and_cut_preserves_the_link() {
         r#"["cut","read","file","E_CAPABILITY"]"#
     );
     session.script("stop(); for (const entry of [...cold.systemEntries, ...activation.systemEntries]) entry.dir.close(); dir.close(); 'closed'");
-    assert_eq!(session.work.system_files.counts().handles, 0);
+    assert_eq!(
+        session
+            .work
+            .system_files
+            .counts(&session.work.slots)
+            .handles,
+        0
+    );
 }
 
 #[test]
@@ -415,7 +429,10 @@ fn raw_socket_image_handles_keep_native_bytes_and_release_their_separate_lease()
     let path = temp.0.canonicalize().unwrap().join("raster.sock");
     let listener = UnixListener::bind(&path).unwrap();
     listener.set_nonblocking(true).unwrap();
-    let caps = Capabilities { unix_sockets: vec![path.to_str().unwrap().into()], ..Default::default() };
+    let caps = Capabilities {
+        unix_sockets: vec![path.to_str().unwrap().into()],
+        ..Default::default()
+    };
     let resolved = ResolvedCapabilities::live(&caps, &Default::default(), |_| None).unwrap();
     let mut session = Session::from_work(WorkSession {
         package: None,
@@ -448,7 +465,9 @@ fn raw_socket_image_handles_keep_native_bytes_and_release_their_separate_lease()
     let mut peer = loop {
         match listener.accept() {
             Ok((peer, _)) => break peer,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
                 std::thread::yield_now();
             }
             Err(error) => panic!("cannot accept raster client: {error}"),
@@ -464,17 +483,30 @@ fn raw_socket_image_handles_keep_native_bytes_and_release_their_separate_lease()
             };
             break id;
         }
-        session.wakes.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
+        session
+            .wakes
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
     };
     let pixels: Arc<[u8]> = Arc::from(vec![0; 4096 * 4096 * 4]);
     let receive = |session: &mut Session, ticket: &str| {
         let image = RawSocketImage {
-            ticket: ticket.into(), raster_key: "artboard".into(), width: 4096, height: 4096,
-            premultiplied: true, pixels: Arc::clone(&pixels),
+            ticket: ticket.into(),
+            raster_key: "artboard".into(),
+            width: 4096,
+            height: 4096,
+            premultiplied: true,
+            pixels: Arc::clone(&pixels),
         };
-        session.engine.with_context(|ctx| {
-            session.work.settle_external(&ctx, crate::work::external::Event::Socket(id, Event::RawImage(image)))
-        }).unwrap();
+        session
+            .engine
+            .with_context(|ctx| {
+                session.work.settle_external(
+                    &ctx,
+                    crate::work::external::Event::Socket(id, Event::RawImage(image)),
+                )
+            })
+            .unwrap();
     };
     for ticket in ["first", "second", "third", "fourth"] {
         receive(&mut session, ticket);
@@ -491,9 +523,15 @@ fn raw_socket_image_handles_keep_native_bytes_and_release_their_separate_lease()
     assert!(session.work.image_blobs().lookup_entry(&src).is_none());
     receive(&mut session, "replacement");
     receive(&mut session, "over-budget");
-    assert_eq!(session.script("[closeCode, ...images.map(({ticket}) => ticket)].join(',')"),
-        "TooLarge,first,second,third,fourth,replacement");
-    assert_eq!(session.work.image_blobs().len(), 4, "rejected pixels must not become a handle");
+    assert_eq!(
+        session.script("[closeCode, ...images.map(({ticket}) => ticket)].join(',')"),
+        "TooLarge,first,second,third,fourth,replacement"
+    );
+    assert_eq!(
+        session.work.image_blobs().len(),
+        4,
+        "rejected pixels must not become a handle"
+    );
     session.script("for (const {handle} of images) handle.release(); 'done'");
     assert!(session.work.image_blobs().is_empty());
 }
@@ -600,4 +638,439 @@ fn receive_two_descriptors(peer: &UnixStream, first: &mut u8) -> [File; 2] {
             .read_unaligned();
         [File::from_raw_fd(file), File::from_raw_fd(dir)]
     }
+}
+
+#[test]
+fn http_cancellation_uses_canonical_code_and_all_cleanup_handles_stay_idempotent_after_drop() {
+    let package = crate::test_package::Fixture::new(
+        "export const hostApiVersion = 1; export function mount() { return () => {}; }",
+        "",
+    )
+    .with_capabilities({
+        let caps: Capabilities = serde_json::from_value(json!({
+            "clipboard": { "read": true },
+            "files": { "allowBookmarks": true },
+            "systemFiles": {
+                "read": true,
+                "write": true,
+                "directories": [{ "path": "/data", "mode": "readwrite" }]
+            },
+            "sqlite": { "databases": ["app"] },
+            "network": { "origins": ["https://api.example.com", "wss://api.example.com"] },
+            "namedSockets": ["peer"],
+            "commands": ["slow-cmd", "stream-cmd"],
+            "controlChannel": true
+        }))
+        .unwrap();
+        caps.validate().unwrap();
+        caps
+    })
+    .package();
+    let definition: FixtureDefinition = serde_json::from_value(json!({
+        "schemaVersion": 1,
+        "id": "canonical-cancel-and-post-drop",
+        "runtimeEnvironment": { "namedSockets": { "peer": "/run/peer" } },
+        "events": [],
+        "services": {
+            "assets": {
+                "provider": "mock-text-assets-v1",
+                "latencyMs": 100,
+                "initialState": { "assets": { "test.txt": {} } }
+            },
+            "systemFiles": { "files": { "/data/a": "alpha" }, "dirs": ["/data/sub"] },
+            "network": {
+                "http": [
+                    {
+                        "method": "GET",
+                        "url": "https://api.example.com/head-cancel",
+                        "atMs": 500,
+                        "status": 200,
+                        "responseBody": "never"
+                    },
+                    {
+                        "method": "GET",
+                        "url": "https://api.example.com/chunk-cancel",
+                        "atMs": 0,
+                        "status": 200,
+                        "chunks": [{ "atMs": 500, "text": "slow" }]
+                    },
+                    {
+                        "method": "GET",
+                        "url": "https://api.example.com/drain-cancel",
+                        "atMs": 0,
+                        "status": 200,
+                        "chunks": [{ "atMs": 500, "text": "slow" }]
+                    },
+                    {
+                        "method": "GET",
+                        "url": "https://api.example.com/post-drop",
+                        "atMs": 500,
+                        "status": 200,
+                        "responseBody": "never"
+                    }
+                ],
+                "sse": [{
+                    "url": "https://api.example.com/sse",
+                    "atMs": 500,
+                    "status": 200,
+                    "events": []
+                }],
+                "websockets": [{
+                    "url": "wss://api.example.com/ws",
+                    "atMs": 500,
+                    "events": []
+                }]
+            },
+            "sockets": [{
+                "path": "/run/peer",
+                "framing": "line",
+                "send": [],
+                "events": []
+            }],
+            "control": {},
+            "commands": [
+                {
+                    "program": "slow-cmd",
+                    "args": [],
+                    "mode": "buffered",
+                    "events": [{ "kind": "output", "atMs": 500, "status": 0, "stdout": "", "stderr": "" }]
+                },
+                {
+                    "program": "stream-cmd",
+                    "args": [],
+                    "mode": "streaming",
+                    "events": [{ "kind": "exit", "atMs": 500, "status": 0 }]
+                }
+            ]
+        }
+    }))
+    .unwrap();
+    let environment = Environment::new(Arc::new(VirtualClock::new()), Some(0), 0);
+    let runtime = FixtureRuntime::new(definition, environment);
+    let resolved = runtime
+        .resolve_capabilities(&package.manifest.capabilities)
+        .unwrap();
+    let host = Rc::new(zgui::view::stub::StubHost::default());
+    let (sender, _wakes) = std::sync::mpsc::channel();
+    let mut engine = js_runtime::JsRuntime::new(js_runtime::RuntimeLimits::default()).unwrap();
+    let work = crate::work::Work::new(
+        WorkSession {
+            capabilities: Arc::new(package.manifest.capabilities.clone()),
+            package: Some(package),
+            generation: 7,
+            assets: AssetSource::Fixture(runtime.clone()),
+            fonts: zgui::app::Fonts::shipped_only(),
+            offscreen_capture_supported: false,
+            resolved,
+            launch: Default::default(),
+        },
+        zgui::view::HostHandle::from_rc(host),
+        zgui::platform::SurfaceId::new(7),
+        Arc::new(ChannelWaker(sender)),
+    );
+    engine.with_context(|ctx| work.install(&ctx)).unwrap();
+    work.mounted();
+
+    engine
+        .with_context(|ctx| {
+            ctx.eval::<(), _>(
+                r#"
+                {
+                    const s = __zguiServices;
+                    globalThis.codes = {};
+                    const h1 = s.httpRequest({ url: 'https://api.example.com/head-cancel', method: 'GET' });
+                    h1.headPromise.then(() => { codes.head = 'resolved'; }, e => { codes.head = e.code; });
+                    h1.cancel();
+
+                    globalThis.h2 = s.httpRequest({ url: 'https://api.example.com/chunk-cancel', method: 'GET' });
+                    globalThis.h3 = s.httpRequest({ url: 'https://api.example.com/drain-cancel', method: 'GET' });
+                }
+                "#,
+            )
+        })
+        .unwrap();
+    runtime.release_due().unwrap();
+    while work.has_phase_work(crate::work::WorkPhase::Network) {
+        engine
+            .with_context(|ctx| work.step_phase(crate::work::WorkPhase::Network, &ctx))
+            .unwrap();
+    }
+    let _ = engine.pump_jobs();
+
+    engine
+        .with_context(|ctx| {
+            ctx.eval::<(), _>(
+                r#"
+                h2.readChunk().then(() => { codes.chunk = 'resolved'; }, e => { codes.chunk = e.code; });
+                h2.cancel();
+                h3.drainBody('text').then(() => { codes.drain = 'resolved'; }, e => { codes.drain = e.code; });
+                h3.cancel();
+                "#,
+            )
+        })
+        .unwrap();
+    let _ = engine.pump_jobs();
+    let codes: String = engine
+        .with_context(|ctx| {
+            ctx.eval::<rquickjs::Coerced<String>, _>("JSON.stringify(codes)")
+                .map(|s| s.0)
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&codes).unwrap(),
+        json!({ "head": "Cancelled", "chunk": "Cancelled", "drain": "Cancelled" })
+    );
+
+    // Admit handles across every service family, then retire and drop Rc<Work> completely.
+    engine
+        .with_context(|ctx| {
+            ctx.eval::<(), _>(
+                r#"
+                {
+                    const s = __zguiServices;
+                    const asset = s.readTextAsset('test.txt');
+                    const img = s.registerImagePixels(new Uint8Array([1, 2, 3, 255]), 1, 1);
+                    const clip = s.readClipboardText();
+                    const fonts = s.listFontFamilies();
+                    const http = s.httpRequest({ url: 'https://api.example.com/post-drop', method: 'GET' });
+                    const sse = s.openEventStream({ url: 'https://api.example.com/sse' }, { onMessage() {} });
+                    const ws = s.connectWebSocket({ url: 'wss://api.example.com/ws' }, { onMessage() {} });
+                    const sock = s.connectUnixSocket(s.getAuthorizedEndpoint('peer'), { framing: 'line', onMessage() {} });
+                    const cmdBuf = s.spawnCommand('slow-cmd', []);
+                    const cmdStream = s.spawnCommand('stream-cmd', [], { stream: true });
+                    const unsubCtl = s.onControlMessage(() => 'ok');
+                    const db = s.openDatabase('app');
+                    const sql = db.query('SELECT 1');
+                    const filesReq = s.listBookmarks();
+                    const dir = s.openSystemDirectory('/data');
+                    const sysReq = s.readSystemFileText({ dir, relativePath: 'a' });
+                    globalThis.cleanups = [
+                        () => asset.cancel(),
+                        () => img.release(),
+                        () => clip.cancel(),
+                        () => fonts.cancel(),
+                        () => http.cancel(),
+                        () => sse.close(),
+                        () => ws.close(1000, 'bye'),
+                        () => sock.close(),
+                        () => cmdBuf.cancel(),
+                        () => cmdStream.cancel(),
+                        () => cmdStream.kill(),
+                        () => unsubCtl(),
+                        () => sql.cancel(),
+                        () => db.close(),
+                        () => filesReq.cancel(),
+                        () => sysReq.cancel(),
+                        () => dir.close(),
+                    ];
+                }
+                "#,
+            )
+        })
+        .unwrap();
+
+    work.finish_stop();
+    drop(work);
+
+    let (invoked, has_exc) = engine
+        .with_context(|ctx| {
+            let count: i32 = ctx.eval(
+                r#"
+                let ran = 0;
+                for (let pass = 0; pass < 2; pass++) {
+                    for (const fn of globalThis.cleanups) {
+                        fn();
+                        ran++;
+                    }
+                }
+                ran
+                "#,
+            )?;
+            Ok((count, ctx.has_exception()))
+        })
+        .unwrap();
+    assert_eq!(invoked, 34);
+    assert!(
+        !has_exc,
+        "post-drop cleanup left a dangling JS exception on Ctx"
+    );
+}
+
+#[test]
+fn phase_stepping_rotates_fairly_within_fast_completions_and_host_io() {
+    let package = crate::test_package::Fixture::new(
+        "export const hostApiVersion = 1; export function mount() { return () => {}; }",
+        "",
+    )
+    .with_capabilities({
+        let caps: Capabilities = serde_json::from_value(json!({
+            "clipboard": { "read": true },
+            "files": { "allowBookmarks": true },
+            "sqlite": { "databases": ["app"] },
+            "namedSockets": ["peer"]
+        }))
+        .unwrap();
+        caps.validate().unwrap();
+        caps
+    })
+    .package();
+    let socket_events: Vec<Value> = (0..32)
+        .map(|i| json!({ "kind": "message", "atMs": 0, "text": format!("m{i}") }))
+        .collect();
+    let definition: FixtureDefinition = serde_json::from_value(json!({
+        "schemaVersion": 1,
+        "id": "intra-phase-fairness",
+        "runtimeEnvironment": { "namedSockets": { "peer": "/run/peer" } },
+        "events": [],
+        "services": {
+            "assets": {
+                "provider": "mock-text-assets-v1",
+                "latencyMs": 0,
+                "initialState": { "assets": { "test.txt": {} } }
+            },
+            "sockets": [{
+                "path": "/run/peer",
+                "framing": "line",
+                "send": [],
+                "events": socket_events
+            }]
+        }
+    }))
+    .unwrap();
+    let environment = Environment::new(Arc::new(VirtualClock::new()), Some(0), 0);
+    let runtime = FixtureRuntime::new(definition, environment);
+    let resolved = runtime
+        .resolve_capabilities(&package.manifest.capabilities)
+        .unwrap();
+    let mut session = Session::from_work(WorkSession {
+        package: Some(package),
+        capabilities: Arc::new(
+            serde_json::from_value::<Capabilities>(json!({
+                "clipboard": { "read": true },
+                "files": { "allowBookmarks": true },
+                "sqlite": { "databases": ["app"] },
+                "namedSockets": ["peer"]
+            }))
+            .unwrap(),
+        ),
+        generation: 7,
+        assets: AssetSource::Fixture(runtime.clone()),
+        fonts: zgui::app::Fonts::shipped_only(),
+        offscreen_capture_supported: false,
+        resolved,
+        launch: Default::default(),
+    });
+    session.work.mounted();
+    session.script(PRELUDE);
+
+    let clipboard = MemoryClipboard::default();
+    let (clip_tx, clip_rx) = std::sync::mpsc::channel();
+    clipboard.attach_waker(Arc::new(ChannelWaker(clip_tx)));
+    clipboard
+        .write(
+            ClipboardKind::Standard,
+            ClipboardData::Text("clip-ok".into()),
+            Default::default(),
+        )
+        .unwrap();
+    session.script(
+        r#"
+        done.assets = 0;
+        for (let i = 0; i < 32; i++) {
+            s.readTextAsset('test.txt').promise.then(() => { done.assets++; });
+        }
+        track('clip', s.readClipboardText());
+        track('fonts', s.listFontFamilies(), list => Array.isArray(list));
+        'queued-fast';
+        "#,
+    );
+    session.work.drain_clipboard(&clipboard);
+    let WakeReason::ClipboardRead { serial, result } = clip_rx.recv_timeout(DEADLINE).unwrap()
+    else {
+        panic!("expected clipboard read completion")
+    };
+    session.work.finish_clipboard_read(serial, result);
+    runtime.release_due().unwrap();
+
+    // Only 4 steps of FastCompletions must interleave assets, clipboard, and fonts rather than
+    // draining all 32 asset completions first.
+    for _ in 0..4 {
+        session
+            .engine
+            .with_context(|ctx| {
+                session
+                    .work
+                    .step_phase(crate::work::WorkPhase::FastCompletions, &ctx)
+            })
+            .unwrap();
+    }
+    session.jobs();
+    let fast_snapshot: Value =
+        serde_json::from_str(&session.script("JSON.stringify(done)")).unwrap();
+    assert_eq!(fast_snapshot["clip"], "clip-ok");
+    assert_eq!(fast_snapshot["fonts"], true);
+    assert!(
+        fast_snapshot["assets"].as_u64().unwrap() <= 2,
+        "expected asset flood not to monopolize FastCompletions: {fast_snapshot}"
+    );
+
+    // Drain remaining fast completions before testing HostIo fairness.
+    while session
+        .work
+        .has_phase_work(crate::work::WorkPhase::FastCompletions)
+    {
+        session
+            .engine
+            .with_context(|ctx| {
+                session
+                    .work
+                    .step_phase(crate::work::WorkPhase::FastCompletions, &ctx)
+            })
+            .unwrap();
+    }
+    session.jobs();
+
+    session.script(
+        r#"
+        done.sock = 0;
+        globalThis.sock = s.connectUnixSocket(s.getAuthorizedEndpoint('peer'), {
+            framing: 'line',
+            onMessage() { done.sock++; },
+        });
+        globalThis.db = s.openDatabase('app');
+        track('sql', db.query('SELECT 42 AS answer'), rows => rows[0].answer);
+        track('bookmarks', s.listBookmarks(), list => list.length);
+        'queued-io';
+        "#,
+    );
+    runtime.release_due().unwrap();
+    let wait_end = Instant::now() + DEADLINE;
+    while !session.work.sqlite.has_events() {
+        assert!(
+            Instant::now() < wait_end,
+            "timed out waiting for SQLite worker completion"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    // 4 steps of HostIo must interleave external socket flood, sqlite, and files.
+    for _ in 0..4 {
+        session
+            .engine
+            .with_context(|ctx| {
+                session
+                    .work
+                    .step_phase(crate::work::WorkPhase::HostIo, &ctx)
+            })
+            .unwrap();
+    }
+    session.jobs();
+    let io_snapshot: Value = serde_json::from_str(&session.script("JSON.stringify(done)")).unwrap();
+    assert_eq!(io_snapshot["sql"], 42);
+    assert_eq!(io_snapshot["bookmarks"], 0);
+    assert!(
+        io_snapshot["sock"].as_u64().unwrap() <= 2,
+        "expected socket flood not to monopolize HostIo: {io_snapshot}"
+    );
+    session.script("sock.close(); db.close(); 'closed'");
 }

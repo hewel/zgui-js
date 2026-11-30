@@ -1,50 +1,9 @@
 import type { DroppedFileHandle, DroppedSystemEntry, NativeNode } from "@hewel/zgui/dnd";
 import type { FileHandle } from "./files.js";
 import type { SystemEntryRef } from "./system-files.js";
-import { ownedRead } from "./owned-read.js";
+import { host, owned, ownedCoercedRead, ownedRequest } from "./lifecycle.js";
 import type { FrameStreamHandle } from "@hewel/zgui/frame-stream";
 export type { FrameStreamHandle } from "@hewel/zgui/frame-stream";
-
-import { getOwner, onCleanup } from "#solid";
-
-// The native host installs this before evaluation; functions resolve it lazily.
-declare const globalThis: {
-  readonly __zguiServices: {
-    readTextAsset(path: string): HostRequest<string>;
-    registerImageAsset(path: string): ImageHandle;
-    registerImageBytes(bytes: Uint8Array): ImageHandle;
-    registerImagePixels(
-      bytes: Uint8Array,
-      width: number,
-      height: number,
-      options?: ImagePixelsOptions,
-    ): ImageHandle;
-    getResolvedCapabilities(): ResolvedCapabilities;
-    getAuthorizedImagePrefix(name: string): string | null;
-    getAuthorizedEndpoint(name: string): string | null;
-    connectUnixSocket(path: string, options: UnixSocketOptions): UnixSocket;
-    spawnCommand(
-      program: string,
-      args: readonly string[],
-      options?: BufferedCommandOptions | StreamingCommandOptions,
-    ): HostRequest<CommandResult> | CommandStream;
-    onControlMessage(handler: ControlMessageHandler): () => void;
-    readClipboardText(): HostRequest<string | null>;
-    writeClipboardText(text: string, options?: ClipboardWriteOptions): HostRequest<void>;
-    readClipboardImage(): HostRequest<ImageHandle | null>;
-    readClipboardSystemEntries(): HostRequest<ClipboardSystemEntries | null>;
-    writeClipboardSystemEntries(
-      entries: readonly SystemEntryRef[],
-      options?: WriteClipboardSystemEntriesOptions,
-    ): HostRequest<void>;
-    writeClipboardImage(
-      source: Uint8Array | ImageHandle,
-      options?: ClipboardWriteOptions,
-    ): HostRequest<void>;
-    captureNodePng(node: NativeNode, options?: CaptureNodePngOptions): HostRequest<Uint8Array>;
-    listFontFamilies(): HostRequest<readonly FontFamilyInfo[]>;
-  };
-};
 
 /** A native service failure; codes are host-defined, not a closed enumeration. */
 export interface HostServiceError extends Error {
@@ -61,17 +20,17 @@ export type ResolvedCapabilities = {
 
 /** Return fresh copies of the session's resolved path declarations. */
 export function getResolvedCapabilities(): ResolvedCapabilities {
-  return globalThis.__zguiServices.getResolvedCapabilities();
+  return host().getResolvedCapabilities();
 }
 
 /** Return a declared image directory, or null if unbound. Undeclared names throw E_CAPABILITY. */
 export function getAuthorizedImagePrefix(name: string): string | null {
-  return globalThis.__zguiServices.getAuthorizedImagePrefix(name);
+  return host().getAuthorizedImagePrefix(name);
 }
 
 /** Return a declared endpoint, or null if unbound. Undeclared names throw E_CAPABILITY. */
 export function getAuthorizedEndpoint(name: string): string | null {
-  return globalThis.__zguiServices.getAuthorizedEndpoint(name);
+  return host().getAuthorizedEndpoint(name);
 }
 
 /** A host-owned asynchronous operation; cancellation does not return a Promise. */
@@ -106,7 +65,7 @@ export interface ImagePixelsOptions {
  * Call during mount, a lifecycle callback or an event, never module evaluation.
  */
 export function readTextAsset(path: string): HostRequest<string> {
-  return globalThis.__zguiServices.readTextAsset(path);
+  return host().readTextAsset(path);
 }
 
 /**
@@ -114,20 +73,7 @@ export function readTextAsset(path: string): HostRequest<string> {
  * request automatically on owner cleanup without triggering strict rejection faults.
  */
 export function loadTextAsset(path: string): Promise<string> {
-  const request = readTextAsset(path);
-  let cancelled = false;
-  if (getOwner()) {
-    onCleanup(() => {
-      cancelled = true;
-      request.cancel();
-    });
-  }
-  return request.promise.catch((reason: unknown) => {
-    if (cancelled && reason instanceof Error && "code" in reason && reason.code === "Cancelled") {
-      return "";
-    }
-    throw reason;
-  });
+  return ownedCoercedRead(readTextAsset(path), "");
 }
 
 /**
@@ -135,12 +81,11 @@ export function loadTextAsset(path: string): Promise<string> {
  * Call during mount, a lifecycle callback or an event. Release the handle explicitly.
  */
 export function registerImageAsset(path: string): ImageHandle {
-  return globalThis.__zguiServices.registerImageAsset(path);
+  return host().registerImageAsset(path);
 }
 
 function releaseWithOwner(handle: ImageHandle): ImageHandle {
-  if (getOwner()) onCleanup(() => handle.release());
-  return handle;
+  return owned(handle, image => image.release());
 }
 
 /** Register an image asset, releasing it automatically if called inside a Solid owner. */
@@ -150,7 +95,7 @@ export function loadImageAsset(path: string): ImageHandle {
 
 /** Copy encoded image bytes into the session. Release the returned handle explicitly. */
 export function registerImageBytes(bytes: Uint8Array): ImageHandle {
-  return globalThis.__zguiServices.registerImageBytes(bytes);
+  return host().registerImageBytes(bytes);
 }
 
 /** Register image bytes, releasing the handle automatically inside a Solid owner. */
@@ -169,7 +114,7 @@ export function registerImagePixels(
   height: number,
   options?: ImagePixelsOptions,
 ): ImageHandle {
-  return globalThis.__zguiServices.registerImagePixels(bytes, width, height, options);
+  return host().registerImagePixels(bytes, width, height, options);
 }
 
 /** Register RGBA8 pixels, releasing the handle automatically inside a Solid owner. */
@@ -229,11 +174,7 @@ export interface UnixSocket {
 
 /** Connect to a manifest-allowed Unix socket; a Solid owner closes it on cleanup. */
 export function connectUnixSocket(path: string, options: UnixSocketOptions): UnixSocket {
-  const socket = globalThis.__zguiServices.connectUnixSocket(path, options);
-  if (getOwner()) {
-    onCleanup(() => socket.close());
-  }
-  return socket;
+  return owned(host().connectUnixSocket(path, options), socket => socket.close());
 }
 
 /** Captured output and exit code; status is null if the process did not exit normally. */
@@ -287,15 +228,8 @@ export function spawnCommand(
   args: readonly string[],
   options?: BufferedCommandOptions | StreamingCommandOptions,
 ): HostRequest<CommandResult> | CommandStream {
-  const command = globalThis.__zguiServices.spawnCommand(program, args, options);
-  if (getOwner()) {
-    onCleanup(() => {
-      // Observe owner cancellation without replacing the caller's promise or handling it early.
-      if ("promise" in command) void command.promise.catch(() => {});
-      command.cancel();
-    });
-  }
-  return command;
+  const command = host().spawnCommand(program, args, options);
+  return "promise" in command ? ownedRequest(command) : owned(command, stream => stream.cancel());
 }
 
 /** Data that can be encoded as JSON in a control reply. */
@@ -312,11 +246,7 @@ export type ControlMessageHandler = (args: readonly string[]) => JsonValue | und
 
 /** Subscribe to control messages; returns an unsubscribe function and registers owner cleanup. */
 export function onControlMessage(handler: ControlMessageHandler): () => void {
-  const unsubscribe = globalThis.__zguiServices.onControlMessage(handler);
-  if (getOwner()) {
-    onCleanup(unsubscribe);
-  }
-  return unsubscribe;
+  return owned(host().onControlMessage(handler));
 }
 
 /** Options controlling how a clipboard write is advertised to desktop clipboard managers. */
@@ -332,7 +262,7 @@ export interface ClipboardWriteOptions {
  * Resolves to `null` when the clipboard is empty or holds no text representation.
  */
 export function readClipboardText(): HostRequest<string | null> {
-  return globalThis.__zguiServices.readClipboardText();
+  return host().readClipboardText();
 }
 
 /**
@@ -340,20 +270,7 @@ export function readClipboardText(): HostRequest<string | null> {
  * automatically on owner cleanup without triggering strict unhandled-rejection faults.
  */
 export function clipboardReadText(): Promise<string | null> {
-  const request = readClipboardText();
-  let cancelled = false;
-  if (getOwner()) {
-    onCleanup(() => {
-      cancelled = true;
-      request.cancel();
-    });
-  }
-  return request.promise.catch((reason: unknown) => {
-    if (cancelled && reason instanceof Error && "code" in reason && reason.code === "Cancelled") {
-      return null;
-    }
-    throw reason;
-  });
+  return ownedCoercedRead(readClipboardText(), null);
 }
 
 /** Write plain UTF-8 text to the system clipboard. Allowed without extra read capability. */
@@ -361,7 +278,7 @@ export function writeClipboardText(
   text: string,
   options?: ClipboardWriteOptions,
 ): HostRequest<void> {
-  return globalThis.__zguiServices.writeClipboardText(text, options);
+  return host().writeClipboardText(text, options);
 }
 
 /**
@@ -370,7 +287,7 @@ export function writeClipboardText(
  * Release the returned handle explicitly when finished.
  */
 export function readClipboardImage(): HostRequest<ImageHandle | null> {
-  return globalThis.__zguiServices.readClipboardImage();
+  return host().readClipboardImage();
 }
 
 /**
@@ -378,7 +295,7 @@ export function readClipboardImage(): HostRequest<ImageHandle | null> {
  * reads and releasing any resolved `ImageHandle` on owner cleanup.
  */
 export function clipboardReadImage(): Promise<ImageHandle | null> {
-  return ownedRead(readClipboardImage(), handle => handle.release());
+  return ownedCoercedRead(readClipboardImage(), null, handle => handle.release());
 }
 
 /** Write PNG image bytes or a live `ImageHandle` to the system clipboard. */
@@ -386,7 +303,7 @@ export function writeClipboardImage(
   source: Uint8Array | ImageHandle,
   options?: ClipboardWriteOptions,
 ): HostRequest<void> {
-  return globalThis.__zguiServices.writeClipboardImage(source, options);
+  return host().writeClipboardImage(source, options);
 }
 
 export type ClipboardFileAction = "copy" | "cut";
@@ -402,12 +319,12 @@ export interface WriteClipboardSystemEntriesOptions extends ClipboardWriteOption
 
 /** Read scoped clipboard entries; release them with `entry.dir.close()`. Cut grants no write access. */
 export function readClipboardSystemEntries(): HostRequest<ClipboardSystemEntries | null> {
-  return globalThis.__zguiServices.readClipboardSystemEntries();
+  return host().readClipboardSystemEntries();
 }
 
 /** Read clipboard entries, cancelling and closing them when the caller's Solid owner is disposed. */
 export function clipboardReadSystemEntries(): Promise<ClipboardSystemEntries | null> {
-  return ownedRead(readClipboardSystemEntries(), selection => {
+  return ownedCoercedRead(readClipboardSystemEntries(), null, selection => {
     for (const entry of selection.entries) entry.dir.close();
   });
 }
@@ -417,7 +334,7 @@ export function writeClipboardSystemEntries(
   entries: readonly SystemEntryRef[],
   options?: WriteClipboardSystemEntriesOptions,
 ): HostRequest<void> {
-  return globalThis.__zguiServices.writeClipboardSystemEntries(entries, options);
+  return host().writeClipboardSystemEntries(entries, options);
 }
 
 /** Options controlling runtime offscreen node PNG capture (`captureNodePng`). */
@@ -435,7 +352,7 @@ export function captureNodePng(
   node: NativeNode,
   options?: CaptureNodePngOptions,
 ): HostRequest<Uint8Array> {
-  return globalThis.__zguiServices.captureNodePng(node, options);
+  return host().captureNodePng(node, options);
 }
 
 /** Metadata for one face within an enumerated font family. */
@@ -456,7 +373,7 @@ export interface FontFamilyInfo {
  * sorted lexicographically by `family`.
  */
 export function listFontFamilies(): HostRequest<readonly FontFamilyInfo[]> {
-  return globalThis.__zguiServices.listFontFamilies();
+  return host().listFontFamilies();
 }
 
 export { openDatabase, openKvStore } from "./sqlite.js";
