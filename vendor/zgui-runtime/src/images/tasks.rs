@@ -3,7 +3,10 @@ use super::*;
 use std::{collections::BTreeMap, sync::mpsc};
 use std::io;
 
-use crate::image_policy::files::{self, FileAccess};
+use crate::image_policy::{
+    BlobEntry,
+    files::{self, FileAccess},
+};
 
 use super::input::Input;
 
@@ -123,8 +126,18 @@ impl Tasks {
                 access @ FileAccess::Live(_) => Input::External(access.clone()),
                 access => access.fixture(uri).map_or_else(|| Input::Denied(files::denied(uri)), Input::Dynamic),
             },
-            SourceKey::Blob(uri) => self.policy.blobs.as_ref().and_then(|blobs| blobs.lookup(uri))
-                .map_or_else(|| Input::Denied(missing_blob(uri)), Input::Dynamic),
+            SourceKey::Blob(uri) => {
+                match self
+                    .policy
+                    .blobs
+                    .as_ref()
+                    .and_then(|blobs| blobs.lookup_entry(uri))
+                {
+                    Some(BlobEntry::Encoded(bytes)) => Input::Dynamic(bytes),
+                    Some(BlobEntry::RawRgba(blob)) => Input::RawRgba(blob),
+                    None => Input::Denied(missing_blob(uri)),
+                }
+            }
             SourceKey::Path(name) => match &self.policy.assets {
                 None => Input::UnrestrictedPath,
                 Some(assets) => assets.get(name).filter(|_| canonical_source(name)).cloned()
@@ -231,6 +244,50 @@ pub(super) fn missing_blob(uri: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_rgba_probes_without_a_header_and_decodes_in_atlas_format_until_revoked() {
+        use crate::ImageBlobs;
+        use zgui_image::{DecodeError, Limits};
+
+        let blobs = ImageBlobs::new(1);
+        let tasks = Tasks::new(crate::ImagePolicy::package_assets([]).with_blobs(blobs.clone()));
+        let expected = [128, 1, 0, 128, 0, 0, 0, 0, 12, 34, 56, 255];
+        for (pixels, premultiplied) in [
+            ([255, 2, 0, 128, 23, 45, 67, 0, 12, 34, 56, 255], false),
+            (expected, true),
+        ] {
+            let src = blobs
+                .register_raw_rgba(3, 1, Arc::from(pixels), premultiplied)
+                .unwrap();
+            let key = SourceKey::of(&src);
+            assert!(blobs.lookup(&src).is_none(), "raw pixels are not encoded bytes");
+
+            let probed = tasks
+                .input(&key)
+                .probe(&src, Limits::default(), None)
+                .unwrap();
+            assert_eq!((probed.size.width, probed.size.height), (3, 1));
+            assert!(!probed.scalable);
+            let decoded = tasks
+                .input(&key)
+                .decode(&src, 1, Limits::default(), None)
+                .unwrap();
+            assert_eq!(
+                decoded.size, probed.size,
+                "raw pixels retain their native extent"
+            );
+            assert_eq!(decoded.texels.as_slice(), expected);
+
+            assert!(blobs.release(&src));
+            assert!(!blobs.release(&src));
+            assert!(tasks.blobs_were_revoked());
+            assert!(matches!(
+                tasks.input(&key).probe(&src, Limits::default(), None),
+                Err(DecodeError::Io(error)) if error.kind() == io::ErrorKind::NotFound
+            ));
+        }
+    }
 
     #[test]
     fn delayed_real_decodes_publish_as_one_complete_launch_ordered_batch() {

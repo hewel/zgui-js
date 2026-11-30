@@ -805,6 +805,43 @@ impl Work {
             ),
         )?;
         let weak = Rc::downgrade(self);
+        services.set(
+            "registerImagePixels",
+            Func::from(
+                move |ctx: Ctx<'js>,
+                      bytes: Opt<Value<'js>>,
+                      width: Opt<Value<'js>>,
+                      height: Opt<Value<'js>>,
+                      options: Opt<Value<'js>>,
+                      extra: Opt<Value<'js>>| {
+                    let owner = owner(&weak, &ctx)?;
+                    owner.require_creation(&ctx)?;
+                    let (Some(bytes), Some(width), Some(height), None) =
+                        (bytes.0, width.0, height.0, extra.0)
+                    else {
+                        return Err(Exception::throw_type(
+                            &ctx,
+                            "registerImagePixels requires a Uint8Array, width, height, and optional options",
+                        ));
+                    };
+                    let width = raw_image_dimension(&ctx, &width)?;
+                    let height = raw_image_dimension(&ctx, &height)?;
+                    let len = ImageBlobs::raw_rgba_len(width, height).ok_or_else(|| {
+                        Exception::throw_range(&ctx, "image dimensions must be between 1 and 8192")
+                    })?;
+                    // Options can run JS getters. Read them before taking a view of the buffer
+                    // or checking the remaining budget.
+                    let premultiplied = raw_image_premultiplied(&ctx, options.0)?;
+                    let (pixels, lease) = owner.direct_image_bytes(&ctx, bytes, Some(len))?;
+                    owner.create_image_handle(&ctx, lease, || {
+                        owner
+                            .image_blobs
+                            .register_raw_rgba(width, height, pixels, premultiplied)
+                    })
+                },
+            ),
+        )?;
+        let weak = Rc::downgrade(self);
         services.prop(
             "getResolvedCapabilities",
             data_property(Func::from(move |ctx: Ctx<'js>| {
@@ -1036,6 +1073,16 @@ impl Work {
         ctx: &Ctx<'js>,
         value: Value<'js>,
     ) -> rquickjs::Result<Object<'js>> {
+        let (bytes, lease) = self.direct_image_bytes(ctx, value, None)?;
+        self.image_handle(ctx, bytes, lease)
+    }
+
+    fn direct_image_bytes<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        value: Value<'js>,
+        expected_len: Option<usize>,
+    ) -> rquickjs::Result<(Arc<[u8]>, ImageLease)> {
         let view = TypedArray::<u8>::from_value(value)
             .map_err(|_| Exception::throw_type(ctx, "image bytes must be a Uint8Array"))?;
         // Use the intrinsic view length: TypedArray::len reads a shadowable JS property.
@@ -1051,6 +1098,12 @@ impl Work {
                 ));
             }
         };
+        if expected_len.is_some_and(|expected| expected != raw.len()) {
+            return Err(Exception::throw_range(
+                ctx,
+                "RGBA8 image bytes must contain exactly four bytes per pixel",
+            ));
+        }
         let budget = self.direct_images.get();
         if budget.handles >= MAX_DIRECT_IMAGES || len > MAX_DIRECT_BYTES_PER_SESSION - budget.bytes
         {
@@ -1062,7 +1115,7 @@ impl Work {
         // SAFETY: the view keeps the backing buffer alive. Arc::from copies the
         // slice before any JS can run and mutate, resize, or detach the buffer.
         let bytes = Arc::from(unsafe { raw.as_ref() });
-        self.image_handle(ctx, bytes, ImageLease::Direct(len))
+        Ok((bytes, ImageLease::Direct(len)))
     }
 
     fn image_handle<'js>(
@@ -1071,10 +1124,17 @@ impl Work {
         bytes: Arc<[u8]>,
         lease: ImageLease,
     ) -> rquickjs::Result<Object<'js>> {
+        self.create_image_handle(ctx, lease, || self.register_image_bytes(bytes))
+    }
+
+    fn create_image_handle<'js>(
+        self: &Rc<Self>,
+        ctx: &Ctx<'js>,
+        lease: ImageLease,
+        register: impl FnOnce() -> std::io::Result<String>,
+    ) -> rquickjs::Result<Object<'js>> {
         let object = Object::new(ctx.clone())?;
-        let src = self
-            .register_image_bytes(bytes)
-            .map_err(|error| Exception::throw_range(ctx, &error.to_string()))?;
+        let src = register().map_err(|error| Exception::throw_range(ctx, &error.to_string()))?;
         let initialized = (|| {
             object.prop("src", data_property(src.as_str()))?;
             let id = src.clone();
@@ -1254,6 +1314,39 @@ pub(crate) fn service_error<'js>(
 // Define own data properties without invoking application-installed prototype setters.
 fn data_property<T>(value: T) -> Property<T> {
     Property::from(value).writable().enumerable().configurable()
+}
+
+fn raw_image_dimension(ctx: &Ctx<'_>, value: &Value<'_>) -> rquickjs::Result<u32> {
+    let number = value
+        .as_number()
+        .ok_or_else(|| Exception::throw_type(ctx, "image dimensions must be numbers"))?;
+    if !(1.0..=f64::from(u32::MAX)).contains(&number) || number.fract() != 0.0 {
+        return Err(Exception::throw_range(
+            ctx,
+            "image dimensions must be positive integers",
+        ));
+    }
+    Ok(number as u32)
+}
+
+fn raw_image_premultiplied<'js>(
+    ctx: &Ctx<'js>,
+    options: Option<Value<'js>>,
+) -> rquickjs::Result<bool> {
+    let Some(value) = options.filter(|value| !value.is_undefined()) else {
+        return Ok(false);
+    };
+    let object = value
+        .as_object()
+        .filter(|object| !object.is_array() && !object.is_function())
+        .ok_or_else(|| Exception::throw_type(ctx, "registerImagePixels options must be an object"))?;
+    let flag: Value<'js> = object.get("premultiplied")?;
+    if flag.is_undefined() {
+        return Ok(false);
+    }
+    flag.as_bool().ok_or_else(|| {
+        Exception::throw_type(ctx, "registerImagePixels options.premultiplied must be a boolean")
+    })
 }
 
 fn push_console_truncated(line: &mut String, text: &str) {

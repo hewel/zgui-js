@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, sync::{Arc, OnceLock}};
 mod blobs;
 pub(crate) mod files;
 
-pub use blobs::ImageBlobs;
+pub use blobs::{BlobEntry, ImageBlobs, RawRgbaBlob};
 use files::FileAccess;
 
 /// Font database bound to an [`ImagePolicy`] for rasterizing SVG `<text>` elements.

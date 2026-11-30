@@ -11,7 +11,7 @@ use resvg::{tiny_skia, usvg};
 use zgui_geom::{Device, Size};
 use zgui_image::{DecodeError, Decoded, Limits};
 
-use crate::image_policy::{SvgFonts, files::FileAccess};
+use crate::image_policy::{RawRgbaBlob, SvgFonts, files::FileAccess};
 
 /// Maximum decoded byte length of one embedded raster data URI inside an SVG.
 const MAX_SVG_EMBEDDED_BYTES: usize = 4 * 1024 * 1024;
@@ -28,6 +28,7 @@ pub(super) struct Probed {
 /// An owned worker job input; preparing it never touches the filesystem.
 pub(super) enum Input {
     Dynamic(Arc<[u8]>),
+    RawRgba(RawRgbaBlob),
     Package(Arc<[u8]>),
     Registered(Arc<Vec<u8>>),
     External(FileAccess),
@@ -72,6 +73,7 @@ impl Input {
             Self::UnrestrictedPath => zgui_image::probe_file(Path::new(name)).map(raster),
             Self::Package(bytes) => zgui_image::probe(&bytes).map(raster),
             Self::Registered(bytes) => zgui_image::probe(&bytes).map(raster),
+            Self::RawRgba(blob) => Ok(raster(Size::new(blob.width, blob.height))),
             input => input.with_bytes(name, probe),
         }
     }
@@ -93,6 +95,7 @@ impl Input {
             }
             Self::Package(bytes) => zgui_image::decode_scaled(&bytes, class, limits),
             Self::Registered(bytes) => zgui_image::decode_scaled(&bytes, class, limits),
+            Self::RawRgba(blob) => Ok(decode_raw_rgba(blob)),
             input => input.with_bytes(name, decode),
         }
     }
@@ -106,10 +109,39 @@ impl Input {
             Self::Dynamic(bytes) => work(&bytes),
             Self::External(files) => work(&files.read_live(name)?),
             Self::Denied(error) => Err(error.into()),
-            Self::Package(_) | Self::Registered(_) | Self::UnrestrictedPath => {
-                unreachable!("only dynamic sources use the SVG decoder")
+            Self::RawRgba(_) | Self::Package(_) | Self::Registered(_) | Self::UnrestrictedPath => {
+                unreachable!("this source does not use the dynamic byte decoder")
             }
         }
+    }
+}
+
+fn decode_raw_rgba(blob: RawRgbaBlob) -> Decoded {
+    let RawRgbaBlob {
+        width,
+        height,
+        pixels,
+        premultiplied,
+    } = blob;
+    // Decoded and the paint cache require Arc<Vec<u8>>, which cannot share an Arc<[u8]> allocation.
+    let texels = if premultiplied {
+        pixels.to_vec()
+    } else {
+        let mut texels = Vec::with_capacity(pixels.len());
+        for &[r, g, b, a] in pixels.as_chunks::<4>().0 {
+            // Match zgui-image: multiply the gamma-encoded bytes directly, rounding to nearest.
+            let mul = |channel| ((u16::from(channel) * u16::from(a) + 127) / 255) as u8;
+            texels.extend_from_slice(&if a == 255 {
+                [r, g, b, a]
+            } else {
+                [mul(r), mul(g), mul(b), a]
+            });
+        }
+        texels
+    };
+    Decoded {
+        size: Size::new(width, height),
+        texels: Arc::new(texels),
     }
 }
 

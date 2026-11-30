@@ -511,6 +511,90 @@ fn direct_image_bytes_bound_views_and_reclaim_session_capacity_on_release() {
 }
 
 #[test]
+fn raw_image_pixels_copy_the_view_and_share_the_direct_image_budget() {
+    use zgui::runtime::image_policy::BlobEntry;
+
+    let fixture = Fixture::new(r#"
+        export const hostApiVersion = 1;
+        export function mount() {
+            const { registerImagePixels: register, registerImageBytes: encoded } = __zguiServices;
+            const pixel = new Uint8Array(4);
+            const rejects = (type, fn) => {
+                try { fn(); }
+                catch (error) { if (error instanceof type) return; throw error; }
+                throw Error(`expected ${type.name}`);
+            };
+            rejects(TypeError, () => register(pixel, 1));
+            rejects(TypeError, () => register(new Uint8ClampedArray(4), 1, 1));
+            rejects(TypeError, () => register(pixel, '1', 1));
+            rejects(TypeError, () => register(pixel, 1, 1, { premultiplied: 'true' }));
+            rejects(TypeError, () => register(pixel, 1, 1, undefined, undefined));
+            rejects(TypeError, () => {
+                const view = new Uint8Array(4);
+                register(view, 1, 1, { get premultiplied() { view.buffer.transfer(); return true; } });
+            });
+            for (const [width, height] of [[0, 1], [1, 8193], [1, -1], [1.5, 1], [NaN, 1], [1, 2]]) {
+                rejects(RangeError, () => register(pixel, width, height));
+            }
+            rejects(RangeError, () => register(new Uint8Array(8 * 1024 * 1025), 2048, 1025));
+
+            const full = new Uint8Array(8 * 1024 * 1024);
+            const images = Array.from({ length: 7 }, () => encoded(full));
+            const raw = register(full, 2048, 1024);
+            rejects(RangeError, () => register(pixel, 1, 1));
+            rejects(RangeError, () => encoded(pixel));
+            raw.release();
+            raw.release();
+            images.push(encoded(full));
+            rejects(RangeError, () => register(pixel, 1, 1));
+            for (const handle of images) handle.release();
+
+            const small = Array.from({ length: 63 }, () => encoded(pixel));
+            const backing = new Uint8Array([99, 10, 20, 30, 128, 99]);
+            globalThis.rawImage = register(backing.subarray(1, 5), 1, 1, { premultiplied: true });
+            backing.fill(0);
+            rejects(RangeError, () => register(pixel, 1, 1));
+            rejects(RangeError, () => encoded(pixel));
+            for (const handle of small) handle.release();
+            return () => rawImage.release();
+        }
+    "#, "");
+    let native = Native::new();
+    let session = native
+        .preview(
+            fixture.package(),
+            RuntimeLimits {
+                entry_timeout: Duration::from_secs(2),
+                ..RuntimeLimits::default()
+            },
+            Rc::new(Cell::new(Instant::now() + Duration::from_secs(10))),
+        )
+        .expect("prepare raw image registration");
+    session.mount().expect("validate raw image admission and budgets");
+    let src = session
+        .engine
+        .borrow_mut()
+        .as_mut()
+        .unwrap()
+        .evaluate_script("rawImage.src")
+        .unwrap();
+    let Some(BlobEntry::RawRgba(image)) = session.image_blobs().lookup_entry(&src) else {
+        panic!("the returned source must resolve to the registered raw image");
+    };
+    assert_eq!((image.width, image.height), (1, 1));
+    assert!(image.premultiplied);
+    assert_eq!(image.pixels.as_ref(), [10, 20, 30, 128]);
+    let report = session.retire();
+    assert!(report.failure.is_none());
+    assert_eq!(report.before.image_handles, 1);
+    assert_eq!(
+        report.counts.image_handles, 0,
+        "cleanup released the remaining handle"
+    );
+    assert!(session.image_blobs().lookup_entry(&src).is_none());
+}
+
+#[test]
 fn image_handles_release_during_cleanup_and_remaining_handles_are_reported_then_cleared() {
     let fixture = Fixture::new(r#"
         export const hostApiVersion = 1;

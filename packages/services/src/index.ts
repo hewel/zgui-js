@@ -13,6 +13,12 @@ declare const globalThis: {
     readTextAsset(path: string): HostRequest<string>;
     registerImageAsset(path: string): ImageHandle;
     registerImageBytes(bytes: Uint8Array): ImageHandle;
+    registerImagePixels(
+      bytes: Uint8Array,
+      width: number,
+      height: number,
+      options?: ImagePixelsOptions,
+    ): ImageHandle;
     getResolvedCapabilities(): ResolvedCapabilities;
     getAuthorizedImagePrefix(name: string): string | null;
     getAuthorizedEndpoint(name: string): string | null;
@@ -87,6 +93,12 @@ export interface ImageHandle {
   release(): void;
 }
 
+/** Alpha representation of tightly packed, gamma-encoded sRGB RGBA8 pixels. */
+export interface ImagePixelsOptions {
+  /** True if alpha has already been multiplied into the encoded RGB bytes. Defaults to false. */
+  readonly premultiplied?: boolean;
+}
+
 /**
  * Read a manifest-declared UTF-8 asset relative to the active application package.
  * Invalid arguments, non-canonical paths and undeclared assets throw synchronously.
@@ -144,6 +156,30 @@ export function registerImageBytes(bytes: Uint8Array): ImageHandle {
 /** Register image bytes, releasing the handle automatically inside a Solid owner. */
 export function loadImageBytes(bytes: Uint8Array): ImageHandle {
   return releaseWithOwner(registerImageBytes(bytes));
+}
+
+/**
+ * Copy tightly packed top-row-first RGBA8 pixels (width/height in 1..=8192, length = width × height × 4).
+ * Shares registerImageBytes limits (8 MiB/view, 64 handles and 64 MiB/session); release explicitly.
+ * Use the returned handle as an image source, not as encoded image data.
+ */
+export function registerImagePixels(
+  bytes: Uint8Array,
+  width: number,
+  height: number,
+  options?: ImagePixelsOptions,
+): ImageHandle {
+  return globalThis.__zguiServices.registerImagePixels(bytes, width, height, options);
+}
+
+/** Register RGBA8 pixels, releasing the handle automatically inside a Solid owner. */
+export function loadImagePixels(
+  bytes: Uint8Array,
+  width: number,
+  height: number,
+  options?: ImagePixelsOptions,
+): ImageHandle {
+  return releaseWithOwner(registerImagePixels(bytes, width, height, options));
 }
 
 /** Callbacks and wire framing for an allowed Unix domain socket. */
