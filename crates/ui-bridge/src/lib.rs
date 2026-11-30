@@ -1920,6 +1920,60 @@ impl UiBridge {
             Ok::<bool, rquickjs::Error>(bridge.host.precedes(first, second))
         }))?;
         let weak = Rc::downgrade(self);
+        api.set("setTransformOverride", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>, value: Value<'js>| {
+            let bridge = owner(&weak, &ctx)?;
+            let handle = node.borrow().handle;
+            let (dom, native) = {
+                let registry = bridge.registry.borrow();
+                (registry.dom_handle(), registry.native(handle).map_err(|e| host_error(&ctx, e))?)
+            };
+            let override_ = if value.is_null() || value.is_undefined() {
+                None
+            } else {
+                let obj = value.into_object().ok_or_else(|| {
+                    Exception::throw_type(&ctx, "setTransformOverride requires { x, y, scale } or null")
+                })?;
+                let x: f64 = obj.get("x").map_err(|_| Exception::throw_type(&ctx, "transform override x must be a number"))?;
+                let y: f64 = obj.get("y").map_err(|_| Exception::throw_type(&ctx, "transform override y must be a number"))?;
+                let scale: f64 = obj.get("scale").map_err(|_| Exception::throw_type(&ctx, "transform override scale must be a number"))?;
+                let Some(override_) = zgui::vocab::TransformOverride::new(
+                    x as f32,
+                    y as f32,
+                    scale as f32,
+                ) else {
+                    return Err(Exception::throw_range(
+                        &ctx,
+                        "transform override x, y must be finite f32 numbers and scale must be a finite positive f32 number",
+                    ));
+                };
+                Some(override_)
+            };
+            dom.set_transform_override(native, override_);
+            Ok::<(), rquickjs::Error>(())
+        }))?;
+        let weak = Rc::downgrade(self);
+        api.set("setSurfaceCache", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>, enabled: bool| {
+            let bridge = owner(&weak, &ctx)?;
+            let handle = node.borrow().handle;
+            let (dom, native) = {
+                let registry = bridge.registry.borrow();
+                (registry.dom_handle(), registry.native(handle).map_err(|e| host_error(&ctx, e))?)
+            };
+            dom.set_surface_cache(native, enabled);
+            Ok::<(), rquickjs::Error>(())
+        }))?;
+        let weak = Rc::downgrade(self);
+        api.set("invalidateSurfaceCache", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>| {
+            let bridge = owner(&weak, &ctx)?;
+            let handle = node.borrow().handle;
+            let (dom, native) = {
+                let registry = bridge.registry.borrow();
+                (registry.dom_handle(), registry.native(handle).map_err(|e| host_error(&ctx, e))?)
+            };
+            dom.invalidate_surface_cache(native);
+            Ok::<(), rquickjs::Error>(())
+        }))?;
+        let weak = Rc::downgrade(self);
         api.set("clearRoot", Func::from(move |ctx: Ctx<'js>, root: Class<'js, NativeNode>| {
             let bridge = owner(&weak, &ctx)?;
             bridge.require_turn(&ctx)?;

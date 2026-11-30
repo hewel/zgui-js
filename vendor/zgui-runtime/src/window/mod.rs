@@ -33,6 +33,7 @@ pub mod scroll;
 mod secure;
 mod select;
 mod sheets;
+pub(crate) mod surface_cache;
 mod surface_focus;
 pub mod text_aa;
 mod value;
@@ -206,6 +207,8 @@ pub struct Window {
     inert_seen: u64,
     /// Whether an inertness change owes a stationary-pointer re-hit even without geometry changes.
     inert_rehit_owed: bool,
+    /// Whether an imperative transform override moved a coordinate system in place this frame.
+    imperative_space_moved: bool,
     /// Suppresses a stale queued `ImeEvent::Commit` belonging to a composition abandoned by inert
     /// focus evacuation so it cannot be redirected into whatever gained focus next.
     drop_abandoned_ime_commit: bool,
@@ -267,6 +270,8 @@ pub struct Window {
     scene: Scene,
     /// The paint stage's state between frames.
     painter: Painter,
+    /// Per-window container GPU surface-cache invalidation and post-settle refresh state.
+    surface_cache: crate::window::surface_cache::SurfaceCacheTracker,
     /// Whether every replayed range is checked against the cache holding the rasters it draws.
     ///
     /// See [`Window::set_verify_replays`]. It is read once per frame and passed into the walk,
@@ -390,6 +395,8 @@ pub struct Window {
     panning: Vec<zgui_dom::NodeKey>,
     /// The pointer whose drag `panning` follows.
     panning_pointer: Option<zgui_vocab::PointerId>,
+    /// The target node latched when an active pinch gesture began.
+    pinch_target: Option<zgui_dom::NodeKey>,
     /// The pointers released or cancelled since the commands were last carried out, whose
     /// captures end after those commands.
     lifted: Vec<zgui_vocab::PointerId>,
@@ -832,6 +839,7 @@ impl Window {
             rehit_seen: 0,
             inert_seen: 0,
             inert_rehit_owed: false,
+            imperative_space_moved: false,
             drop_abandoned_ime_commit: false,
             clicks: crate::window::clicks::ClickCount::default(),
             diff_scratch: zgui_layout::fragment::diff::DiffScratch::default(),
@@ -847,6 +855,7 @@ impl Window {
             hold_due: None,
             scene: Scene::new(),
             painter: Painter::new(),
+            surface_cache: crate::window::surface_cache::SurfaceCacheTracker::default(),
             verify_replays: zgui_layout::invariants::enabled(),
             check_spatial_dependencies: zgui_scene::invariant::enabled(),
             content: ContentCache::new(atlas_limits.with_soft_bytes(ATLAS_SOFT_BYTES)),
@@ -885,6 +894,7 @@ impl Window {
             scroll_frozen: false,
             panning: Vec::new(),
             panning_pointer: None,
+            pinch_target: None,
             lifted: Vec::new(),
             owed_scrolls: Vec::new(),
             carried_scrolls: Vec::new(),

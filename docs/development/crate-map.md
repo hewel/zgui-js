@@ -37,30 +37,34 @@ packages/ui (TSX / Solid 2.0 / styles.d.ts / primitives / components)
 
 ## Vendored Upstream Crates (`vendor/`)
 
-All 16 crates below are excluded from the root Cargo workspace (`Cargo.toml` `[workspace] exclude`) and wired via `[patch."https://github.com/zortax/zgui"]`. Run their tests with `bun run test:vendor` (or `bun run test:vendor <crate>`). Patch rationale and upstream provenance live in [`vendor/README.md`](../../vendor/README.md).
+All 20 crates below are excluded from the root Cargo workspace (`Cargo.toml` `[workspace] exclude`) and wired via `[patch."https://github.com/zortax/zgui"]`. Run their tests with `bun run test:vendor` (or `bun run test:vendor <crate>`). Patch rationale and upstream provenance live in [`vendor/README.md`](../../vendor/README.md).
 
-| Crate                                       | Owns                                                                          | Key entry files                                                                          |
-| ------------------------------------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `vendor/zgui-dom`                           | DOM arena, mutations, dirty propagation, effective inert predicate            | `src/arena/store.rs`, `src/mutate/edit/build.rs`, `src/mutate/edit/interaction.rs`       |
-| `vendor/zgui-input`                         | Hit-testing, pointer capture, gestures, IME state, focus order & focus traps  | `src/hit/mod.rs`, `src/focus/order.rs`, `src/focus/trap.rs`, `src/router/mod.rs`         |
-| `vendor/zgui-a11y`                          | AccessKit tree projection, incremental diffing, relations, inbound AT intents | `src/world.rs`, `src/build/mod.rs`, `src/project/children.rs`                            |
-| `vendor/zgui-style`                         | Stylo cascade, animations, native CSS profile                                 | `tests/stylex_profile.rs`                                                                |
-| `vendor/zgui-layout`                        | Box tree, layout, scroll regions, inline `TextMap`, fragment diff             | `src/boxtree/build.rs`, `src/inline/resolved.rs`, `src/fragment/diff/mod.rs`             |
-| `vendor/zgui-paint`                         | Style lowering, `clip-path`, vector/image emit, atlas cache, emit walk        | `src/lower/clip.rs`, `src/emit/vector/mod.rs`, `src/content/cache.rs`, `src/walk/mod.rs` |
-| `vendor/zgui-render-wgpu`                   | GPU composition, frame upload, Vulkan DMA-BUF import                          | `src/frame_texture.rs`, `src/dmabuf.rs`, `src/renderer/draw.rs`                          |
-| `vendor/zgui-scroll`                        | Scroll physics, chaining, overscroll                                          | `src/scroller/`                                                                          |
-| `vendor/zgui-text-parley`                   | Parley/fontique text shaping & CJK-safe glyph rasterization                   | `src/raster/glyphs.rs`, `src/shape/glyphs.rs`                                            |
-| `vendor/zgui-view` / `vendor/zgui-view-dom` | Reactive views & DOM observations                                             | `src/lib.rs`                                                                             |
-| `vendor/zgui-runtime`                       | Multi-surface loop, frame pipeline, caret/editing, document selection, images | `src/app.rs`, `src/window/frame.rs`, `src/window/caret.rs`, `src/window/doc_select.rs`   |
-| `vendor/zgui-platform`                      | Surface, monitor, input-region traits                                         | `src/surface/mod.rs`, `src/surface/region.rs`                                            |
-| `vendor/zgui-platform-headless`             | Deterministic headless backend for tests & preview                            | `src/platform.rs`, `src/surface.rs`                                                      |
-| `vendor/zgui-platform-wayland`              | Wayland/SCTK backend (layer-shell, xdg-popup, session-lock, clipboard, DnD)   | `src/surface/mod.rs`, `src/driver/protocol.rs`, `src/input/dnd.rs`                       |
-| `vendor/zgui`                               | Top-level re-export facade                                                    | `src/lib.rs`                                                                             |
+| Crate                                       | Owns                                                                          | Key entry files                                                                    |
+| ------------------------------------------- | ----------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `vendor/zgui-vocab`                         | Shared event, pointer/pinch, and imperative transform vocabulary              | `src/lib.rs`, `src/input/pinch.rs`, `src/transform.rs`                             |
+| `vendor/zgui-scene`                         | Display list primitives, spatial tree, clip table, surface-cache tiles        | `src/scene.rs`, `src/spatial/space.rs`, `src/surface_cache.rs`                     |
+| `vendor/zgui-render`                        | Renderer trait, surface-cache tile specs/stats, frame stats                   | `src/renderer.rs`, `src/surface_cache.rs`                                          |
+| `vendor/zgui-testkit-scene`                 | Scene transcript helpers for paint/scene tests                                | `src/transcript/scene.rs`                                                          |
+| `vendor/zgui-dom`                           | DOM arena, mutations, dirty propagation, effective inert predicate            | `src/arena/store.rs`, `src/mutate/edit/build.rs`, `src/mutate/edit/interaction.rs` |
+| `vendor/zgui-input`                         | Hit-testing, pointer capture, gestures, IME state, focus order & focus traps  | `src/hit/mod.rs`, `src/focus/order.rs`, `src/focus/trap.rs`, `src/router/mod.rs`   |
+| `vendor/zgui-a11y`                          | AccessKit tree projection, incremental diffing, relations, inbound AT intents | `src/world.rs`, `src/build/mod.rs`, `src/project/children.rs`                      |
+| `vendor/zgui-style`                         | Stylo cascade, animations, native CSS profile                                 | `tests/stylex_profile.rs`                                                          |
+| `vendor/zgui-layout`                        | Box tree, layout, scroll regions, inline `TextMap`, fragment diff             | `src/boxtree/build.rs`, `src/inline/resolved.rs`, `src/fragment/diff/mod.rs`       |
+| `vendor/zgui-paint`                         | Style lowering, `clip-path`, vector/image emit, atlas cache, surface cache    | `src/lower/clip.rs`, `src/walk/surface_cache.rs`, `src/walk/mod.rs`                |
+| `vendor/zgui-render-wgpu`                   | GPU composition, frame upload, `512×512` surface tile cache, DMA-BUF import   | `src/target/surface_cache.rs`, `src/frame/plan.rs`, `src/renderer/draw.rs`         |
+| `vendor/zgui-scroll`                        | Scroll physics, chaining, overscroll                                          | `src/scroller/`                                                                    |
+| `vendor/zgui-text-parley`                   | Parley/fontique text shaping & CJK-safe glyph rasterization                   | `src/raster/glyphs.rs`, `src/shape/glyphs.rs`                                      |
+| `vendor/zgui-view` / `vendor/zgui-view-dom` | Reactive views, DOM observations, imperative transform & surface-cache hooks  | `src/lib.rs`, `src/dom/mod.rs`                                                     |
+| `vendor/zgui-runtime`                       | Multi-surface loop, frame pipeline, pinch/wheel coalescing, surface-cache     | `src/app.rs`, `src/window/frame.rs`, `src/window/surface_cache.rs`                 |
+| `vendor/zgui-platform`                      | Surface, monitor, input-region traits                                         | `src/surface/mod.rs`, `src/surface/region.rs`                                      |
+| `vendor/zgui-platform-headless`             | Deterministic headless backend for tests & preview                            | `src/platform.rs`, `src/surface.rs`                                                |
+| `vendor/zgui-platform-wayland`              | Wayland/SCTK backend (layer-shell, xdg-popup, pinch gestures, clipboard, DnD) | `src/surface/mod.rs`, `src/driver/gestures.rs`, `src/input/dnd.rs`                 |
+| `vendor/zgui`                               | Top-level re-export facade                                                    | `src/lib.rs`                                                                       |
 
 ## Unvendored Upstream Crates
 
 These live in the pinned `zortax/zgui` git checkout (`~/.cargo/git/checkouts/zgui-*/`), **not** in `vendor/`:
 
-`zgui-wgpu`, `zgui-render`, `zgui-scene`, `zgui-atlas`, `zgui-image`, `zgui-geom`, `zgui-css`, `zgui-color`, `zgui-bits`, `zgui-edit`, `zgui-anim`, `zgui-elements`, `zgui-vocab`, `zgui-reactive`.
+`zgui-wgpu`, `zgui-atlas`, `zgui-image`, `zgui-geom`, `zgui-css`, `zgui-color`, `zgui-bits`, `zgui-edit`, `zgui-anim`, `zgui-elements`, `zgui-reactive`.
 
 Check the table above before searching `vendor/` for a crate. Locate exact checkout paths offline with `cargo metadata --locked --offline --format-version 1 --filter-platform x86_64-unknown-linux-gnu`. Note that `KeyState`/`PointerAction` live in `zgui::vocab`, while `SurfaceEvent::Key` and `PointerEvent` live in `zgui::platform`. When a feature touches GPU rendering (`zgui-render-wgpu`), prefer CPU/atlas-cached solutions in `vendor/zgui-paint` unless vendoring the renderer is explicitly justified.

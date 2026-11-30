@@ -66,6 +66,7 @@ unsafe_code = "deny"
 fontique = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206eb04ba7bcf514058a278c9070ba" }
 
 [patch."https://github.com/zortax/zgui"]
+zgui-testkit-scene = { path = "../zgui-testkit-scene" }
 zgui = { path = "../zgui" }
 zgui-dom = { path = "../zgui-dom" }
 zgui-layout = { path = "../zgui-layout" }
@@ -82,3 +83,6 @@ zgui-style = { path = "../zgui-style" }
 zgui-text-parley = { path = "../zgui-text-parley" }
 zgui-view = { path = "../zgui-view" }
 zgui-view-dom = { path = "../zgui-view-dom" }
+zgui-vocab = { path = "../zgui-vocab" }
+zgui-scene = { path = "../zgui-scene" }
+zgui-render = { path = "../zgui-render" }

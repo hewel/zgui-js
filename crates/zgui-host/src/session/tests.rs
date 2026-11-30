@@ -1430,6 +1430,109 @@ fn geometry_delivers_immediately_while_the_engine_is_free() {
 }
 
 #[test]
+fn synchronous_dispatch_wakes_only_when_follow_up_work_remains() {
+    let fixture = Fixture::new(
+        r#"
+        export const hostApiVersion = 1;
+        export function mount(root) {
+            const label = __zgui.createTextNode('init');
+            const box = __zgui.createElement('box');
+            __zgui.insertNode(root, label, null);
+            __zgui.insertNode(root, box, null);
+            globalThis.queueMicrotaskNext = false;
+            const cancel = __zgui.observeGeometry(box, 'borderSize', size => {
+                __zgui.replaceText(label, `sync:${size.width}`);
+                if (globalThis.queueMicrotaskNext) {
+                    Promise.resolve().then(() => __zgui.replaceText(label, `micro:${size.width}`));
+                }
+            });
+            return () => { cancel(); __zgui.clearRoot(root); };
+        }
+        "#,
+        "",
+    );
+    let native = Native::new();
+    native.host.set_scale(1.0);
+    let session = native.prepare(fixture.package(), 1).unwrap();
+    session.mount().unwrap();
+    while native.wakes.try_recv().is_ok() {}
+    let box_node = native.backend.children(native.region.root)[1];
+
+    // Pure synchronous DOM mutation needs no follow-up owner wake.
+    native
+        .backend
+        .deliver(box_node, ObservedValue::BorderSize(Size::new(DevicePx(80.0), DevicePx(40.0))));
+    assert_eq!(native.text(), "sync:80");
+    assert!(
+        native.wakes.try_recv().is_err(),
+        "clean synchronous dispatch must not schedule a spurious follow-up frame"
+    );
+
+    // Scheduling a JS microtask leaves follow-up work and must wake the owner.
+    session
+        .engine
+        .borrow_mut()
+        .as_mut()
+        .unwrap()
+        .evaluate_script("globalThis.queueMicrotaskNext = true; 'armed'")
+        .unwrap();
+    native
+        .backend
+        .deliver(box_node, ObservedValue::BorderSize(Size::new(DevicePx(96.0), DevicePx(40.0))));
+    assert!(
+        native.wakes.try_recv().is_ok(),
+        "dispatch with pending JS microtasks must wake the owner"
+    );
+    assert!(session.checkpoint().unwrap());
+    assert_eq!(native.text(), "micro:96");
+    session.retire();
+}
+
+#[test]
+fn checkpoint_drains_microtasks_queued_by_later_phases_across_cursor_rotations() {
+    let fixture = Fixture::new(
+        r#"
+        export const hostApiVersion = 1;
+        export function mount(root) {
+            const label = __zgui.createTextNode('0');
+            __zgui.insertNode(root, label, null);
+            let step = 0;
+            function arm() {
+                requestAnimationFrame(() => {
+                    step += 1;
+                    const current = step;
+                    Promise.resolve().then(() => {
+                        __zgui.replaceText(label, String(current));
+                    });
+                    if (current < 16) arm();
+                });
+            }
+            arm();
+            return () => __zgui.clearRoot(root);
+        }
+        "#,
+        "",
+    );
+    let native = Native::new();
+    let session = native.prepare(fixture.package(), 1).unwrap();
+    session.mount().unwrap();
+    for step in 1..=16u64 {
+        native.host.frame(zgui::vocab::Timestamp::from_origin(Duration::from_millis(step * 16)));
+        assert!(session.checkpoint().unwrap());
+        assert_eq!(
+            native.text(),
+            step.to_string(),
+            "microtask queued by rAF step {step} must drain in the same checkpoint"
+        );
+        assert!(
+            !session.has_deliverable_work(),
+            "no leftover microtask should spill to a duplicate frame on step {step}"
+        );
+    }
+    session.retire();
+}
+
+#[test]
 fn every_shell_mutation_requires_capability_even_when_caught() {
     let operations = [
         "__zguiShell.openLayer('bar', {}, () => () => {})",

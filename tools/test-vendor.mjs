@@ -75,11 +75,25 @@ const SUITES = [
       "--test",
       "layout_metrics",
       "--test",
+      "surface_cache_and_transform",
+      "--test",
       "a11y",
     ],
   },
   {
     crate: "zgui-runtime",
+    args: ["--lib"],
+  },
+  {
+    crate: "zgui-vocab",
+    args: ["--lib"],
+  },
+  {
+    crate: "zgui-scene",
+    args: ["--lib"],
+  },
+  {
+    crate: "zgui-render",
     args: ["--lib"],
   },
   {
@@ -179,7 +193,17 @@ const SUITES = [
   },
   {
     crate: "zgui-render-wgpu",
-    args: ["--lib", "--test", "dmabuf_import", "--test", "plan", "--test", "filters"],
+    args: [
+      "--lib",
+      "--test",
+      "dmabuf_import",
+      "--test",
+      "plan",
+      "--test",
+      "filters",
+      "--test",
+      "surface_cache",
+    ],
   },
 ];
 

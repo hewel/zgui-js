@@ -11,8 +11,8 @@ use rquickjs::{function::Func, Array, Ctx, Exception, Function, IntoJs, Object, 
 use zgui::{
     view::{DomHandle, EventCx, ListenerId, NodeId},
     vocab::{EventKind, FocusCause, Key, KeyLocation, ListenerOptions, Modifiers, NamedKey, Payload,
-        Phase, PhysicalKey, PointerButton, PointerKind, PointerSample, ScrollDelta, ScrollPhase,
-        Timestamp, ValueChange},
+        Phase, PhysicalKey, PinchPhase, PointerButton, PointerKind, PointerSample, ScrollDelta,
+        ScrollPhase, Timestamp, ValueChange},
 };
 
 use crate::registry::Handle;
@@ -137,6 +137,7 @@ fn event_property(ctx: &Ctx<'_>, name: &str) -> rquickjs::Result<(EventKind, boo
         "onPointerUp" => EventKind::PointerUp,
         "onPointerCancel" => EventKind::PointerCancel,
         "onWheel" => EventKind::Wheel,
+        "onPinch" => EventKind::Pinch,
         "onContextMenu" => EventKind::ContextMenu,
         "onKeyDown" => EventKind::KeyDown,
         "onKeyUp" => EventKind::KeyUp,
@@ -302,6 +303,17 @@ impl EventSnapshot {
                 object.set("position", xy_object(ctx, wheel.position.x.0, wheel.position.y.0)?)?;
                 object.set("pointerId", wheel.id.raw().to_string())?;
                 object.set("pointerKind", pointer_kind(wheel.kind))?;
+            }
+            Payload::Pinch(pinch) => {
+                object.set("gesturePhase", match pinch.phase {
+                    PinchPhase::Begin => "begin",
+                    PinchPhase::Update => "update",
+                    PinchPhase::End => "end",
+                    PinchPhase::Cancel => "cancel",
+                    _ => "unknown",
+                })?;
+                object.set("position", xy_object(ctx, pinch.position.x.0, pinch.position.y.0)?)?;
+                object.set("scale", pinch.scale)?;
             }
             Payload::Key(key) => {
                 object.set("key", nullable(ctx, key.key.as_str())?)?;

@@ -4,6 +4,7 @@ pub(crate) mod activation;
 pub(crate) mod background_effect;
 mod data;
 mod failure;
+mod gestures;
 mod ime;
 mod input;
 mod layer;
@@ -86,6 +87,8 @@ pub struct WaylandState {
     pub(crate) contacts: Contacts,
     /// Whether a continuous scroll is in progress.
     pub(crate) gesturing: bool,
+    /// Touchpad pinch gesture binding and active gesture state.
+    pub(crate) pinch: gestures::PinchState,
     /// Shared memory, which the cursor theme's images are read out of.
     pub(crate) shm: Shm,
     /// The loop this backend's own timers are registered on.
@@ -209,6 +212,7 @@ impl WaylandState {
             link: Arc::default(),
             contacts: Contacts::default(),
             gesturing: false,
+            pinch: gestures::PinchState::default(),
             shm,
             events,
             presentation,

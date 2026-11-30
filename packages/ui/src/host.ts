@@ -25,6 +25,7 @@ import type {
   NativeLayoutMetrics,
   NativeNode,
   NativeOverlayLayer,
+  NativeTransformOverride,
   NativeWindowRect,
   PopupSurfacePlacement,
   PopupSurfaceProps,
@@ -162,6 +163,9 @@ interface RegionBridge extends SessionPreferenceBridge {
     onAttachment?: (attached: boolean) => void,
   ): () => void;
   precedes(first: NativeNode, second: NativeNode): boolean;
+  setTransformOverride(node: NativeNode, value: NativeTransformOverride | null): void;
+  setSurfaceCache(node: NativeNode, enabled: boolean): void;
+  invalidateSurfaceCache(node: NativeNode): void;
   clearRoot(root: NativeNode): void;
 }
 

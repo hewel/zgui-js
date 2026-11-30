@@ -18,6 +18,9 @@ exclude = [
   "vendor/zgui-a11y",
   "vendor/zgui-style",
   "vendor/zgui-scroll",
+  "vendor/zgui-render",
+  "vendor/zgui-scene",
+  "vendor/zgui-vocab",
 ]
 
 [workspace.package]
@@ -118,3 +121,7 @@ zgui-scroll = { path = "vendor/zgui-scroll" }
 zgui-view = { path = "vendor/zgui-view" }
 zgui = { path = "vendor/zgui" }
 zgui-text-parley = { path = "vendor/zgui-text-parley" }
+zgui-vocab = { path = "vendor/zgui-vocab" }
+zgui-scene = { path = "vendor/zgui-scene" }
+zgui-render = { path = "vendor/zgui-render" }
+zgui-testkit-scene = { path = "vendor/zgui-testkit-scene" }

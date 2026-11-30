@@ -51,15 +51,15 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
             .fragments_of_box(key)
             .first()
             .and_then(|frag| self.store.fragment(*frag))
-            .map(|fragment| (fragment.subtree_ink, fragment.anchor));
+            .map(|fragment| (fragment.subtree_ink, fragment.anchor, fragment.transform));
         let folded = self.rematrix_box(key, outer, fixed);
         // A box with no piece of its own still raises where its subtree is now, in the root space.
-        let anchor = before.map_or(self.anchors.root, |(_, anchor)| anchor);
+        let anchor = before.map_or(self.anchors.root, |(_, anchor, _)| anchor);
         // Beyond the move's own damage: a frame that moves a port's pixels keeps this damage and
         // drops that.
-        if let Some((before, _)) = before {
+        if let Some((before, _, transform)) = before {
             self.damage_drawn_beyond_a_move(
-                self.device_before(before, anchor),
+                self.device_before_in(before, anchor, transform),
                 super::Admitted::everything(),
             );
         }
@@ -95,12 +95,22 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
         let matrix = match first.and_then(|frag| self.store.fragment(frag)) {
             Some(fragment) => {
                 let node = self.store.node(key);
-                let placement = transform::animated::of(self.tables.placements, node.source);
-                let box_ = placement.map_or_else(
-                    || node.style.get_box(),
-                    zgui_dom::side::AnimPlacement::group,
-                );
-                own_matrix = transform::matrix_of(box_, fragment.border_box, scale);
+                own_matrix = match transform::override_of(self.tables.transform_overrides, node.source) {
+                    Some(override_) => Some(transform::matrix_of_override(
+                        node.style.get_box(),
+                        override_,
+                        fragment.border_box,
+                        scale,
+                    )),
+                    None => {
+                        let placement = transform::animated::of(self.tables.placements, node.source);
+                        let box_ = placement.map_or_else(
+                            || node.style.get_box(),
+                            zgui_dom::side::AnimPlacement::group,
+                        );
+                        transform::matrix_of(box_, fragment.border_box, scale)
+                    }
+                };
                 match (outer, own_matrix) {
                     (None, None) => None,
                     (Some(outer), None) => Some(outer),

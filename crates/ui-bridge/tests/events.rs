@@ -16,9 +16,9 @@ use zgui::{
     vocab::{
         AnimationEvent, AnimationPhase, DefaultAction, EventKind, FocusCause, FocusEvent, Key,
         KeyCode, KeyEvent, KeyLocation, Modifiers, NamedKey, Payload, Phase, PhysicalKey,
-        PointerButton, PointerEvent, PointerId, PointerKind, Propagation, Pseudo, Timestamp,
-        ScrollDelta, ScrollPhase, TransitionEvent, TransitionPhase, ValueChange, ValueEvent,
-        WheelEvent,
+        PinchEvent, PinchPhase, PointerButton, PointerEvent, PointerId, PointerKind, Propagation,
+        Pseudo, Timestamp, ScrollDelta, ScrollPhase, TransitionEvent, TransitionPhase, ValueChange,
+        ValueEvent, WheelEvent,
     },
 };
 use zgui_dom::{Document, side::listeners::Listener};
@@ -374,6 +374,51 @@ fn wheel_snapshots_preserve_units_and_apply_synchronous_cancellation() {
         }
         savedWheel.delta.unit
     "#), "pixels");
+}
+
+#[test]
+fn pinch_events_expose_gesture_phase_position_and_cumulative_scale() {
+    let h = EventHarness::synchronous(4, 100);
+    h.script(r#"
+        const target = __zgui.createElement('box');
+        __zgui.insertNode(root, target, null);
+        globalThis.pinches = [];
+        __zgui.setProperty(root, 'onPinchCapture', event => {
+            pinches.push({ phase: event.phase, type: event.type, gesturePhase: event.gesturePhase, x: event.position.x, y: event.position.y, scale: event.scale });
+            if (event.gesturePhase === 'update') event.preventDefault();
+        });
+        __zgui.setProperty(target, 'onPinch', event => {
+            pinches.push({ phase: event.phase, type: event.type, gesturePhase: event.gesturePhase, x: event.position.x, y: event.position.y, scale: event.scale });
+        });
+        'armed'
+    "#);
+    let target = h.backend.children(h.mount)[0];
+    for (current, phase, gesture_phase, scale, expected_default) in [
+        (h.mount, Phase::Capture, PinchPhase::Begin, 1.0, DefaultAction::Allowed),
+        (h.mount, Phase::Capture, PinchPhase::Update, 1.35, DefaultAction::Prevented),
+        (target, Phase::Target, PinchPhase::End, 1.35, DefaultAction::Allowed),
+        (target, Phase::Target, PinchPhase::Cancel, 1.35, DefaultAction::Allowed),
+    ] {
+        let handler = h.backend.handler(registrations(&h.backend, current)[0].id).unwrap();
+        let payload = Payload::Pinch(PinchEvent {
+            phase: gesture_phase,
+            position: Point::new(CssPx(210.5), CssPx(140.25)),
+            scale,
+        });
+        let control = EventControl::new();
+        let mut sink = DiscardCommands;
+        let mut event = EventCx::<zgui::view::events::AnyEvent>::new(
+            EventKind::Pinch, target, current, phase, Modifiers::NONE,
+            Timestamp::ORIGIN, &payload, &control, &mut sink,
+        );
+        handler(&mut event);
+        assert_eq!(*h.runner.last_error.borrow(), None);
+        assert_eq!(control.default_action(), expected_default);
+    }
+    assert_eq!(
+        h.eval("pinches.map(p => `${p.type}:${p.phase}:${p.gesturePhase}:${p.x},${p.y}:${p.scale.toFixed(2)}`).join('|')"),
+        "pinch:capture:begin:210.5,140.25:1.00|pinch:capture:update:210.5,140.25:1.35|pinch:target:end:210.5,140.25:1.35|pinch:target:cancel:210.5,140.25:1.35"
+    );
 }
 
 #[test]

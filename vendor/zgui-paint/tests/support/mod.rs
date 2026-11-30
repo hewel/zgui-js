@@ -212,6 +212,7 @@ impl Harness {
             device: DeviceStyle::default(),
             scroll: &self.scroll,
             placements: &[],
+            transform_overrides: &[],
         };
         zgui_layout::fragment::diff::rebuild(
             &mut self.store,
@@ -245,6 +246,7 @@ impl Harness {
             device: DeviceStyle::default(),
             scroll: &self.scroll,
             placements: &[],
+            transform_overrides: &[],
         };
         let mut marks =
             zgui_layout::fragment::diff::DocumentMarks::for_document(&mut self.document);

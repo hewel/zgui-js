@@ -181,6 +181,11 @@ impl Document {
         self.edit_state().is_poisoned()
     }
 
+    /// Records that a change is waiting for a frame, honouring the in-frame deferral protocol.
+    pub fn request_redraw(&self) {
+        self.edit_state().request_redraw();
+    }
+
     /// Whether a change is waiting for a frame that nothing has produced yet.
     pub fn redraw_requested(&self) -> bool {
         self.edit_state().redraw_requested()

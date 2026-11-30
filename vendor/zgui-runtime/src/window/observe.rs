@@ -256,6 +256,10 @@ impl Window {
         // the flag a handler raised here buys a second frame that damages nothing.
         self.document.borrow().changes_serviced();
         if !self.owes_further_work() {
+            self.apply_imperative_updates();
+            if self.owes_further_work() {
+                self.lay_out();
+            }
             return;
         }
         self.restyle();
@@ -271,6 +275,7 @@ impl Window {
         // the frame never learns about, and every later colour change misses it.
         self.update_text_brushes();
         self.build_boxes();
+        self.apply_imperative_updates();
         self.owe_carried_scrolls_again();
         self.lay_out();
     }

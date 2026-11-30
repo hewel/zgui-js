@@ -6506,6 +6506,7 @@ dependencies = [
  "zgui-scene",
  "zgui-text",
  "zgui-text-style",
+ "zgui-vocab",
 ]
 
 [[package]]
@@ -6655,7 +6656,6 @@ dependencies = [
 [[package]]
 name = "zgui-render"
 version = "0.1.0"
-source = "git+https://github.com/zortax/zgui?rev=ee29c7dc66206eb04ba7bcf514058a278c9070ba#ee29c7dc66206eb04ba7bcf514058a278c9070ba"
 dependencies = [
  "thiserror 2.0.21",
  "web-time",
@@ -6772,7 +6772,6 @@ dependencies = [
 [[package]]
 name = "zgui-scene"
 version = "0.1.0"
-source = "git+https://github.com/zortax/zgui?rev=ee29c7dc66206eb04ba7bcf514058a278c9070ba#ee29c7dc66206eb04ba7bcf514058a278c9070ba"
 dependencies = [
  "bytemuck",
  "kurbo",
@@ -6873,7 +6872,6 @@ dependencies = [
 [[package]]
 name = "zgui-testkit-scene"
 version = "0.1.0"
-source = "git+https://github.com/zortax/zgui?rev=ee29c7dc66206eb04ba7bcf514058a278c9070ba#ee29c7dc66206eb04ba7bcf514058a278c9070ba"
 dependencies = [
  "smallvec",
  "web-time",
@@ -7010,7 +7008,6 @@ dependencies = [
 [[package]]
 name = "zgui-vocab"
 version = "0.1.0"
-source = "git+https://github.com/zortax/zgui?rev=ee29c7dc66206eb04ba7bcf514058a278c9070ba#ee29c7dc66206eb04ba7bcf514058a278c9070ba"
 dependencies = [
  "accesskit",
  "zgui-geom",

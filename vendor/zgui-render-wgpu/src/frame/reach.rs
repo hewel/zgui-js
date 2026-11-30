@@ -53,8 +53,10 @@ fn reach_of(scene: &Scene, spaces: &mut Spaces<'_>, batch: &Batch) -> Option<Rec
         Batch::Marks(_)
         | Batch::Vector(_)
         | Batch::External(_)
+        | Batch::SurfaceTile(_)
         | Batch::Backdrop(_)
-        | Batch::Group(_) => return None,
+        | Batch::Group(_)
+        | Batch::SurfaceCapture(_) => return None,
     };
     let remap = scene.remap(kind);
     let mut low = (f32::INFINITY, f32::INFINITY);
@@ -75,9 +77,13 @@ fn reach_of(scene: &Scene, spaces: &mut Spaces<'_>, batch: &Batch) -> Option<Rec
     if !(low.0.is_finite() && low.1.is_finite() && high.0.is_finite() && high.1.is_finite()) {
         return None;
     }
+    const MIN_EDGE: i32 = i32::MIN / 4;
+    const MAX_EDGE: i32 = i32::MAX / 4;
+    let lo = |v: f32| (v.floor() as i32).clamp(MIN_EDGE, MAX_EDGE).saturating_sub(1);
+    let hi = |v: f32| (v.ceil() as i32).clamp(MIN_EDGE, MAX_EDGE).saturating_add(1);
     Some(Rect::from_corners(
-        Point::new(low.0.floor() as i32 - 1, low.1.floor() as i32 - 1),
-        Point::new(high.0.ceil() as i32 + 1, high.1.ceil() as i32 + 1),
+        Point::new(lo(low.0), lo(low.1)),
+        Point::new(hi(high.0), hi(high.1)),
     ))
 }
 

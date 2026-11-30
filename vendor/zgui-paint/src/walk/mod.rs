@@ -22,6 +22,7 @@ pub mod fill;
 pub mod order;
 pub mod replay;
 pub mod stacking;
+pub mod surface_cache;
 
 use std::borrow::Cow;
 
@@ -54,6 +55,7 @@ use crate::walk::fill::TextFills;
 use crate::walk::order::{Emission, NoReplaced, ReplacedSource};
 use crate::walk::replay::hold::{NoResources, ResourceOwner};
 use crate::walk::replay::{Encoding, LayerRecord, PaintCache, Painted, Reuse};
+pub use crate::walk::surface_cache::{NoSurfaceCache, SurfaceCacheOracle, SurfaceCacheQuery};
 
 /// What the shape of a coordinate system is mixed with while an animation moves it.
 const IN_MOTION: u64 = 0x9e37_79b9_7f4a_7c15;
@@ -142,6 +144,8 @@ pub struct PaintInput<'a> {
     /// [`marks::extent`](crate::damage::marks::extent). A caller with no composed frame yet passes
     /// nothing and the marks stay untransformed, which is exact for everything upright.
     pub placements: Option<&'a zgui_scene::Placements>,
+    /// Bridge to the renderer's persistent container GPU surface-tile cache.
+    pub surface_cache: &'a dyn SurfaceCacheOracle,
 }
 
 impl<'a> PaintInput<'a> {
@@ -174,6 +178,7 @@ impl<'a> PaintInput<'a> {
             record_emitted: false,
             verify_replays: zgui_layout::invariants::enabled(),
             placements: None,
+            surface_cache: &NoSurfaceCache,
         }
     }
 }
@@ -205,6 +210,13 @@ pub struct PaintReport {
     /// A caller damages them and asks for a frame, so each is encoded again until its exact layer
     /// stands. An empty list asks for nothing.
     pub layers_owed: Vec<Rect<i32, Device>>,
+    /// How many cached container subtrees hit the GPU surface cache and skipped descendant walk.
+    pub surface_cache_hits: usize,
+    /// How many cached container subtrees missed and triggered a GPU surface-tile capture.
+    pub surface_cache_misses: usize,
+    /// Cached container nodes that rendered resampled or phase-drifted tiles and owe a post-settle
+    /// exact-scale refresh.
+    pub surface_cache_settle_nodes: Vec<NodeKey>,
 }
 
 /// The vector raster paths selected for one freshly encoded element.
@@ -295,10 +307,26 @@ pub struct Painter {
     scratch: WalkScratch,
 }
 
+/// An open surface-cache capture on the walk stack.
+#[derive(Debug)]
+struct OpenSurfaceCapture {
+    key: BoxKey,
+    boundary: zgui_scene::SurfaceCaptureBoundary,
+    composite_tiles: smallvec::SmallVec<[surface_cache::CompositeTile; 4]>,
+    own_clip: zgui_scene::ClipId,
+    own_transform: zgui_scene::SpatialId,
+    composite_opacity: f32,
+    alpha_base: usize,
+    capture_cull: Rect<DevicePx, Device>,
+    ancestor_clip: zgui_scene::ClipId,
+    clip_remap: rustc_hash::FxHashMap<zgui_scene::ClipId, zgui_scene::ClipId>,
+}
+
 /// The containers one emit walk fills, empty between walks.
 #[derive(Debug, Default)]
 struct WalkScratch {
     open: Vec<(BoxKey, GroupBoundary)>,
+    surface_captures: Vec<OpenSurfaceCapture>,
     bands: Vec<BoxKey>,
     alpha: Vec<f32>,
     opaque: Vec<bool>,
@@ -316,6 +344,7 @@ impl WalkScratch {
     /// Empties every container and keeps its allocation.
     fn clear(&mut self) {
         self.open.clear();
+        self.surface_captures.clear();
         self.bands.clear();
         self.alpha.clear();
         self.opaque.clear();
@@ -386,6 +415,7 @@ impl Painter {
             },
             root,
             open: scratch.open,
+            surface_captures: scratch.surface_captures,
             bands: scratch.bands,
             alpha: scratch.alpha,
             opaque: scratch.opaque,
@@ -402,6 +432,7 @@ impl Painter {
         let Pass {
             mut report,
             open,
+            surface_captures,
             bands,
             alpha,
             opaque,
@@ -417,6 +448,7 @@ impl Painter {
         } = pass;
         self.scratch = WalkScratch {
             open,
+            surface_captures,
             bands,
             alpha,
             opaque,
@@ -534,6 +566,8 @@ struct Pass<'a, 'b> {
     root: BoxKey,
     /// The groups currently open, innermost last, with the box that opened each.
     open: Vec<(BoxKey, GroupBoundary)>,
+    /// Active container surface-cache capture frames, innermost last.
+    surface_captures: Vec<OpenSurfaceCapture>,
     /// The boxes whose order band is open, innermost last.
     ///
     /// A box that is going to be moved by writing its coordinate system is ordered against the
@@ -645,7 +679,38 @@ impl Pass<'_, '_> {
 
     /// The alpha every colour is multiplied by right now.
     fn alpha(&self) -> f32 {
-        self.alpha.iter().product::<f32>().clamp(0.0, 1.0)
+        let start = self
+            .surface_captures
+            .last()
+            .map_or(0, |capture| capture.alpha_base);
+        self.alpha[start..].iter().product::<f32>().clamp(0.0, 1.0)
+    }
+
+    /// Strips the active surface-capture container's ancestor clip prefix so viewport clips are
+    /// applied dynamically at tile-composite time instead of baked into offscreen tile texels.
+    fn remap_capture_clip(&mut self, clip: zgui_scene::ClipId) -> zgui_scene::ClipId {
+        remap_capture_clip_in(&mut self.surface_captures, self.scene, clip)
+    }
+
+    /// Emits cached `SurfaceTileQuad`s for `tiles` under `transform`, `clip`, and `opacity`.
+    fn emit_surface_tiles(
+        &mut self,
+        tiles: &[surface_cache::CompositeTile],
+        clip: zgui_scene::ClipId,
+        transform: zgui_scene::SpatialId,
+        opacity: f32,
+    ) -> usize {
+        let mut pushed = 0usize;
+        for tile in tiles {
+            let quad = zgui_scene::SurfaceTileQuad::new(tile.local_bounds, tile.tile)
+                .clipped(clip)
+                .transformed(transform)
+                .with_opacity(opacity);
+            if self.scene.push_surface_tile(quad).is_some() {
+                pushed += 1;
+            }
+        }
+        pushed
     }
 
     /// Whether the target being drawn into right now is opaque.
@@ -693,8 +758,11 @@ impl Pass<'_, '_> {
         self.input.anim.get(store.get(key)?.source?)
     }
 
-    /// Whether the damage reaches `rect`.
+    /// Whether the damage (or active surface-cache tile capture) reaches `rect`.
     fn reaches(&self, rect: Rect<DevicePx, Device>) -> bool {
+        if let Some(capture) = self.surface_captures.last() {
+            return rect.is_empty() || rect.intersects(capture.capture_cull);
+        }
         damage_reaches(self.input.damage, self.input.surface, pixels(rect))
     }
 
@@ -735,26 +803,12 @@ impl Pass<'_, '_> {
                 Rect::from_corners(built.origin, built.far_corner())
             };
         }
-        built.union(zgui_layout::fragment::transform::placed::onto_device(
-            rect,
-            fragment.transform,
-            placements,
-        ))
-    }
-
-    /// `rect`, measured in `fragment`'s anchor, in device pixels.
-    ///
-    /// Without a composed frame the rectangle stays as it is, which is exact while the anchor is
-    /// the viewport.
-    fn anchored(
-        &self,
-        fragment: &Fragment,
-        rect: Rect<DevicePx, Device>,
-    ) -> Rect<DevicePx, Device> {
-        match self.input.placements {
-            Some(placements) => fragment.on_device(rect, placements),
-            None => rect,
+        if placements.has_placed_delta()
+            && let Some(space) = fragment.transform
+        {
+            return placements.reproject(fragment.anchor, space, built);
         }
+        built
     }
 
     /// The active CSS `clip-path` shape and its reference border box (own or nearest ancestor).
@@ -808,6 +862,7 @@ impl Pass<'_, '_> {
     fn emission<'e>(
         &self,
         fragment: &Fragment,
+        clip: zgui_scene::ClipId,
         style: &'e crate::lower::PaintStyle,
         decorations: &'e [crate::emit::text::DecorationStyle],
         text_fill: Option<&'e crate::lower::background::GradientSpec>,
@@ -829,14 +884,14 @@ impl Pass<'_, '_> {
                 border_box: fragment.border_box,
                 border: fragment.border,
                 radii,
-                clip: fragment.clip,
+                clip,
                 transform: crate::lower::transform::of(fragment),
                 scale: self.input.scale,
                 owned: None,
             },
             text_placement: TextPlacement {
                 line: fragment.border_box,
-                clip: fragment.clip,
+                clip,
                 transform: crate::lower::transform::of(fragment),
                 opaque_target: self.opaque(),
                 subpixel_capable: self.input.capabilities.subpixel_text,
@@ -920,6 +975,7 @@ impl Pass<'_, '_> {
     fn inline_paints(
         &mut self,
         fragment: &Fragment,
+        clip: zgui_scene::ClipId,
         slices: &[zgui_layout::inline::slices::InlineSlice],
     ) -> Vec<crate::emit::inline::InlinePaint> {
         if slices.is_empty() {
@@ -950,7 +1006,7 @@ impl Pass<'_, '_> {
                 crate::walk::order::faded(&style, self.alpha()),
                 computed,
                 content_box,
-                fragment.clip,
+                clip,
                 transform,
                 self.input.scale,
             ));
@@ -1065,7 +1121,7 @@ impl Pass<'_, '_> {
         if !self.reaches(cull) {
             return;
         }
-        let clip = fragment.clip;
+        let clip = self.remap_capture_clip(fragment.clip);
         let transform = crate::lower::transform::of(fragment);
         let slices = inline_slices(store, fragment);
         let decorations = self.decorations.faded(self.alpha());
@@ -1177,10 +1233,11 @@ impl Pass<'_, '_> {
                 if let Some(over) = self.anim_of(self.input.store, fragment.box_) {
                     crate::lower::anim::compose(&mut style, over);
                 }
-                let inline = self.inline_paints(fragment, slices);
+                let inline = self.inline_paints(fragment, clip, slices);
                 let clip_path = self.active_clip_path();
                 let mut emission = self.emission(
                     fragment,
+                    clip,
                     &style,
                     &decorations,
                     text_fill.as_ref(),
@@ -1247,6 +1304,50 @@ impl Pass<'_, '_> {
             self.report.emitted.push(frag);
         }
     }
+}
+
+/// Strips the active surface-capture container's ancestor clip prefix using disjoint borrows.
+fn remap_capture_clip_in(
+    surface_captures: &mut [OpenSurfaceCapture],
+    scene: &mut Scene,
+    clip: zgui_scene::ClipId,
+) -> zgui_scene::ClipId {
+    let Some(capture) = surface_captures.last_mut() else {
+        return clip;
+    };
+    if capture.ancestor_clip == zgui_scene::ClipId::ROOT {
+        return clip;
+    }
+    if let Some(&mapped) = capture.clip_remap.get(&clip) {
+        return mapped;
+    }
+    let stripped = scene.clips.strip_prefix(clip, capture.ancestor_clip);
+    capture.clip_remap.insert(clip, stripped);
+    stripped
+}
+
+/// Maps `fragment.subtree_ink` back into `space`'s local coordinates using the build-time
+/// matrices so the result stays invariant across imperative `setTransformOverride` moves.
+fn capture_local_bounds(
+    scene: &Scene,
+    fragment: &Fragment,
+    space: zgui_scene::SpatialId,
+) -> Rect<DevicePx, Device> {
+    if space == zgui_scene::SpatialId::VIEWPORT {
+        return fragment.subtree_ink;
+    }
+    let built_anchor = scene
+        .spatial
+        .resolve_built(fragment.anchor)
+        .unwrap_or(zgui_geom::Matrix4::IDENTITY);
+    let built_space = scene
+        .spatial
+        .resolve_built(space)
+        .unwrap_or(zgui_geom::Matrix4::IDENTITY);
+    let on_device_at_build = zgui_geom::transformed_bounds(&built_anchor, fragment.subtree_ink);
+    built_space.invert().map_or(fragment.local_ink, |inv| {
+        zgui_geom::transformed_bounds(&inv, on_device_at_build)
+    })
 }
 
 /// The parts of nested inline boxes a line paints, in tree order.
@@ -1353,43 +1454,151 @@ impl stacking::Visitor for Pass<'_, '_> {
             counter::add(Counter::PrimitivesCulled, 1);
             return false;
         }
+
+        // Container GPU surface cache check: when opted in, eligible, and outside any ancestor
+        // capture, either composite confirmed-resident tiles and skip the entire subtree (0
+        // descendant walks) or bracket the subtree in a capture boundary to populate missing
+        // 512×512 tiles once.
+        let mut started_surface_capture = false;
+        if self.surface_captures.is_empty()
+            && self.input.surface_cache.is_enabled()
+            && let Some(source_node) = node.source
+            && let Some(query) = self.input.surface_cache.query_surface(source_node)
+            && let Some(fragment) = own
+        {
+            let space = fragment.transform.unwrap_or(zgui_scene::SpatialId::VIEWPORT);
+            let matrix = self
+                .scene
+                .spatial
+                .resolve(space)
+                .unwrap_or(zgui_geom::Matrix4::IDENTITY);
+            if let Some(affine) = matrix.to_affine2() {
+                let capture_local = capture_local_bounds(self.scene, fragment, space);
+                if surface_cache::is_surface_cache_eligible(&style, fragment, affine, capture_local)
+                {
+                    let composite_opacity =
+                        (self.alpha() * style.group.opacity).clamp(0.0, 1.0);
+                    let require_even_parity =
+                        fragment.flags.contains(FragmentFlags::READS_BACKDROP_BELOW);
+                    match surface_cache::plan_surface_tiles(
+                        self.input.surface_cache,
+                        query,
+                        capture_local,
+                        affine,
+                        self.input.surface,
+                        require_even_parity,
+                    ) {
+                        surface_cache::SurfaceTilePlan::Empty => {
+                            self.report.skipped_subtrees += 1;
+                            return false;
+                        }
+                        surface_cache::SurfaceTilePlan::Hit { tiles, settle_owed } => {
+                            let opened_band = fragment.flags.contains(FragmentFlags::HAS_TRANSFORM)
+                                && fragment
+                                    .transform
+                                    .is_some_and(|sp| self.scene.open_place_band(sp).is_some());
+                            let pushed = self.emit_surface_tiles(
+                                &tiles,
+                                fragment.clip,
+                                space,
+                                composite_opacity,
+                            );
+                            if opened_band {
+                                self.scene.close_place_band();
+                            }
+                            self.report.primitives += pushed;
+                            self.report.surface_cache_hits += 1;
+                            if settle_owed {
+                                self.report.surface_cache_settle_nodes.push(source_node);
+                            }
+                            return false;
+                        }
+                        surface_cache::SurfaceTilePlan::Capture {
+                            capture_tiles,
+                            composite_tiles,
+                            capture_cull_device,
+                            settle_owed,
+                        } => {
+                            if fragment.flags.contains(FragmentFlags::HAS_TRANSFORM)
+                                && let Some(sp) = fragment.transform
+                                && self.scene.open_place_band(sp).is_some()
+                            {
+                                self.bands.push(key);
+                            }
+                            let boundary = zgui_scene::SurfaceCaptureBoundary::start(
+                                query.surface_id,
+                                capture_local,
+                                fragment.transform,
+                                capture_tiles,
+                            );
+                            self.scene.push_surface_capture(boundary.clone());
+                            self.surface_captures.push(OpenSurfaceCapture {
+                                key,
+                                boundary,
+                                composite_tiles,
+                                own_clip: fragment.clip,
+                                own_transform: space,
+                                composite_opacity,
+                                alpha_base: self.alpha.len(),
+                                capture_cull: capture_cull_device,
+                                ancestor_clip: fragment.clip,
+                                clip_remap: rustc_hash::FxHashMap::default(),
+                            });
+                            self.report.surface_cache_misses += 1;
+                            if settle_owed {
+                                self.report.surface_cache_settle_nodes.push(source_node);
+                            }
+                            started_surface_capture = true;
+                        }
+                        surface_cache::SurfaceTilePlan::FallbackDirect => {}
+                    }
+                }
+            }
+        }
+
         // The two stacks are pushed once per entered box and popped once per leave, whatever the
         // box turned out to have: a push made conditionally and a pop made on a different condition
         // is how the alpha in force comes to belong to somebody else's subtree.
-        if let Some(fragment) = own
-            && fragment.flags.contains(FragmentFlags::HAS_TRANSFORM)
-            && let Some(space) = fragment.transform
-            && self.scene.open_place_band(space).is_some()
-        {
-            self.bands.push(key);
-        }
-        if let Some(fragment) = own {
-            self.report.primitives += group::backdrop(
-                self.scene,
-                &style,
-                &node.style,
-                fragment,
-                fragment.clip,
-                self.input.shaders,
-                self.input.scale,
-            );
-            if isolation.needs_target() {
-                let boundary = group::open(
+        if !started_surface_capture {
+            if let Some(fragment) = own
+                && fragment.flags.contains(FragmentFlags::HAS_TRANSFORM)
+                && let Some(space) = fragment.transform
+                && self.scene.open_place_band(space).is_some()
+            {
+                self.bands.push(key);
+            }
+            if let Some(fragment) = own {
+                let effective_clip =
+                    remap_capture_clip_in(&mut self.surface_captures, self.scene, fragment.clip);
+                self.report.primitives += group::backdrop(
                     self.scene,
                     &style,
+                    &node.style,
                     fragment,
-                    fragment.clip,
+                    effective_clip,
                     self.input.shaders,
                     self.input.scale,
                 );
-                self.open.push((key, boundary));
-                self.report.groups += 1;
+                if isolation.needs_target() {
+                    let boundary = group::open(
+                        self.scene,
+                        &style,
+                        fragment,
+                        effective_clip,
+                        self.input.shaders,
+                        self.input.scale,
+                    );
+                    self.open.push((key, boundary));
+                    self.report.groups += 1;
+                }
             }
         }
-        // A group's target is transparent, so per-channel text coverage inside it is meaningless
-        // whatever the device can do.
-        self.opaque.push(!isolation.needs_target() && self.opaque());
-        self.alpha.push(isolation.alpha());
+        // A group's target or surface-cache tile is transparent, so per-channel text coverage
+        // inside it is meaningless whatever the device can do.
+        self.opaque
+            .push(!started_surface_capture && !isolation.needs_target() && self.opaque());
+        self.alpha
+            .push(if started_surface_capture { 1.0 } else { isolation.alpha() });
         // Animated colours go into slots the box owns where the slot can hold exactly what is
         // drawn: no alpha folded into it, no effect drawing the box, and no line drawing it for
         // the box. The signature then holds which slots, and a frame that moves only the colours
@@ -1462,7 +1671,7 @@ impl stacking::Visitor for Pass<'_, '_> {
         // The outline is drawn after the box's descendants, which is Appendix E's step ten.
         if let Some((frag, style_ref, owned)) = self.outlines.pop().flatten()
             && let Some(fragment) = store.fragment(frag)
-            && self.reaches(self.anchored(fragment, fragment.ink))
+            && self.reaches(self.where_drawn(fragment, fragment.ink))
             && let Some(entry) = self.painter.styles.get(style_ref)
         {
             // Copied only for an animating box, for the reason `enter` gives.
@@ -1474,7 +1683,9 @@ impl stacking::Visitor for Pass<'_, '_> {
                 }
                 None => Cow::Borrowed(entry),
             };
-            let mut emission = self.emission(fragment, &style, &[], None, &[], None, None);
+            let outline_clip =
+                remap_capture_clip_in(&mut self.surface_captures, self.scene, fragment.clip);
+            let mut emission = self.emission(fragment, outline_clip, &style, &[], None, &[], None, None);
             emission.box_placement.owned = owned.map(|owned| (PropertyOwner::of(key), owned));
             self.report.primitives += order::outline(self.scene, &emission);
         }
@@ -1486,6 +1697,17 @@ impl stacking::Visitor for Pass<'_, '_> {
         if self.open.last().is_some_and(|(opener, _)| *opener == key) {
             let (_, boundary) = self.open.pop().expect("just checked");
             group::close(self.scene, &boundary);
+        }
+        if self.surface_captures.last().is_some_and(|c| c.key == key) {
+            let capture = self.surface_captures.pop().expect("just checked");
+            self.scene.push_surface_capture(capture.boundary.end());
+            let pushed = self.emit_surface_tiles(
+                &capture.composite_tiles,
+                capture.own_clip,
+                capture.own_transform,
+                capture.composite_opacity,
+            );
+            self.report.primitives += pushed;
         }
         if self.bands.last() == Some(&key) {
             self.bands.pop();

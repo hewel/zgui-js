@@ -86,6 +86,7 @@ impl SeatHandler for WaylandState {
                     ThemeSpec::default(),
                 ) {
                     Ok(pointer) => {
+                        self.open_pinch_gesture(pointer.pointer());
                         self.link.pointing(pointer);
                         self.seat.pointing = true;
                     }
@@ -126,6 +127,7 @@ impl SeatHandler for WaylandState {
             }
             Capability::Pointer => {
                 self.seat.offered.pointer = false;
+                self.close_pinch_gesture();
                 self.link.unpointing();
                 self.seat.pointing = false;
                 self.seat.pointer_focus = None;
@@ -419,7 +421,7 @@ impl WaylandState {
     /// A pop-up grab and an interactive drag may not quote one; a claim on a selection may, and
     /// has to — a copy on a window that has just been focused with the keyboard has no press to
     /// point at, and refusing it means a copy that silently does nothing.
-    fn observed(&mut self, serial: u32) {
+    pub(crate) fn observed(&mut self, serial: u32) {
         self.seat.serials.observed(serial);
         self.clipboard.selections().observed(serial);
     }

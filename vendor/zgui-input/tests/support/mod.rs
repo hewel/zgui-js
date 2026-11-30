@@ -207,6 +207,7 @@ impl Fixture {
             device: DeviceStyle::default(),
             scroll: &scroll,
             placements: &[],
+            transform_overrides: &[],
         };
         zgui_layout::fragment::diff::rebuild(
             &mut self.layout,

@@ -257,6 +257,8 @@ pub struct Tables<'a> {
     /// refused this table by the stage that fills it and cascades instead. Empty for a frame with
     /// nothing animating, which is nearly all of them.
     pub placements: &'a [(zgui_dom::NodeKey, zgui_dom::side::AnimPlacement)],
+    /// Imperative restyle-free transform overrides active this frame, sorted by element.
+    pub transform_overrides: &'a [(zgui_dom::NodeKey, zgui_vocab::TransformOverride)],
 }
 
 /// Whether `style` applies an effect to the whole subtree: an opacity below one, a filter or a
@@ -336,12 +338,22 @@ pub(crate) fn place(
     // otherwise. Nothing else in this function consults it: whether the box establishes a stacking
     // context, whether it is a containing block and what it is painted in are all read from the
     // shared style, and an animation that would move any of those never reaches this table.
-    let placed = transform::animated::of(tables.placements, node.source);
-    let box_ = placed.map_or_else(
-        || node.style.get_box(),
-        zgui_dom::side::AnimPlacement::group,
-    );
-    let own_matrix = transform::matrix_of(box_, border_box, scale);
+    let own_matrix = match transform::override_of(tables.transform_overrides, node.source) {
+        Some(override_) => Some(transform::matrix_of_override(
+            node.style.get_box(),
+            override_,
+            border_box,
+            scale,
+        )),
+        None => {
+            let placed = transform::animated::of(tables.placements, node.source);
+            let box_ = placed.map_or_else(
+                || node.style.get_box(),
+                zgui_dom::side::AnimPlacement::group,
+            );
+            transform::matrix_of(box_, border_box, scale)
+        }
+    };
     let matrix = match (parent_matrix, own_matrix) {
         (None, None) => None,
         (Some(outer), None) => Some(outer),

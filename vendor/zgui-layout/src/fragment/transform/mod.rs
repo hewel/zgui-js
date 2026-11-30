@@ -68,6 +68,37 @@ pub fn matrix_of(
     Some(snapped(back.then(&matrix).then(&to_origin)))
 }
 
+/// The matrix for an imperative [`TransformOverride`](zgui_vocab::TransformOverride)
+/// (`translate(x, y) scale(scale)`) resolved about `box_`'s `transform-origin` and `border_box`.
+pub fn matrix_of_override(
+    box_: &style_structs::Box,
+    override_: zgui_vocab::TransformOverride,
+    border_box: Rect<DevicePx, Device>,
+    scale: f32,
+) -> Matrix4 {
+    let matrix = Matrix4::scale(override_.scale, override_.scale, 1.0)
+        .then(&Matrix4::translation(override_.x * scale, override_.y * scale, 0.0));
+    let (origin_x, origin_y, origin_z) = origin(box_, border_box, scale);
+    let to_origin = Matrix4::translation(origin_x, origin_y, origin_z);
+    let back = Matrix4::translation(-origin_x, -origin_y, -origin_z);
+    snapped(back.then(&matrix).then(&to_origin))
+}
+
+/// Looks up the active imperative transform override for `source` in a slice sorted by `NodeKey`.
+pub fn override_of(
+    overrides: &[(zgui_dom::NodeKey, zgui_vocab::TransformOverride)],
+    source: Option<zgui_dom::NodeKey>,
+) -> Option<zgui_vocab::TransformOverride> {
+    if overrides.is_empty() {
+        return None;
+    }
+    let key = source?;
+    overrides
+        .binary_search_by_key(&key, |(node, _)| *node)
+        .ok()
+        .map(|index| overrides[index].1)
+}
+
 /// `matrix` with its translation rounded to whole device pixels when it only translates.
 ///
 /// Every other matrix is returned unchanged.

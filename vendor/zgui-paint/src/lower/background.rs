@@ -55,6 +55,15 @@ impl BackgroundStyle {
     pub fn is_invisible(&self) -> bool {
         self.layers.is_empty() && self.color.alpha() == 0.0
     }
+
+    /// Whether this background covers the entire border box opaquely, either via an opaque
+    /// `background-color` or via any gradient layer whose stops are all opaque.
+    pub fn is_opaque(&self) -> bool {
+        self.color.is_opaque()
+            || self.layers.iter().any(|layer| {
+                !layer.stops.is_empty() && layer.stops.iter().all(|stop| stop.color.is_opaque())
+            })
+    }
 }
 
 /// Which shape a gradient's ramp follows, in the terms CSS states it in.

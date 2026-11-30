@@ -85,6 +85,7 @@ export {
   getSelection,
   getTextContent,
   getWindowRect,
+  invalidateSurfaceCache,
   isAnimating,
   lockScroll,
   mountStylesheet,
@@ -99,6 +100,8 @@ export {
   setDocumentSelection,
   setReducedMotion,
   setSelection,
+  setSurfaceCache,
+  setTransformOverride,
   trapFocus,
 } from "./nodes.js";
 export { Portal } from "./portal.js";

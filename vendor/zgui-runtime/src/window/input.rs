@@ -56,8 +56,8 @@ impl Queued {
         }
     }
 
-    /// Whether `event` is a move of the same pointer as the move held here.
-    pub(crate) fn folds(&self, event: &SurfaceEvent) -> bool {
+    /// Whether `event` can be coalesced into the queued event held here.
+    pub(crate) fn folds(&self, event: &SurfaceEvent, lock_keys: Modifiers) -> bool {
         match (&self.event, event) {
             (
                 SurfaceEvent::Pointer {
@@ -71,22 +71,131 @@ impl Queued {
                     ..
                 },
             ) => held.id == next.id,
+            (
+                SurfaceEvent::Wheel {
+                    event: held,
+                    modifiers: held_modifiers,
+                    ..
+                },
+                SurfaceEvent::Wheel {
+                    event: next,
+                    modifiers: next_modifiers,
+                    ..
+                },
+            ) => {
+                self.lock_keys == lock_keys
+                    && held_modifiers == next_modifiers
+                    && held.id == next.id
+                    && held.kind == next.kind
+                    && held.position == next.position
+                    && matches!(
+                        (held.delta, next.delta),
+                        (
+                            zgui_vocab::ScrollDelta::Lines { .. },
+                            zgui_vocab::ScrollDelta::Lines { .. }
+                        ) | (
+                            zgui_vocab::ScrollDelta::Pixels(_),
+                            zgui_vocab::ScrollDelta::Pixels(_)
+                        )
+                    )
+                    && matches!(
+                        (held.phase, next.phase),
+                        (
+                            zgui_vocab::ScrollPhase::Discrete,
+                            zgui_vocab::ScrollPhase::Discrete
+                        ) | (
+                            zgui_vocab::ScrollPhase::Moved,
+                            zgui_vocab::ScrollPhase::Moved
+                        ) | (
+                            zgui_vocab::ScrollPhase::Momentum,
+                            zgui_vocab::ScrollPhase::Momentum
+                        )
+                    )
+            }
+            (
+                SurfaceEvent::Pinch {
+                    event: held,
+                    modifiers: held_modifiers,
+                    ..
+                },
+                SurfaceEvent::Pinch {
+                    event: next,
+                    modifiers: next_modifiers,
+                    ..
+                },
+            ) => {
+                self.lock_keys == lock_keys
+                    && held_modifiers == next_modifiers
+                    && held.phase == zgui_vocab::PinchPhase::Update
+                    && next.phase == zgui_vocab::PinchPhase::Update
+            }
             _ => false,
         }
     }
 
-    /// Replaces the held move with `event`, keeping the held one as a sample.
-    pub(crate) fn fold(&mut self, event: SurfaceEvent, lock_keys: Modifiers) {
-        if let SurfaceEvent::Pointer {
-            event: held,
-            timestamp,
-            ..
-        } = &self.event
-        {
-            self.samples.push(held.sample(*timestamp));
+    /// Coalesces `event` into the held entry.
+    ///
+    /// Returns `true` when a pointer move was coalesced (so pointer-move metrics count only
+    /// pointer moves, not wheel or pinch coalescing).
+    pub(crate) fn fold(&mut self, event: SurfaceEvent, lock_keys: Modifiers) -> bool {
+        match (&mut self.event, event) {
+            (
+                SurfaceEvent::Pointer {
+                    event: held,
+                    timestamp,
+                    ..
+                },
+                next @ SurfaceEvent::Pointer { .. },
+            ) => {
+                self.samples.push(held.sample(*timestamp));
+                self.event = next;
+                self.lock_keys = lock_keys;
+                true
+            }
+            (
+                SurfaceEvent::Wheel {
+                    event: held,
+                    timestamp: held_timestamp,
+                    ..
+                },
+                SurfaceEvent::Wheel {
+                    event: next,
+                    timestamp: next_timestamp,
+                    ..
+                },
+            ) => {
+                match (&mut held.delta, next.delta) {
+                    (
+                        zgui_vocab::ScrollDelta::Lines { x, y },
+                        zgui_vocab::ScrollDelta::Lines { x: dx, y: dy },
+                    ) => {
+                        *x += dx;
+                        *y += dy;
+                    }
+                    (
+                        zgui_vocab::ScrollDelta::Pixels(held_px),
+                        zgui_vocab::ScrollDelta::Pixels(next_px),
+                    ) => {
+                        held_px.width.0 += next_px.width.0;
+                        held_px.height.0 += next_px.height.0;
+                    }
+                    _ => {}
+                }
+                *held_timestamp = next_timestamp;
+                self.lock_keys = lock_keys;
+                false
+            }
+            (SurfaceEvent::Pinch { .. }, next @ SurfaceEvent::Pinch { .. }) => {
+                self.event = next;
+                self.lock_keys = lock_keys;
+                false
+            }
+            (_, next) => {
+                self.event = next;
+                self.lock_keys = lock_keys;
+                false
+            }
         }
-        self.event = event;
-        self.lock_keys = lock_keys;
     }
 }
 
@@ -295,6 +404,43 @@ impl Window {
                 SurfaceEvent::Wheel { event, .. } => {
                     let routed = self.router.wheel(&world, event);
                     (routed.target(), routed.steps.to_vec(), routed.default)
+                }
+                SurfaceEvent::Pinch { event: pinch, .. } => {
+                    let chain = match pinch.phase {
+                        zgui_vocab::PinchPhase::Begin => {
+                            let chain = world.chain_at(zgui_geom::Point::new(
+                                zgui_geom::DevicePx(pinch.position.x.0 * self.scale),
+                                zgui_geom::DevicePx(pinch.position.y.0 * self.scale),
+                            ));
+                            self.pinch_target = chain.target();
+                            chain
+                        }
+                        zgui_vocab::PinchPhase::Update
+                        | zgui_vocab::PinchPhase::End
+                        | zgui_vocab::PinchPhase::Cancel
+                        | _ => {
+                            let latched = self
+                                .pinch_target
+                                .filter(|node| !document.store().is_effectively_inert(*node))
+                                .map(|node| zgui_input::HitChain::to_root(document.store(), node))
+                                .filter(|chain| !chain.is_empty());
+                            if matches!(
+                                pinch.phase,
+                                zgui_vocab::PinchPhase::End | zgui_vocab::PinchPhase::Cancel
+                            ) {
+                                self.pinch_target = None;
+                            }
+                            latched.unwrap_or_else(|| {
+                                world.chain_at(zgui_geom::Point::new(
+                                    zgui_geom::DevicePx(pinch.position.x.0 * self.scale),
+                                    zgui_geom::DevicePx(pinch.position.y.0 * self.scale),
+                                ))
+                            })
+                        }
+                    };
+                    let mut plan = zgui_input::dispatch::Plan::default();
+                    zgui_input::dispatch::resolve(document.store(), &chain, kind, &mut plan);
+                    (chain.target(), plan.steps().to_vec(), None)
                 }
                 SurfaceEvent::Key { state, event, .. } => {
                     let shortcuts = self.host.window_shortcuts();
@@ -1651,5 +1797,187 @@ fn is_connected(
             Some(parent) => index = parent,
             None => return false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Queued;
+    use std::time::Duration;
+    use zgui_geom::{CssPx, Point, Size};
+    use zgui_platform::SurfaceEvent;
+    use zgui_vocab::{
+        Modifiers, PinchEvent, PinchPhase, PointerId, PointerKind, ScrollDelta, ScrollPhase,
+        Timestamp, WheelEvent,
+    };
+
+    fn wheel(
+        delta: ScrollDelta,
+        phase: ScrollPhase,
+        position: (f32, f32),
+        modifiers: Modifiers,
+        ms: u64,
+    ) -> SurfaceEvent {
+        SurfaceEvent::Wheel {
+            event: WheelEvent {
+                delta,
+                phase,
+                position: Point::new(CssPx(position.0), CssPx(position.1)),
+                id: PointerId::MOUSE,
+                kind: PointerKind::Mouse,
+            },
+            modifiers,
+            timestamp: Timestamp::from_origin(Duration::from_millis(ms)),
+        }
+    }
+
+    #[test]
+    fn wheel_coalescing_sums_compatible_deltas_and_preserves_phase_and_unit_barriers() {
+        let mut entry = Queued::new(
+            wheel(
+                ScrollDelta::Pixels(Size::new(CssPx(1.5), CssPx(-12.0))),
+                ScrollPhase::Moved,
+                (100.0, 200.0),
+                Modifiers::CONTROL,
+                10,
+            ),
+            Modifiers::NONE,
+            None,
+        );
+        let next = wheel(
+            ScrollDelta::Pixels(Size::new(CssPx(-0.5), CssPx(-8.0))),
+            ScrollPhase::Moved,
+            (100.0, 200.0),
+            Modifiers::CONTROL,
+            18,
+        );
+        assert!(entry.folds(&next, Modifiers::NONE));
+        assert!(
+            !entry.fold(next, Modifiers::NONE),
+            "wheel folding must not count as a pointer move"
+        );
+        assert!(entry.samples.is_empty());
+        match &entry.event {
+            SurfaceEvent::Wheel {
+                event, timestamp, ..
+            } => {
+                assert_eq!(
+                    event.delta,
+                    ScrollDelta::Pixels(Size::new(CssPx(1.0), CssPx(-20.0)))
+                );
+                assert_eq!(*timestamp, Timestamp::from_origin(Duration::from_millis(18)));
+            }
+            other => panic!("expected wheel, got {other:?}"),
+        }
+
+        // Unit change, phase barrier, modifier change, position change, and lock-key change do not fold.
+        assert!(!entry.folds(
+            &wheel(
+                ScrollDelta::Lines { x: 0.0, y: -1.0 },
+                ScrollPhase::Moved,
+                (100.0, 200.0),
+                Modifiers::CONTROL,
+                20,
+            ),
+            Modifiers::NONE,
+        ));
+        assert!(!entry.folds(
+            &wheel(
+                ScrollDelta::Pixels(Size::new(CssPx(0.0), CssPx(-4.0))),
+                ScrollPhase::Ended,
+                (100.0, 200.0),
+                Modifiers::CONTROL,
+                20,
+            ),
+            Modifiers::NONE,
+        ));
+        assert!(!entry.folds(
+            &wheel(
+                ScrollDelta::Pixels(Size::new(CssPx(0.0), CssPx(-4.0))),
+                ScrollPhase::Moved,
+                (100.0, 200.0),
+                Modifiers::NONE,
+                20,
+            ),
+            Modifiers::NONE,
+        ));
+        assert!(!entry.folds(
+            &wheel(
+                ScrollDelta::Pixels(Size::new(CssPx(0.0), CssPx(-4.0))),
+                ScrollPhase::Moved,
+                (120.0, 200.0),
+                Modifiers::CONTROL,
+                20,
+            ),
+            Modifiers::NONE,
+        ));
+        assert!(!entry.folds(
+            &wheel(
+                ScrollDelta::Pixels(Size::new(CssPx(0.0), CssPx(-4.0))),
+                ScrollPhase::Moved,
+                (100.0, 200.0),
+                Modifiers::CONTROL,
+                20,
+            ),
+            Modifiers::CAPS_LOCK,
+        ));
+    }
+
+    #[test]
+    fn pinch_coalesces_consecutive_updates_but_keeps_begin_and_end_barriers() {
+        let begin = Queued::new(
+            SurfaceEvent::Pinch {
+                event: PinchEvent {
+                    phase: PinchPhase::Begin,
+                    position: Point::new(CssPx(50.0), CssPx(60.0)),
+                    scale: 1.0,
+                },
+                modifiers: Modifiers::NONE,
+                timestamp: Timestamp::from_origin(Duration::from_millis(1)),
+            },
+            Modifiers::NONE,
+            None,
+        );
+        let update1 = SurfaceEvent::Pinch {
+            event: PinchEvent {
+                phase: PinchPhase::Update,
+                position: Point::new(CssPx(52.0), CssPx(61.0)),
+                scale: 1.2,
+            },
+            modifiers: Modifiers::NONE,
+            timestamp: Timestamp::from_origin(Duration::from_millis(2)),
+        };
+        assert!(!begin.folds(&update1, Modifiers::NONE));
+
+        let mut queued = Queued::new(update1, Modifiers::NONE, None);
+        let update2 = SurfaceEvent::Pinch {
+            event: PinchEvent {
+                phase: PinchPhase::Update,
+                position: Point::new(CssPx(55.0), CssPx(63.0)),
+                scale: 1.45,
+            },
+            modifiers: Modifiers::NONE,
+            timestamp: Timestamp::from_origin(Duration::from_millis(4)),
+        };
+        assert!(queued.folds(&update2, Modifiers::NONE));
+        assert!(!queued.fold(update2, Modifiers::NONE));
+        match &queued.event {
+            SurfaceEvent::Pinch { event, .. } => {
+                assert_eq!(event.scale, 1.45);
+                assert_eq!(event.position, Point::new(CssPx(55.0), CssPx(63.0)));
+            }
+            other => panic!("expected pinch, got {other:?}"),
+        }
+
+        let end = SurfaceEvent::Pinch {
+            event: PinchEvent {
+                phase: PinchPhase::End,
+                position: Point::new(CssPx(55.0), CssPx(63.0)),
+                scale: 1.45,
+            },
+            modifiers: Modifiers::NONE,
+            timestamp: Timestamp::from_origin(Duration::from_millis(5)),
+        };
+        assert!(!queued.folds(&end, Modifiers::NONE));
     }
 }

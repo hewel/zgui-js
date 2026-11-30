@@ -34,6 +34,7 @@ zgui-text = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206eb04ba
 # shaped result is cached under. Named directly because they appear in this crate's own signatures:
 # a run handed to a shaper carries one of them.
 zgui-text-style = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206eb04ba7bcf514058a278c9070ba" }
+zgui-vocab = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206eb04ba7bcf514058a278c9070ba" }
 
 # The layout algorithms. The feature set is pinned in the workspace manifest and asserted by the
 # versions ledger.
@@ -84,6 +85,10 @@ all = { level = "warn", priority = -1 }
 undocumented_unsafe_blocks = "warn"
 
 [patch."https://github.com/zortax/zgui"]
+zgui-testkit-scene = { path = "../zgui-testkit-scene" }
 zgui-dom = { path = "../zgui-dom" }
 zgui-layout = { path = "." }
 zgui-style = { path = "../zgui-style" }
+zgui-render = { path = "../zgui-render" }
+zgui-vocab = { path = "../zgui-vocab" }
+zgui-scene = { path = "../zgui-scene" }

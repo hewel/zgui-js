@@ -5,6 +5,7 @@ use smithay_client_toolkit::reexports::client::globals::GlobalList;
 use smithay_client_toolkit::reexports::client::{Dispatch, QueueHandle};
 use wayland_protocols::ext::background_effect::v1::client::ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1;
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use wayland_protocols::wp::pointer_gestures::zv1::client::zwp_pointer_gestures_v1::ZwpPointerGesturesV1;
 use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
 use crate::driver::WaylandState;
@@ -23,6 +24,8 @@ pub struct Extras {
     pub background_effect: Option<(u32, ExtBackgroundEffectManagerV1)>,
     /// `niri_blur_shape_manager_v1` along with its Wayland registry global name.
     pub niri_blur_shape: Option<(u32, NiriBlurShapeManagerV1)>,
+    /// `zwp_pointer_gestures_v1`: touchpad pinch and swipe gestures attached to a pointer.
+    pub pointer_gestures: Option<ZwpPointerGesturesV1>,
 }
 
 impl Extras {
@@ -35,6 +38,7 @@ impl Extras {
         let viewporter = bind(globals, qh);
         let background_effect = bind_named::<ExtBackgroundEffectManagerV1>(globals, qh);
         let niri_blur_shape = bind_named::<NiriBlurShapeManagerV1>(globals, qh);
+        let pointer_gestures = globals.bind(qh, 1..=3, GlobalData).ok();
         if fractional_scale.is_some() != viewporter.is_some() {
             tracing::debug!(
                 fractional_scale = fractional_scale.is_some(),
@@ -47,6 +51,7 @@ impl Extras {
             viewporter,
             background_effect,
             niri_blur_shape,
+            pointer_gestures,
         }
     }
 

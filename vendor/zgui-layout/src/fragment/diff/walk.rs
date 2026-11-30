@@ -57,7 +57,8 @@ pub(super) fn covers(walked: &DamageSet, composed: &DamageSet) -> bool {
 impl<D: FrameDirty> Pass<'_, '_, D> {
     /// Serves the frame, and reports whether it could.
     pub(super) fn repaint_only(&mut self, root: BoxKey) -> bool {
-        if !self.store.recolours_stand()
+        if (mode() == Mode::Shadow && self.tables.drawn.has_placed_delta())
+            || !self.store.recolours_stand()
             || !self.store.retired_fragments().is_empty()
             || self.store.fragments_of_box(root).is_empty()
         {
@@ -130,7 +131,12 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
                 continue;
             };
             let (kind, flags) = (fragment.kind, fragment.flags);
-            let (ink, subtree_ink, anchor) = (fragment.ink, fragment.subtree_ink, fragment.anchor);
+            let (ink, subtree_ink, anchor, transform) = (
+                fragment.ink,
+                fragment.subtree_ink,
+                fragment.anchor,
+                fragment.transform,
+            );
             let admitted = self.admitted(fragment.clip);
             // As `update` reads them: a line paints the nested inline boxes on it.
             let own = if matches!(kind, FragmentKind::Line { .. })
@@ -144,13 +150,21 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
             if own.contains(Dirty::REPAINT)
                 && !(is_box && flags.contains(FragmentFlags::PAINTS_NOTHING))
             {
-                self.damage_beyond_a_move(self.device_now(ink, anchor), admitted);
+                let built = self.device_now(ink, anchor);
+                let placed = if self.tables.drawn.has_placed_delta()
+                    && let Some(space) = transform
+                {
+                    self.tables.drawn.reproject(anchor, space, built)
+                } else {
+                    built
+                };
+                self.damage_beyond_a_move(placed, admitted);
             }
             if is_box
                 && own.contains(Dirty::REPAINT)
                 && flags.contains(FragmentFlags::GROUPS_SUBTREE)
             {
-                let was = self.device_before(subtree_ink, anchor);
+                let was = self.device_before_in(subtree_ink, anchor, transform);
                 self.damage_drawn_beyond_a_move(was, admitted);
             }
         }

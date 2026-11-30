@@ -654,3 +654,18 @@ The `zgui-host` system-file bridge test covers invalid input and image publicati
 Regression gate:
 
     bun run test:vendor zgui-runtime zgui-text-parley zgui && cargo test -p ui-bridge -p zgui-host --offline
+
+## Wheel coalescing, Wayland pinch, restyle-free transform overrides, and container GPU surface caching
+
+Adds the native interactive-smoothness primitives for canvas-heavy applications (ADR-0007 Phase 1):
+
+- `zgui-vocab`, `zgui-platform`, `zgui-platform-wayland`, `zgui-view`, `zgui-view-dom`, `zgui-runtime`: adds `PinchPhase` / `PinchEvent` / `EventKind::Pinch`, binds `zwp_pointer_gestures_v1` in `zgui-platform-wayland`, coalesces consecutive same-phase/same-unit `SurfaceEvent::Wheel` events in `Queued::folds` alongside `PointerAction::Moved`, exposes `TransformOverride` (`Dom::set_transform_override`) wired into `Window::apply_imperative_updates` through `place::Writing` (zero Stylo restyles and zero Taffy relayouts), and guards `Document::request_redraw()` / `Session::dispatch_step` / `Session::checkpoint_work` so rAF microtasks drain in the same checkpoint and clean synchronous events emit zero spurious undamaged follow-up frames.
+- `zgui-layout`: adds `Pass::device_before_in` in `fragment/diff` so old fragment ink reprojects through live `PlacedDelta` overrides during partial-damage and subtree-invalidation diffs.
+- `zgui-scene`, `zgui-render`, `zgui-render-wgpu`, `zgui-paint`, `zgui-runtime`: vendors `zgui-vocab`, `zgui-scene`, `zgui-render`, and `zgui-testkit-scene` (all pinned at `ee29c7dc`); adds `SurfaceTileId`, `SurfaceTileQuad`, `SurfaceCaptureBoundary`, persistent `512×512` tiled GPU surface-cache store (`192 MiB` LRU budget) in `zgui-render-wgpu` with off-viewport tile capture bounds (`GroupPool::set_active_bounds`) so partially off-screen containers with `backdrop-filter` or `Group` targets capture completely on first entry, `SurfaceCacheOracle` eligibility (`BackgroundStyle::is_opaque` for solid and all-opaque gradient backgrounds, plus `isolation: isolate`), zero descendant paint emissions on confirmed cache hits, `> 2×` intermediate zoom refresh, and `140ms` post-zoom crisp settle timer (`Dom::set_surface_cache` / `Dom::invalidate_surface_cache`).
+
+Regression gates:
+
+    bun run test:vendor zgui-vocab zgui-scene zgui-render zgui-render-wgpu zgui-paint zgui-layout zgui-runtime zgui-platform zgui-platform-wayland zgui-dom zgui-view zgui-view-dom
+    cargo test -p ui-bridge -p zgui-host --offline
+    bun test --isolate tests/preview/transform-replay.test.mjs tests/preview/surface-cache-transform-override.test.mjs
+    cargo test --release -p zgui-host --test phase1_bench --offline -- --ignored --nocapture

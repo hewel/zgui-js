@@ -13,7 +13,9 @@ mod overlay;
 use std::rc::Rc;
 
 use zgui_interned::{AttrName, ClassName, CustomPropertyName, ElementName, Ident};
-use zgui_vocab::{EventKind, ListenerOptions, PropKey, PropValue, Semantics, UiState};
+use zgui_vocab::{
+    EventKind, ListenerOptions, PropKey, PropValue, Semantics, TransformOverride, UiState,
+};
 
 use crate::event::EventCx;
 use crate::id::NodeId;
@@ -203,6 +205,20 @@ pub trait Dom {
     /// that repositions itself from what it observes is painted in its final place in the same
     /// frame rather than one frame late. Dropping the returned handle deregisters.
     fn observe(&self, node: NodeId, what: Observed, sink: ObservationSink) -> ObservationHandle;
+
+    /// Sets or clears a restyle-free imperative 2D transform override on `el`.
+    ///
+    /// Writing this override updates the node's coordinate system directly without opening a
+    /// style or layout invalidation batch. Passing `None` restores the node's CSS transform.
+    fn set_transform_override(&self, _el: NodeId, _value: Option<TransformOverride>) {}
+
+    /// Enables or disables persistent GPU surface caching for `el`'s subtree.
+    ///
+    /// Disabling retires any cached surface tiles immediately and returns `el` to direct paint.
+    fn set_surface_cache(&self, _el: NodeId, _enabled: bool) {}
+
+    /// Forces any cached GPU surface tiles for `el` to re-render on the next paint.
+    fn invalidate_surface_cache(&self, _el: NodeId) {}
 }
 
 #[cfg(test)]

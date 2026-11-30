@@ -2,8 +2,8 @@
 
 use zgui_geom::{Device, DevicePx, Size};
 use zgui_vocab::{
-    DropEvent, EventKind, ImeEvent, KeyEvent, KeyState, Modifiers, Payload, PointerAction,
-    PointerEvent, Timestamp, WheelEvent,
+    DropEvent, EventKind, ImeEvent, KeyEvent, KeyState, Modifiers, Payload, PinchEvent,
+    PointerAction, PointerEvent, Timestamp, WheelEvent,
 };
 
 use crate::surface::drag::DragEvent;
@@ -100,6 +100,15 @@ pub enum SurfaceEvent {
         /// When it happened.
         timestamp: Timestamp,
     },
+    /// A touchpad or pointer pinch gesture changed zoom scale.
+    Pinch {
+        /// Where the gesture is, its lifecycle phase, and cumulative scale.
+        event: PinchEvent,
+        /// Which modifiers were held.
+        modifiers: Modifiers,
+        /// When it happened.
+        timestamp: Timestamp,
+    },
     /// A key went down or came up.
     Key {
         /// Which way it went.
@@ -156,6 +165,7 @@ impl SurfaceEvent {
             self,
             Self::Pointer { .. }
                 | Self::Wheel { .. }
+                | Self::Pinch { .. }
                 | Self::Key { .. }
                 | Self::ModifiersChanged(_)
                 | Self::Ime(_)
@@ -178,6 +188,7 @@ impl SurfaceEvent {
         match self {
             Self::Pointer { modifiers, .. }
             | Self::Wheel { modifiers, .. }
+            | Self::Pinch { modifiers, .. }
             | Self::Key { modifiers, .. }
             | Self::ModifiersChanged(modifiers) => Some(*modifiers),
             _ => None,
@@ -189,6 +200,7 @@ impl SurfaceEvent {
         match self {
             Self::Pointer { timestamp, .. }
             | Self::Wheel { timestamp, .. }
+            | Self::Pinch { timestamp, .. }
             | Self::Key { timestamp, .. } => Some(*timestamp),
             _ => None,
         }
@@ -228,6 +240,7 @@ impl SurfaceEvent {
                 Some((action.event_kind(), Payload::Pointer(*event)))
             }
             Self::Wheel { event, .. } => Some((EventKind::Wheel, Payload::Wheel(*event))),
+            Self::Pinch { event, .. } => Some((EventKind::Pinch, Payload::Pinch(*event))),
             Self::Key { state, event, .. } => {
                 Some((state.event_kind(), Payload::Key(event.clone())))
             }
@@ -279,8 +292,8 @@ mod tests {
     use zgui_geom::{CssPx, DevicePx, Point, Size};
     use zgui_vocab::{
         EventKind, ImeEvent, KeyCode, KeyEvent, KeyState, Modifiers, NamedKey, PhysicalKey,
-        PointerAction, PointerEvent, PointerId, PointerKind, ScrollDelta, ScrollPhase, Timestamp,
-        WheelEvent,
+        PinchEvent, PinchPhase, PointerAction, PointerEvent, PointerId, PointerKind, ScrollDelta,
+        ScrollPhase, Timestamp, WheelEvent,
     };
 
     fn pointer() -> SurfaceEvent {
@@ -341,6 +354,15 @@ mod tests {
                     position: Point::new(CssPx(0.0), CssPx(0.0)),
                     id: PointerId::MOUSE,
                     kind: PointerKind::Mouse,
+                },
+                modifiers: Modifiers::NONE,
+                timestamp: Timestamp::ORIGIN,
+            },
+            SurfaceEvent::Pinch {
+                event: PinchEvent {
+                    phase: PinchPhase::Update,
+                    position: Point::new(CssPx(24.0), CssPx(48.0)),
+                    scale: 1.5,
                 },
                 modifiers: Modifiers::NONE,
                 timestamp: Timestamp::ORIGIN,

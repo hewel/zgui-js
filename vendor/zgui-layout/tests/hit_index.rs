@@ -94,6 +94,7 @@ fn a_transform_transition_updates_only_its_own_subtree_in_the_hit_index() {
         device: zgui_layout::DeviceStyle::default(),
         scroll: &frame.scroll,
         placements: &[],
+        transform_overrides: &[],
     };
     zgui_layout::fragment::diff::rebuild(
         &mut store,

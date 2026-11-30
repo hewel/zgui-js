@@ -14,6 +14,10 @@ include = ["/src", "/build", "/build.rs", "/README.md", "/LICENSE", "/NOTICE"]
 [workspace]
 
 [patch."https://github.com/zortax/zgui"]
+zgui-testkit-scene = { path = "../zgui-testkit-scene" }
+zgui-vocab = { path = "../zgui-vocab" }
+zgui-scene = { path = "../zgui-scene" }
+zgui-render = { path = "../zgui-render" }
 [dependencies]
 web-time = "1.1.0"
 bincode = "1.3.3"

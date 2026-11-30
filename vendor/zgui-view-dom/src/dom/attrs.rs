@@ -246,6 +246,18 @@ impl Dom for DocumentDom {
             });
         })
     }
+
+    fn set_transform_override(&self, el: NodeId, value: Option<zgui_vocab::TransformOverride>) {
+        self.write_transform_override(el, value);
+    }
+
+    fn set_surface_cache(&self, el: NodeId, enabled: bool) {
+        self.write_surface_cache(el, enabled);
+    }
+
+    fn invalidate_surface_cache(&self, el: NodeId) {
+        self.mark_surface_cache_invalid(el);
+    }
 }
 
 #[cfg(test)]

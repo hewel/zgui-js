@@ -490,6 +490,7 @@ pub(crate) fn fragments_after(
         device: DeviceStyle::default(),
         scroll: &frame.scroll,
         placements: &[],
+        transform_overrides: &[],
     };
     zgui_layout::fragment::diff::rebuild(
         store,

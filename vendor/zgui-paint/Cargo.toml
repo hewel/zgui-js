@@ -81,6 +81,10 @@ all = { level = "warn", priority = -1 }
 undocumented_unsafe_blocks = "warn"
 
 [patch."https://github.com/zortax/zgui"]
+zgui-testkit-scene = { path = "../zgui-testkit-scene" }
 zgui-dom = { path = "../zgui-dom" }
 zgui-layout = { path = "../zgui-layout" }
 zgui-style = { path = "../zgui-style" }
+zgui-vocab = { path = "../zgui-vocab" }
+zgui-scene = { path = "../zgui-scene" }
+zgui-render = { path = "../zgui-render" }

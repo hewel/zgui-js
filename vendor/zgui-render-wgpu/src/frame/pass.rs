@@ -17,6 +17,7 @@ use crate::pipeline::kind::PipelineKind;
 use crate::renderer::frame::FrameBuffers;
 use crate::target::group_pool::GroupPool;
 use crate::target::scene_texture::SceneTexture;
+use crate::target::surface_cache::SurfaceTileStore;
 
 /// What one frame's recording produced.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,6 +57,8 @@ pub struct Recorder<'frame> {
     pub pool: &'frame GroupPool,
     /// The persistent target the frame composes into.
     pub composed: &'frame SceneTexture,
+    /// Persistent cached container surface tiles.
+    pub surface_tiles: &'frame SurfaceTileStore,
     /// The sampler every magnifying read goes through.
     pub sampler: &'frame wgpu::Sampler,
     /// Textures the renderer did not draw.
@@ -401,39 +404,63 @@ impl<'frame> Recorder<'frame> {
                 let Some(attached) = self.externals.get(texture) else {
                     return false;
                 };
-                let Some(bind) = self.buffers.filtered_bind_group(
-                    self.gpu,
-                    self.pipelines.layouts(),
-                    &attached.view,
-                    self.sampler,
-                ) else {
+                self.external_view(pass, planned, tables, &attached.view, *mask, *params, format)
+            }
+            PlannedDraw::SurfaceTile { tile, mask, params } => {
+                let Some(view) = self.surface_tiles.view(*tile) else {
                     return false;
                 };
-                let Some(tables) = tables else {
-                    return false;
-                };
-                let (kind, coverage) = match mask {
-                    Some(texture) => {
-                        let Some(coverage) = self.atlas.bind_group(*texture) else {
-                            return false;
-                        };
-                        (PipelineKind::ExternalMasked, Some(coverage))
-                    }
-                    None => (PipelineKind::External, None),
-                };
-                let Some(pipeline) = self.pipelines.get(self.gpu, kind, format) else {
-                    return false;
-                };
-                pass.set_pipeline(Bound::Kind(kind), pipeline);
-                pass.set_bind_group(0, tables, &[planned.globals]);
-                pass.set_bind_group(1, &bind, &[*params]);
-                if let Some(coverage) = coverage {
-                    pass.set_bind_group(2, coverage, &[]);
-                }
-                pass.draw(0..4, 0..1);
-                true
+                self.external_view(pass, planned, tables, view, *mask, *params, format)
             }
         }
+    }
+
+    /// Issues one textured quad draw through the external/masked-external pipeline.
+    #[allow(clippy::too_many_arguments)]
+    fn external_view<'pass>(
+        &mut self,
+        pass: &mut BoundPass<'pass>,
+        planned: &PlannedPass,
+        tables: Option<&wgpu::BindGroup>,
+        view: &wgpu::TextureView,
+        mask: Option<zgui_atlas::TextureId>,
+        params: u32,
+        format: wgpu::TextureFormat,
+    ) -> bool
+    where
+        'frame: 'pass,
+    {
+        let Some(bind) = self.buffers.filtered_bind_group(
+            self.gpu,
+            self.pipelines.layouts(),
+            view,
+            self.sampler,
+        ) else {
+            return false;
+        };
+        let Some(tables) = tables else {
+            return false;
+        };
+        let (kind, coverage) = match mask {
+            Some(texture) => {
+                let Some(coverage) = self.atlas.bind_group(texture) else {
+                    return false;
+                };
+                (PipelineKind::ExternalMasked, Some(coverage))
+            }
+            None => (PipelineKind::External, None),
+        };
+        let Some(pipeline) = self.pipelines.get(self.gpu, kind, format) else {
+            return false;
+        };
+        pass.set_pipeline(Bound::Kind(kind), pipeline);
+        pass.set_bind_group(0, tables, &[planned.globals]);
+        pass.set_bind_group(1, &bind, &[params]);
+        if let Some(coverage) = coverage {
+            pass.set_bind_group(2, coverage, &[]);
+        }
+        pass.draw(0..4, 0..1);
+        true
     }
 
     /// Issues one instanced batch of the display list.
@@ -472,9 +499,11 @@ impl<'frame> Recorder<'frame> {
             // Group markers, backdrops, vector composites and external quads are planned, not
             // batched: each one changes what is being drawn into or where the pixels come from.
             Batch::Group(_)
+            | Batch::SurfaceCapture(_)
             | Batch::Backdrop(_)
             | Batch::Vector(_)
             | Batch::External(_)
+            | Batch::SurfaceTile(_)
             | Batch::Marks(_) => {
                 return false;
             }
@@ -746,6 +775,7 @@ impl<'frame> Recorder<'frame> {
             TargetRef::Composed => Some(self.composed.view()),
             TargetRef::Pool(slot) => Some(self.pool.view(slot)),
             TargetRef::MarksPage(page) => self.marks.page(page),
+            TargetRef::SurfaceTile(tile) => self.surface_tiles.view(tile.id),
         }
     }
 
@@ -755,6 +785,7 @@ impl<'frame> Recorder<'frame> {
             TargetRef::Composed => Some(self.composed.texture()),
             TargetRef::Pool(slot) => Some(self.pool.texture(slot)),
             TargetRef::MarksPage(_) => None,
+            TargetRef::SurfaceTile(tile) => self.surface_tiles.texture(tile.id),
         }
     }
 
@@ -764,6 +795,7 @@ impl<'frame> Recorder<'frame> {
             TargetRef::Composed => Some(self.composed.format()),
             TargetRef::Pool(slot) => Some(slot.format()),
             TargetRef::MarksPage(_) => Some(PipelineKind::COVERAGE_FORMAT),
+            TargetRef::SurfaceTile(tile) => Some(tile.format),
         }
     }
 
@@ -773,6 +805,7 @@ impl<'frame> Recorder<'frame> {
             TargetRef::Composed => self.composed.used().size,
             TargetRef::Pool(slot) => slot.extent(),
             TargetRef::MarksPage(_) => self.mark_extent,
+            TargetRef::SurfaceTile(tile) => tile.extent,
         }
     }
 }
@@ -867,7 +900,7 @@ impl<'pass> BoundPass<'pass> {
 /// The kind of work a pass into `target` is timed as.
 fn timed_work(target: TargetRef) -> TimedWork {
     match target {
-        TargetRef::Pool(_) => TimedWork::Groups,
+        TargetRef::Pool(_) | TargetRef::SurfaceTile(_) => TimedWork::Groups,
         TargetRef::Composed | TargetRef::MarksPage(_) => TimedWork::Draws,
     }
 }

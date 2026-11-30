@@ -160,6 +160,7 @@ all = { level = "warn", priority = -1 }
 undocumented_unsafe_blocks = "warn"
 
 [patch."https://github.com/zortax/zgui"]
+zgui-testkit-scene = { path = "../zgui-testkit-scene" }
 zgui-dom = { path = "../zgui-dom" }
 zgui-platform = { path = "../zgui-platform" }
 zgui-platform-headless = { path = "../zgui-platform-headless" }
@@ -173,3 +174,6 @@ zgui-runtime = { path = "../zgui-runtime" }
 zgui-input = { path = "../zgui-input" }
 zgui-a11y = { path = "../zgui-a11y" }
 zgui-style = { path = "../zgui-style" }
+zgui-scene = { path = "../zgui-scene" }
+zgui-vocab = { path = "../zgui-vocab" }
+zgui-render = { path = "../zgui-render" }

@@ -23,6 +23,7 @@ import type {
   NativeLayoutMetrics,
   NativeNode,
   NativeNodeTarget,
+  NativeTransformOverride,
   NativeWindowRect,
   ScrollBehavior,
   ScrollIntoViewOptions,
@@ -57,6 +58,46 @@ export function isAnimating(node: NativeNode): boolean {
 
 export function precedes(first: NativeNode, second: NativeNode): boolean {
   return bridgeFor(first).precedes(first, second);
+}
+
+/**
+ * Sets or clears an imperative 2D translate + uniform scale override on `node` without
+ * triggering CSS restyling or Taffy relayout.
+ */
+export function setTransformOverride(
+  node: NativeNode,
+  value: NativeTransformOverride | null,
+): void {
+  if (value !== null) {
+    if (
+      typeof value !== "object" ||
+      typeof value.x !== "number" ||
+      typeof value.y !== "number" ||
+      typeof value.scale !== "number"
+    ) {
+      throw new TypeError("setTransformOverride requires { x, y, scale } or null");
+    }
+    if (!Number.isFinite(value.x) || !Number.isFinite(value.y)) {
+      throw new RangeError("transform override x and y must be finite numbers");
+    }
+    if (!Number.isFinite(value.scale) || value.scale <= 0) {
+      throw new RangeError("transform override scale must be a finite positive number");
+    }
+  }
+  bridgeFor(node).setTransformOverride(node, value);
+}
+
+/** Enables or disables persistent GPU surface caching for `node`'s subtree. */
+export function setSurfaceCache(node: NativeNode, enabled: boolean): void {
+  if (typeof enabled !== "boolean") {
+    throw new TypeError("setSurfaceCache requires a boolean");
+  }
+  bridgeFor(node).setSurfaceCache(node, enabled);
+}
+
+/** Forces any cached GPU surface tiles for `node` to re-render on the next paint. */
+export function invalidateSurfaceCache(node: NativeNode): void {
+  bridgeFor(node).invalidateSurfaceCache(node);
 }
 
 /** Creates a retained drawing, disposed automatically under a Solid owner. */

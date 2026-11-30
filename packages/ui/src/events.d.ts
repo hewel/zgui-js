@@ -51,6 +51,14 @@ export interface NativeWheelEvent extends NativeEvent {
   /** Scroll gesture phase, separate from the event's propagation phase. */
   readonly scrollPhase: "discrete" | "started" | "moved" | "ended" | "momentum" | "unknown";
 }
+export interface NativePinchEvent extends NativeEvent {
+  readonly type: "pinch";
+  /** Pinch gesture phase, separate from the event's propagation phase. */
+  readonly gesturePhase: "begin" | "update" | "end" | "cancel";
+  readonly position: NativePointerEvent["position"];
+  /** Cumulative scale relative to the gesture's `"begin"` event (`1.0` at begin). */
+  readonly scale: number;
+}
 export interface NativeKeyEvent extends NativeEvent {
   readonly key: string | null;
   readonly character: string | null;
@@ -235,6 +243,7 @@ interface EventMap {
   onPointerUp: NativePointerEvent;
   onPointerCancel: NativePointerEvent;
   onWheel: NativeWheelEvent;
+  onPinch: NativePinchEvent;
   onContextMenu: NativeContextMenuEvent;
   onKeyDown: NativeKeyEvent;
   onKeyUp: NativeKeyEvent;

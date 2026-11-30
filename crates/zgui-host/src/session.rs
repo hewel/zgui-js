@@ -1960,7 +1960,18 @@ impl Session {
         }
         self.record_dev_warnings(engine);
         // Cancellation is already applied and revoked before owner work is scheduled.
-        self.wake_owner();
+        // Only wake the owner when the synchronous turn left a fault, pending JS/host
+        // work, or a dev warning to surface; DOM mutations made during this frame's
+        // dispatch are already rendered by the enclosing frame via Document::request_redraw,
+        // and waking unconditionally schedules a spurious undamaged follow-up frame on
+        // every input event.
+        let needs_wake = self.fault.borrow().is_some()
+            || self.contract_failure().is_some()
+            || self.dev_warning.borrow().is_some()
+            || self.deliverable_work(engine.is_job_pending()).unwrap_or(true);
+        if needs_wake {
+            self.wake_owner();
+        }
         DispatchOutcome::Executed
     }
 
@@ -2040,15 +2051,22 @@ impl Session {
         let max_jobs = engine.limits().max_jobs_per_pump;
         let mut worked = self.frame_streams().take_changed();
         let mut remaining = [32, 32, 32, max_jobs, 32, 16, 16, 16];
+        let mut idle_phases = 0usize;
         // Interleave work classes and preserve the next class across deadlines.
         // Ready native work, network floods, and workers must not starve timers or promise jobs.
-        while Instant::now() < end && remaining.iter().any(|&count| count != 0) {
+        // Do not permanently zero an empty phase's budget mid-checkpoint: a later phase (such as
+        // a rAF or timer callback) can enqueue JS microtasks or notifications that must drain in
+        // this same checkpoint before paint instead of spilling into a spurious extra frame.
+        while Instant::now() < end
+            && idle_phases < remaining.len()
+            && remaining.iter().any(|&count| count != 0)
+        {
             let phase = self.checkpoint_cursor.get();
             self.checkpoint_cursor.set((phase + 1) % remaining.len());
             if remaining[phase] == 0 {
+                idle_phases += 1;
                 continue;
             }
-            remaining[phase] -= 1;
             let attempted = match phase {
                 0 => {
                     if self.activation.has_ready() {
@@ -2224,8 +2242,10 @@ impl Session {
             };
             if attempted {
                 worked = true;
+                remaining[phase] -= 1;
+                idle_phases = 0;
             } else {
-                remaining[phase] = 0;
+                idle_phases += 1;
             }
         }
         let policy = if self.strict_rejections() {

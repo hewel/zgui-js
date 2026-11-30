@@ -149,5 +149,6 @@ pub use zgui_interned::{AttrName, ClassName, CustomPropertyName, ElementName, Id
 /// Re-exported for the same reason as the names above: every one of these appears in a signature
 /// on [`Dom`], [`Attrs`] or [`A11yBinding`].
 pub use zgui_vocab::{
-    EventKind, ListenerOptions, PropKey, PropValue, Role, Semantics, Timestamp, UiState,
+    EventKind, ListenerOptions, PropKey, PropValue, Role, Semantics, Timestamp, TransformOverride,
+    UiState,
 };

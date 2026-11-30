@@ -344,6 +344,45 @@ impl Renderer for CaptureRenderer {
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         self.inner.as_any()
     }
+    fn surface_cache_supported(&self) -> bool {
+        self.inner.surface_cache_supported()
+    }
+    fn surface_cache_begin_frame(&mut self) {
+        self.inner.surface_cache_begin_frame();
+    }
+    fn surface_cache_epoch(&self, surface_id: u64) -> Option<render::SurfaceGridEpoch> {
+        self.inner.surface_cache_epoch(surface_id)
+    }
+    fn set_surface_cache_epoch(&mut self, surface_id: u64, epoch: render::SurfaceGridEpoch) {
+        self.inner.set_surface_cache_epoch(surface_id, epoch);
+    }
+    fn lookup_surface_tile(
+        &mut self,
+        surface_id: u64,
+        content_gen: u64,
+        tx: i32,
+        ty: i32,
+    ) -> Option<render::SurfaceTileInfo> {
+        self.inner.lookup_surface_tile(surface_id, content_gen, tx, ty)
+    }
+    fn pin_surface_tile(&mut self, id: zgui::scene::SurfaceTileId) -> bool {
+        self.inner.pin_surface_tile(id)
+    }
+    fn reserve_surface_tile(
+        &mut self,
+        spec: render::SurfaceTileSpec,
+    ) -> Option<zgui::scene::SurfaceTileId> {
+        self.inner.reserve_surface_tile(spec)
+    }
+    fn retire_surface_cache(&mut self, surface_id: u64) {
+        self.inner.retire_surface_cache(surface_id);
+    }
+    fn surface_cache_stats(&self) -> render::SurfaceCacheStats {
+        self.inner.surface_cache_stats()
+    }
+    fn set_surface_cache_budget(&mut self, bytes: u64) {
+        self.inner.set_surface_cache_budget(bytes);
+    }
 }
 
 pub(crate) fn round_ratio_to_byte(numerator: u32, denominator: u32) -> u8 {

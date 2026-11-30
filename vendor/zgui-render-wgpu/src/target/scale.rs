@@ -86,14 +86,15 @@ impl TargetScale {
     fn texel_end(self, pixels: i32) -> i32 {
         match self {
             Self::Full => pixels,
-            Self::Half => (pixels + 1).div_euclid(2),
+            Self::Half => pixels.div_euclid(2) + pixels.rem_euclid(2),
         }
     }
 }
 
 /// Half of `length`, rounded away from zero.
 fn half_up(length: i32) -> i32 {
-    (length.max(0) + 1) / 2
+    let n = length.max(0);
+    n / 2 + n % 2
 }
 
 #[cfg(test)]
@@ -110,6 +111,24 @@ mod tests {
     #[test]
     fn an_empty_extent_still_allocates_a_texel_because_a_texture_cannot_be_empty() {
         assert_eq!(TargetScale::Half.extent(Size::new(0, 0)), Size::new(1, 1));
+    }
+
+    #[test]
+    fn extreme_i32_coordinates_do_not_overflow_half_scale_arithmetic() {
+        assert_eq!(
+            TargetScale::Half.extent(Size::new(i32::MAX, i32::MAX)),
+            Size::new((i32::MAX / 2) + 1, (i32::MAX / 2) + 1)
+        );
+        let hi = TargetScale::Half.texels(Rect::from_corners(
+            Point::new(i32::MAX - 10, i32::MAX - 10),
+            Point::new(i32::MAX, i32::MAX),
+        ));
+        assert_eq!(hi.right(), (i32::MAX / 2) + 1);
+        let lo = TargetScale::Half.texels(Rect::from_corners(
+            Point::new(i32::MIN, i32::MIN),
+            Point::new(i32::MIN + 10, i32::MIN + 10),
+        ));
+        assert_eq!(lo.left(), i32::MIN / 2);
     }
 
     #[test]

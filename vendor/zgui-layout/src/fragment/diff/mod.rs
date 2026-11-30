@@ -135,12 +135,16 @@ pub fn rebuild_in(
     // A box that painted nothing leaves nothing behind of its own: the pieces below it left with
     // it and are in this list too. Its subtree's rectangle would add only what lay between them —
     // for the band an overlay is mounted on, the whole window.
-    let vacated: Vec<(Rect<DevicePx, Device>, zgui_scene::SpatialId)> = store
+    let vacated: Vec<(
+        Rect<DevicePx, Device>,
+        zgui_scene::SpatialId,
+        Option<zgui_scene::SpatialId>,
+    )> = store
         .retired_fragments()
         .iter()
         .filter_map(|frag| store.fragment(*frag))
         .filter(|piece| !paints_nothing_itself(piece.kind, piece.flags))
-        .map(|piece| (piece.subtree_ink, piece.anchor))
+        .map(|piece| (piece.subtree_ink, piece.anchor, piece.transform))
         .collect();
     // Deliberately *not* seeded with what the set already holds. A frame runs this walk more than
     // once — a scroll is delivered to the document between two of them — and the damage standing at
@@ -170,10 +174,13 @@ pub fn rebuild_in(
         resolved: [Cell::new(None), Cell::new(None)],
         proven: false,
     };
-    for (gone, anchor) in vacated {
+    for (gone, anchor, transform) in vacated {
         // Taken whole rather than cut to anything: the chain it was drawn under belongs to a frame
         // that is gone.
-        pass.damage_drawn_beyond_a_move(pass.device_before(gone, anchor), Admitted::everything());
+        pass.damage_drawn_beyond_a_move(
+            pass.device_before_in(gone, anchor, transform),
+            Admitted::everything(),
+        );
     }
     match walk::mode() {
         walk::Mode::Off => {
@@ -771,6 +778,24 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
         through(matrix, rect)
     }
 
+    /// `rect`, measured in `anchor` under `transform`'s build-time matrix, reprojected to where it
+    /// was actually drawn when an in-place `SpatialTree::place` write moved an ancestor space.
+    pub(super) fn device_before_in(
+        &self,
+        rect: Rect<DevicePx, Device>,
+        anchor: zgui_scene::SpatialId,
+        transform: Option<zgui_scene::SpatialId>,
+    ) -> Rect<DevicePx, Device> {
+        let built = self.device_before(rect, anchor);
+        if self.tables.drawn.has_placed_delta()
+            && let Some(space) = transform
+        {
+            self.tables.drawn.reproject(anchor, space, built)
+        } else {
+            built
+        }
+    }
+
     /// What a fragment's clip chain admits, in device pixels.
     ///
     /// Damage is what has to be *drawn again*, and a box cannot draw outside the chain it is drawn
@@ -1154,7 +1179,7 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
         {
             let admitted = self.admitted(placed.clip);
             if let Some(held) = previous {
-                let was = self.device_before(held.subtree_ink, held.anchor);
+                let was = self.device_before_in(held.subtree_ink, held.anchor, held.transform);
                 let carried = was.translate(Size::new(DevicePx(by.0), DevicePx(by.1)));
                 self.damage_beyond_a_move(carried, admitted);
             }
@@ -1652,15 +1677,15 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
             let frag = self.scratch.stale[index];
             // Where a destroyed piece *was*, so it is cut to nothing for the same reason a
             // vacated rectangle is: the chain it named is last frame's.
-            let Some((gone, anchor)) = self
+            let Some((gone, anchor, transform)) = self
                 .store
                 .fragment(frag)
-                .map(|it| (it.subtree_ink, it.anchor))
+                .map(|it| (it.subtree_ink, it.anchor, it.transform))
             else {
                 continue;
             };
             self.damage_drawn_beyond_a_move(
-                self.device_before(gone, anchor),
+                self.device_before_in(gone, anchor, transform),
                 Admitted::everything(),
             );
         }
@@ -2070,7 +2095,7 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
                     self.dirty.moved(node);
                 }
                 if let Some(previous) = &previous {
-                    let was = self.device_before(previous.ink, previous.anchor);
+                    let was = self.device_before_in(previous.ink, previous.anchor, previous.transform);
                     self.damage_drawn_beyond_a_move(was, Admitted::everything());
                 }
                 self.damage_beyond_a_move(self.device_now(next.ink, next.anchor), admitted);
@@ -2125,7 +2150,11 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
                         }
                         None => {
                             if let Some(previous) = &previous {
-                                let was = self.device_before(previous.ink, previous.anchor);
+                                let was = self.device_before_in(
+                                    previous.ink,
+                                    previous.anchor,
+                                    previous.transform,
+                                );
                                 self.damage_drawn_beyond_a_move(was, Admitted::everything());
                             }
                             let is = self.device_now(next.ink, next.anchor);
@@ -2158,7 +2187,11 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
                 .fragment(frag)
                 .is_some_and(|fragment| fragment.flags.contains(FragmentFlags::GROUPS_SUBTREE));
             if groups || previous.flags.contains(FragmentFlags::GROUPS_SUBTREE) {
-                let was = self.device_before(previous.subtree_ink, previous.anchor);
+                let was = self.device_before_in(
+                    previous.subtree_ink,
+                    previous.anchor,
+                    previous.transform,
+                );
                 self.damage_drawn_beyond_a_move(was, admitted);
                 let shift = next.border_box.origin - previous.border_box.origin;
                 if shift != zgui_geom::Point::new(DevicePx(0.0), DevicePx(0.0)) {
@@ -2190,6 +2223,7 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
         // Under a content space that moved in this frame, the old ink and the new ink are measured
         // on two different placements of the space. Strips between them name the wrong pixels.
         if self.chase.by.is_some()
+            || (self.tables.drawn.has_placed_delta() && previous.transform.is_some())
             || kind != FragmentKind::Box
             || previous.kind != kind
             || unflagged(previous.flags) != unflagged(next.flags)

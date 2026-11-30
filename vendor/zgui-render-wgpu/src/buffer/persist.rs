@@ -94,8 +94,11 @@ macro_rules! lane_slice {
             PrimitiveKind::Marks => bytemuck::cast_slice(&prims.marks),
             PrimitiveKind::GroupStart
             | PrimitiveKind::GroupEnd
+            | PrimitiveKind::SurfaceCaptureStart
+            | PrimitiveKind::SurfaceCaptureEnd
             | PrimitiveKind::Vector
             | PrimitiveKind::External
+            | PrimitiveKind::SurfaceTile
             | PrimitiveKind::Backdrop => &[],
         };
         bytes

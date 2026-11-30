@@ -16,6 +16,7 @@ export type {
   NativePointerBoundaryEvent,
   NativePointerDownEvent,
   NativeWheelEvent,
+  NativePinchEvent,
   NativeKeyEvent,
   NativeValueEvent,
   NativeFocusEvent,
@@ -229,6 +230,12 @@ export interface SessionLockSurfaceProps {
 export interface NativePoint {
   readonly x: number;
   readonly y: number;
+}
+/** Imperative restyle-free 2D translate + uniform scale override (`translate(x, y) scale(scale)`). */
+export interface NativeTransformOverride {
+  readonly x: number;
+  readonly y: number;
+  readonly scale: number;
 }
 export interface NativeSize {
   readonly width: number;
