@@ -131,18 +131,6 @@ export function isModuleTopLevel(node: AstNode): boolean {
   return true;
 }
 
-export function calleeHelperName(callee: CallExpressionNode["callee"]): string | null {
-  if (callee.type === "Identifier") return callee.name;
-  if (
-    callee.type === "MemberExpression" &&
-    !callee.computed &&
-    callee.property.type === "Identifier"
-  ) {
-    return callee.property.name;
-  }
-  return null;
-}
-
 export function findObjectGetterInSpread(
   expr: AstNode | null | undefined,
 ): ObjectPropertyNode | null {

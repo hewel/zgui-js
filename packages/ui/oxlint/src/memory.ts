@@ -10,7 +10,7 @@ import {
   type FunctionNode,
   type OxlintRule,
 } from "./ast.js";
-import { buildScopeIndex, resolveBinding, type Binding, type ScopeIndex } from "./scope.js";
+import { resolveBinding, scopeFor, type Binding, type ScopeIndex } from "./scope.js";
 
 declare const Buffer: { byteLength(value: string, encoding: "utf8"): number };
 
@@ -19,57 +19,12 @@ const MAX_ARRAY_ELEMENTS = 2000;
 
 const EVENT_HANDLER_NAME = /^on[A-Z]/;
 
-const SOLID_SOURCES = { "@hewel/zgui": true, "#solid": true } as const;
-const DISPOSABLE_SOURCES = { "@hewel/zgui": true, "@hewel/zgui-services": true } as const;
-const DISPOSABLES = {
-  connectUnixSocket: true,
-  openEventStream: true,
-  connectWebSocket: true,
-  watchDirectory: true,
-  watchSystemDirectory: true,
-  watchVolumes: true,
-  openDatabase: true,
-  openKvStore: true,
-  spawnWorker: true,
-  observeGeometry: true,
-  trapFocus: true,
-  lockScroll: true,
-  registerDismissLayer: true,
-};
-
 function identifierBinding(node: AstNode | null | undefined, scopes: ScopeIndex): Binding | null {
   return node?.type === "Identifier" ? resolveBinding(scopes.getScope(node), node.name) : null;
 }
 
-function importedCallee(
-  call: CallExpressionNode,
-  scopes: ScopeIndex,
-  sources: Record<string, true>,
-) {
-  const callee = unwrapExpr(call.callee);
-  if (callee?.type === "Identifier") {
-    const binding = identifierBinding(callee, scopes);
-    return binding?.kind === "import" && Object.hasOwn(sources, binding.source)
-      ? binding.imported
-      : null;
-  }
-  if (callee?.type !== "MemberExpression" || callee.object.type !== "Identifier") return null;
-  const binding = resolveBinding(scopes.getScope(callee), callee.object.name);
-  if (binding?.kind !== "namespace" || !Object.hasOwn(sources, binding.source)) return null;
-  if (!callee.computed && callee.property.type === "Identifier") return callee.property.name;
-  if (
-    callee.computed &&
-    callee.property.type === "Literal" &&
-    typeof callee.property.value === "string"
-  ) {
-    return callee.property.value;
-  }
-  return null;
-}
-
 function isEffect(call: CallExpressionNode, scopes: ScopeIndex): boolean {
-  const name = importedCallee(call, scopes, SOLID_SOURCES);
-  return name === "createEffect" || name === "createRenderEffect";
+  return scopes.resolveCall(call)?.contract.role === "effect";
 }
 
 function callbackOwner(
@@ -77,21 +32,12 @@ function callbackOwner(
   fn: FunctionNode,
   scopes: ScopeIndex,
 ): "owned" | "ownerless" | null {
-  switch (importedCallee(call, scopes, SOLID_SOURCES)) {
-    case "createRoot":
-    case "renderApp":
-    case "renderShell":
-    case "createMemo":
-      return unwrapExpr(call.arguments[0]) === fn ? "owned" : null;
-    case "runWithOwner":
-      return unwrapExpr(call.arguments[1]) === fn ? "owned" : null;
-    case "createEffect":
-    case "createRenderEffect":
-      if (unwrapExpr(call.arguments[0]) === fn) return "owned";
-      return unwrapExpr(call.arguments[1]) === fn ? "ownerless" : null;
-    default:
-      return null;
-  }
+  const callbacks = scopes.resolveCall(call)?.contract.callbacks;
+  if (!callbacks) return null;
+  const index = call.arguments.findIndex(arg => unwrapExpr(arg) === fn);
+  if (index === -1) return null;
+  const policy = callbacks[index];
+  return policy === "owned" || policy === "ownerless" ? policy : null;
 }
 
 function discardsResult(call: CallExpressionNode): boolean {
@@ -125,8 +71,8 @@ export const noUnownedDisposableCall: OxlintRule = {
     const yielded = new WeakSet<AstNode>();
     const eventBindings = new Set<Binding>();
     const eventFunctions = new WeakSet<AstNode>();
-    const calls: { node: CallExpressionNode; afterYield: boolean }[] = [];
-    const scopeIndex = () => (scopes ??= buildScopeIndex(context.sourceCode.ast));
+    const calls: { node: CallExpressionNode; name: string; afterYield: boolean }[] = [];
+    const scopeIndex = () => (scopes ??= scopeFor(context));
     const registerEvent = (value: AstNode | null | undefined) => {
       const expr = unwrapExpr(value);
       if (!expr) return;
@@ -230,8 +176,8 @@ export const noUnownedDisposableCall: OxlintRule = {
       CallExpression(node) {
         if (!discardsResult(node)) return;
         const index = scopeIndex();
-        const name = importedCallee(node, index, DISPOSABLE_SOURCES);
-        if (!name || !Object.hasOwn(DISPOSABLES, name)) return;
+        const resolved = index.resolveCall(node);
+        if (!resolved?.contract.disposable) return;
         let afterYield = false;
         for (let cur = parentOf(node); cur; cur = parentOf(cur)) {
           if (yielded.has(cur)) {
@@ -249,12 +195,11 @@ export const noUnownedDisposableCall: OxlintRule = {
             if (!isIife(cur) && parent?.type !== "CallExpression") break;
           }
         }
-        calls.push({ node, afterYield });
+        calls.push({ node, name: resolved.name, afterYield });
       },
       "Program:exit"() {
-        for (const { node, afterYield } of calls) {
+        for (const { node, name, afterYield } of calls) {
           if (!afterYield && !isOwnerless(node)) continue;
-          const name = importedCallee(node, scopeIndex(), DISPOSABLE_SOURCES);
           context.report({
             node,
             message: `Do not discard the result of ${name}(): getOwner() === null here, so automatic onCleanup does not run. Retain the handle or cleanup function and explicitly close or dispose it, or register it in an owned scope.`,
@@ -456,7 +401,7 @@ function growingArray(node: AstNode, scopes: ScopeIndex): EffectAppend | null {
   const init = unwrapExpr(setter.init);
   if (
     init?.type !== "CallExpression" ||
-    importedCallee(init, scopes, SOLID_SOURCES) !== "createSignal"
+    scopes.resolveCall(init)?.contract.role !== "signal-factory"
   ) {
     return null;
   }
@@ -509,12 +454,14 @@ export const noUnboundedEffectAppend: OxlintRule = {
           stmt =>
             stmt.type === "ImportDeclaration" &&
             typeof stmt.source.value === "string" &&
-            Object.hasOwn(SOLID_SOURCES, stmt.source.value),
+            (stmt.source.value === "@hewel/zgui" ||
+              stmt.source.value === "#solid" ||
+              stmt.source.value.startsWith(".")),
         );
       },
       CallExpression(node) {
         if (!hasSolidImports) return;
-        scopes ??= buildScopeIndex(context.sourceCode.ast);
+        scopes ??= scopeFor(context);
         if (node.arguments.length >= 2 && isEffect(node, scopes)) {
           const dependencies = unwrapExpr(node.arguments[0]);
           const accessors =
@@ -538,7 +485,7 @@ export const noUnboundedEffectAppend: OxlintRule = {
       ArrayExpression(node) {
         if (!hasSolidImports || node.elements.length < 2) return;
         if (!node.elements.some(element => element?.type === "SpreadElement")) return;
-        scopes ??= buildScopeIndex(context.sourceCode.ast);
+        scopes ??= scopeFor(context);
         const append = growingArray(node, scopes);
         if (append) effectState(append.call, false, scopes)?.appends.push(append);
       },

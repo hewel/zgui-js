@@ -1,14 +1,11 @@
 import {
-  calleeHelperName,
   commentLines,
   enclosingCallbackArgument,
   enclosingRefCallback,
   findObjectGetterInSpread,
   getAllComments,
-  importedName,
   isModuleTopLevel,
   parentOf,
-  unwrapExpr,
   type AstComment,
   type AstNode,
   type OxlintPlugin,
@@ -19,126 +16,12 @@ import {
   noUnboundedEffectAppend,
   noUnownedDisposableCall,
 } from "./memory.js";
-import { buildScopeIndex, resolveBinding, type ScopeIndex } from "./scope.js";
-import {
-  classifyStyleAttribute,
-  describeTargetJsxElement,
-  extractStaticString,
-} from "./style-analysis.js";
+import { scopeFor } from "./scope.js";
+import { classifyStyleAttribute, extractStaticString } from "./style-analysis.js";
 
-const UNTHEMED_PRIMITIVES = new Set(["Button", "TextField", "TextArea"]);
 const SUPPRESSION_PATTERN = /\b(?:oxlint|eslint)-disable(?:-next-line|-line)?\b/;
 const INTERNAL_PACKAGE_SRC = /(?:^|\/)packages\/[^/]+\/src(?:\/|$)/;
 const MAX_COMMENT_LINES = 6;
-const STATIC_STYLESHEET_HELPERS = new Set(["mountStylesheet", "mountShellStylesheet"]);
-
-const OWNER_CLEANUP_HELPERS = new Set([
-  "observeGeometry",
-  "trapFocus",
-  "lockScroll",
-  "registerDismissLayer",
-  "mountStylesheet",
-  "mountShellStylesheet",
-  "createCanvasScene",
-  "createDelay",
-  "createTimeout",
-  "createInterval",
-  "createSpring",
-  "onCleanup",
-  "requestSessionLock",
-  "connectUnixSocket",
-  "spawnCommand",
-  "onControlMessage",
-  "onActivation",
-  "loadImageAsset",
-  "loadImageBytes",
-  "loadSystemImage",
-  "loadTextAsset",
-  "useBeforeLeave",
-  "bindControlNavigation",
-  "onCloseRequest",
-  "useWindowState",
-  "clipboardReadText",
-  "clipboardReadImage",
-  "clipboardReadSystemEntries",
-  "openDatabase",
-  "openKvStore",
-  "openFileDialog",
-  "saveFileDialog",
-  "openDirectoryDialog",
-  "openAuthorizedDirectory",
-  "restoreBookmark",
-  "openSystemDirectory",
-  "openSystemDirectoryDialog",
-  "openDroppedSystemDirectory",
-  "restoreSystemGrant",
-  "watchDirectory",
-  "watchSystemDirectory",
-  "watchVolumes",
-  "startOutboundSystemDrag",
-  "httpRequest",
-  "openEventStream",
-  "connectWebSocket",
-  "spawnWorker",
-  "createHostQuery",
-  "createKvState",
-]);
-
-const RUNTIME_SERVICE_APIS = new Set([
-  "connectUnixSocket",
-  "spawnCommand",
-  "onControlMessage",
-  "getInitialActivation",
-  "onActivation",
-  "loadImageAsset",
-  "loadImageBytes",
-  "registerImageAsset",
-  "registerImageBytes",
-  "readTextAsset",
-  "getResolvedCapabilities",
-  "getSystemTimeZone",
-  "getSystemLocale",
-  "isValidTimeZone",
-  "toZonedDateTime",
-  "fromZonedDateTime",
-  "addZonedDuration",
-  "formatDateTime",
-  "getCalendarLabels",
-  "compareStrings",
-  "collatorSortIndices",
-  "readClipboardText",
-  "clipboardReadText",
-  "writeClipboardText",
-  "readClipboardImage",
-  "clipboardReadImage",
-  "writeClipboardImage",
-  "readClipboardSystemEntries",
-  "clipboardReadSystemEntries",
-  "writeClipboardSystemEntries",
-  "readSystemFileText",
-  "readSystemFileBytes",
-  "registerSystemImage",
-  "loadSystemImage",
-  "saveCachedThumbnail",
-  "watchSystemDirectory",
-  "startFileJob",
-  "startRenameJob",
-  "openDatabase",
-  "openKvStore",
-  "openFileDialog",
-  "saveFileDialog",
-  "openDirectoryDialog",
-  "openAuthorizedDirectory",
-  "persistHandle",
-  "restoreBookmark",
-  "listBookmarks",
-  "revokeBookmark",
-  "watchDirectory",
-  "httpRequest",
-  "openEventStream",
-  "connectWebSocket",
-  "spawnWorker",
-]);
 
 function isForbiddenSolidSource(value: string): boolean {
   return (
@@ -151,10 +34,6 @@ function isForbiddenSolidSource(value: string): boolean {
     value === "@solidjs/universal" ||
     value.startsWith("@solidjs/universal/")
   );
-}
-
-function isContextName(name: string): boolean {
-  return /^[A-Z]/.test(name) && (/Context$/.test(name) || name === "Group" || name === "Internal");
 }
 
 const rules: Record<string, OxlintRule> = {
@@ -204,7 +83,8 @@ const rules: Record<string, OxlintRule> = {
         "Do not invoke Context providers directly; use provide() from shared.ts so children stay wrapped in a getter under the provider owner.";
       return {
         CallExpression(node) {
-          if (node.callee.type === "Identifier" && node.callee.name === "insert") {
+          const scopes = scopeFor(context);
+          if (scopes.resolveCall(node)?.contract.role === "raw-insert") {
             context.report({
               node,
               message:
@@ -212,24 +92,13 @@ const rules: Record<string, OxlintRule> = {
             });
             return;
           }
-          if (
-            (node.callee.type === "Identifier" && isContextName(node.callee.name)) ||
-            (node.callee.type === "MemberExpression" &&
-              !node.callee.computed &&
-              node.callee.property.type === "Identifier" &&
-              node.callee.property.name === "Provider")
-          ) {
+          if (scopes.isContextProvider(node.callee)) {
             context.report({ node, message: providerMessage });
           }
         },
         JSXOpeningElement(node) {
-          const isProviderJsx =
-            (node.name.type === "JSXIdentifier" && isContextName(node.name.name)) ||
-            (node.name.type === "JSXMemberExpression" &&
-              node.name.property.type === "JSXIdentifier" &&
-              node.name.property.name === "Provider");
           if (
-            isProviderJsx &&
+            scopeFor(context).isContextProvider(node.name) &&
             node.attributes.some(
               attr =>
                 attr.type === "JSXAttribute" &&
@@ -260,30 +129,28 @@ const rules: Record<string, OxlintRule> = {
     create(context) {
       return {
         Program(program) {
+          const scopes = scopeFor(context);
           const filename = (context.filename ?? "").replace(/\\/g, "/");
           const inComponentsDir =
             filename.includes("/packages/ui/src/components/") ||
             filename.startsWith("packages/ui/src/components/");
           const imports = program.body.filter(stmt => stmt.type === "ImportDeclaration");
           const usesComponents = imports.some(
-            decl => decl.source.value === "@hewel/zgui/components",
+            decl => scopes.resolveSource(decl.source.value) === "@hewel/zgui/components",
           );
           if (!usesComponents && !inComponentsDir) return;
           for (const decl of imports) {
             if (decl.importKind === "type") continue;
-            const source = decl.source.value;
-            const fromRawRoot =
-              source === "@hewel/zgui" ||
-              (inComponentsDir &&
-                /^(\.\.\/index|\.\.\/button|\.\.\/input)(\.js|\.ts)?$/.test(source));
-            if (!fromRawRoot) continue;
             for (const spec of decl.specifiers) {
               if (spec.type !== "ImportSpecifier" || spec.importKind === "type") continue;
-              const name = importedName(spec);
-              if (name && UNTHEMED_PRIMITIVES.has(name)) {
+              const resolved = scopes.resolveImport(spec);
+              if (
+                resolved?.source === "@hewel/zgui" &&
+                resolved.contract.role === "unthemed-primitive"
+              ) {
                 context.report({
                   node: spec,
-                  message: `Import themed ${name} from @hewel/zgui/components instead of unthemed @hewel/zgui when using components.`,
+                  message: `Import themed ${resolved.name} from @hewel/zgui/components instead of unthemed @hewel/zgui when using components.`,
                 });
               }
             }
@@ -330,12 +197,12 @@ const rules: Record<string, OxlintRule> = {
     create(context) {
       return {
         CallExpression(node) {
-          const name = calleeHelperName(node.callee);
-          if (!name || !OWNER_CLEANUP_HELPERS.has(name)) return;
+          const resolved = scopeFor(context).resolveCall(node);
+          if (!resolved || resolved.contract.ownerCleanup === "none") return;
           if (!enclosingRefCallback(node)) return;
           context.report({
             node,
-            message: `Do not call owner-scoped helper ${name}() inside a JSX ref callback; Solid 2.0.1 dev mode throws [CLEANUP_IN_FORBIDDEN_SCOPE]. Register it in the component body. For node-bound helpers, store the node in a signal (const [node, setNode] = createSignal<NativeNode | null>(null)), pass ref={setNode}, and use the accessor or a createEffect with a returned disposer.`,
+            message: `Do not call owner-scoped helper ${resolved.name}() inside a JSX ref callback; Solid 2.0.1 dev mode throws [CLEANUP_IN_FORBIDDEN_SCOPE]. Register it in the component body. For node-bound helpers, store the node in a signal (const [node, setNode] = createSignal<NativeNode | null>(null)), pass ref={setNode}, and use the accessor or a createEffect with a returned disposer.`,
           });
         },
       };
@@ -353,24 +220,30 @@ const rules: Record<string, OxlintRule> = {
     create(context) {
       return {
         CallExpression(node) {
-          const name = calleeHelperName(node.callee);
-          if (!name || !OWNER_CLEANUP_HELPERS.has(name)) return;
+          const scopes = scopeFor(context);
+          const resolved = scopes.resolveCall(node);
+          if (!resolved || resolved.contract.ownerCleanup === "none") return;
           const scope = enclosingCallbackArgument(node);
           if (!scope) return;
-          const helper = calleeHelperName(scope.call.callee);
-          if (scope.index === 0 && (helper === "onSettled" || helper === "createTrackedEffect")) {
+          const outer = scopes.resolveCall(scope.call);
+          const policy = outer?.contract.callbacks?.[scope.index];
+          if (policy === "forbid-cleanup" && outer) {
             context.report({
               node,
-              message: `Do not call ${name}() inside ${helper}(); Solid 2.0 dev mode throws [CLEANUP_IN_FORBIDDEN_SCOPE]. Register owner-scoped subscriptions in the component body or return an explicit cleanup function without calling onCleanup().`,
+              message: `Do not call ${resolved.name}() inside ${outer.name}(); Solid 2.0 dev mode throws [CLEANUP_IN_FORBIDDEN_SCOPE]. Register owner-scoped subscriptions in the component body or return an explicit cleanup function without calling onCleanup().`,
             });
           } else if (
-            name === "onCleanup" &&
-            scope.index === 1 &&
-            (helper === "createEffect" || helper === "createRenderEffect")
+            policy === "ownerless" &&
+            outer &&
+            resolved.contract.ownerCleanup === "required"
           ) {
+            const guidance =
+              resolved.name === "onCleanup"
+                ? "Return a cleanup function from apply instead."
+                : "Move it to an owned scope or return a cleanup function from apply instead.";
             context.report({
               node,
-              message: `Do not call onCleanup() inside the ${helper}() apply callback; Solid 2.0 runs apply with getOwner() === null [NO_OWNER_CLEANUP]. Return a cleanup function from apply instead.`,
+              message: `Do not call ${resolved.name}() inside the ${outer.name}() apply callback; Solid 2.0 runs apply with getOwner() === null [NO_OWNER_CLEANUP]. ${guidance}`,
             });
           }
         },
@@ -387,47 +260,19 @@ const rules: Record<string, OxlintRule> = {
       type: "problem",
       docs: {
         description:
-          "Disallow calling @hewel/zgui-services runtime APIs at module top level before mount()",
+          "Disallow calling preflight-forbidden host runtime APIs at module top level before mount()",
       },
       schema: [],
     },
     create(context) {
-      const localApis = new Map<string, string>();
-      const namespaces = new Set<string>();
       return {
-        ImportDeclaration(decl) {
-          if (decl.importKind === "type" || decl.source?.value !== "@hewel/zgui-services") return;
-          for (const spec of decl.specifiers) {
-            if (spec.type === "ImportSpecifier") {
-              if (spec.importKind === "type") continue;
-              const name = importedName(spec);
-              if (name && RUNTIME_SERVICE_APIS.has(name)) {
-                localApis.set(spec.local.name, name);
-              }
-            } else if (spec.type === "ImportNamespaceSpecifier") {
-              namespaces.add(spec.local.name);
-            }
-          }
-        },
         CallExpression(node) {
           if (!isModuleTopLevel(node)) return;
-          let api: string | null = null;
-          if (node.callee.type === "Identifier") {
-            api = localApis.get(node.callee.name) ?? null;
-          } else if (
-            node.callee.type === "MemberExpression" &&
-            !node.callee.computed &&
-            node.callee.object.type === "Identifier" &&
-            namespaces.has(node.callee.object.name) &&
-            node.callee.property.type === "Identifier" &&
-            RUNTIME_SERVICE_APIS.has(node.callee.property.name)
-          ) {
-            api = node.callee.property.name;
-          }
-          if (!api) return;
+          const resolved = scopeFor(context).resolveCall(node);
+          if (!resolved || resolved.contract.preflight !== "forbid") return;
           context.report({
             node,
-            message: `Do not call @hewel/zgui-services runtime API ${api}() at module top level before mount(); preflight evaluation forbids host service side effects. Call ${api}() inside mount() or a component/effect body.`,
+            message: `Do not call ${resolved.source} runtime API ${resolved.name}() at module top level before mount(); preflight evaluation forbids host service side effects. Call ${resolved.name}() inside mount() or a component/effect body.`,
           });
         },
       };
@@ -579,45 +424,18 @@ const rules: Record<string, OxlintRule> = {
       schema: [],
     },
     create(context) {
-      let scopeIndex: ScopeIndex | null = null;
       return {
-        Program(program) {
-          scopeIndex = buildScopeIndex(program);
-        },
         CallExpression(node) {
-          if (!scopeIndex || isModuleTopLevel(node)) return;
+          if (isModuleTopLevel(node)) return;
           const secondArg = node.arguments[1];
           if (!secondArg || secondArg.type === "SpreadElement") return;
-          const scope = scopeIndex.getScope(node);
-          const callee = unwrapExpr(node.callee);
-          let helperName: string | null = null;
-          if (callee?.type === "Identifier") {
-            const binding = resolveBinding(scope, callee.name);
-            if (
-              binding?.kind === "import" &&
-              binding.source === "@hewel/zgui" &&
-              binding.imported &&
-              STATIC_STYLESHEET_HELPERS.has(binding.imported)
-            ) {
-              helperName = binding.imported;
-            }
-          } else if (
-            callee?.type === "MemberExpression" &&
-            !callee.computed &&
-            callee.object.type === "Identifier" &&
-            callee.property.type === "Identifier" &&
-            STATIC_STYLESHEET_HELPERS.has(callee.property.name)
-          ) {
-            const binding = resolveBinding(scope, callee.object.name);
-            if (binding?.kind === "namespace" && binding.source === "@hewel/zgui") {
-              helperName = callee.property.name;
-            }
-          }
-          if (!helperName) return;
-          if (extractStaticString(secondArg, scope) === null) return;
+          const scopes = scopeFor(context);
+          const resolved = scopes.resolveCall(node);
+          if (resolved?.contract.role !== "static-stylesheet") return;
+          if (extractStaticString(secondArg, scopes.getScope(node)) === null) return;
           context.report({
             node,
-            message: `Do not call ${helperName}() with a static stylesheet inside a component or function; move static rules to *.module.css or src/app.css (runtime static stylesheet installation disables StyleDependencies and rebuilds Stylist indexes). Keep ${helperName}() at module top level or pass dynamic runtime CSS only.`,
+            message: `Do not call ${resolved.name}() with a static stylesheet inside a component or function; move static rules to *.module.css or src/app.css (runtime static stylesheet installation disables StyleDependencies and rebuilds Stylist indexes). Keep ${resolved.name}() at module top level or pass dynamic runtime CSS only.`,
           });
         },
       };
@@ -634,16 +452,12 @@ const rules: Record<string, OxlintRule> = {
       schema: [],
     },
     create(context) {
-      let scopeIndex: ScopeIndex | null = null;
       return {
-        Program(program) {
-          scopeIndex = buildScopeIndex(program);
-        },
         JSXOpeningElement(node) {
-          if (!scopeIndex) return;
-          const scope = scopeIndex.getScope(node);
-          const tagName = describeTargetJsxElement(node, scope);
-          if (!tagName) return;
+          const scopes = scopeFor(context);
+          const target = scopes.resolveJsxTarget(node);
+          if (!target) return;
+          const scope = scopes.getScope(node);
           for (const attr of node.attributes ?? []) {
             if (
               attr.type !== "JSXAttribute" ||
@@ -654,6 +468,7 @@ const rules: Record<string, OxlintRule> = {
             }
             const finding = classifyStyleAttribute(attr.value, scope);
             if (!finding) continue;
+            const tagName = target.display;
             let message = "";
             if (finding.kind === "static-string") {
               message = `Move static inline style string on <${tagName}> to *.module.css or src/app.css (e.g. class={styles.name}). Static inline styles bypass SharedStyles and CascadeMemo sharing.`;

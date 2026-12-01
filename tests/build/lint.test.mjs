@@ -48,7 +48,7 @@ const negativeCases = [
   {
     name: "zgui/no-raw-insert-or-provider (insert call)",
     file: "raw-insert.ts",
-    code: 'declare function insert(p: unknown, c: unknown): void;\nexport function bad(p: unknown) { insert(p, "x"); }\n',
+    code: 'import { insert } from "@hewel/zgui/renderer";\nexport function bad(p: unknown) { insert(p as never, "x"); }\n',
     expected: /zgui\(no-raw-insert-or-provider\)/,
     guidance: /append\(\) or slot\(\)/,
   },
@@ -974,6 +974,138 @@ export const V = () => (
     if (item.guidance) assert.match(output, item.guidance, item.name);
     if (item.count) assert.equal(output.match(/zgui\(prefer-stylesheet\)/g)?.length, item.count);
   }
+});
+
+test("catalog-driven rules enforce provenance, preflight, required owner cleanup, and expanded disposables", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-catalog-lint-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const cleanFile = path.join(dir, "clean.tsx");
+  await writeFile(
+    cleanFile,
+    `import { createTimeout, startInternalDrag } from "@hewel/zgui";
+import { createScopedFetch, httpRequest, spawnCommand } from "@hewel/zgui-services";
+
+export const apiFetch = createScopedFetch({ baseUrl: "https://example.com" });
+function insert(list: string[], item: string) {
+  list.push(item);
+}
+function Group(props: { label: string }) {
+  return <text>{props.label}</text>;
+}
+function Internal(props: { label: string }) {
+  return <text>{props.label}</text>;
+}
+export function View() {
+  const items: string[] = [];
+  insert(items, "ok");
+  return (
+    <box
+      onClick={() => {
+        createTimeout(() => {}, 10);
+        httpRequest({ url: "https://example.com" });
+        spawnCommand("/usr/bin/true", []);
+        startInternalDrag(null as never, { types: ["text/plain"], payload: "x" });
+      }}
+    >
+      <Group label="ok" />
+      <Internal label="ok" />
+    </box>
+  );
+}
+`,
+    "utf8",
+  );
+  const cleanResult = await runOxlint(["--format=json", cleanFile]);
+  assert.equal(cleanResult.status, 0, cleanResult.output);
+
+  const badFile = path.join(dir, "bad.tsx");
+  await writeFile(
+    badFile,
+    `import { createContext, createEffect, createInterval, useWindowState } from "@hewel/zgui";
+import { createDismissLayer, createPresence } from "@hewel/zgui/primitives";
+import { useBeforeLeave } from "@hewel/zgui/router";
+import { getOverlayStatus, requestSessionLock } from "@hewel/zgui/shell-host";
+import { captureNodePng, createHostQuery, onControlMessage, openAuthorizedDirectory } from "@hewel/zgui-services";
+
+export const earlyCapture = captureNodePng(null as never); // top-level
+export const earlyOverlay = getOverlayStatus(); // top-level
+export const earlyQuery = createHostQuery(() => "a", () => null as never); // top-level
+
+const Custom = createContext<number>(0);
+export const badCtx = Custom({ value: 1 }); // context-provider
+
+export function View() {
+  createEffect(
+    () => 1,
+    () => {
+      useWindowState(); // forbidden-apply
+      createHostQuery(() => "a", () => null as never); // forbidden-apply
+      createPresence(() => true); // forbidden-apply
+    },
+  );
+  return (
+    <box
+      onClick={() => {
+        onControlMessage(() => undefined); // disposable
+        openAuthorizedDirectory("/tmp"); // disposable
+        createInterval(() => {}, 100); // disposable
+        createDismissLayer(null as never, () => {}); // disposable
+        useBeforeLeave(() => {}); // disposable
+        requestSessionLock(); // disposable
+      }}
+    />
+  );
+}
+`,
+    "utf8",
+  );
+  const badResult = await runOxlint(["--format=json", badFile]);
+  assert.notEqual(badResult.status, 0);
+  const { diagnostics } = JSON.parse(badResult.output);
+  const codes = new Map();
+  for (const d of diagnostics) {
+    codes.set(d.code, (codes.get(d.code) ?? 0) + 1);
+  }
+  assert.equal(codes.get("zgui(no-top-level-service-call)"), 3, badResult.output);
+  assert.equal(codes.get("zgui(no-raw-insert-or-provider)"), 1, badResult.output);
+  assert.equal(codes.get("zgui(no-cleanup-in-forbidden-scope)"), 3, badResult.output);
+  assert.equal(codes.get("zgui(no-unowned-disposable-call)"), 6, badResult.output);
+
+  const strictConfig = path.join(dir, ".strict.oxlintrc.json");
+  await writeFile(
+    strictConfig,
+    JSON.stringify({ extends: [path.join(workspaceRoot, "packages/ui/oxlint/strict.json")] }),
+    "utf8",
+  );
+  const iconsRouterFile = path.join(dir, "icons-router.tsx");
+  await writeFile(
+    iconsRouterFile,
+    `import { CHECK, Icon } from "@hewel/zgui/icons";
+import { Link } from "@hewel/zgui/router";
+export const Nav = () => (
+  <>
+    <Icon icon={CHECK} style={{ width: "16px" }} />
+    <Link to="/home" style="padding: 4px">Home</Link>
+  </>
+);
+`,
+    "utf8",
+  );
+  let strictOutput = "";
+  let strictStatus = 0;
+  try {
+    await execFileAsync(
+      process.execPath,
+      [oxlintBin, "--deny-warnings", "-c", strictConfig, iconsRouterFile],
+      { cwd: dir, encoding: "utf8" },
+    );
+  } catch (error) {
+    strictStatus = error.code ?? 1;
+    strictOutput = `${error.stdout ?? ""}\n${error.stderr ?? ""}`;
+  }
+  assert.notEqual(strictStatus, 0);
+  assert.equal(strictOutput.match(/zgui\(prefer-stylesheet\)/g)?.length, 2, strictOutput);
 });
 
 test("oxfmt checks and formats files with repository configuration", async t => {

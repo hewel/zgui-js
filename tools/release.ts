@@ -1,5 +1,10 @@
 #!/usr/bin/env bun
-import { buildSdkPackages, stageHostPackage, verifyHostPackage } from "@hewel/zgui-build/internal";
+import {
+  buildSdkPackages,
+  listOxlintOutputFiles,
+  stageHostPackage,
+  verifyHostPackage,
+} from "@hewel/zgui-build/internal";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
@@ -402,11 +407,9 @@ function auditTarball(tarballPath: string, expectedName: string, expectedVersion
       "package/dist/components/generated/ButtonStyle.js",
       "package/oxlint/recommended.json",
       "package/oxlint/strict.json",
-      "package/dist/oxlint/plugin.js",
-      "package/dist/oxlint/solid.js",
-      "package/dist/oxlint/ast.js",
-      "package/dist/oxlint/scope.js",
-      "package/dist/oxlint/style-analysis.js",
+      ...listOxlintOutputFiles(path.join(repoRoot, "packages/ui")).map(
+        file => `package/dist/${file}`,
+      ),
       "package/tsconfig.native.json",
       "package/upstream/LICENSE",
       "package/upstream/NOTICE",

@@ -2,31 +2,11 @@ import {
   unwrapExpr,
   type AstNode,
   type JSXAttributeNode,
-  type JSXOpeningElementNode,
   type ObjectExpressionNode,
 } from "./ast.js";
 import { resolveBinding, type Binding, type Scope } from "./scope.js";
 
-export const NATIVE_JSX_TAGS = new Set([
-  "box",
-  "row",
-  "column",
-  "stack",
-  "text",
-  "label",
-  "scroll",
-  "control",
-  "field",
-  "editor",
-  "image",
-  "vector",
-]);
-
-export const ZGUI_COMPONENT_SOURCES = new Set([
-  "@hewel/zgui",
-  "@hewel/zgui/components",
-  "@hewel/zgui/primitives",
-]);
+export { NATIVE_JSX_TAGS, ZGUI_COMPONENT_SOURCES } from "./catalog.js";
 
 type StyleEntryKind = "static" | "conditional-static" | "nullish" | "dynamic";
 
@@ -243,36 +223,6 @@ function collectTopLevelConditionalObjects(expr: AstNode, scope: Scope): string[
 
 function isReportableStaticKey(normalizedKey: string): boolean {
   return !normalizedKey.startsWith("--") || normalizedKey.startsWith("--zgui-");
-}
-
-export function describeTargetJsxElement(
-  openingEl: JSXOpeningElementNode,
-  scope: Scope,
-): string | null {
-  const name = openingEl.name;
-  if (name.type === "JSXIdentifier") {
-    if (NATIVE_JSX_TAGS.has(name.name)) return name.name;
-    const binding = resolveBinding(scope, name.name);
-    if (binding?.kind === "import" && ZGUI_COMPONENT_SOURCES.has(binding.source)) {
-      return name.name;
-    }
-    return null;
-  }
-  if (name.type === "JSXMemberExpression") {
-    const parts: string[] = [];
-    let cur: JSXOpeningElementNode["name"] = name;
-    while (cur.type === "JSXMemberExpression") {
-      if (cur.property?.type !== "JSXIdentifier") return null;
-      parts.unshift(cur.property.name);
-      cur = cur.object;
-    }
-    if (cur.type !== "JSXIdentifier") return null;
-    const binding = resolveBinding(scope, cur.name);
-    if (binding?.kind === "namespace" && ZGUI_COMPONENT_SOURCES.has(binding.source)) {
-      return `${cur.name}.${parts.join(".")}`;
-    }
-  }
-  return null;
 }
 
 export function classifyStyleAttribute(

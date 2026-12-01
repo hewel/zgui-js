@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, type Dirent } from "node:fs";
+import { existsSync, readdirSync, type Dirent } from "node:fs";
 import {
   copyFile,
   mkdir,
@@ -44,13 +44,32 @@ const SDK_PACKAGE_SPECS: Readonly<Record<SdkPackageName, SdkPackageSpec>> = {
 };
 
 const ALL_SDK_PACKAGES: readonly SdkPackageName[] = ["ui", "services"];
-const OXLINT_OUTPUT_FILES = [
-  "oxlint/plugin.js",
-  "oxlint/solid.js",
-  "oxlint/ast.js",
-  "oxlint/scope.js",
-  "oxlint/style-analysis.js",
-] as const;
+
+/** Derive sorted `oxlint/**\/*.js` outputs from `oxlint/src/**\/*.ts` (excluding `.d.ts`). */
+export function listOxlintOutputFiles(pkgDir: string): readonly string[] {
+  const oxlintSrcDir = path.join(pkgDir, "oxlint/src");
+  if (!existsSync(oxlintSrcDir)) {
+    throw new Error(`Missing oxlint source directory: ${oxlintSrcDir}`);
+  }
+  const outputs: string[] = [];
+  const walk = (dir: string, prefix: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, rel);
+      } else if (entry.isFile() && entry.name.endsWith(".ts") && !entry.name.endsWith(".d.ts")) {
+        outputs.push(`oxlint/${rel.slice(0, -3)}.js`);
+      }
+    }
+  };
+  walk(oxlintSrcDir, "");
+  outputs.sort();
+  if (outputs.length === 0) {
+    throw new Error(`No TypeScript sources found under ${oxlintSrcDir}`);
+  }
+  return outputs;
+}
 
 const compilerCli = path.join(
   path.dirname(createRequire(import.meta.url).resolve("tsrs/package.json")),
@@ -109,22 +128,14 @@ async function newestInputMtimeMs(pkgDir: string): Promise<number> {
 async function isPackageDistFresh(pkgDir: string, spec: SdkPackageSpec): Promise<boolean> {
   const distDir = path.join(pkgDir, "dist");
   const hasOxlintBuild = existsSync(path.join(pkgDir, "tsconfig.oxlint.json"));
-  const required = [
-    "index.js",
-    "index.d.ts",
-    ...spec.handwrittenDts,
-    ...(hasOxlintBuild ? OXLINT_OUTPUT_FILES : []),
-  ];
+  const oxlintOutputs = hasOxlintBuild ? listOxlintOutputFiles(pkgDir) : [];
+  const required = ["index.js", "index.d.ts", ...spec.handwrittenDts, ...oxlintOutputs];
   let stampMtime = Number.POSITIVE_INFINITY;
   for (const rel of required) {
     const full = path.join(distDir, rel);
     try {
       const info = await stat(full);
-      if (
-        rel === "index.js" ||
-        rel === "index.d.ts" ||
-        (hasOxlintBuild && (OXLINT_OUTPUT_FILES as readonly string[]).includes(rel))
-      ) {
+      if (rel === "index.js" || rel === "index.d.ts" || oxlintOutputs.includes(rel)) {
         stampMtime = Math.min(stampMtime, info.mtimeMs);
       }
     } catch {
@@ -201,7 +212,12 @@ async function syncDirectoryInPlace(stagingDir: string, distDir: string): Promis
   await removeEmptyDirs(distDir);
 
   const now = new Date();
-  for (const sentinel of ["index.js", "index.d.ts", ...OXLINT_OUTPUT_FILES]) {
+  const sentinels = [
+    "index.js",
+    "index.d.ts",
+    ...stagedFiles.filter(rel => rel.startsWith("oxlint/") && rel.endsWith(".js")),
+  ];
+  for (const sentinel of sentinels) {
     const target = path.join(distDir, sentinel);
     if (existsSync(target)) {
       await utimes(target, now, now).catch(() => {});

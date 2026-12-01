@@ -5,6 +5,7 @@ export {
   buildSdkPackages,
   ensureSdkPackagesBuilt,
   hasCheckoutSdkSources,
+  listOxlintOutputFiles,
   type SdkPackageName,
 } from "./sdk-packages.ts";
 export { extractStaticComponentSheet, type StaticComponentSheet } from "./compiler.ts";
