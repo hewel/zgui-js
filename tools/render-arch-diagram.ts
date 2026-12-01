@@ -493,7 +493,6 @@ function buildStylesheet(theme: ThemeName, hermetic: boolean): string {
 .canvas {
   position: relative;
   width: ${CANVAS_WIDTH}px;
-  background: ${c.paper};
   color: ${c.ink};
   font-family: ${body};
   overflow: hidden;
@@ -1595,7 +1594,7 @@ function buildOverlay(theme: ThemeName, nodes: Record<string, LayoutMetrics>): O
   const fgParts: string[] = [];
 
   // Hand-drawn outer zine frame
-  bgParts.push(sketchFrame(10, 10, w - 20, h - 20, 1, c.ink, "none", 2.9, 1.8));
+  bgParts.push(sketchFrame(10, 10, w - 20, h - 20, 1, c.ink, c.paper, 2.9, 1.8));
 
   // Masthead: raw pink multi-stroke highlight behind "ACTUALLY WORKS!", waving teal brush underline, starburst
   bgParts.push(
@@ -2036,7 +2035,7 @@ async function renderTheme(
     layoutId: pass2.layoutId,
     targetKey: "canvas",
     scale,
-    opaque: true,
+    opaque: false,
     delivery: { kind: "pngBytes" },
   });
   await client.call({ op: "release", layoutId: pass2.layoutId });
