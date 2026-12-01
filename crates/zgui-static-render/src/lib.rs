@@ -209,6 +209,15 @@ impl State {
         let mut engine = Sha256::new();
         engine.update(include_bytes!("../../../Cargo.lock"));
         engine.update(concat!(env!("CARGO_PKG_VERSION"), ":static-render-v1"));
+        zgui_render_wgpu::effect::declared_since(0, |id, program| {
+            if let Some(effect) = zgui_scene::shader_declared_by_id(id) {
+                engine.update(effect.name.as_bytes());
+                engine.update([0]);
+                engine.update(effect.reach.to_le_bytes());
+                engine.update(Sha256::digest(program.representation));
+                engine.update(Sha256::digest(program.source.as_bytes()));
+            }
+        });
         Self {
             incarnation,
             engine_fingerprint: format!("{:x}", engine.finalize()),

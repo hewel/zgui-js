@@ -21,13 +21,16 @@ pub fn plan(
     builder: &mut PlanBuilder<'_>,
     source: TargetRef,
     region: Rect<i32, Device>,
+    valid: Rect<i32, Device>,
+    effect_bounds: Rect<i32, Device>,
     shader: ShaderId,
     block: u32,
 ) -> Option<TargetRef> {
     let slot = builder.acquire(TargetScale::Full, region)?;
     let destination = TargetRef::Pool(slot);
     let params = builder.stage_effect_filter(&EffectFilterParams::new(
-        region,
+        effect_bounds,
+        valid,
         (builder.extent_of(source), source.scale(), source.origin()),
         (
             builder.extent_of(destination),

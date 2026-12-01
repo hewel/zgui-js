@@ -34,6 +34,8 @@ struct OpenGroup {
     boundary: GroupBoundary,
     /// The region of the composed target its content may touch.
     region: Rect<i32, Device>,
+    /// Full filter coordinate space, independent of the current damage or capture scissor.
+    effect_bounds: Rect<i32, Device>,
 }
 
 /// How many device pixels each step of a filter chain adds to its reach, for one half-resolution
@@ -464,12 +466,11 @@ fn begin_group(
     // would fade to an edge that is an artefact of the damage rectangle rather than of the filter.
     // The rectangle is in the coordinates of the group's own system, which a place write can have
     // moved since the group was emitted, so it goes on the device through the current matrix.
-    let source = boundary
+    let matrix = boundary
         .transform
-        .and_then(|space| scene.spatial.resolve(space))
-        .map_or(boundary.source, |matrix| {
-            zgui_geom::transformed_bounds(&matrix, boundary.source)
-        });
+        .and_then(|space| scene.spatial.resolve(space));
+    let placed = |rect| matrix.map_or(rect, |m| zgui_geom::transformed_bounds(&m, rect));
+    let source = placed(boundary.source);
     let Some(whole) = enclosing(source, used) else {
         return (
             OpenGroup {
@@ -477,6 +478,7 @@ fn begin_group(
                 parent,
                 boundary: boundary.clone(),
                 region: Rect::ZERO,
+                effect_bounds: Rect::ZERO,
             },
             false,
         );
@@ -488,6 +490,7 @@ fn begin_group(
                 parent,
                 boundary: boundary.clone(),
                 region: Rect::ZERO,
+                effect_bounds: Rect::ZERO,
             },
             false,
         );
@@ -503,6 +506,7 @@ fn begin_group(
                 parent,
                 boundary: boundary.clone(),
                 region: scissor,
+                effect_bounds: Rect::ZERO,
             },
             true,
         );
@@ -513,6 +517,7 @@ fn begin_group(
             parent,
             boundary: boundary.clone(),
             region,
+            effect_bounds: rounded_out(placed(boundary.effect_bounds)),
         },
         false,
     )
@@ -626,7 +631,14 @@ fn end_group(
         return;
     }
     let chain = Chain::of(&group.boundary.filters);
-    let filtered = filter::plan(builder, &chain, target, group.region, group.region);
+    let filtered = filter::plan(
+        builder,
+        &chain,
+        target,
+        group.region,
+        group.region,
+        group.effect_bounds,
+    );
     if !is_source_over(&group.boundary) {
         builder.note_unsupported_blend();
     }
@@ -699,7 +711,7 @@ fn plan_backdrop(
     }
     let chain = Chain::of(&backdrop.filters);
     let Some((filtered, captured)) =
-        crate::filter::backdrop::plan(builder, beneath, &chain, source)
+        crate::filter::backdrop::plan(builder, beneath, &chain, source, rounded_out(written))
     else {
         builder.note_unisolated();
         return;

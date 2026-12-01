@@ -59,6 +59,7 @@ pub fn plan(
     source: TargetRef,
     output: Rect<i32, Device>,
     valid: Rect<i32, Device>,
+    effect_bounds: Rect<i32, Device>,
 ) -> Filtered {
     let (steps, folded) = chain.split();
     let regions = staging(steps, output, valid);
@@ -91,8 +92,15 @@ pub fn plan(
                 // finished — and drawing it against whatever block happens to be bound would be a
                 // rectangle full of a stranger's numbers.
                 if let Some(block) = effect::block_of(builder, params)
-                    && let Some(next) =
-                        effect::plan(builder, filtered.target, writes, shader, block)
+                    && let Some(next) = effect::plan(
+                        builder,
+                        filtered.target,
+                        writes,
+                        holds,
+                        effect_bounds,
+                        shader,
+                        block,
+                    )
                 {
                     replace(builder, &mut filtered, source, next);
                     holds = writes;
@@ -136,7 +144,8 @@ fn staging(
     valid: Rect<i32, Device>,
 ) -> Vec<Rect<i32, Device>> {
     let mut regions = Vec::with_capacity(steps.len());
-    let mut beyond = 0;
+    let mut beyond = 0_i32;
+    let max_reach = valid.size.width.max(valid.size.height);
     for step in steps.iter().rev() {
         regions.push(
             output
@@ -144,7 +153,7 @@ fn staging(
                 .intersection(valid)
                 .unwrap_or(output),
         );
-        beyond += reach_of(step);
+        beyond = beyond.saturating_add(reach_of(step)).min(max_reach);
     }
     regions.reverse();
     regions
@@ -154,9 +163,7 @@ fn staging(
 fn reach_of(step: &Step) -> i32 {
     match step {
         Step::Matrix(_) => 0,
-        // A custom effect is scissored to its region and reads the source at the pixel it writes,
-        // so like a per-pixel map it reaches nothing outside itself.
-        Step::Custom { .. } => 0,
+        Step::Custom { reach, .. } => reach.ceil() as i32,
         Step::Blur(deviation) => blur::reach(*deviation),
         // The copy is displaced as well as blurred, so it reaches its own offset further on the
         // side it falls towards. One number for every side, because a rectangle grown by four

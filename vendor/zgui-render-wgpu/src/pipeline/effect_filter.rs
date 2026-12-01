@@ -35,19 +35,20 @@ pub struct EffectFilterParams {
 }
 
 impl EffectFilterParams {
-    /// The block for a pass reading `source` and writing the whole of `region`.
+    /// The block for an effect in `region` reading the populated portion `valid` of its input.
     ///
     /// `source` and `destination` are each target's extent in texels, its scale, and the device
     /// pixel its first texel holds.
     pub fn new(
         region: Rect<i32, Device>,
+        valid: Rect<i32, Device>,
         source: (Size<i32, Device>, TargetScale, Point<i32, Device>),
         destination: (Size<i32, Device>, TargetScale, Point<i32, Device>),
         clock: FrameClock,
     ) -> Self {
         let (source_extent, source_scale, source_origin) = source;
         let (destination_extent, destination_scale, destination_origin) = destination;
-        let read = region.translate(Point::ORIGIN.offset_from(source_origin));
+        let read = valid.translate(Point::ORIGIN.offset_from(source_origin));
         let valid = [
             read.origin.x as f32 * source_scale.factor(),
             read.origin.y as f32 * source_scale.factor(),
@@ -95,6 +96,7 @@ mod tests {
     fn params() -> EffectFilterParams {
         EffectFilterParams::new(
             Rect::new(Point::new(12, 8), Size::new(40, 20)),
+            Rect::new(Point::new(16, 10), Size::new(10, 8)),
             (Size::new(256, 256), TargetScale::Full, Point::ORIGIN),
             (Size::new(256, 256), TargetScale::Full, Point::ORIGIN),
             FrameClock {
@@ -117,7 +119,7 @@ mod tests {
     #[test]
     fn reads_are_clamped_to_the_part_of_the_source_the_pass_covered() {
         let params = params();
-        assert_eq!(params.valid, [12.0, 8.0, 52.0, 28.0]);
+        assert_eq!(params.valid, [16.0, 10.0, 26.0, 18.0]);
     }
 
     #[test]
@@ -133,6 +135,7 @@ mod tests {
     fn a_half_resolution_source_reports_its_own_texels() {
         let params = EffectFilterParams::new(
             Rect::new(Point::new(0, 0), Size::new(40, 20)),
+            Rect::new(Point::new(0, 0), Size::new(40, 20)),
             (Size::new(128, 128), TargetScale::Half, Point::ORIGIN),
             (Size::new(256, 256), TargetScale::Full, Point::ORIGIN),
             FrameClock::default(),
@@ -145,6 +148,7 @@ mod tests {
     #[test]
     fn reads_are_measured_from_the_source_origin_and_the_element_stays_on_the_device() {
         let params = EffectFilterParams::new(
+            Rect::new(Point::new(12, 8), Size::new(40, 20)),
             Rect::new(Point::new(12, 8), Size::new(40, 20)),
             (Size::new(64, 64), TargetScale::Full, Point::new(10, 4)),
             (Size::new(64, 64), TargetScale::Full, Point::new(8, 0)),

@@ -34,6 +34,10 @@ impl Client {
     }
 
     fn start_with_raster(gpu: bool, raster: bool) -> Self {
+        Self::launch(gpu, raster, |_, _| {})
+    }
+
+    fn launch(gpu: bool, raster: bool, configure: impl FnOnce(&mut Command, &Path)) -> Self {
         // Keep paths short enough for sockaddr_un and all scratch files inside the workspace.
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target")
@@ -57,6 +61,7 @@ impl Client {
         if !gpu {
             cmd.env("ZGUI_BACKENDS", "none");
         }
+        configure(&mut cmd, &dir);
         let mut child = cmd.spawn().unwrap();
         let start = Instant::now();
         let stream = loop {
@@ -340,6 +345,100 @@ fn decode_png(result: &Value) -> (u32, u32, Vec<u8>) {
     assert_eq!(result["pixelWidth"], info.width);
     assert_eq!(result["pixelHeight"], info.height);
     (info.width, info.height, pixels)
+}
+
+#[test]
+fn startup_shaders_render_through_css_and_respect_capture_bounds() {
+    let mut c = Client::launch(true, false, |cmd, dir| {
+        fs::write(
+            dir.join("ink.wgsl"),
+            r#"
+struct Params { alpha: f32 }
+fn shade(in: ShaderInput, p: Params) -> vec4<f32> {
+    return premultiplied(vec3<f32>(1.0, 0.0, 0.0), p.alpha);
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("split.wgsl"),
+            r#"
+struct Params { split: f32 }
+fn coverage(in: ShaderInput, p: Params) -> f32 {
+    return select(0.0, 1.0, in.uv.x < p.split);
+}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("shift.wgsl"), r#"
+fn apply(in: ShaderInput, p: Params, tex: texture_2d<f32>, s: sampler, region: FilterSource) -> vec4<f32> {
+    let c = source_at(tex, s, region, in.local - vec2<f32>(4.0 * in.scale, 0.0));
+    let x = in.local.x / in.scale;
+    return select(c, c.bgra, in.size.x == 32.0 * in.scale && x >= 10.0 && x < 14.0);
+}"#).unwrap();
+        let manifest = dir.join("effects.json");
+        fs::write(
+            &manifest,
+            json!([
+                {"name":"ink","mode":"paint","path":"ink.wgsl"},
+                {"name":"split","mode":"coverage","path":"split.wgsl"},
+                {"name":"shift","mode":"filter","path":"shift.wgsl","reach":4}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        cmd.arg("--shader-manifest").arg(manifest);
+    });
+    let doc = c.prepare(json!({"key":"canvas","tag":"box","classes":["canvas"],"children":[
+        {"key":"paint","tag":"box","classes":["paint"]},
+        {"key":"mask","tag":"box","classes":["mask"]},
+        {"key":"filtered","tag":"box","classes":["filtered"],"children":[
+            {"key":"stripe","tag":"box","classes":["stripe"]}]}
+    ]}), &[
+        ".canvas{position:relative;width:64px;height:16px} .canvas>*{position:absolute;top:0;height:16px}",
+        ".paint{width:16px;--zgui-shader:ink;--ink-alpha:0.5} .mask{left:16px;width:16px;background:lime;--zgui-shape:split;--split-split:0.5}",
+        ".filtered{left:32px;width:32px;--zgui-filter:shift} .stripe{position:absolute;left:6px;width:4px;height:16px;background:red;--zgui-filter:none}",
+    ]);
+    let request = |crop: Value| json!({"op":"raster","layoutId":doc["layoutId"],"targetKey":"canvas","crop":crop,"scale":1,"opaque":false,"delivery":{"kind":"pngBytes"}});
+    let (width, _, rgba) = decode_png(&c.ok(request(Value::Null)));
+    let pixel = |x: usize| &rgba[(width as usize * 8 + x) * 4..][..4];
+    assert_eq!(pixel(8), [255, 0, 0, 128], "paint receives CSS alpha");
+    assert_eq!(pixel(19), [0, 255, 0, 255]);
+    assert_eq!(pixel(29), [0, 0, 0, 0], "coverage masks the right half");
+    assert_eq!(
+        pixel(43),
+        [0, 0, 255, 255],
+        "filter shifts and recolors the stripe"
+    );
+    for scale in [1, 2] {
+        let mut req = request(json!({"x":43,"y":8,"width":1,"height":1}));
+        req["scale"] = json!(scale);
+        let (_, _, crop) = decode_png(&c.ok(req));
+        for cropped in crop.as_chunks::<4>().0 {
+            assert_eq!(
+                cropped,
+                pixel(43),
+                "crop changed filter coordinates or input at {scale}x"
+            );
+        }
+    }
+
+    let glass = c.prepare(json!({"key":"root","tag":"box","children":[
+        {"key":"source","tag":"box","classes":["source"]},
+        {"key":"lens","tag":"box","classes":["lens"]}]}), &[
+        ".source,.lens{position:absolute;top:0;height:16px} .source{left:8px;width:4px;background:red} .lens{left:0;width:32px;--zgui-backdrop-filter:shift}",
+    ]);
+    let result = c.ok(json!({"op":"raster","layoutId":glass["layoutId"],"targetKey":"lens","crop":{"x":13,"y":4,"width":1,"height":1},"scale":1,"opaque":false,"delivery":{"kind":"pngBytes"}}));
+    assert_eq!(
+        decode_png(&result).2,
+        [0, 0, 255, 255],
+        "backdrop samples its sibling exactly once"
+    );
+
+    let secure = c.prepare(json!({"key":"root","tag":"box","children":[
+        {"key":"private","tag":"box","secure":true,"classes":["private"]},
+        {"key":"glass","tag":"box","classes":["glass"]}]}), &[
+        ".private,.glass{position:absolute;top:8px;width:8px;height:8px} .private{left:0} .glass{left:10px;--zgui-backdrop-filter:shift}",
+    ]);
+    c.error(json!({"op":"raster","layoutId":secure["layoutId"],"targetKey":"glass","scale":1,"opaque":false,"delivery":{"kind":"pngBytes"}}), "ERR_SECURE_CAPTURE_DENIED");
 }
 
 #[test]

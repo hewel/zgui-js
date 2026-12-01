@@ -9,7 +9,10 @@
 use zgui_css::parity::Support;
 use zgui_css::values::effect::{IsolationValue, MixBlendModeValue};
 use zgui_css::{ComputedStyle, register_properties};
-use zgui_layout::fragment::filter::FilterChain;
+use zgui_layout::fragment::{
+    custom_properties::CustomProperties,
+    filter::{self, FilterChain},
+};
 use zgui_scene::peniko;
 
 register_properties! {
@@ -58,8 +61,10 @@ pub fn of(style: &ComputedStyle, scale: f32) -> GroupPaint {
     let effects = style.get_effects();
     GroupPaint {
         opacity: effects.opacity.clamp(0.0, 1.0),
-        filters: zgui_layout::fragment::filter::own(style, scale),
-        backdrop: zgui_layout::fragment::filter::backdrop(style, scale),
+        // Layout's custom step carries reach only. The emitter appends the executable step
+        // after it has resolved the shader and interned this element's parameter block.
+        filters: filter::own_with(style, CustomProperties::NONE, scale),
+        backdrop: filter::backdrop_with(style, CustomProperties::NONE, scale),
         blend: blend_of(effects.mix_blend_mode),
         isolated: style.get_box().isolation == IsolationValue::Isolate,
         isolates_blending: !effects.filter.0.is_empty() || !effects.backdrop_filter.0.is_empty(),

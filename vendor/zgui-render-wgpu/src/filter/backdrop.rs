@@ -21,6 +21,7 @@ pub fn plan(
     beneath: TargetRef,
     chain: &Chain,
     region: Rect<i32, Device>,
+    effect_bounds: Rect<i32, Device>,
 ) -> Option<(Filtered, Option<TargetRef>)> {
     let (steps, matrix) = chain.split();
     if beneath == TargetRef::Composed
@@ -55,7 +56,7 @@ pub fn plan(
         region,
     });
     Some((
-        filter::plan(builder, chain, captured, region, region),
+        filter::plan(builder, chain, captured, region, region, effect_bounds),
         Some(captured),
     ))
 }

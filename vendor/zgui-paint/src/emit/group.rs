@@ -185,6 +185,7 @@ pub fn open(
     }
     let mut boundary =
         GroupBoundary::start(bounds, style.group.opacity, style.group.blend, filters).clipped(clip);
+    boundary.effect_bounds = fragment.border_box;
     boundary.transform = transform;
     counter::bump(Counter::GroupTargets);
     scene.push_group(boundary.clone());

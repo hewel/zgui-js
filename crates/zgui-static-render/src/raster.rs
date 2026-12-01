@@ -189,6 +189,9 @@ impl Graphics {
             vectors: &vectors,
             vector_masks: &content_frame,
             resources: &content_frame,
+            shaders: &zgui_paint::content::shader::DeclaredShaders::new(
+                capabilities.custom_shaders,
+            ),
             placements: Some(&shifted),
             scrollbars: zgui_paint::emit::scrollbar::paint_for(matches!(
                 frame.scheme,

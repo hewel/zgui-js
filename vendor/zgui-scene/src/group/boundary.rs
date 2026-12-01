@@ -24,6 +24,8 @@ pub struct GroupBoundary {
     pub order: DrawOrder,
     /// What the group writes, in the coordinates of [`GroupBoundary::transform`].
     pub bounds: Rect<DevicePx, Device>,
+    /// The element's border box for custom filter coordinates, independent of subtree ink.
+    pub effect_bounds: Rect<DevicePx, Device>,
     /// What the group **reads**, which is [`GroupBoundary::bounds`] inflated by the filter chain's
     /// kernel support.
     ///
@@ -63,6 +65,7 @@ impl GroupBoundary {
         Self {
             order: 0,
             bounds,
+            effect_bounds: bounds,
             source: read_extent(bounds, &filters),
             clip: ClipId::ROOT,
             opacity,

@@ -42,6 +42,12 @@ The renderer preserves full CSS constraints when presenting a cropped working
 region. Its socket, geometry, dependency, and pixel regressions run with
 `cargo test -p zgui-static-render` from the outer workspace.
 
+Paint appends a custom WGSL filter once, with its actual parameters, rather than
+executing layout's geometry-only step as well. Custom filters keep their full
+coordinate system across crops. The wgpu filter pass clamps sampling to the
+populated input, not its output scissor, and accounts for subsequent steps' reach.
+Regression: `cargo test -p zgui-static-render --test control startup_shaders`.
+
 ## Pan and zoom painting
 
 `zgui-paint` keeps local-space box-decoration chunks across positive axis-aligned zooms. Text,

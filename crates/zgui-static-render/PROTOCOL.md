@@ -83,6 +83,64 @@ Keys must be unique in one document. The provided tree is mounted under an unadd
 
 A styled node without a box (e.g. `display: none`) reports zero box geometry and its computed display/position. Unstyled descendants of hidden nodes are omitted. Hit testing resolves the topmost eligible addressable owner and emits its addressable chain in root-to-leaf order; misses return `null` and `[]`. Releasing a layout removes it immediately, and preparing more than 128 documents evicts the oldest. `previewConstraints` applies `rootStylePatch` after the root's original declarations, without changing the base layout. For one live gesture `seq` must strictly advance against the same base. `endPreview` is idempotent and removes the gesture state. A nested raster reports the base `layoutId`; the preview result has no independently addressable layout.
 
+### Custom shaders (trusted startup configuration)
+
+Start `zgui-static-render --control-socket PATH --shader-manifest effects.json`
+to make named WGSL effects available to all documents served by that process.
+No shader is loaded by default. Control messages and CSS cannot load shader
+files or submit WGSL. Trust the manifest and its sources; restart to change them.
+Invalid sources or declarations fail startup before the renderer connects.
+
+```json
+[{ "name": "paper-grain", "mode": "filter", "path": "paper-grain.wgsl", "reach": 0 }]
+```
+
+Each `name` must be a unique, case-sensitive ASCII identifier matching
+`-?[A-Za-z_][A-Za-z0-9_-]*`, excluding `none`, `default` and CSS-wide keywords.
+`path` must be relative to the manifest. Each file is a WGSL snippet without
+its own pipeline entry points, bindings or overrides. The framework supplies
+`ShaderInput` and an empty parameter block if the snippet omits `Params`.
+The entry function depends on `mode`:
+
+| Mode       | CSS property                               | Function and result                                            |
+| ---------- | ------------------------------------------ | -------------------------------------------------------------- |
+| `paint`    | `--zgui-shader`                            | `shade(in, params)` → premultiplied RGBA                       |
+| `coverage` | `--zgui-shape`                             | `coverage(in, params)` → coverage 0–1                          |
+| `filter`   | `--zgui-filter` / `--zgui-backdrop-filter` | `apply(in, params, tex, sampler, region)` → premultiplied RGBA |
+
+For example, `paper-grain.wgsl` darkens paper without changing the alpha of its hand-drawn outline:
+
+```wgsl
+struct Params { strength: f32 }
+
+fn apply(in: ShaderInput, p: Params, tex: texture_2d<f32>, s: sampler, region: FilterSource) -> vec4<f32> {
+    let paper = source_at(tex, s, region, in.local);
+    let cell = floor(in.local / in.scale);
+    let grain = fract(sin(dot(cell, vec2<f32>(12.9898, 78.233))) * 43758.5453);
+    return vec4<f32>(paper.rgb * (1.0 - grain * clamp(p.strength, 0.0, 1.0)), paper.a);
+}
+```
+
+```css
+.paper {
+  --zgui-filter: paper-grain;
+  --paper-grain-strength: 0.08;
+}
+```
+
+Set the property on a separate paper layer to leave text untouched. Effect
+properties inherit; use `none` on a child to opt out. If declared, `Params`
+contains only scalar `f32` fields and occupies at most 64 bytes. Fields take
+their values from `--<effect>-<field>` and default to zero.
+Effects unavailable on the device, or names with no matching mode, do not
+apply. Static time and pointer inputs are zero; `in.scale` is the raster scale.
+
+For filters, `reach` is the **maximum** sampling distance in CSS pixels in
+any direction (default zero). Use `source_at` and keep all sample offsets
+within this distance for **every** value that CSS can supply. `reach` informs
+cropping and secure capture; it is a declaration by the trusted shader
+author, not a sandbox for arbitrary WGSL.
+
 ### Raster
 
 ```ts

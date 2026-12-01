@@ -173,6 +173,10 @@ impl Frame {
         }
         let mut layout = LayoutStore::new(document.store().document());
         let mut scene = Scene::new();
+        scene.set_frame_clock(zgui_scene::FrameClock {
+            scale,
+            ..Default::default()
+        });
         // Give even upright and fixed boxes a movable document space without changing the device
         // viewport slot (which the GPU and clip tables intentionally treat as identity).
         let viewport_space = scene.spatial.viewport();
