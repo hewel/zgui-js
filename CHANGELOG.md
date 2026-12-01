@@ -7,6 +7,41 @@ packages version in lockstep using [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-01
+
+> Note: `0.1.5` was skipped prior to npm publication (`v0.1.6` includes all changes since `0.1.4`).
+
+### Added
+
+- Add standard Web cancellation, event, and error globals (`DOMException`, `Event`, `CustomEvent`,
+  `EventTarget`, `AbortController`, `AbortSignal` with `abort`, `WeakRef`-backed `any`, and
+  host-timer `timeout`) across UI sessions and compute workers (with `AbortSignal.timeout`
+  throwing `NotSupportedError` in timerless workers).
+- Expose host-controlled `setInterval` and `clearInterval` in UI sessions sharing the unified
+  monotonic timer ID pool with `setTimeout`/`clearTimeout`, `1 ms` minimum repeat cadence,
+  single-in-flight coalesced re-arming across Window and Shell schedulers, and clean session
+  retirement (while keeping raw `setInterval`/`clearInterval` flagged in `@hewel/zgui/oxlint`).
+- Add clock-mode-routed `crypto.getRandomValues` and `crypto.randomUUID` in UI sessions and
+  compute workers: Linux OS CSPRNG (`getrandom`, fail-closed) in live desktop sessions and
+  wall-clock previews, and a domain-separated deterministic `splitmix64-v1` stream (independent of
+  `Math.random()`) in virtual-time previews and preflight.
+- Broaden `@hewel/zgui-build` static `typeof` guard validation to sound branch-local existence
+  proofs (blocking unguarded reads/writes and cross-function propagation), extend native
+  `tsconfig` `lib` declarations with `ES2023.Array` and `ES2023.Collection` (excluding
+  `ES2023.Intl`), and declare ambient `performance`, `crypto`, `setInterval`/`clearInterval`, and
+  cancellation/event types in `@hewel/zgui`.
+- Load trusted WGSL shader effects at startup in `zgui-static-render` (resolving CSS shader names
+  against a validated local manifest and preserving filter coordinates and sampling reach across
+  cropped captures).
+
+### Fixed
+
+- Declare `console`, `performance`, and `crypto` as `var` inside `declare global` in `@hewel/zgui`
+  so `typeof globalThis.{console,performance,crypto}` resolves cleanly for downstream libraries
+  such as `effect`.
+- Wait for initial headless frame/shader compilation to settle before measuring idle CPU ticks in
+  `headless_runtime_cli`, preventing false positives under software Lavapipe on CI.
+
 ## [0.1.5] - 2026-12-01
 
 ### Added

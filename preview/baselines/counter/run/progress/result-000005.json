@@ -9,7 +9,7 @@
     "generation": 1,
     "nativeAcceptance": {
       "candidate": {
-        "buildId": "sha256:d8244affbd5ad98f3817cb56cc0162e429da97cf78f442e2f852be4bbc7a71d0",
+        "buildId": "sha256:4f251e9da3c5590bec97ba29ffade3f49511005c7cb7a53a9b3ae5ee4f3ef3ec",
         "id": "dev.example.counter",
         "styleSystem": {
           "configDigest": "sha256:864ab49f77e8240f0abc9c85c23764f2eb766d29c61091c83c908d47e69f1ee1",
@@ -20,7 +20,7 @@
       "diagnostic": null,
       "document": "DocumentId(0)",
       "generation": 1,
-      "lastSuccessfulBuildId": "sha256:d8244affbd5ad98f3817cb56cc0162e429da97cf78f442e2f852be4bbc7a71d0",
+      "lastSuccessfulBuildId": "sha256:4f251e9da3c5590bec97ba29ffade3f49511005c7cb7a53a9b3ae5ee4f3ef3ec",
       "schemaVersion": 1,
       "status": "accepted"
     },
@@ -46,5 +46,5 @@
   },
   "sequence": 5,
   "status": "passed",
-  "wallDurationUs": 86488
+  "wallDurationUs": 65310
 }

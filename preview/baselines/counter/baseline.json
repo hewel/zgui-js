@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
   "run": "run",
-  "artifactsDigest": "sha256:e306b8bc49e1e2ba4aab18f74846f2d6f4ed74aaef77209d34cf97e76783b242",
+  "artifactsDigest": "sha256:278c7e46c8effdf7b8d0339c47bb6a001ab4f0ea5b1d149d99bd63d0a5fecf8a",
   "policyDigest": "sha256:618dc201dcc2cc976d3b0ff41d440eca02b71b68c79b01d10814734b044bbeb9",
   "review": {
     "by": "coding-assistant",
-    "at": "2026-12-01T09:05:30Z",
-    "summary": "Reseal counter baseline for v0.1.5 lockstep version bump (Cargo.lock / bun.lock digests). Verified initial.png (51a9fcdd04...) and after-increment.png (420d80053e...) are byte-for-byte identical to the previously reviewed captures.",
-    "buildId": "sha256:d8244affbd5ad98f3817cb56cc0162e429da97cf78f442e2f852be4bbc7a71d0",
+    "at": "2026-12-01T11:22:35Z",
+    "summary": "Reseal counter baseline for v0.1.6 release (Issue #107 Web runtime globals/intervals/crypto, static-render WGSL effects, and lockstep 0.1.6 version bump). Verified initial.png (51a9fcdd04...) and after-increment.png (420d80053e...) are byte-for-byte identical to the previously reviewed captures.",
+    "buildId": "sha256:4f251e9da3c5590bec97ba29ffade3f49511005c7cb7a53a9b3ae5ee4f3ef3ec",
     "captures": [
       {
         "captureId": "initial",

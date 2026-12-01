@@ -5,9 +5,9 @@
       "app.css": "sha256:b05068e6e801f30ac62bb436535f8dec95897b1f9a44016227a384cff0b0f425",
       "app.mjs": "sha256:4ec2d46ed0eb16a9cb2174d649d640c223cca31003c7564b17cd96586c0831ab",
       "app.mjs.map": "sha256:5182202085d625197f3a8673ba7f2f5ff80d8151387953287e84069a01e5755f",
-      "build-info.json": "sha256:7384afeaa3d9f4f4a9fd185e3e6f15c1ee32d3fd5cabaab40da9c7070f8c3e05"
+      "build-info.json": "sha256:87adb9d6a70bd48cbb41e647d8cbccb2201444ea15413cf5b9df26e311d63246"
     },
-    "buildId": "sha256:d8244affbd5ad98f3817cb56cc0162e429da97cf78f442e2f852be4bbc7a71d0",
+    "buildId": "sha256:4f251e9da3c5590bec97ba29ffade3f49511005c7cb7a53a9b3ae5ee4f3ef3ec",
     "entryDigest": "sha256:4ec2d46ed0eb16a9cb2174d649d640c223cca31003c7564b17cd96586c0831ab",
     "fonts": [],
     "id": "dev.example.counter",

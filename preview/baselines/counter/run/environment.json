@@ -4,9 +4,9 @@
       "app.css": "sha256:b05068e6e801f30ac62bb436535f8dec95897b1f9a44016227a384cff0b0f425",
       "app.mjs": "sha256:4ec2d46ed0eb16a9cb2174d649d640c223cca31003c7564b17cd96586c0831ab",
       "app.mjs.map": "sha256:5182202085d625197f3a8673ba7f2f5ff80d8151387953287e84069a01e5755f",
-      "build-info.json": "sha256:7384afeaa3d9f4f4a9fd185e3e6f15c1ee32d3fd5cabaab40da9c7070f8c3e05"
+      "build-info.json": "sha256:87adb9d6a70bd48cbb41e647d8cbccb2201444ea15413cf5b9df26e311d63246"
     },
-    "buildId": "sha256:d8244affbd5ad98f3817cb56cc0162e429da97cf78f442e2f852be4bbc7a71d0",
+    "buildId": "sha256:4f251e9da3c5590bec97ba29ffade3f49511005c7cb7a53a9b3ae5ee4f3ef3ec",
     "entryDigest": "sha256:4ec2d46ed0eb16a9cb2174d649d640c223cca31003c7564b17cd96586c0831ab",
     "fonts": [],
     "id": "dev.example.counter",
@@ -58,9 +58,13 @@
     "revision": "native-clock-date-v1",
     "timeZone": "UTC"
   },
+  "crypto": {
+    "seed": 12345,
+    "source": "splitmix64-v1"
+  },
   "dependencies": {
-    "bunLockDigest": "sha256:4d4583926a3bfa401112dba8b1142837a4b111d440df82493ca575d7785badf7",
-    "cargoLockDigest": "sha256:0a4481b64f9d2e074e81ad5dcabdca8c56d4df81eb2ec18f79df4e6f735ca3a2",
+    "bunLockDigest": "sha256:522528f7602bdbc0d9e006ba75105a80fbf0f205152a7376b08a19eba457d76e",
+    "cargoLockDigest": "sha256:f7c3e60d65d89e33730bf0f3bcc6413127caf3a3631a341578e266e11a75142b",
     "javascriptIdentityKind": "exact bun lockfile v2 package resolution keys",
     "quickJsEngineRevision": "6d46d07d04041b40f4f49eaa7fdebe44c314c699",
     "resolvedCargoPackages": [
@@ -1097,7 +1101,7 @@
       },
       {
         "name": "host-services",
-        "version": "0.1.5"
+        "version": "0.1.6"
       },
       {
         "checksum": "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0",
@@ -1437,7 +1441,7 @@
       },
       {
         "name": "js-runtime",
-        "version": "0.1.5"
+        "version": "0.1.6"
       },
       {
         "checksum": "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a",
@@ -2913,7 +2917,7 @@
       },
       {
         "name": "ui-bridge",
-        "version": "0.1.5"
+        "version": "0.1.6"
       },
       {
         "checksum": "7c8a2469e56e6e5095c82ccd3afb98dad95f7af7929aab6d8ba8d6e0f73657da",
@@ -3704,7 +3708,7 @@
       },
       {
         "name": "zgui-host",
-        "version": "0.1.5"
+        "version": "0.1.6"
       },
       {
         "name": "zgui-image",
@@ -3802,11 +3806,11 @@
       },
       {
         "name": "zgui-static-core",
-        "version": "0.1.5"
+        "version": "0.1.6"
       },
       {
         "name": "zgui-static-render",
-        "version": "0.1.5"
+        "version": "0.1.6"
       },
       {
         "name": "zgui-style",
@@ -4257,10 +4261,10 @@
   "host": {
     "profile": "debug",
     "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
-    "sourceTreeDigest": "sha256:9c9c878f4cb5f45fb4ed7b8e5838fa57f18cb5e763723de7660d6f39bd48eb08",
+    "sourceTreeDigest": "sha256:1dda821f3b859be98793ba8a0542cb21d52938d70a223da8f8ed14c32c43d427",
     "sourceTreeScope": "workspace Rust sources, manifests, lockfiles and local native patches; includes test sources",
     "target": "x86_64-unknown-linux-gnu",
-    "version": "0.1.5"
+    "version": "0.1.6"
   },
   "hostRootStyleDigest": "sha256:f9f310698f42981f41770f1f9a3bd8ab899ea21ef94f64e5b8c14b9a3b31322e",
   "inputPolicy": {
