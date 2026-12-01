@@ -373,3 +373,127 @@ test("measured rows align on jump and keep the viewport steady as upward oversca
     "a previously measured row is re-aligned if its height changed offscreen",
   );
 });
+
+test("compressed VirtualList caps scroll extent at 4,000,000px and reaches the exact last row", async t => {
+  const temp = await createTempWorkspace("preview-compressed-list-");
+  t.after(() => temp.cleanup());
+  const bundle = await buildFixtureApp(
+    path.join(temp.dir, "app"),
+    "compressed-list",
+    `
+    import { VirtualList, mountStylesheet, renderApp, scrollTo } from "@hewel/zgui";
+    import type { NativeNode, VirtualListController } from "@hewel/zgui";
+
+    export const hostApiVersion = 1;
+    const rows = Array.from({ length: 100_000 }, (_, i) => i);
+
+    export function mount(root: NativeNode) {
+      let handle: VirtualListController;
+      let scroller: NativeNode;
+      return renderApp(() => {
+        mountStylesheet("reset", ":root { padding: 0; background: #10141c; color: #f8fafc; }");
+        return (
+          <column style={{ width: "420px", height: "260px", padding: "8px", gap: "8px" }}>
+            <row style={{ height: "28px", gap: "8px", flexShrink: 0 }}>
+              <control role="button" testId="btn-near-top" onClick={() => scrollTo(scroller, { top: 40, behavior: "instant" })}>NearTop</control>
+              <control role="button" testId="btn-mid" onClick={() => handle.scrollToIndex(50_000, { align: "start", behavior: "instant" })}>Mid</control>
+              <control role="button" testId="btn-end" onClick={() => handle.scrollToIndex(99_999, { align: "end", behavior: "instant" })}>End</control>
+            </row>
+            <VirtualList
+              ref={node => { scroller = node; }}
+              testId="compressed"
+              each={rows}
+              itemHeight={50}
+              gap={2}
+              overscan={2}
+              initialHeight={200}
+              style={{ width: "400px", height: "200px" }}
+              controller={value => { handle = value; }}
+            >
+              {row => (
+                <box testId={"crow-" + row} style={{ height: "50px", flexShrink: 0, backgroundColor: "#1e293b" }}>
+                  <text>Row {row}</text>
+                </box>
+              )}
+            </VirtualList>
+          </column>
+        );
+      }, root);
+    }
+    `,
+    { rawSource: true },
+  );
+
+  const { out } = await runScenario({
+    projectDir: temp.dir,
+    bundle,
+    name: "compressed-list",
+    requiredCapabilities: [],
+    width: 420,
+    height: 260,
+    scale: 1,
+    steps: [
+      { id: "settle-initial", op: "clock.advance", byMs: 32 },
+      { id: "cap-initial", op: "capture", captureId: "initial" },
+      {
+        id: "click-near-top",
+        op: "pointer.click",
+        button: "primary",
+        target: { surface: "main", testId: "btn-near-top" },
+      },
+      { id: "settle-near-top", op: "clock.advance", byMs: 64 },
+      { id: "cap-near-top", op: "capture", captureId: "near-top" },
+      {
+        id: "click-mid",
+        op: "pointer.click",
+        button: "primary",
+        target: { surface: "main", testId: "btn-mid" },
+      },
+      { id: "settle-mid", op: "clock.advance", byMs: 64 },
+      { id: "cap-mid", op: "capture", captureId: "mid" },
+      {
+        id: "click-end",
+        op: "pointer.click",
+        button: "primary",
+        target: { surface: "main", testId: "btn-end" },
+      },
+      { id: "settle-end", op: "clock.advance", byMs: 64 },
+      { id: "cap-end", op: "capture", captureId: "end" },
+    ],
+  });
+
+  const initial = await readTree(out, "initial");
+  const initialList = getNode(initial, "compressed");
+  assert.ok(initialList?.scrollMetrics, "compressed VirtualList must expose scrollMetrics");
+  // Logical height is 100,000 * 52 - 2 = 5,199,998px, capped to MAX_EXTENT = 4,000,000px.
+  assert.ok(
+    Math.abs(initialList.scrollMetrics.contentHeight - 4_000_000) <= 4,
+    `expected ~4,000,000px compressed contentHeight, got ${initialList.scrollMetrics.contentHeight}`,
+  );
+  assert.ok(getNode(initial, "crow-0"));
+  assert.ok(!initial.nodes.some(node => node.testId === "crow-99999"));
+
+  const nearTop = await readTree(out, "near-top");
+  const nearTopList = getNode(nearTop, "compressed");
+  assert.ok(
+    Math.abs(nearTopList.scrollMetrics.contentHeight - 4_000_000) <= 4,
+    `near-top negative margin-top must preserve 4,000,000px extent, got ${nearTopList.scrollMetrics.contentHeight}`,
+  );
+  assert.ok(getNode(nearTop, "crow-1"), "row 1 should sit inside viewport near y=40");
+
+  const mid = await readTree(out, "mid");
+  const midPort = getNode(mid, "compressed").boundsLogical;
+  const midRow = getNode(mid, "crow-50000").boundsLogical;
+  assert.ok(
+    Math.abs(midRow.y - midPort.y) <= 2,
+    `row 50,000 should align to viewport top (${midPort.y}), got ${midRow.y}`,
+  );
+
+  const end = await readTree(out, "end");
+  const endPort = getNode(end, "compressed").boundsLogical;
+  const lastRow = getNode(end, "crow-99999").boundsLogical;
+  assert.ok(
+    Math.abs(lastRow.y + lastRow.height - (endPort.y + endPort.height)) <= 2,
+    `last row 99,999 bottom (${lastRow.y + lastRow.height}) should align with viewport bottom (${endPort.y + endPort.height})`,
+  );
+});

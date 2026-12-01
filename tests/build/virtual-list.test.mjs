@@ -341,3 +341,326 @@ test("measured VirtualList validates its sizing and retains measured offsets acr
   h.runTurn(() => mod.jump(3));
   assert.equal(h.scrollCommands.at(-1).top, 108, "row 0 carries its measured height to index 2");
 });
+
+function parsePx(value) {
+  if (typeof value !== "string") return 0;
+  const parsed = Number.parseFloat(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function paneOffsets(scroller) {
+  const pane = scroller.children[0];
+  const style = pane?.props.get("style") ?? {};
+  const lead = parsePx(style["padding-top"]) + parsePx(style["margin-top"]);
+  const trail = parsePx(style["padding-bottom"]) + parsePx(style["margin-bottom"]);
+  return { pane, style, lead, trail };
+}
+
+test("VirtualList and VirtualGrid compress extents past 4,000,000px with smooth sub-row scrolling", async t => {
+  const h = createHost({ strictStyles: true });
+  const mod = await moduleFor(
+    t,
+    `
+    import { VirtualGrid, VirtualList, renderApp } from "@hewel/zgui";
+    import type { NativeNode, VirtualListController } from "@hewel/zgui";
+
+    const rows = Array.from({ length: 200_000 }, (_, i) => i);
+    const tiles = Array.from({ length: 200_000 }, (_, i) => i);
+    let listCtrl: VirtualListController | null = null;
+    let gridCtrl: VirtualListController | null = null;
+
+    export function jumpList(index: number, align: "start" | "end") {
+      listCtrl?.scrollToIndex(index, { align, behavior: "instant" });
+    }
+    export function jumpGrid(index: number, align: "start" | "end") {
+      gridCtrl?.scrollToIndex(index, { align, behavior: "instant" });
+    }
+
+    export function mount(root: NativeNode) {
+      return renderApp(() => (
+        <column>
+          <VirtualList
+            testId="compressed-list"
+            each={rows}
+            itemHeight={50}
+            gap={2}
+            overscan={2}
+            initialHeight={400}
+            controller={ctrl => { listCtrl = ctrl; }}
+          >
+            {(item, index) => <text testId={"crow-" + index()}>{String(item)}</text>}
+          </VirtualList>
+          <VirtualGrid
+            testId="compressed-grid"
+            each={tiles}
+            itemHeight={50}
+            columns={2}
+            gap={0}
+            overscan={1}
+            initialWidth={400}
+            initialHeight={400}
+            controller={ctrl => { gridCtrl = ctrl; }}
+          >
+            {(item, index) => <text testId={"ctile-" + index()}>{String(item)}</text>}
+          </VirtualGrid>
+        </column>
+      ), root);
+    }
+  `,
+  );
+  globalThis.__zgui = h.host;
+  let dispose;
+  t.after(() => {
+    try {
+      dispose?.();
+    } finally {
+      delete globalThis.__zgui;
+    }
+  });
+
+  const root = h.makeNode("root");
+  dispose = h.runTurn(() => mod.mount(root));
+
+  const list = h.byTestId("compressed-list");
+  const listObs = h.geometry.find(
+    record => record.active && record.node === list && record.kind === "scrollPosition",
+  );
+  assert.ok(listObs, "compressed VirtualList must subscribe to scrollPosition");
+
+  // Full logical height = 200_000 * 52 - 2 = 10_399_998 > 4_000_000.
+  const initialPane = paneOffsets(list);
+  const initialCount = initialPane.pane.children.length;
+  const initialExtent = initialPane.lead + (initialCount * 52 - 2) + initialPane.trail;
+  assert.ok(
+    Math.abs(initialExtent - 4_000_000) < 1,
+    `compressed VirtualList extent must stay capped at 4,000,000px, got ${initialExtent}`,
+  );
+
+  // Quarter-pixel physical steps advance content smoothly by fractions of a row and use negative
+  // margin-top when overscan extends above the top of the compressed extent.
+  const firstRowIndex = () => {
+    const firstChild = list.children[0].children[0];
+    return Number(firstChild.props.get("testId").slice("crow-".length));
+  };
+  let offset = 0;
+  let prevFirst = firstRowIndex();
+  let prevAt = paneOffsets(list).lead - offset;
+  let smoothSteps = 0;
+  let sawNegativeMarginTop = false;
+  for (let i = 0; i < 40; i += 1) {
+    offset += 0.25;
+    h.runTurn(() =>
+      listObs.callback({
+        offset: { x: 0, y: offset },
+        contentSize: { width: 400, height: 4_000_000 },
+        scrollport: { width: 400, height: 400 },
+      }),
+    );
+    const { lead, style } = paneOffsets(list);
+    if (parsePx(style["margin-top"]) < 0) sawNegativeMarginTop = true;
+    const nextFirst = firstRowIndex();
+    const nextAt = lead - offset;
+    const carried = (nextFirst - prevFirst) * 52;
+    const moved = prevAt - (nextAt - carried);
+    assert.ok(
+      moved > 0 && moved < 52 / 4,
+      `expected sub-row movement for 0.25px scroll step, got ${moved}px`,
+    );
+    smoothSteps += 1;
+    prevFirst = nextFirst;
+    prevAt = nextAt;
+  }
+  assert.equal(smoothSteps, 40);
+
+  // Move to physical y = 50px (logical ~130px -> anchor=2, first=0 -> lead = 50 - 130 = -80px).
+  h.runTurn(() =>
+    listObs.callback({
+      offset: { x: 0, y: 50 },
+      contentSize: { width: 400, height: 4_000_000 },
+      scrollport: { width: 400, height: 400 },
+    }),
+  );
+  if (parsePx(paneOffsets(list).style["margin-top"]) < 0) sawNegativeMarginTop = true;
+  assert.ok(
+    sawNegativeMarginTop,
+    "near-start compressed list must express negative lead via margin-top",
+  );
+
+  // Bottom of the compressed extent reaches the exact last row flush at 4,000,000px.
+  const maxPhysical = 4_000_000 - 400;
+  h.runTurn(() =>
+    listObs.callback({
+      offset: { x: 0, y: maxPhysical },
+      contentSize: { width: 400, height: 4_000_000 },
+      scrollport: { width: 400, height: 400 },
+    }),
+  );
+  assert.ok(h.byTestId("crow-199999"), "last row must mount at the bottom of compressed scroll");
+  const bottomPane = paneOffsets(list);
+  const bottomEdge = bottomPane.lead + (bottomPane.pane.children.length * 52 - 2);
+  assert.ok(
+    Math.abs(bottomEdge - 4_000_000) < 1,
+    `last row bottom edge must land at 4,000,000px, got ${bottomEdge}`,
+  );
+
+  // scrollToIndex maps logical row offsets into compressed physical scroll space.
+  h.runTurn(() => mod.jumpList(100_000, "start"));
+  const expectedMidTop = ((100_000 * 52) / (10_399_998 - 400)) * maxPhysical;
+  assert.ok(
+    Math.abs(h.scrollCommands.at(-1).top - expectedMidTop) < 1,
+    `expected compressed mid jump ~${expectedMidTop}, got ${h.scrollCommands.at(-1).top}`,
+  );
+  assert.ok(h.byTestId("crow-100000"), "row 100,000 must mount immediately on compressed jump");
+
+  h.runTurn(() => mod.jumpList(199_999, "end"));
+  assert.ok(
+    Math.abs(h.scrollCommands.at(-1).top - maxPhysical) < 1,
+    `expected end jump to ${maxPhysical}, got ${h.scrollCommands.at(-1).top}`,
+  );
+  assert.ok(h.byTestId("crow-199999"));
+
+  // VirtualGrid (100,000 rows * 50px = 5,000,000px > 4,000,000px) uses the same compression.
+  const grid = h.byTestId("compressed-grid");
+  const gridObs = h.geometry.find(
+    record => record.active && record.node === grid && record.kind === "scrollPosition",
+  );
+  assert.ok(gridObs);
+  const gridInit = paneOffsets(grid);
+  const gridExtent = gridInit.lead + gridInit.pane.children.length * 50 + gridInit.trail;
+  assert.ok(
+    Math.abs(gridExtent - 4_000_000) < 1,
+    `compressed VirtualGrid extent must stay capped at 4,000,000px, got ${gridExtent}`,
+  );
+  h.runTurn(() =>
+    gridObs.callback({
+      offset: { x: 0, y: maxPhysical },
+      contentSize: { width: 400, height: 4_000_000 },
+      scrollport: { width: 400, height: 400 },
+    }),
+  );
+  assert.ok(h.byTestId("ctile-199999"), "last tile must mount at bottom of compressed VirtualGrid");
+
+  h.runTurn(() => mod.jumpGrid(150_000, "start"));
+  const expectedGridTop = ((75_000 * 50) / (5_000_000 - 400)) * maxPhysical;
+  assert.ok(
+    Math.abs(h.scrollCommands.at(-1).top - expectedGridTop) < 1,
+    `expected compressed grid jump ~${expectedGridTop}, got ${h.scrollCommands.at(-1).top}`,
+  );
+  assert.ok(h.byTestId("ctile-150000"), "tile 150,000 must mount on compressed VirtualGrid jump");
+});
+
+test("measured VirtualList compresses past 4,000,000px with sub-row scroll, bottom reach, and scaled scroll anchoring", async t => {
+  const h = createHost({ strictStyles: true });
+  const mod = await moduleFor(
+    t,
+    `
+    import { VirtualList, renderApp } from "@hewel/zgui";
+    import type { NativeNode, VirtualListController } from "@hewel/zgui";
+
+    const items = Array.from({ length: 100_000 }, (_, id) => ({ id }));
+    let ctrl: VirtualListController | null = null;
+    export const jump = (index: number, align: "start" | "end") =>
+      ctrl?.scrollToIndex(index, { align, behavior: "instant" });
+
+    export function mount(root: NativeNode) {
+      return renderApp(() => (
+        <VirtualList
+          testId="measured-compressed"
+          each={items}
+          estimatedItemHeight={50}
+          gap={4}
+          initialHeight={400}
+          overscan={2}
+          keyed={row => row.id}
+          controller={handle => { ctrl = handle; }}
+        >
+          {row => <text testId={"mc-" + row().id}>{String(row().id)}</text>}
+        </VirtualList>
+      ), root);
+    }
+  `,
+  );
+  globalThis.__zgui = h.host;
+  let dispose;
+  t.after(() => {
+    try {
+      dispose?.();
+    } finally {
+      delete globalThis.__zgui;
+    }
+  });
+
+  const root = h.makeNode("root");
+  dispose = h.runTurn(() => mod.mount(root));
+
+  // Full logical height = 100_000 * 54 - 4 = 5_399_996 > 4_000_000.
+  const scroller = h.byTestId("measured-compressed");
+  const obs = h.geometry.find(
+    record => record.active && record.node === scroller && record.kind === "scrollPosition",
+  );
+  assert.ok(obs);
+  const maxPhysical = 4_000_000 - 400;
+
+  const initPane = paneOffsets(scroller);
+  const initBody = initPane.pane.children.length * 54 - 4;
+  assert.ok(
+    Math.abs(initPane.lead + initBody + initPane.trail - 4_000_000) < 1,
+    `compressed measured VirtualList extent must stay capped at 4,000,000px`,
+  );
+
+  // Reach the exact bottom row at maxPhysical.
+  h.runTurn(() =>
+    obs.callback({
+      offset: { x: 0, y: maxPhysical },
+      contentSize: { width: 400, height: 4_000_000 },
+      scrollport: { width: 400, height: 400 },
+    }),
+  );
+  assert.ok(h.byTestId("mc-99999"), "last measured row must mount at compressed bottom");
+
+  // Jump to index 50,000 (logical 2,700,000).
+  h.runTurn(() => mod.jump(50_000, "start"));
+  const expectedMidTop = ((50_000 * 54) / (5_399_996 - 400)) * maxPhysical;
+  assert.ok(
+    Math.abs(h.scrollCommands.at(-1).top - expectedMidTop) < 1,
+    `expected compressed measured jump ~${expectedMidTop}, got ${h.scrollCommands.at(-1).top}`,
+  );
+  assert.ok(h.byTestId("mc-50000"));
+  assert.ok(h.byTestId("mc-49999"), "overscan row 49,999 above anchor must mount");
+
+  // Grow overscan row 49,999 (above anchor 50,000) by +100px: scroll anchoring must adjust
+  // physical scrollTop by the compressed ratio (~+37px), not raw +100px.
+  const aboveText = h.byTestId("mc-49999");
+  const aboveObs = h.geometry.find(
+    lease => lease.active && lease.kind === "borderBox" && lease.node.children.includes(aboveText),
+  );
+  assert.ok(aboveObs, "row 49,999 must observe borderBox");
+  aboveObs.emit({ x: 0, y: 0, width: 400, height: 150 });
+  const expectedAnchoredTop = ((50_000 * 54 + 100) / (5_399_996 + 100 - 400)) * maxPhysical;
+  assert.ok(
+    Math.abs(h.scrollCommands.at(-1).top - expectedAnchoredTop) < 1,
+    `expected compressed scroll anchor ~${expectedAnchoredTop}, got ${h.scrollCommands.at(-1).top}`,
+  );
+
+  // Sample anchor row 50,000 at its estimated height (clears pending jump), then grow row 50,001
+  // (below anchor) by +500px: under compression, physical scrollTop must still remap so the
+  // anchor's logical offset (50,000 * 54 + 100) stays pinned instead of drifting with the ratio.
+  const anchorText = h.byTestId("mc-50000");
+  const anchorObs = h.geometry.find(
+    lease => lease.active && lease.kind === "borderBox" && lease.node.children.includes(anchorText),
+  );
+  assert.ok(anchorObs, "anchor row 50,000 must observe borderBox");
+  anchorObs.emit({ x: 0, y: 0, width: 400, height: 50 });
+
+  const belowText = h.byTestId("mc-50001");
+  const belowObs = h.geometry.find(
+    lease => lease.active && lease.kind === "borderBox" && lease.node.children.includes(belowText),
+  );
+  assert.ok(belowObs, "below-anchor row 50,001 must observe borderBox");
+  belowObs.emit({ x: 0, y: 0, width: 400, height: 550 });
+  const expectedBelowAnchoredTop = ((50_000 * 54 + 100) / (5_399_996 + 600 - 400)) * maxPhysical;
+  assert.ok(
+    Math.abs(h.scrollCommands.at(-1).top - expectedBelowAnchoredTop) < 1,
+    `expected compressed below-anchor remap ~${expectedBelowAnchoredTop}, got ${h.scrollCommands.at(-1).top}`,
+  );
+});

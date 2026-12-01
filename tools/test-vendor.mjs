@@ -151,11 +151,11 @@ const SUITES = [
   },
   {
     crate: "zgui-style",
-    args: ["--test", "stylex_profile"],
+    args: ["--test", "stylex_profile", "--test", "restyle"],
   },
   {
     crate: "zgui-dom",
-    args: ["--lib", "mutate::edit::style"],
+    args: ["--lib", "mutate::edit"],
   },
   {
     crate: "zgui-dom",
@@ -187,7 +187,7 @@ const SUITES = [
   },
   {
     crate: "zgui-view",
-    args: ["--lib"],
+    args: ["--lib", "--test", "keyed_reconciliation"],
   },
   {
     crate: "zgui-view-dom",

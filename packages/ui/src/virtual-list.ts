@@ -10,9 +10,18 @@ import type {
   NativeElementProps,
   NativeNode,
   NativePointerDownEvent,
+  NativeStyle,
   NativeWheelEvent,
   ScrollBehavior,
 } from "./types.js";
+
+/**
+ * Maximum CSS height of a virtualized container before scroll coordinates compress.
+ *
+ * Matches upstream `zgui_ui::virtualize::MAX_EXTENT`: well below the ~16M CSS px `f32` integer
+ * precision cliff and `i32` device-pixel damage bounds at HiDPI scales.
+ */
+const MAX_EXTENT = 4_000_000;
 
 export type VirtualScrollAlign = "auto" | "start" | "center" | "end";
 
@@ -123,6 +132,76 @@ function validateOverscan(value: number): number {
   return value;
 }
 
+function compressedSpans(
+  fullHeight: number,
+  viewportHeight: number,
+): { scrolled: number; covered: number } {
+  const port = Math.max(0, viewportHeight);
+  const scrolled = Math.max(1, MAX_EXTENT - port);
+  const covered = Math.max(0, fullHeight - port);
+  return { scrolled, covered };
+}
+
+function physicalToLogical(offset: number, fullHeight: number, viewportHeight: number): number {
+  const clampedOffset = Math.max(0, offset);
+  if (fullHeight <= MAX_EXTENT) {
+    return Math.min(clampedOffset, Math.max(0, fullHeight - viewportHeight));
+  }
+  const { scrolled, covered } = compressedSpans(fullHeight, viewportHeight);
+  if (covered <= 0) return 0;
+  return Math.min(1, Math.max(0, clampedOffset / scrolled)) * covered;
+}
+
+function logicalToPhysical(
+  logicalOffset: number,
+  fullHeight: number,
+  viewportHeight: number,
+): number {
+  const covered = Math.max(0, fullHeight - viewportHeight);
+  const clamped = Math.min(Math.max(0, logicalOffset), covered);
+  if (fullHeight <= MAX_EXTENT) return clamped;
+  if (covered <= 0) return 0;
+  const { scrolled } = compressedSpans(fullHeight, viewportHeight);
+  return (clamped / covered) * scrolled;
+}
+
+function compressedOffsets(
+  scrollTop: number,
+  fullHeight: number,
+  viewportHeight: number,
+  before: number,
+  within: number,
+  bodyHeight: number,
+): { lead: number; trail: number } {
+  const { scrolled } = compressedSpans(fullHeight, viewportHeight);
+  const offset = Math.min(Math.max(0, scrollTop), scrolled);
+  const lead = offset - before - within;
+  const trail = MAX_EXTENT - bodyHeight - lead;
+  return { lead, trail };
+}
+
+function alignPhysicalScrollTop(
+  rowTop: number,
+  rowBottom: number,
+  currentScrollTop: number,
+  fullHeight: number,
+  viewportHeight: number,
+  align: VirtualScrollAlign,
+): number | null {
+  const currentLogical = physicalToLogical(currentScrollTop, fullHeight, viewportHeight);
+  const maxLogical = Math.max(0, fullHeight - viewportHeight);
+  const logicalTarget = alignScrollTop(
+    rowTop,
+    rowBottom,
+    currentLogical,
+    viewportHeight,
+    maxLogical,
+    align,
+  );
+  if (logicalTarget === null) return null;
+  return logicalToPhysical(logicalTarget, fullHeight, viewportHeight);
+}
+
 function computeWindow(
   totalRows: number,
   rowHeight: number,
@@ -130,18 +209,38 @@ function computeWindow(
   overscan: number,
   scrollTop: number,
   viewportHeight: number,
-): { start: number; end: number; topSpacer: number; bottomSpacer: number } {
-  if (totalRows <= 0) return { start: 0, end: 0, topSpacer: 0, bottomSpacer: 0 };
+): { start: number; end: number; lead: number; trail: number } {
+  if (totalRows <= 0) return { start: 0, end: 0, lead: 0, trail: 0 };
   const stride = rowHeight + gap;
-  const totalHeight = Math.max(0, totalRows * stride - gap);
-  const maxScroll = Math.max(0, totalHeight - viewportHeight);
+  const fullHeight = Math.max(0, totalRows * stride - gap);
+  const visibleRows = Math.max(1, Math.ceil(viewportHeight / stride)) + 1;
+
+  if (fullHeight > MAX_EXTENT) {
+    const position = physicalToLogical(scrollTop, fullHeight, viewportHeight);
+    const anchor = Math.min(totalRows - 1, Math.floor(position / stride));
+    const start = Math.max(0, anchor - overscan);
+    const end = Math.min(totalRows, anchor + visibleRows + overscan);
+    const count = end - start;
+    const bodyHeight = count > 0 ? count * stride - gap : 0;
+    const { lead, trail } = compressedOffsets(
+      scrollTop,
+      fullHeight,
+      viewportHeight,
+      (anchor - start) * stride,
+      Math.max(0, position - anchor * stride),
+      bodyHeight,
+    );
+    return { start, end, lead, trail };
+  }
+
+  const maxScroll = Math.max(0, fullHeight - viewportHeight);
   const clampedScroll = Math.min(Math.max(0, scrollTop), maxScroll);
-  const start = Math.max(0, Math.min(totalRows - 1, Math.floor(clampedScroll / stride) - overscan));
-  const visibleRows = Math.max(1, Math.ceil(viewportHeight / stride) + 1);
-  const end = Math.min(totalRows, start + visibleRows + overscan * 2);
-  const topSpacer = start * stride;
-  const bottomSpacer = (totalRows - end) * stride;
-  return { start, end, topSpacer, bottomSpacer };
+  const anchor = Math.min(totalRows - 1, Math.floor(clampedScroll / stride));
+  const start = Math.max(0, anchor - overscan);
+  const end = Math.min(totalRows, anchor + visibleRows + overscan);
+  const lead = start * stride;
+  const trail = (totalRows - end) * stride;
+  return { start, end, lead, trail };
 }
 
 function computeTargetScrollTop(
@@ -155,15 +254,14 @@ function computeTargetScrollTop(
 ): number | null {
   if (totalRows <= 0) return null;
   const stride = rowHeight + gap;
-  const totalHeight = Math.max(0, totalRows * stride - gap);
-  const maxScroll = Math.max(0, totalHeight - viewportHeight);
+  const fullHeight = Math.max(0, totalRows * stride - gap);
   const rowTop = rowIndex * stride;
-  return alignScrollTop(
+  return alignPhysicalScrollTop(
     rowTop,
     rowTop + rowHeight,
     currentScrollTop,
+    fullHeight,
     viewportHeight,
-    maxScroll,
     align,
   );
 }
@@ -190,19 +288,19 @@ function alignScrollTop(
   return Math.max(0, Math.min(maxScroll, target));
 }
 
-function spacer(height: Accessor<number>): NativeNode {
-  const node = createElement("box");
-  spread(
-    node,
-    {
-      get style() {
-        const h = height();
-        return { height: `${h}px`, flexShrink: 0, display: h > 0 ? "flex" : "none" } as const;
-      },
-    },
-    true,
-  );
-  return node;
+function paneStyle(lead: number, trail: number, gap: number): NativeStyle {
+  const padTop = Math.max(0, lead);
+  const padBottom = Math.max(0, trail);
+  const marginTop = Math.min(0, lead);
+  const marginBottom = Math.min(0, trail);
+  return {
+    width: "100%",
+    ...(gap > 0 ? { gap: `${gap}px` } : {}),
+    ...(padTop > 0 ? { paddingTop: `${padTop}px` } : {}),
+    ...(padBottom > 0 ? { paddingBottom: `${padBottom}px` } : {}),
+    ...(marginTop < 0 ? { marginTop: `${marginTop}px` } : {}),
+    ...(marginBottom < 0 ? { marginBottom: `${marginBottom}px` } : {}),
+  };
 }
 
 function renderMappedItems<T>(
@@ -332,8 +430,8 @@ function mountMeasuredList<T>(
     realign.cancel();
     pending = undefined;
   };
-  const maxScroll = ({ items, gap, offsets }: MeasuredListModel<T>, viewport = viewportHeight()) =>
-    Math.max(0, offsets.before(items.length) - gap - viewport);
+  const fullHeightOf = ({ items, gap, offsets }: MeasuredListModel<T>) =>
+    items.length > 0 ? Math.max(0, offsets.before(items.length) - gap) : 0;
   const jump = (top: number, behavior: ScrollBehavior) => {
     if (behavior === "instant" || getReducedMotion()) setScrollTop(top);
     scrollTo(scroller, { top, behavior });
@@ -343,10 +441,17 @@ function mountMeasuredList<T>(
     index: number,
     align: VirtualScrollAlign,
   ): number | null => {
-    const top = current.offsets.before(index);
-    const bottom = current.offsets.before(index + 1) - current.gap;
-    const viewport = viewportHeight();
-    return alignScrollTop(top, bottom, scrollTop(), viewport, maxScroll(current, viewport), align);
+    const fullHeight = fullHeightOf(current);
+    const rowTop = current.offsets.before(index);
+    const rowBottom = current.offsets.before(index + 1) - current.gap;
+    return alignPhysicalScrollTop(
+      rowTop,
+      rowBottom,
+      scrollTop(),
+      fullHeight,
+      viewportHeight(),
+      align,
+    );
   };
   const scheduleRealignment = (request: MeasuredScrollRequest) => {
     // Other rows in this layout can report after the target. Align once after those samples.
@@ -391,24 +496,43 @@ function mountMeasuredList<T>(
 
   const range = createMemo(() => {
     const current = model();
-    const { items, offsets } = current;
-    if (items.length === 0) return { start: 0, end: 0, top: 0, bottom: 0 };
+    const { items, gap, offsets } = current;
+    if (items.length === 0) return { start: 0, end: 0, lead: 0, trail: 0 };
     version();
     const overscan = validateOverscan(props.overscan ?? 3);
-    const top = Math.min(scrollTop(), maxScroll(current));
+    const port = viewportHeight();
+    const fullHeight = fullHeightOf(current);
+    if (fullHeight > MAX_EXTENT) {
+      const position = physicalToLogical(scrollTop(), fullHeight, port);
+      const anchor = offsets.at(position);
+      const start = Math.max(0, anchor - overscan);
+      const end = Math.min(items.length, offsets.at(position + port) + 1 + overscan);
+      const bodyHeight =
+        end > start ? Math.max(0, offsets.before(end) - offsets.before(start) - gap) : 0;
+      const { lead, trail } = compressedOffsets(
+        scrollTop(),
+        fullHeight,
+        port,
+        offsets.before(anchor) - offsets.before(start),
+        Math.max(0, position - offsets.before(anchor)),
+        bodyHeight,
+      );
+      return { start, end, lead, trail };
+    }
+    const top = Math.min(scrollTop(), Math.max(0, fullHeight - port));
     const start = Math.max(0, offsets.at(top) - overscan);
-    const end = Math.min(items.length, offsets.at(top + viewportHeight()) + 1 + overscan);
+    const end = Math.min(items.length, offsets.at(top + port) + 1 + overscan);
     return {
       start,
       end,
-      top: offsets.before(start),
-      bottom: offsets.before(items.length) - offsets.before(end),
+      lead: offsets.before(start),
+      trail: offsets.before(items.length) - offsets.before(end),
     };
   });
   const start = createMemo(() => range().start);
   const end = createMemo(() => range().end);
-  const top = createMemo(() => range().top);
-  const bottom = createMemo(() => range().bottom);
+  const lead = createMemo(() => range().lead);
+  const trail = createMemo(() => range().trail);
   const visible = createMemo(() => model().items.slice(start(), end()));
   const hasItems = createMemo(() => model().items.length > 0);
 
@@ -452,11 +576,25 @@ function mountMeasuredList<T>(
       const request = pending?.offsets === current.offsets ? pending : undefined;
       if (delta !== 0) {
         const offset = scrollTop();
+        const port = viewportHeight();
+        const oldFull = fullHeightOf(current);
+        const oldLogical = physicalToLogical(offset, oldFull, port);
         const aboveAnchor =
-          request?.smoothTop === undefined && position < current.offsets.at(offset);
+          request?.smoothTop === undefined && position < current.offsets.at(oldLogical);
         current.offsets.add(position, delta);
         invalidate(value => value + 1);
-        if (aboveAnchor) jump(Math.max(0, Math.min(maxScroll(current), offset + delta)), "instant");
+        if (request?.smoothTop === undefined) {
+          const newFull = fullHeightOf(current);
+          if (aboveAnchor) {
+            jump(logicalToPhysical(oldLogical + delta, newFull, port), "instant");
+          } else if (oldFull > MAX_EXTENT || newFull > MAX_EXTENT) {
+            // Under compression, changing total height below the anchor shifts the
+            // physical-to-logical ratio unless physical scrollTop is remapped to keep
+            // the anchor's logical scroll position pinned.
+            const targetPhysical = logicalToPhysical(oldLogical, newFull, port);
+            if (targetPhysical !== offset) jump(targetPhysical, "instant");
+          }
+        }
       }
       if (request?.index === position && request.smoothTop === undefined && !realign.pending()) {
         if (delta !== 0) scheduleRealignment(request);
@@ -466,15 +604,13 @@ function mountMeasuredList<T>(
     slot(row, children);
     return row;
   };
-  const content = createElement("column");
-  setProp(content, "style", { width: "100%" });
   const body = createElement("column");
   const gap = createMemo(() => model().gap);
   spread(
     body,
     {
       get style() {
-        return { width: "100%", gap: `${gap()}px` };
+        return paneStyle(lead(), trail(), gap());
       },
     },
     true,
@@ -495,10 +631,7 @@ function mountMeasuredList<T>(
       measure(index, children(item, index)),
     );
   });
-  append(content, spacer(top));
-  append(content, body);
-  append(content, spacer(bottom));
-  append(scroller, content);
+  append(scroller, body);
   return scroller;
 }
 
@@ -590,17 +723,13 @@ export function VirtualList<T>(props: VirtualListProps<T>): NativeNode {
     return items.slice(start, end);
   });
 
-  const content = createElement("column");
-  setProp(content, "style", { width: "100%" });
-  const topBox = spacer(() => metrics().topSpacer);
-  const bottomBox = spacer(() => metrics().bottomSpacer);
   const body = createElement("column");
   spread(
     body,
     {
       get style() {
-        const gap = metrics().gap;
-        return gap > 0 ? { width: "100%", gap: `${gap}px` } : { width: "100%" };
+        const { lead, trail, gap } = metrics();
+        return paneStyle(lead, trail, gap);
       },
     },
     true,
@@ -611,10 +740,7 @@ export function VirtualList<T>(props: VirtualListProps<T>): NativeNode {
       ? (props.fallback ?? null)
       : renderMappedItems(visibleItems, () => metrics().start, props.keyed, props.children),
   );
-  append(content, topBox);
-  append(content, body);
-  append(content, bottomBox);
-  append(scroller, content);
+  append(scroller, body);
   return scroller;
 }
 
@@ -730,17 +856,13 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): NativeNode {
     return rows;
   });
 
-  const content = createElement("column");
-  setProp(content, "style", { width: "100%" });
-  const topBox = spacer(() => metrics().topSpacer);
-  const bottomBox = spacer(() => metrics().bottomSpacer);
   const body = createElement("column");
   spread(
     body,
     {
       get style() {
-        const gap = metrics().gap;
-        return gap > 0 ? { width: "100%", gap: `${gap}px` } : { width: "100%" };
+        const { lead, trail, gap } = metrics();
+        return paneStyle(lead, trail, gap);
       },
     },
     true,
@@ -783,9 +905,6 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): NativeNode {
           },
         }),
   );
-  append(content, topBox);
-  append(content, body);
-  append(content, bottomBox);
-  append(scroller, content);
+  append(scroller, body);
   return scroller;
 }

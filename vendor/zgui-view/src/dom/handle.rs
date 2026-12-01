@@ -42,6 +42,18 @@ impl DomHandle {
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }
+
+    /// Runs `body` inside a passive coalesced backend mutation batch.
+    pub fn batch_writes<R>(&self, body: impl FnOnce() -> R) -> R {
+        let mut body = Some(body);
+        let mut out = None;
+        self.0.batch_writes(&mut || {
+            if let Some(run) = body.take() {
+                out = Some(run());
+            }
+        });
+        out.expect("Dom::batch_writes must invoke its body once")
+    }
 }
 
 impl Deref for DomHandle {

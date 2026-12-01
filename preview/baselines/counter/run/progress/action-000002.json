@@ -5,9 +5,9 @@
       "app.css": "sha256:b05068e6e801f30ac62bb436535f8dec95897b1f9a44016227a384cff0b0f425",
       "app.mjs": "sha256:4ec2d46ed0eb16a9cb2174d649d640c223cca31003c7564b17cd96586c0831ab",
       "app.mjs.map": "sha256:5182202085d625197f3a8673ba7f2f5ff80d8151387953287e84069a01e5755f",
-      "build-info.json": "sha256:ecbaf4ac1493b2c983584f6faff8f1736cf0ef2253c4467e07478d3a628785a3"
+      "build-info.json": "sha256:7384afeaa3d9f4f4a9fd185e3e6f15c1ee32d3fd5cabaab40da9c7070f8c3e05"
     },
-    "buildId": "sha256:0e17b680a55ec6ed39d8bb3ee9f34ea22dccdac6f11b1d3f2168087c738ee909",
+    "buildId": "sha256:d8244affbd5ad98f3817cb56cc0162e429da97cf78f442e2f852be4bbc7a71d0",
     "entryDigest": "sha256:4ec2d46ed0eb16a9cb2174d649d640c223cca31003c7564b17cd96586c0831ab",
     "fonts": [],
     "id": "dev.example.counter",
@@ -29,7 +29,7 @@
     "generation": 1,
     "nativeAcceptance": {
       "candidate": {
-        "buildId": "sha256:0e17b680a55ec6ed39d8bb3ee9f34ea22dccdac6f11b1d3f2168087c738ee909",
+        "buildId": "sha256:d8244affbd5ad98f3817cb56cc0162e429da97cf78f442e2f852be4bbc7a71d0",
         "id": "dev.example.counter",
         "styleSystem": {
           "configDigest": "sha256:864ab49f77e8240f0abc9c85c23764f2eb766d29c61091c83c908d47e69f1ee1",
@@ -40,7 +40,7 @@
       "diagnostic": null,
       "document": "DocumentId(0)",
       "generation": 1,
-      "lastSuccessfulBuildId": "sha256:0e17b680a55ec6ed39d8bb3ee9f34ea22dccdac6f11b1d3f2168087c738ee909",
+      "lastSuccessfulBuildId": "sha256:d8244affbd5ad98f3817cb56cc0162e429da97cf78f442e2f852be4bbc7a71d0",
       "schemaVersion": 1,
       "status": "accepted"
     },

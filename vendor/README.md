@@ -2,7 +2,26 @@
 
 For a crate-by-crate ownership table (vendored vs unvendored upstream crates), see [`docs/development/crate-map.md`](../docs/development/crate-map.md).
 
-`zgui-runtime/` is copied from `zortax/zgui` revision `ee29c7dc66206eb04ba7bcf514058a278c9070ba`, with its Apache-2.0 LICENSE and NOTICE. The manifest is standalone; every sibling zgui dependency retains that revision. The root Cargo patch selects this copy for the entire dependency graph. Upstream source and tests are retained.
+`zgui-runtime/` is copied from `zortax/zgui` revision `b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6`, with its Apache-2.0 LICENSE and NOTICE. The manifest is standalone; every sibling zgui dependency retains that revision. The root Cargo patch selects this copy for the entire dependency graph. Upstream source and tests are retained.
+
+## Upstream `b985e192` rebase notes (`perf/cheap-mount`, PR #100)
+
+Upgrading the pin from `ee29c7dc66206eb04ba7bcf514058a278c9070ba` to `b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6` merged upstream PR #100 across 8 vendored crates (`zgui-a11y`, `zgui-dom`, `zgui-layout`, `zgui-platform-wayland`, `zgui-runtime`, `zgui-style`, `zgui-view`, `zgui-view-dom`) with zero retired local patches and zero external dependency bumps:
+
+- **Adopted from upstream**: `SharedBlocks` one-declaration inline block sharing, skipping `SnapshotStore` records for unstyled elements (`!atomics::STYLED`), single-lock `Node::has_engine_animations`, `ElementName: Hash`, `SharedStyles::placed` cousin-preserving style sharing (`vendor/zgui-style/tests/restyle.rs`), `Pending::collect` early-exit once full a11y rebuild is owed, per-frame thread-local `SYNTHESISED` anonymous-style cache cleared in `LayoutStore::recycle`, `boxtree/patch/text.rs` no-copy comparison (preserving our Flex/Grid `is_ignored_item_text` guard), `LayoutStore::take_born` + `HitIndex::expect_births`, `Anchor::release` root-only unmount and marker-free `AnyViewState` (`vendor/zgui-view/tests/keyed_reconciliation.rs`), `DocumentDom::batch` around `zgui_reactive::flush`, idle Wayland `zgui_profile::latency::flush`, and `l.*` layout latency marks.
+- **Static renderer cleanup**: `crates/zgui-static-render/src/document.rs` calls `layout.recycle()` at the end of `Frame::build` so upstream's thread-local `SYNTHESISED` cache never retains `ComputedStyle` arcs across `prepare` requests on persistent daemons.
+- **Passive Bridge turn batching (`zgui-dom`, `zgui-view`, `zgui-view-dom`, `ui-bridge`)**: Upstream `Document::close_batch` unconditionally calls `request_redraw()`. `zgui-dom` adds `Document::batch_writes` (backed by a passive `BatchGuard::open_passive` that runs `close_batch()` / `request_redraw()` and unwind-poisoning only when an inner `Document::edit` touched the batch), exposed via `Dom::batch_writes` / `DomHandle::batch_writes` and `DocumentDom::batch_writes`. `UiBridge::execute_turn` and `BridgeGroup::execute_turn` wrap the entire Bridge turn (including `finish_turn` and `dispose`) across live member documents so mass JS mutations coalesce into one `close_batch()` while read-only turns and untouched surfaces in a `BridgeGroup` emit zero redraws.
+- **Strict `SharedBlocks` for `replace_inline_style` (`zgui-dom`)**: `SharedBlocks` adds a dedicated `strict_by_entries` table sharing the same COW `addresses` set as upstream `by_text` (so `set_style_property` still copies-on-write safely, while non-strict entries can never bypass `replace_inline_style` validation). Validated single and small multi-entry blocks (`<= 8` entries, `<= 512` bytes) reuse one `StyleBlock`, skip redundant `recascade` on `Arc::ptr_eq`, and sweep unique entries past `FIRST_SWEEP = 256`.
+
+Regression gates:
+
+```sh
+cargo test -j 4 --manifest-path vendor/zgui-dom/Cargo.toml --lib mutate::edit --offline
+cargo test -j 4 --manifest-path vendor/zgui-style/Cargo.toml --test restyle --offline
+cargo test -j 4 --manifest-path vendor/zgui-view/Cargo.toml --test keyed_reconciliation --offline
+cargo test -j 4 -p ui-bridge -p zgui-static-render --offline
+bun test --isolate tests/preview/virtual-list.test.mjs
+```
 
 ## Upstream `ee29c7dc` rebase notes (retired vs retained contracts)
 
@@ -313,7 +332,7 @@ recorded in [preview verification](../docs/development/preview-verification.md#p
 
 ## Geometry observation deliveries
 
-`zgui-view-dom/` is copied from the same pinned revision `ee29c7dc66206eb04ba7bcf514058a278c9070ba`, with its Apache-2.0 LICENSE and NOTICE and standalone manifest; the same patch pattern selects it for the whole graph. Its delivery patch applies:
+`zgui-view-dom/` is copied from the same pinned revision `b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6`, with its Apache-2.0 LICENSE and NOTICE and standalone manifest; the same patch pattern selects it for the whole graph. Its delivery patch applies:
 
 - Observation callbacks are invoked outside the registry's `RefCell` borrow, so a callback may register, cancel itself or cancel a sibling.
 - Each registration receives its own fresh post-layout sample, including a first zero measurement and subscribers added inside another delivery; a prepared callback whose registration was cancelled is skipped.
@@ -332,7 +351,7 @@ Remove each local patch only when an upgraded pinned upstream revision implement
 
 ## Text replay content identity
 
-`zgui-paint/` is copied from the same pinned revision `ee29c7dc66206eb04ba7bcf514058a278c9070ba`, with its Apache-2.0 LICENSE and NOTICE and standalone manifest; the same patch pattern selects it for the whole graph. Its replay signature patch applies:
+`zgui-paint/` is copied from the same pinned revision `b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6`, with its Apache-2.0 LICENSE and NOTICE and standalone manifest; the same patch pattern selects it for the whole graph. Its replay signature patch applies:
 
 - A `Line`/`TextRun` fragment's painted content signature carries the shaped paragraph key, because layout reclaims and reuses paragraph slots across the prepaint layout passes a single frame can run. Without it, a recycled slot replays the previous frame's glyph pixels for different shaped content.
 
@@ -348,7 +367,7 @@ Remove each local patch only when an upgraded pinned upstream revision implement
 
 ## Inherited colour on raw text items
 
-`zgui-layout/` is copied from revision `ee29c7dc66206eb04ba7bcf514058a278c9070ba` with its LICENSE and NOTICE. Standalone manifests and the root patch retain the pinned dependency graph.
+`zgui-layout/` is copied from revision `b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6` with its LICENSE and NOTICE. Standalone manifests and the root patch retain the pinned dependency graph.
 
 Raw text items in Flex and Grid own text-change marks while inheriting their parent's appearance. Fragment damage now includes the style generator's repaint/reshape marks for these items. Colour transitions repaint their glyphs without remounting or forcing full-surface damage.
 
@@ -363,7 +382,7 @@ The recording renderer checks every incremental frame; the last frame alone can 
 
 ## Cross-parent node moves
 
-`zgui-dom/` is copied from revision `ee29c7dc66206eb04ba7bcf514058a278c9070ba` with its LICENSE and NOTICE and a standalone manifest.
+`zgui-dom/` is copied from revision `b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6` with its LICENSE and NOTICE and a standalone manifest.
 
 Cross-parent insertion marks the old parent for child-list rebuilding, layout, repaint, and accessibility updates. This retires the moved subtree's old layout and paint records even when its new parent is detached. Same-parent reorders retain their existing path.
 
@@ -384,7 +403,7 @@ a press that landed on a control outside the surface keeps the focus it was give
 
 ## Animation counts on generated content
 
-`vendor/zgui-style` is pinned upstream zgui rev `ee29c7dc` with one change:
+`vendor/zgui-style` is pinned upstream zgui rev `b985e192` with one change:
 `Animations::running_on` sums the running animation/transition count across the
 element's own set and its native `::before`/`::after` sets. Each motion counts
 individually, finished motions kept for a lifecycle edge are not running, and
@@ -399,7 +418,7 @@ Regression gates:
 
 ## Frozen elastic scrolling
 
-`zgui-scroll/` is copied from revision `ee29c7dc66206eb04ba7bcf514058a278c9070ba` with its LICENSE and NOTICE. Its standalone manifest and the root patch retain the pinned graph.
+`zgui-scroll/` is copied from revision `b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6` with its LICENSE and NOTICE. Its standalone manifest and the root patch retain the pinned graph.
 
 The runtime pauses elastic advancement on a frozen window root and excludes that paused edge from animation deadlines. It preserves displacement and resumes released edges on thaw. Other containers keep advancing. Existing root input filtering and motion cancellation remain in place.
 
@@ -411,7 +430,7 @@ Regression gates:
 
 ## StyleX stylesheet preflight and revisions
 
-`zgui-style/` and `zgui-runtime/` retain upstream revision `ee29c7dc66206eb04ba7bcf514058a278c9070ba` and their upstream licenses. The style crate exposes preflight through the actual sheet parser, returning structured diagnostics without installing a candidate. The `zgui-stylex-v1` profile rejects parser recovery and unsupported browser-root RTL wrappers, typed/general `@property`, container/reduced-motion queries, CSS resource URLs/imports/image-set, and `@font-face`; official priority selectors and keyframes remain unchanged. Official dynamic-function `@property --* { syntax:"*"; inherits:false }` rules use Stylo's registration machinery, including descendant noninheritance and replacement/removal cleanup.
+`zgui-style/` and `zgui-runtime/` retain upstream revision `b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6` and their upstream licenses. The style crate exposes preflight through the actual sheet parser, returning structured diagnostics without installing a candidate. The `zgui-stylex-v1` profile rejects parser recovery and unsupported browser-root RTL wrappers, typed/general `@property`, container/reduced-motion queries, CSS resource URLs/imports/image-set, and `@font-face`; official priority selectors and keyframes remain unchanged. Official dynamic-function `@property --* { syntax:"*"; inherits:false }` rules use Stylo's registration machinery, including descendant noninheritance and replacement/removal cleanup.
 
 The runtime advances a per-document style revision only for applied stylesheet mutations. Identical replacements and absent removals are no-ops, same-name replacement retains cascade position, and frame observations include the consumed revision plus pending-sheet state. Removal also invalidates stale rule-chain caches before early frame filtering.
 
@@ -595,7 +614,7 @@ Regression gate:
 
 `vendor/zgui-dom` reuses `UiState::INERT` (bit 41) as the local declaration, adds `DocumentStore::{is_effectively_inert, is_effectively_inert_index, inert_generation}`, includes `UiState::INERT` in `ANNOUNCED` so state-only toggles mark `Dirty::A11Y` even when no `:inert` CSS selector matches, and bumps `inert_generation` on inert state and structural boundary transitions without mutating descendants' `disabled` or `ariaHidden`.
 
-`vendor/zgui-input` and `vendor/zgui-a11y` are vendored from pinned revision `ee29c7dc66206eb04ba7bcf514058a278c9070ba` (with LICENSE/NOTICE and standalone manifests) to apply effective inertness end-to-end:
+`vendor/zgui-input` and `vendor/zgui-a11y` are vendored from pinned revision `b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6` (with LICENSE/NOTICE and standalone manifests) to apply effective inertness end-to-end:
 
 - `vendor/zgui-input`: skips effectively inert candidates (including anonymous fragments and scrollbar chrome) in paint-order hit testing so clicks pass through to eligible lower siblings; excludes inert subtrees from `is_focusable` / `focusables`, `Router::key` shortcuts, `Router::focus`, and `FocusTraps::topmost_active`; clears preedit on target switches in `Ime::focused`; and adds `Router::cancel_inert` + `Gestures::cancel` to drop captures, armed presses, scrollbar drags, and `:active` state on inert nodes.
 - `vendor/zgui-a11y`: excludes effectively inert subtrees from `World::is_projected` and projected children/relations on both full and incremental builds (`expand_arrivals` re-projects restored subtrees and external referrers on `inert: true -> false`), preserving independent author `ariaHidden` with zero dangling AccessKit identifiers.
@@ -645,7 +664,7 @@ and that redemption creates no token objects.
 
 ## Frame streams
 
-`zgui-render-wgpu/` is copied from `ee29c7dc66206eb04ba7bcf514058a278c9070ba` with its Apache-2.0 LICENSE and NOTICE. The standalone lock pins the same wgpu/Naga/ash versions as the host. The Linux import module validates explicit DRM plane layouts and transfers Vulkan queue ownership without a CPU pixel copy. It returns a producer credit only after the final GPU use and release barrier. NV12 conversion reuses one GPU RGB texture and render view per stream while the device and extent match, avoiding per-frame target allocations; unsupported devices negotiate memfd.
+`zgui-render-wgpu/` is copied from `b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6` with its Apache-2.0 LICENSE and NOTICE. The standalone lock pins the same wgpu/Naga/ash versions as the host. The Linux import module validates explicit DRM plane layouts and transfers Vulkan queue ownership without a CPU pixel copy. It returns a producer credit only after the final GPU use and release barrier. NV12 conversion reuses one GPU RGB texture and render view per stream while the device and extent match, avoiding per-frame target allocations; unsupported devices negotiate memfd.
 
 `zgui-paint` fits external frame extents and composes them with rounded and ancestor clips without entering the image atlas. The runtime embed hook retires its renderer bindings when a mount region is replaced. The frame probe in [`zgui-runtime/src/probe.rs`](zgui-runtime/src/probe.rs) exposes style-pass and relayout counters so [`tests/preview/frame-stream.test.mjs`](../tests/preview/frame-stream.test.mjs) can verify that same-size frame updates paint new pixels without rerunning the cascade or layout.
 

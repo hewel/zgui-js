@@ -461,22 +461,38 @@ impl BridgeGroup {
         let bridges = self.bridges.borrow();
         assert!(!self.active.replace(true), "nested bridge group entry");
         let mut guard = GroupActiveGuard { active: &self.active, entered: &[] };
+        let mut doms: Vec<zgui::view::DomHandle> = Vec::with_capacity(bridges.len());
         for (index, bridge) in bridges.iter().enumerate() {
             assert!(!bridge.active.replace(true), "nested bridge entry");
             guard.entered = &bridges[..=index];
             if !bridge.disposed.get() {
-                bridge.registry.borrow_mut().begin_turn();
+                let mut registry = bridge.registry.borrow_mut();
+                registry.begin_turn();
+                let dom = registry.dom_handle();
+                if !doms.iter().any(|seen| seen.ptr_eq(&dom)) {
+                    doms.push(dom);
+                }
             }
         }
-        let result = action();
-        if result.is_err() || bridges.iter().any(|bridge| bridge.overflowed.get()) {
-            self.dispose();
-        } else {
-            for bridge in bridges.iter().filter(|bridge| !bridge.disposed.get()) {
-                bridge.finish_turn();
+        batch_doms(&doms, || {
+            let result = action();
+            if result.is_err() || bridges.iter().any(|bridge| bridge.overflowed.get()) {
+                self.dispose();
+            } else {
+                for bridge in bridges.iter().filter(|bridge| !bridge.disposed.get()) {
+                    bridge.finish_turn();
+                }
             }
-        }
-        result
+            result
+        })
+    }
+}
+
+fn batch_doms<R>(doms: &[zgui::view::DomHandle], body: impl FnOnce() -> R) -> R {
+    if let Some((first, rest)) = doms.split_first() {
+        first.batch_writes(|| batch_doms(rest, body))
+    } else {
+        body()
     }
 }
 
@@ -699,15 +715,21 @@ impl UiBridge {
             return group.execute_turn(action);
         }
         let guard = TurnActiveGuard::enter(self);
-        self.registry.borrow_mut().begin_turn();
-        let result = action();
-        drop(guard);
-        if result.is_err() || self.disposed.get() {
-            self.dispose();
-        } else {
-            self.finish_turn();
-        }
-        result
+        let dom = {
+            let mut registry = self.registry.borrow_mut();
+            registry.begin_turn();
+            registry.dom_handle()
+        };
+        dom.batch_writes(|| {
+            let result = action();
+            drop(guard);
+            if result.is_err() || self.disposed.get() {
+                self.dispose();
+            } else {
+                self.finish_turn();
+            }
+            result
+        })
     }
 
     fn finish_turn(&self) {
@@ -2834,5 +2856,78 @@ mod group_tests {
             .expect("clear inert with false/null/undefined");
         assert!(!bridge.is_native_node_effectively_inert(child_native));
         bridge.dispose();
+    }
+
+    #[test]
+    fn bridge_turn_batches_writes_passively_and_preserves_untouched_surfaces() {
+        let mut engine = JsRuntime::new(RuntimeLimits::default())
+            .expect("create JS runtime");
+        let doc_a = Rc::new(RefCell::new(Document::new()));
+        let dom_a = Rc::new(DocumentDom::new(Rc::clone(&doc_a)));
+        let root_a = dom_a.root_node();
+        let bridge_a = UiBridge::new(
+            NodeRegistry::new(DomHandle::from_rc(Rc::clone(&dom_a) as Rc<dyn zgui::view::Dom>), root_a, 1, 1, 32),
+            HostHandle::from_rc(Rc::new(StubHost::default())),
+            HostPort::queued(),
+        );
+
+        let doc_b = Rc::new(RefCell::new(Document::new()));
+        let dom_b = Rc::new(DocumentDom::new(Rc::clone(&doc_b)));
+        let root_b = dom_b.root_node();
+        let bridge_b = UiBridge::new(
+            NodeRegistry::new(DomHandle::from_rc(Rc::clone(&dom_b) as Rc<dyn zgui::view::Dom>), root_b, 1, 1, 32),
+            HostHandle::from_rc(Rc::new(StubHost::default())),
+            HostPort::queued(),
+        );
+
+        let group = Rc::new(BridgeGroup::new());
+        group.add(&bridge_a);
+        group.add(&bridge_b);
+        engine
+            .with_context(|ctx| {
+                ctx.globals().set("__zgui", bridge_a.api(&ctx)?)?;
+                ctx.globals().set("rootA", bridge_a.root(&ctx)?)
+            })
+            .expect("install bridge");
+        doc_a.borrow().take_redraw_request();
+        doc_b.borrow().take_redraw_request();
+
+        // Read-only turn must request zero redraws on both surfaces.
+        group
+            .run(engine.turn(), |js| js.evaluate_script("'ok'"))
+            .expect("read-only turn");
+        assert!(!doc_a.borrow().redraw_requested(), "read-only turn must not request redraw on A");
+        assert!(!doc_b.borrow().redraw_requested(), "read-only turn must not request redraw on B");
+
+        // Mutating only surface A defers close_batch until turn completion and keeps B untouched.
+        let saw_mid_turn_redraw = Cell::new(true);
+        group
+            .run(engine.turn(), |js| {
+                let res = js.evaluate_script(
+                    r#"
+                    const box = __zgui.createElement("box");
+                    __zgui.insertNode(rootA, box, null);
+                    __zgui.setProperty(box, "class", "card");
+                    'ok'
+                    "#,
+                );
+                saw_mid_turn_redraw.set(doc_a.borrow().redraw_requested());
+                res
+            })
+            .expect("mutating turn");
+        assert!(
+            !saw_mid_turn_redraw.get(),
+            "edits inside a Bridge turn must stay batched until the turn completes"
+        );
+        assert!(
+            doc_a.borrow().take_redraw_request(),
+            "closing a mutating Bridge turn must emit one redraw request on A"
+        );
+        assert!(
+            !doc_b.borrow().redraw_requested(),
+            "untouched surface B in BridgeGroup must receive zero redraw requests"
+        );
+
+        group.dispose();
     }
 }

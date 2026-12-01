@@ -91,6 +91,26 @@ impl<'doc> BatchGuard<'doc> {
         document: &'doc Document,
         opened_at: &'static core::panic::Location<'static>,
     ) -> Result<Self, Poisoned> {
+        Self::open_inner(document, opened_at, true)
+    }
+
+    /// Opens a passive outer batch scope on `document`.
+    ///
+    /// Unlike [`Self::open`], this does not mark the batch as touched, so closing without any
+    /// nested [`Document::edit`](crate::Document::edit) causes no invalidation work and no redraw
+    /// request.
+    pub(crate) fn open_passive(
+        document: &'doc Document,
+        opened_at: &'static core::panic::Location<'static>,
+    ) -> Result<Self, Poisoned> {
+        Self::open_inner(document, opened_at, false)
+    }
+
+    fn open_inner(
+        document: &'doc Document,
+        opened_at: &'static core::panic::Location<'static>,
+        marks_touched: bool,
+    ) -> Result<Self, Poisoned> {
         if document.edit_state().is_poisoned() {
             return Err(Poisoned);
         }
@@ -104,7 +124,11 @@ impl<'doc> BatchGuard<'doc> {
         };
         // SAFETY: the token is held for the whole of this call and no other reference derived from
         // the cell is live, because nothing between the claim above and the store below can run.
-        unsafe { document.edit_state().batch() }.depth += 1;
+        let batch = unsafe { document.edit_state().batch() };
+        batch.depth += 1;
+        if marks_touched {
+            batch.touched = true;
+        }
         Ok(Self {
             document,
             outermost,
@@ -117,21 +141,28 @@ impl<'doc> BatchGuard<'doc> {
 impl Drop for BatchGuard<'_> {
     fn drop(&mut self) {
         let state = self.document.edit_state();
-        let closing = {
+        let (closing, touched) = {
             // SAFETY: the token is still held — it is released at the end of this function — and
             // the borrow is confined to this block, so nothing else derived from the cell is live
             // while it exists.
             let batch = unsafe { state.batch() };
             batch.depth = batch.depth.saturating_sub(1);
-            batch.depth == 0
+            let closing = batch.depth == 0;
+            let touched = if closing {
+                core::mem::take(&mut batch.touched)
+            } else {
+                batch.touched
+            };
+            (closing, touched)
         };
 
         if body_panicked(self.unwinding) {
-            // Whatever the depth: a body that unwound left its changes half applied and its records
-            // describing neither state, and a caller that catches the unwind inside the batch that
-            // encloses it would otherwise close that batch over the wreckage. Only the first call
-            // reports it, so a panic through several levels logs once.
-            if state.poison() {
+            // Whatever the depth: a body that unwound after mutating the document left its changes
+            // half applied and its records describing neither state, and a caller that catches the
+            // unwind inside the batch that encloses it would otherwise close that batch over the
+            // wreckage. Only the first call reports it, so a panic through several levels logs
+            // once. A passive scope that never saw an edit leaves the document untouched.
+            if touched && state.poison() {
                 tracing::error!(
                     batch = %self.opened_at,
                     "a batch of document changes panicked; the document is poisoned and will \
@@ -144,7 +175,7 @@ impl Drop for BatchGuard<'_> {
             return;
         }
 
-        if closing {
+        if closing && touched {
             self.document.close_batch();
         }
         if self.outermost {

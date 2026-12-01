@@ -185,3 +185,206 @@ fn inline_transaction_isolates_values_and_ownership_blocks() {
     }).expect("not poisoned");
     assert_eq!(declarations(&document, root), 3);
 }
+
+/// The address of the block `node` carries, if it carries one.
+fn block_address(document: &Document, node: NodeIndex) -> Option<usize> {
+    let key = document.store().key_of(node);
+    document
+        .store()
+        .columns()
+        .inline_style
+        .get(key)
+        .and_then(Option::as_ref)
+        .map(|block| core::ptr::from_ref(&**block) as usize)
+}
+
+#[test]
+fn two_elements_that_state_one_declaration_share_its_block() {
+    let (mut document, root) = one();
+    let other = document.append(root, NodeKind::Element, ElementName::new("row"));
+    document
+        .edit(&EverythingMatters, |edit| {
+            assert!(edit.set_style_property(root, "width", Some("37%")));
+            assert!(edit.set_style_property(other, "width", Some("37%")));
+        })
+        .expect("not poisoned");
+    assert!(block_address(&document, root).is_some());
+    assert_eq!(
+        block_address(&document, root),
+        block_address(&document, other),
+        "the style engine shares a style between elements that hold one block"
+    );
+}
+
+#[test]
+fn a_write_into_a_shared_block_changes_one_element() {
+    let (mut document, root) = one();
+    let other = document.append(root, NodeKind::Element, ElementName::new("row"));
+    document
+        .edit(&EverythingMatters, |edit| {
+            edit.set_style_property(root, "width", Some("37%"));
+            edit.set_style_property(other, "width", Some("37%"));
+            // A second declaration, a changed value and a removal: each goes into a copy.
+            edit.set_style_property(root, "color", Some("red"));
+        })
+        .expect("not poisoned");
+    assert_eq!(declarations(&document, root), 2);
+    assert_eq!(
+        declarations(&document, other),
+        1,
+        "the other element kept its block"
+    );
+    assert_ne!(
+        block_address(&document, root),
+        block_address(&document, other)
+    );
+
+    let third = document.append(root, NodeKind::Element, ElementName::new("row"));
+    document
+        .edit(&EverythingMatters, |edit| {
+            edit.set_style_property(third, "width", Some("37%"));
+            edit.set_style_property(third, "width", None);
+        })
+        .expect("not poisoned");
+    assert_eq!(declarations(&document, third), 0);
+    assert_eq!(
+        declarations(&document, other),
+        1,
+        "a removal left the shared block whole"
+    );
+}
+
+#[test]
+fn restating_a_shared_declaration_is_no_change() {
+    let (mut document, root) = one();
+    let other = document.append(root, NodeKind::Element, ElementName::new("row"));
+    document
+        .edit(&EverythingMatters, |edit| {
+            edit.set_style_property(root, "width", Some("37%"));
+            edit.set_style_property(other, "width", Some("37%"));
+        })
+        .expect("not poisoned");
+    let before = block_address(&document, root);
+    document
+        .edit(&EverythingMatters, |edit| {
+            edit.set_style_property(root, "width", Some("37%"));
+        })
+        .expect("not poisoned");
+    assert_eq!(
+        block_address(&document, root),
+        before,
+        "no copy for a write that changes nothing"
+    );
+}
+
+#[test]
+fn strict_replace_inline_style_shares_single_and_small_multi_entry_blocks() {
+    let (mut document, root) = one();
+    let other = document.append(root, NodeKind::Element, ElementName::new("row"));
+    let row_style = [
+        InlineStyle::Declaration("width", "100%", false),
+        InlineStyle::Declaration("flex-shrink", "0", false),
+    ];
+    document
+        .edit(&EverythingMatters, |edit| {
+            edit.replace_inline_style(root, row_style.iter().copied()).unwrap();
+            edit.replace_inline_style(other, row_style.iter().copied()).unwrap();
+        })
+        .expect("not poisoned");
+    let shared = block_address(&document, root);
+    assert!(shared.is_some());
+    assert_eq!(
+        shared,
+        block_address(&document, other),
+        "identical multi-declaration strict blocks must share one StyleBlock"
+    );
+
+    // Re-applying the exact same shared block skips recascade.
+    document
+        .node(root)
+        .mutate_style_data()
+        .expect("the element has data")
+        .hint = RestyleHint::empty();
+    document
+        .edit(&EverythingMatters, |edit| {
+            edit.replace_inline_style(root, row_style.iter().copied()).unwrap();
+        })
+        .expect("not poisoned");
+    assert_eq!(block_address(&document, root), shared);
+    assert!(
+        hint(&document, root).is_empty(),
+        "re-stating an identical shared strict block must not trigger a recascade"
+    );
+
+    // Single style text entries also share.
+    let text_a = document.append(root, NodeKind::Element, ElementName::new("box"));
+    let text_b = document.append(root, NodeKind::Element, ElementName::new("box"));
+    document
+        .edit(&EverythingMatters, |edit| {
+            edit.replace_inline_style(text_a, [InlineStyle::Text("color: red; padding-top: 4px")]).unwrap();
+            edit.replace_inline_style(text_b, [InlineStyle::Text("color: red; padding-top: 4px")]).unwrap();
+        })
+        .expect("not poisoned");
+    assert_eq!(
+        block_address(&document, text_a),
+        block_address(&document, text_b),
+        "identical strict style text must share one StyleBlock"
+    );
+}
+
+#[test]
+fn strict_shared_blocks_isolate_from_non_strict_cache_and_preserve_cow() {
+    let (mut document, root) = one();
+    let other = document.append(root, NodeKind::Element, ElementName::new("row"));
+    document
+        .edit(&EverythingMatters, |edit| {
+            edit.replace_inline_style(root, [InlineStyle::Declaration("width", "37%", false)]).unwrap();
+            edit.replace_inline_style(other, [InlineStyle::Declaration("width", "37%", false)]).unwrap();
+            // Mutating one element through set_style_property must copy-on-write.
+            assert!(edit.set_style_property(root, "color", Some("red")));
+        })
+        .expect("not poisoned");
+    assert_eq!(declarations(&document, root), 2);
+    assert_eq!(declarations(&document, other), 1, "COW must keep the peer element untouched");
+    assert_ne!(block_address(&document, root), block_address(&document, other));
+
+    // A non-strict property write that strict validation forbids must never enter the strict cache.
+    let non_strict = document.append(root, NodeKind::Element, ElementName::new("box"));
+    let strict_peer = document.append(root, NodeKind::Element, ElementName::new("box"));
+    document
+        .edit(&EverythingMatters, |edit| {
+            assert!(edit.set_style_property(non_strict, "--dyn", Some("NaNpx")));
+            assert!(
+                edit.replace_inline_style(
+                    strict_peer,
+                    [InlineStyle::Declaration("--dyn", "NaNpx", false)],
+                )
+                .is_err(),
+                "strict replace_inline_style must never reuse a non-strict cached block"
+            );
+        })
+        .expect("not poisoned");
+    assert_eq!(declarations(&document, strict_peer), 0);
+}
+
+#[test]
+fn strict_shared_blocks_sweep_replaced_one_shot_entries() {
+    let (document, root) = one();
+    document
+        .edit(&EverythingMatters, |edit| {
+            for px in 0..320 {
+                let value = format!("{px}px");
+                edit.replace_inline_style(
+                    root,
+                    [InlineStyle::Declaration("padding-top", &value, false)],
+                )
+                .unwrap();
+            }
+        })
+        .expect("not poisoned");
+    let cached = document.store().shared_blocks_len();
+    assert!(
+        cached < 128,
+        "sweeping one-shot strict blocks should keep cache bounded, got {cached}"
+    );
+}

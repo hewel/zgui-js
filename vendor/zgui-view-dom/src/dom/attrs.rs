@@ -250,6 +250,10 @@ impl Dom for DocumentDom {
     fn set_transform_override(&self, el: NodeId, value: Option<zgui_vocab::TransformOverride>) {
         self.write_transform_override(el, value);
     }
+
+    fn batch_writes(&self, body: &mut dyn FnMut()) {
+        Self::batch_writes(self, body);
+    }
 }
 
 #[cfg(test)]

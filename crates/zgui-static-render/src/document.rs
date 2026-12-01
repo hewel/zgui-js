@@ -214,6 +214,8 @@ impl Frame {
                 root,
                 &mut DamageSet::new(),
             );
+            // Clear frame-scoped synthesised anonymous-style thread-locals on persistent daemons.
+            layout.recycle();
         }
         let placements = Placements::of(&scene.spatial);
         scene.text_paints = text.paints_mut().clone();
@@ -512,4 +514,48 @@ fn marked_secure(node: &StaticNode) -> bool {
             .attrs
             .keys()
             .any(|name| name.eq_ignore_ascii_case("secure"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::ResourceConfig;
+
+    #[test]
+    fn frame_build_releases_synthesised_style_cache() {
+        let resources = Resources::load(
+            serde_json::from_str::<ResourceConfig>(r#"{"fontMode":"hermetic"}"#)
+                .expect("default config"),
+        )
+        .expect("load shipped resources");
+        let spec: Prepare = serde_json::from_value(serde_json::json!({
+            "logicalKey": "leak-check",
+            "viewport": { "width": 320.0, "height": 120.0 },
+            "root": {
+                "key": "root",
+                "tag": "column",
+                "style": [["color", "#223344"], ["font-size", "16px"]],
+                "text": "synthesised anonymous text run"
+            }
+        }))
+        .expect("parse prepare spec");
+        let images = Images::new();
+        let frame = Frame::build(&spec, &resources, &images, spec.viewport, &[], 1.0)
+            .expect("build static frame");
+        let root_key = frame.keys["root"];
+        let root_index = frame.document.store().index_of(root_key).expect("root live");
+        let parent_style = frame
+            .document
+            .node(root_index)
+            .borrow_style_data()
+            .expect("root styled")
+            .styles
+            .primary()
+            .clone();
+        drop(frame);
+        assert!(
+            parent_style.is_unique(),
+            "Frame::build must clear zgui-layout's thread-local synthesised style cache"
+        );
+    }
 }

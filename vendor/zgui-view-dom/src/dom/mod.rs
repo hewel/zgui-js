@@ -320,6 +320,45 @@ impl DocumentDom {
             .expect("the document has not been poisoned")
     }
 
+    /// Runs `body` with one batch open on the document for its whole length.
+    ///
+    /// Each change a view makes is a batch of its own, and a batch that closes works out what the
+    /// change implies for style. A flush that builds a thousand rows makes tens of thousands of
+    /// changes. Inside this call each of them joins the one open batch, so that work runs once,
+    /// when `body` returns.
+    ///
+    /// A poisoned document accepts no batch, so `body` then runs without one.
+    pub fn batch<R>(&self, body: impl FnOnce() -> R) -> R {
+        let filter = Rc::clone(&self.filter.borrow());
+        self.run_with_poison_fallback(body, |run| {
+            self.document.borrow().edit(filter.as_ref(), |_| run())
+        })
+    }
+
+    /// Runs `body` inside a passive document batch that closes and requests a redraw only when
+    /// at least one nested edit runs.
+    ///
+    /// A poisoned document accepts no batch, so `body` then runs without one.
+    pub fn batch_writes<R>(&self, body: impl FnOnce() -> R) -> R {
+        self.run_with_poison_fallback(body, |run| self.document.borrow().batch_writes(run))
+    }
+
+    fn run_with_poison_fallback<R>(
+        &self,
+        body: impl FnOnce() -> R,
+        open: impl FnOnce(&mut dyn FnMut() -> Option<R>) -> Result<Option<R>, zgui_dom::Poisoned>,
+    ) -> R {
+        let mut body = Some(body);
+        let mut invoke = || body.take().map(|run| run());
+        match open(&mut invoke) {
+            Ok(Some(outcome)) => outcome,
+            _ => body
+                .take()
+                .map(|run| run())
+                .expect("the body ran at most once"),
+        }
+    }
+
     /// Runs `body` as a batch of changes on the document, unless the document is poisoned.
     ///
     /// For the changes a teardown makes: taking a node out and taking a listener off. A batch

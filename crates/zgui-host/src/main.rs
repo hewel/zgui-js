@@ -1346,7 +1346,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         std::env::var("ZGUI_PLATFORM").unwrap_or_else(|_| "desktop-auto".into())
     };
     eprintln!(
-        "zgui=ee29c7dc rquickjs=73fcd606 QuickJS-NG=6d46d07d fontique=patched platform-selection={platform_label}",
+        "zgui=b985e192 rquickjs=73fcd606 QuickJS-NG=6d46d07d fontique=patched platform-selection={platform_label}",
     );
     let result = if headless {
         zgui_profile::latency::start_epoch();

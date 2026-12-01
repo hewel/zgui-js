@@ -31,11 +31,57 @@ use crate::mutate::edit::Edit;
 use crate::side::inline_style::StyleBlock;
 
 /// One independently parsed contribution to an atomic inline-map replacement.
+#[derive(Clone, Copy)]
 pub enum InlineStyle<'a> {
     /// A serialized application-owned declaration block.
     Text(&'a str),
     /// One property, its value, and whether native invariants force importance.
     Declaration(&'a str, &'a str, bool),
+}
+
+/// Maximum number of inline style entries eligible for strict block sharing.
+const MAX_STRICT_SHARED_ENTRIES: usize = 8;
+
+/// Maximum combined source byte length eligible for strict block sharing.
+const MAX_STRICT_SHARED_BYTES: usize = 512;
+
+/// Injective length-prefixed key for a small strictly validated inline-style entry list.
+fn encode_strict_key(entries: &[InlineStyle<'_>]) -> Option<String> {
+    use core::fmt::Write as _;
+
+    if entries.is_empty() || entries.len() > MAX_STRICT_SHARED_ENTRIES {
+        return None;
+    }
+    let mut text_bytes = 0usize;
+    for entry in entries {
+        text_bytes = text_bytes.saturating_add(match entry {
+            InlineStyle::Text(css) => css.len(),
+            InlineStyle::Declaration(property, value, _) => property.len() + value.len(),
+        });
+        if text_bytes > MAX_STRICT_SHARED_BYTES {
+            return None;
+        }
+    }
+    let mut key = String::with_capacity(text_bytes + entries.len() * 12);
+    for entry in entries {
+        match entry {
+            InlineStyle::Text(css) => {
+                let _ = write!(key, "T{}:{};", css.len(), css);
+            }
+            InlineStyle::Declaration(property, value, important) => {
+                let tag = if *important { 'I' } else { 'D' };
+                let _ = write!(
+                    key,
+                    "{tag}{}:{}:{}:{};",
+                    property.len(),
+                    property,
+                    value.len(),
+                    value
+                );
+            }
+        }
+    }
+    Some(key)
 }
 
 impl Edit<'_> {
@@ -67,23 +113,55 @@ impl Edit<'_> {
     ///
     /// Panics if `node` names no live node of the document.
     pub fn replace_inline_style<'a>(&mut self, node: NodeIndex, entries: impl IntoIterator<Item = InlineStyle<'a>>) -> Result<(), String> {
-        let mut block = PropertyDeclarationBlock::new();
-        for entry in entries {
-            let (parsed, force) = match entry {
-                InlineStyle::Text(css) => (parse::strict_attribute(css)?, false),
-                InlineStyle::Declaration(property, value, important) => (parse::strict_declaration(property, value)?, important),
-            };
-            for (declaration, importance) in parsed.declaration_importance_iter() {
-                block.push(declaration.clone(), if force { style::properties::Importance::Important } else { importance });
+        let entries: Vec<InlineStyle<'a>> = entries.into_iter().collect();
+        let cache_key = encode_strict_key(&entries);
+        let shared = cache_key
+            .as_deref()
+            .and_then(|key| self.store().shared_blocks().get_strict(key));
+        let next = if let Some(cached) = shared {
+            Some(cached)
+        } else {
+            let mut block = PropertyDeclarationBlock::new();
+            for entry in entries {
+                let (parsed, force) = match entry {
+                    InlineStyle::Text(css) => (parse::strict_attribute(css)?, false),
+                    InlineStyle::Declaration(property, value, important) => {
+                        (parse::strict_declaration(property, value)?, important)
+                    }
+                };
+                for (declaration, importance) in parsed.declaration_importance_iter() {
+                    block.push(
+                        declaration.clone(),
+                        if force {
+                            style::properties::Importance::Important
+                        } else {
+                            importance
+                        },
+                    );
+                }
             }
-        }
-        let parsed = (!block.is_empty()).then_some(block);
+            if block.is_empty() {
+                None
+            } else {
+                let lock = self.store().lock().clone();
+                let block = wrapped(&lock, block);
+                if let Some(key) = cache_key {
+                    self.store().shared_blocks().insert_strict(key, &block);
+                }
+                Some(block)
+            }
+        };
         let store = self.store();
         let key = store.key_of(node);
-        let lock = store.lock().clone();
         let slot = store.columns_mut().inline_style.get_mut(key);
-        if parsed.is_none() && slot.is_none() { return Ok(()); }
-        *slot = parsed.map(|block| wrapped(&lock, block));
+        match (slot.as_ref(), next.as_ref()) {
+            (None, None) => return Ok(()),
+            (Some(existing), Some(candidate)) if servo_arc::Arc::ptr_eq(existing, candidate) => {
+                return Ok(());
+            }
+            _ => {}
+        }
+        *slot = next;
         self.recascade(node);
         Ok(())
     }
@@ -128,13 +206,34 @@ impl Edit<'_> {
         let (changed, fresh) = match (&held, value) {
             (None, None) => (false, None),
             (None, Some(value)) => {
-                let mut block = PropertyDeclarationBlock::new();
-                // An empty block declares nothing, so anything that parses at all is a change.
-                match parse::set(&mut block, property, &id, value) {
-                    parse::Wrote::Rejected => return None,
-                    parse::Wrote::Unchanged | parse::Wrote::Changed => {}
+                // One declaration on an element that had none: the block is shared with each
+                // other element that states the same text, and parsed once.
+                if let Some(shared) = store.shared_blocks().get(property, value) {
+                    (true, Some(shared))
+                } else {
+                    let mut block = PropertyDeclarationBlock::new();
+                    // An empty block declares nothing, so anything that parses at all is a change.
+                    match parse::set(&mut block, property, &id, value) {
+                        parse::Wrote::Rejected => return None,
+                        parse::Wrote::Unchanged | parse::Wrote::Changed => {}
+                    }
+                    let block = wrapped(&lock, block);
+                    self.store().shared_blocks().insert(property, value, &block);
+                    (true, Some(block))
                 }
-                (true, Some(wrapped(&lock, block)))
+            }
+            (Some(block), value) if store.shared_blocks().is_shared(block) => {
+                // Other elements can hold this block, so the write goes into a copy.
+                let mut copy = block.read_with(&lock.read()).clone();
+                let changed = match value {
+                    Some(value) => match parse::set(&mut copy, property, &id, value) {
+                        parse::Wrote::Rejected => return None,
+                        parse::Wrote::Unchanged => false,
+                        parse::Wrote::Changed => true,
+                    },
+                    None => parse::remove(&mut copy, &id),
+                };
+                (changed, changed.then(|| wrapped(&lock, copy)))
             }
             (Some(block), value) => {
                 let mut guard = lock.write();

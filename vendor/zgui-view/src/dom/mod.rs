@@ -211,6 +211,15 @@ pub trait Dom {
     /// Writing this override updates the node's coordinate system directly without opening a
     /// style or layout invalidation batch. Passing `None` restores the node's CSS transform.
     fn set_transform_override(&self, _el: NodeId, _value: Option<TransformOverride>) {}
+
+    /// Runs `body` inside a passive coalesced mutation batch when supported.
+    ///
+    /// A body that performs no backend mutations causes no invalidation work or redraw request;
+    /// when mutations do occur, deferred invalidation and redraw notification run once when the
+    /// outermost batch closes.
+    fn batch_writes(&self, body: &mut dyn FnMut()) {
+        body();
+    }
 }
 
 #[cfg(test)]

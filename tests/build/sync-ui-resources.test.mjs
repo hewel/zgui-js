@@ -82,7 +82,7 @@ test("syncUiResources writes adapted styles into an explicit --out directory wit
   await writeFile(
     snapshotPath,
     JSON.stringify({
-      revision: "ee29c7dc66206eb04ba7bcf514058a278c9070ba",
+      revision: "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
       styles: {
         TextareaStyle: {
           className: committedTextarea.className,

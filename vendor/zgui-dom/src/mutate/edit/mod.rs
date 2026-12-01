@@ -143,6 +143,27 @@ impl Document {
         Ok(outcome)
     }
 
+    /// Coalesces any nested [`Document::edit`] calls inside `body` into a single batch close.
+    ///
+    /// Unlike [`Document::edit`], a `body` that never opens an inner edit causes no invalidation
+    /// work and requests no redraw, and an unwind before any inner edit does not poison the
+    /// document.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Poisoned`] if an earlier mutating batch on this document panicked.
+    ///
+    /// # Panics
+    ///
+    /// Panics if another thread holds the document's write token.
+    #[track_caller]
+    pub fn batch_writes<R>(&self, body: impl FnOnce() -> R) -> Result<R, Poisoned> {
+        let guard = BatchGuard::open_passive(self, core::panic::Location::caller())?;
+        let outcome = body();
+        drop(guard);
+        Ok(outcome)
+    }
+
     /// Runs `body`, poisoning this document if it unwinds.
     ///
     /// For work that is not a batch of changes and cannot be resumed either: a style traversal
@@ -407,5 +428,76 @@ mod tests {
             document.edit(&EverythingMatters, |_| panic!("a listener panicked"))
         }));
         assert!(!document.is_editing(), "the write token was given back");
+    }
+
+    #[test]
+    fn passive_batch_requests_no_redraw_when_nothing_was_edited() {
+        let mut document = Document::new();
+        document.append(
+            document.document_index(),
+            NodeKind::Element,
+            ElementName::new("root"),
+        );
+        document.take_redraw_request();
+
+        let value = document
+            .batch_writes(|| 42usize)
+            .expect("not poisoned");
+        assert_eq!(value, 42);
+        assert!(
+            !document.redraw_requested(),
+            "a read-only passive batch must not ask for a redraw"
+        );
+    }
+
+    #[test]
+    fn passive_batch_coalesces_inner_edits_until_outermost_close() {
+        let mut document = Document::new();
+        let root = document.append(
+            document.document_index(),
+            NodeKind::Element,
+            ElementName::new("root"),
+        );
+        document.take_redraw_request();
+
+        document
+            .batch_writes(|| {
+                document
+                    .edit(&EverythingMatters, |edit| {
+                        let first = edit.create_element(ElementName::new("row"));
+                        edit.insert_before(root, first, None);
+                    })
+                    .expect("not poisoned");
+                assert!(
+                    !document.redraw_requested(),
+                    "inner edit inside a passive batch must defer close_batch until the outer scope closes"
+                );
+                document
+                    .edit(&EverythingMatters, |edit| {
+                        let second = edit.create_element(ElementName::new("row"));
+                        edit.insert_before(root, second, None);
+                    })
+                    .expect("not poisoned");
+                assert!(!document.redraw_requested());
+            })
+            .expect("not poisoned");
+
+        assert!(
+            document.take_redraw_request(),
+            "closing a touched passive batch must emit one redraw request"
+        );
+        assert!(!document.take_redraw_request());
+        assert_eq!(document.store().core(root).child_count(), 2);
+    }
+
+    #[test]
+    fn passive_batch_does_not_poison_on_unwind_before_any_edit() {
+        let document = Document::new();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = document.batch_writes::<()>(|| panic!("read-only panic"));
+        }));
+        assert!(outcome.is_err());
+        assert!(!document.is_poisoned());
+        assert!(!document.is_editing());
     }
 }

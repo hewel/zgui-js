@@ -157,7 +157,7 @@ fn rewrite(
 ) -> bool {
     let text = zgui_dom::text::node::text_of(document.store(), index).unwrap_or_default();
     let source = document.store().key_of(index);
-    let boxes = store.boxes_of(source).to_vec();
+    let boxes = store.boxes_of(source);
     // A text node generates a box once it holds a string, and the empty string is a string, so a
     // node that was emptied keeps its box. A node with no box is either one that held nothing at
     // all or one inside a subtree that generates nothing. Its container decides which.
@@ -167,6 +167,26 @@ fn rewrite(
         }
         return true;
     }
+    // A text node built in this frame is marked, and its box already holds its characters. The
+    // comparison comes first, so such a node costs no copy, while still letting flex/grid items
+    // drop collapsible whitespace boxes below.
+    let mut editable_host = None;
+    if boxes.iter().all(|&key| {
+        let node = store.node(key);
+        node.kind == BoxKind::TextRun
+            && node.text.as_deref() == Some(text)
+            && !drops_anonymous_item(
+                document,
+                index,
+                &mut editable_host,
+                node.parent_fc,
+                &node.style,
+                text,
+            )
+    }) {
+        return true;
+    }
+    let boxes = boxes.to_vec();
     let text: Box<str> = text.into();
     for key in boxes {
         let node = store.node(key);
@@ -176,12 +196,14 @@ fn rewrite(
         // In a flex or grid container, emptying a direct text item (or reducing it to collapsible
         // white space) removes the anonymous item per CSS Flexbox §4 / CSS Grid §4; rebuilding
         // drops the box so it stops occupying layout space and `gap`.
-        if matches!(
+        if drops_anonymous_item(
+            document,
+            index,
+            &mut editable_host,
             node.parent_fc,
-            FormattingContext::Flex | FormattingContext::Grid
-        ) && !in_editable_text_host(document, index)
-            && is_ignored_item_text(&text, &node.style)
-        {
+            &node.style,
+            &text,
+        ) {
             return false;
         }
         if node.text.as_deref() == Some(&*text) {
@@ -193,6 +215,19 @@ fn rewrite(
         walk.rewritten += 1;
     }
     true
+}
+
+fn drops_anonymous_item(
+    document: &Document,
+    index: NodeIndex,
+    editable_host: &mut Option<bool>,
+    parent_fc: FormattingContext,
+    style: &zgui_css::ComputedStyle,
+    value: &str,
+) -> bool {
+    matches!(parent_fc, FormattingContext::Flex | FormattingContext::Grid)
+        && !*editable_host.get_or_insert_with(|| in_editable_text_host(document, index))
+        && is_ignored_item_text(value, style)
 }
 
 /// Drops the flattened form held by every box at or above `key`, and reports how many boxes it

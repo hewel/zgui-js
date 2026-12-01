@@ -8,15 +8,15 @@ repository = "https://github.com/zortax/zgui"
 homepage = "https://zgui.zortax.de"
 rust-version = "1.90"
 
-# Standalone snapshot of upstream ee29c7dc; sibling crates retain the same revision.
+# Standalone snapshot of upstream b985e192; sibling crates retain the same revision.
 [workspace]
 
 [dependencies]
 web-time = "1.1.0"
 accesskit = "0.24.1"
-zgui-geom = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206eb04ba7bcf514058a278c9070ba" }
-zgui-platform = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206eb04ba7bcf514058a278c9070ba" }
-zgui-vocab = { git = "https://github.com/zortax/zgui", rev = "ee29c7dc66206eb04ba7bcf514058a278c9070ba" }
+zgui-geom = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
+zgui-platform = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
+zgui-vocab = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
 
 [lints.rust]
 missing_docs = "deny"

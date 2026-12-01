@@ -36,6 +36,12 @@ use crate::mutate::structure::StructureLog;
 pub(crate) struct Batch {
     /// How many nested calls are inside the open batch, or zero when none is open.
     pub(crate) depth: u32,
+    /// Whether any active [`Document::edit`](crate::Document::edit) call joined this batch.
+    ///
+    /// Passive outer scopes ([`Document::batch_writes`](crate::Document::batch_writes)) hold the
+    /// batch open without setting this flag so read-only turns neither run `close_batch` nor
+    /// request a redundant redraw.
+    pub(crate) touched: bool,
     /// What each changed element looked like before it changed.
     pub(crate) snapshots: SnapshotStore,
     /// Which parents' child lists changed, and what that can have affected.

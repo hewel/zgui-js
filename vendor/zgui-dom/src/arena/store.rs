@@ -68,6 +68,8 @@ pub struct DocumentStore {
     dropped: u64,
     /// Monotonic counter bumped whenever any node's effective inertness may have changed.
     inert_generation: std::sync::atomic::AtomicU64,
+    /// The inline style blocks that elements share.
+    shared_blocks: crate::side::inline_style::SharedBlocks,
 }
 
 const _: () = crate::assert_sync::<DocumentStore>();
@@ -114,7 +116,18 @@ impl DocumentStore {
             dirty_overflow: std::sync::Mutex::new(FxHashMap::default()),
             dropped: 0,
             inert_generation: std::sync::atomic::AtomicU64::new(0),
+            shared_blocks: crate::side::inline_style::SharedBlocks::default(),
         }
+    }
+
+    /// The inline style blocks that elements share.
+    pub(crate) fn shared_blocks(&mut self) -> &mut crate::side::inline_style::SharedBlocks {
+        &mut self.shared_blocks
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shared_blocks_len(&self) -> usize {
+        self.shared_blocks.len()
     }
 
     /// The overflow sets of the dirty-child records, locked.
