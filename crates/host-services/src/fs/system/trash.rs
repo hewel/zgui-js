@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -18,7 +20,7 @@ use super::{
     path::{Access, Leaf, Root, Scope, denied, fd_path, pin},
     volumes::{Mount, mounts},
 };
-use crate::{ServiceError, files::map_io_error};
+use crate::{ServiceError, fs::sys, fs::workspace::map_io_error};
 
 /// On-disk Freedesktop Trash configuration for the current user.
 #[derive(Clone, Debug)]
@@ -54,10 +56,9 @@ struct Record {
 impl Trash {
     /// Configure the absolute XDG data directory; no I/O occurs until a job starts.
     pub fn new(data_home: PathBuf) -> Self {
-        // SAFETY: geteuid takes no arguments and has no memory preconditions.
         Self {
             home: data_home.join("Trash"),
-            uid: unsafe { libc::geteuid() },
+            uid: sys::geteuid(),
         }
     }
 
@@ -550,6 +551,6 @@ pub(super) fn xdg_path(key: &str, fallback: &str) -> Option<PathBuf> {
     absolute(key).or_else(|| absolute("HOME").map(|home| home.join(fallback)))
 }
 
-pub(super) fn unavailable(reason: impl std::fmt::Display) -> ServiceError {
+pub(crate) fn unavailable(reason: impl std::fmt::Display) -> ServiceError {
     ServiceError::new("E_TRASH_UNAVAILABLE", reason.to_string())
 }

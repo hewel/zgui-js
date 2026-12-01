@@ -1,4 +1,6 @@
-use crate::{ServiceError, files::map_io_error};
+#![forbid(unsafe_code)]
+
+use crate::{ServiceError, fs::workspace::map_io_error};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,

@@ -820,10 +820,7 @@ impl Work {
             }
             WorkPhase::ScheduledCalls => !self.ready.borrow().is_empty(),
             WorkPhase::HostIo => {
-                self.has_external()
-                    || self.sqlite.has_events()
-                    || self.files.has_events()
-                    || self.system_files.has_events()
+                self.has_external() || self.sqlite.has_events() || self.fs.has_events()
             }
             WorkPhase::Network => self.network.has_events(self.generation),
         }
@@ -897,8 +894,8 @@ impl Work {
             }
             WorkPhase::HostIo => {
                 let start = self.io_cursor.get();
-                for offset in 0..4u8 {
-                    let source = (start + offset) % 4;
+                for offset in 0..3u8 {
+                    let source = (start + offset) % 3;
                     let progressed = match source {
                         0 => {
                             if let Some(event) = self.next_external() {
@@ -916,17 +913,9 @@ impl Work {
                                 false
                             }
                         }
-                        2 => {
-                            if let Some(event) = self.next_file_event() {
-                                self.settle_file_event(ctx, event)?;
-                                true
-                            } else {
-                                false
-                            }
-                        }
                         _ => {
-                            if let Some(event) = self.next_system_file_event() {
-                                self.settle_system_file_event(ctx, event)?;
+                            if let Some(event) = self.next_fs_event() {
+                                self.settle_fs_event(ctx, event)?;
                                 true
                             } else {
                                 false
@@ -934,7 +923,7 @@ impl Work {
                         }
                     };
                     if progressed {
-                        self.io_cursor.set((source + 1) % 4);
+                        self.io_cursor.set((source + 1) % 3);
                         return Ok(true);
                     }
                 }
@@ -963,8 +952,7 @@ impl Work {
                 self.clipboard.clear();
                 self.fonts.clear();
                 self.node_capture.clear();
-                self.files.stop_pending();
-                self.system_files.stop();
+                self.fs.stop();
                 self.sqlite.stop_pending();
                 self.workers.stop_all();
                 self.provider.stop();
@@ -975,7 +963,7 @@ impl Work {
                     return Some(ResourceCounts::default());
                 }
                 let _ = self.stop(StopStage::Begin);
-                self.system_files.wait_for_shutdown();
+                self.fs.wait_for_shutdown();
                 let leaked = self.service_resources();
                 for registration in self
                     .registrations
@@ -990,8 +978,7 @@ impl Work {
                 self.clipboard.clear();
                 self.fonts.clear();
                 self.node_capture.clear();
-                self.files.clear();
-                self.system_files.clear();
+                self.fs.clear();
                 self.invocations.clear();
                 self.network.clear(self.generation);
                 self.sqlite.clear();

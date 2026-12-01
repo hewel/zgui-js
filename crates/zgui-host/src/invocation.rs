@@ -107,8 +107,8 @@ impl ActivationInfo {
                     absolute = cwd?.join(path);
                     &absolute
                 };
-                let (path, kind) = host_services::system_files::locate_dropped_entry(path).ok()?;
-                (kind != host_services::system_files::EntryKind::Other
+                let (path, kind) = host_services::fs::locate_dropped_entry(path).ok()?;
+                (kind != host_services::fs::EntryKind::Other
                     && path.as_os_str().len() < MAX_PATH_BYTES)
                     .then_some(path)
             })

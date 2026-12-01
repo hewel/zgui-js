@@ -17,10 +17,12 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::{
     ServiceError,
-    files::{
+    fs::workspace::{
         MAX_WATCH_DEBOUNCE_MS, MIN_WATCH_DEBOUNCE_MS, WatchEvent, WatchEventKind,
     },
 };
+
+pub use crate::fs::system::{SystemDirectoryWatcher, SystemWatchBatch};
 
 const MAX_PENDING_WATCH_BATCHES: usize = 64;
 
@@ -213,7 +215,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "zgui-watch-test-{}-{}",
             std::process::id(),
-            crate::files::TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+            crate::fs::workspace::TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(&dir).unwrap();
         let canonical = dir.canonicalize().unwrap();

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
@@ -11,7 +13,7 @@ use std::{
 use super::path::{Access, Scope, encode_name, fd_path};
 use crate::{
     ServiceError,
-    files::map_io_error,
+    fs::workspace::map_io_error,
     locale::{CollationSensitivity, LocaleContext},
 };
 
@@ -115,7 +117,7 @@ pub struct DirPage {
 }
 
 // Sorted rows initially carry encoded basenames. Prefix only the returned page.
-pub(super) fn paginate(
+pub(crate) fn paginate(
     mut entries: Vec<EntryInfo>,
     directory: &Path,
     relative: &str,

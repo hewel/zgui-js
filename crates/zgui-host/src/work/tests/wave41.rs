@@ -66,12 +66,12 @@ fn fixture_session(caps: Value, definition: Value) -> (Session, Rc<FixtureRuntim
 }
 
 fn deliver_system(session: &mut Session) -> bool {
-    let Some(event) = session.work.next_system_file_event() else {
+    let Some(event) = session.work.next_fs_event() else {
         return false;
     };
     session
         .engine
-        .with_context(|ctx| session.work.settle_system_file_event(&ctx, event))
+        .with_context(|ctx| session.work.settle_fs_event(&ctx, event))
         .unwrap();
     session.jobs();
     true
@@ -243,9 +243,9 @@ fn directory_watches_deliver_terminal_batches_and_follow_disposer_and_handle_lif
     assert_eq!(
         session
             .work
-            .system_files
+            .fs
             .counts(&session.work.slots)
-            .watchers,
+            .volume_watchers,
         0
     );
     session.script("dir.close(); 'closed'");
@@ -350,9 +350,9 @@ fn activation_and_clipboard_redeem_scoped_handles_and_cut_preserves_the_link() {
     assert_eq!(
         session
             .work
-            .system_files
+            .fs
             .counts(&session.work.slots)
-            .handles,
+            .system_handles,
         0
     );
 }
@@ -1073,4 +1073,215 @@ fn phase_stepping_rotates_fairly_within_fast_completions_and_host_io() {
         "expected socket flood not to monopolize HostIo: {io_snapshot}"
     );
     session.script("sock.close(); db.close(); 'closed'");
+}
+
+#[test]
+fn unified_fixture_fs_survives_generation_reload_tracks_system_grants_and_unifies_drop_and_bookmark_checks()
+{
+    let caps_json = json!({
+        "files": { "directories": [{ "path": "/work", "mode": "readwrite" }] },
+        "systemFiles": {
+            "read": true,
+            "write": true,
+            "directories": [{ "path": "/work", "mode": "readwrite" }]
+        }
+    });
+    let caps: Capabilities = serde_json::from_value(caps_json).unwrap();
+    caps.validate().unwrap();
+    let definition: FixtureDefinition = serde_json::from_value(json!({
+        "schemaVersion": 1,
+        "id": "unified-fs-reload",
+        "events": [],
+        "services": {
+            "files": {
+                "dirs": ["/work"],
+                "files": { "/work/initial.md": "seed" },
+                "dialogs": [{ "action": "openFile", "path": "/work/initial.md" }]
+            },
+            "systemFiles": {
+                "dirs": ["/sys-only-dir", "/sys-dropped-dir"],
+                "files": {
+                    "/sys-only-dir/note.txt": "sys-note",
+                    "/sys-dropped-dir/dropped.txt": "drop-note"
+                }
+            },
+            "grants": [
+                {
+                    "token": "top-grant",
+                    "kind": "system-dir",
+                    "path": "/sys-only-dir",
+                    "mode": "read",
+                    "label": "sys-only-dir",
+                    "createdMs": 55
+                }
+            ]
+        }
+    }))
+    .unwrap();
+    let clock = Arc::new(VirtualClock::new());
+    clock.advance(Duration::from_millis(12_345));
+    let environment = Environment::new(clock, Some(0), 0);
+    let runtime = FixtureRuntime::new(definition, environment);
+
+    let make_session = |generation: u64| {
+        let resolved = runtime.resolve_capabilities(&caps).unwrap();
+        let mut session = Session::from_work(WorkSession {
+            package: None,
+            capabilities: Arc::new(caps.clone()),
+            generation,
+            assets: AssetSource::Fixture(runtime.clone()),
+            fonts: zgui::app::Fonts::shipped_only(),
+            offscreen_capture_supported: false,
+            resolved,
+            launch: Default::default(),
+        });
+        session.work.mounted();
+        session.script(PRELUDE);
+        session
+    };
+
+    // Generation 7: verify systemFiles-only dir drop recognition, workspace writes,
+    // worker_now_ms() timestamps, and both workspace + system grant persistence.
+    let mut gen7 = make_session(7);
+    assert!(
+        gen7.work
+            .dropped_path_is_directory(std::path::Path::new("/sys-only-dir")),
+        "dropped_path_is_directory must see directories seeded only under services.systemFiles"
+    );
+    let dropped_dir = gen7
+        .engine
+        .with_context(|ctx| {
+            let dropped = gen7
+                .work
+                .mint_dropped_handles(
+                    &ctx,
+                    &[PathBuf::from("/sys-dropped-dir")],
+                    DragAction::Copy,
+                )?
+                .expect("dropped /sys-dropped-dir must be accepted");
+            ctx.globals().set("droppedSys", dropped.system_entries)?;
+            Ok::<_, rquickjs::Error>(())
+        });
+    dropped_dir.unwrap();
+
+    gen7.script(
+        r#"
+        const dir = s.openAuthorizedDirectory('/work');
+        const sysDir = droppedSys[0].dir;
+        track('write', { promise: (async () => {
+            await dir.writeText('saved.md', 'persisted-across-reload').promise;
+            const st = await dir.stat('saved.md').promise;
+            const wsToken = await s.persistHandle(dir).promise;
+            const sysToken = await s.persistSystemGrant(sysDir).promise;
+            const grants = await s.listGrants().promise;
+            dir.close();
+            sysDir.close();
+            return { modifiedMs: st.modifiedMs, wsToken, sysToken, grants };
+        })() });
+        'gen7';
+        "#,
+    );
+    let gen7_res = until_done(&mut gen7, "'write'");
+    assert_eq!(gen7_res["write"]["modifiedMs"], 12_345);
+    let ws_token = gen7_res["write"]["wsToken"].as_str().unwrap().to_owned();
+    let sys_token = gen7_res["write"]["sysToken"].as_str().unwrap().to_owned();
+    let grants = gen7_res["write"]["grants"].as_array().unwrap();
+    assert_eq!(grants.len(), 3, "top-level + workspace + system grants: {grants:?}");
+    assert_eq!(
+        grants
+            .iter()
+            .find(|g| g["token"] == ws_token)
+            .unwrap()["createdMs"],
+        12_345
+    );
+    assert_eq!(
+        grants
+            .iter()
+            .find(|g| g["token"] == sys_token)
+            .unwrap()["createdMs"],
+        12_345
+    );
+    runtime
+        .assert_calls("system-files", "persistSystemGrant", 1, None)
+        .unwrap();
+    gen7.work.stop(crate::work::StopStage::Finish);
+    drop(gen7);
+
+    // Generation 8 on the same FixtureRuntime: edits and runtime grants must survive reload,
+    // restoreSystemGrant must record in the call ledger, and restoreBookmark must fail NotFound
+    // if the underlying virtual file is deleted.
+    let mut gen8 = make_session(8);
+    gen8.script(&format!(
+        r#"
+        track('reload', {{
+            promise: (async () => {{
+                const wsDir = await s.restoreBookmark({ws_token:?}).promise;
+                const savedText = await wsDir.readText('saved.md').promise;
+                const restoredSys = await s.restoreSystemGrant({sys_token:?}).promise;
+                const sysNote = await s.readSystemFileText({{ dir: restoredSys, relativePath: 'dropped.txt' }}).promise;
+                const topSys = await s.restoreSystemGrant('top-grant').promise;
+                const topStat = await topSys.lstat('note.txt').promise;
+
+                // Persist a file bookmark via a dropped file handle, then delete the file and verify NotFound.
+                const fileDir = s.openAuthorizedDirectory('/work');
+                await fileDir.remove('saved.md').promise;
+                fileDir.close();
+                wsDir.close();
+                restoredSys.close();
+                topSys.close();
+                return {{ savedText, sysNote, topKind: topStat.kind }};
+            }})()
+        }});
+        'gen8';
+        "#
+    ));
+    let gen8_res = until_done(&mut gen8, "'reload'");
+    assert_eq!(gen8_res["reload"]["savedText"], "persisted-across-reload");
+    assert_eq!(gen8_res["reload"]["sysNote"], "drop-note");
+    assert_eq!(gen8_res["reload"]["topKind"], "file");
+    runtime
+        .assert_calls("system-files", "restoreSystemGrant", 2, None)
+        .unwrap();
+
+    // Verify restoreBookmark checks path existence in preview when the target file was removed.
+    gen8.engine
+        .with_context(|ctx| {
+            let dropped = gen8
+                .work
+                .mint_dropped_handles(
+                    &ctx,
+                    &[PathBuf::from("/work/initial.md")],
+                    DragAction::Copy,
+                )?
+                .expect("dropped /work/initial.md accepted");
+            ctx.globals().set("droppedFile", dropped.files)?;
+            Ok::<_, rquickjs::Error>(())
+        })
+        .unwrap();
+    gen8.script(
+        r#"
+        track('missingBookmark', {
+            promise: (async () => {
+                const f = droppedFile[0];
+                const tok = await s.persistHandle(f).promise;
+                f.close();
+                const d = s.openAuthorizedDirectory('/work');
+                await d.remove('initial.md').promise;
+                d.close();
+                try {
+                    const restored = await s.restoreBookmark(tok).promise;
+                    restored.close();
+                    return 'unexpected';
+                } catch (err) {
+                    return err.code;
+                }
+            })()
+        });
+        'missing';
+        "#,
+    );
+    let missing_res = until_done(&mut gen8, "'missingBookmark'");
+    assert_eq!(missing_res["missingBookmark"], "NotFound");
+    gen8.work.stop(crate::work::StopStage::Finish);
+    runtime.finalize().unwrap();
 }

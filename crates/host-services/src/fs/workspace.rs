@@ -1,11 +1,5 @@
-//! Scoped local file I/O, XDG FileChooser Portal dialogs, persistent bookmarks,
-//! debounced directory watching, and in-memory preview virtual filesystem.
+//! Confined workspace local file I/O (16 MiB atomic write, 10k dir cap, hidden symlinks, `E_PATH_ESCAPE`).
 #![forbid(unsafe_code)]
-
-pub mod grants;
-pub mod portal;
-pub mod vfs;
-pub mod watcher;
 
 use std::{
     env,
@@ -28,38 +22,7 @@ pub const DEFAULT_WATCH_DEBOUNCE_MS: u64 = 100;
 pub const MIN_WATCH_DEBOUNCE_MS: u64 = 10;
 pub const MAX_WATCH_DEBOUNCE_MS: u64 = 5_000;
 
-static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// Access level granted to a file or directory capability handle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum FileMode {
-    Read,
-    ReadWrite,
-}
-
-impl FileMode {
-    #[must_use]
-    pub const fn can_write(self) -> bool {
-        matches!(self, Self::ReadWrite)
-    }
-
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::ReadWrite => "readwrite",
-        }
-    }
-}
-
-/// Kind of filesystem capability handle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum HandleKind {
-    File,
-    Dir,
-}
+pub(super) static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Metadata returned by `stat(...)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

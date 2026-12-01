@@ -1,33 +1,23 @@
-//! Session-owned local file handles, XDG Portal dialogs, persistent bookmarks, and watchers.
+//! Confined workspace handles, XDG Portal dialogs, unified grant ledger JS surface, and
+//! recursive path-based directory watching.
+
 use std::{
-    cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap, VecDeque},
-    ops::Bound::{Excluded, Included, Unbounded},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::mpsc::{self, Receiver, SyncSender},
-    thread,
+    sync::{Arc, atomic::AtomicBool},
 };
 
 use host_services::{
     ServiceError,
-    files::{
-        DEFAULT_WATCH_DEBOUNCE_MS, DialogFilter, DialogOptions, DirEntry, FileMode, FileStat,
-        HandleKind, MAX_READ_BYTES, MAX_WATCH_DEBOUNCE_MS, MAX_WRITE_BYTES, MIN_WATCH_DEBOUNCE_MS,
-        WatchEvent, atomic_write_bytes,
-        grants::{
-            GrantKind, WorkspaceGrantCeiling, clear_grants, list_grants, persist_grant,
-            resolve_grant_store_path, restore_workspace_grant, revoke_grant,
-            revoke_workspace_grant,
-        },
-        mkdir_scoped,
-        portal::{PortalDialogKind, run_file_chooser},
+    fs::{
+        DEFAULT_WATCH_DEBOUNCE_MS, DialogFilter, DialogOptions, DirEntry, DirectoryWatcher,
+        FileMode, FileStat, GrantKind, HandleKind, MAX_READ_BYTES, MAX_WATCH_DEBOUNCE_MS,
+        MAX_WRITE_BYTES, MIN_WATCH_DEBOUNCE_MS, PortalDialogKind, ScriptedDialogKind, WatchEvent,
+        atomic_write_bytes, clear_grants, list_grants, mkdir_scoped, persist_grant,
         read_dir_entries, read_file_bytes, read_file_text, remove_scoped, rename_scoped,
-        resolve_scoped_path, stat_path,
-        vfs::{PreviewFs, ScriptedDialogKind},
-        watcher::DirectoryWatcher,
+        resolve_grant_store_path, resolve_scoped_path, restore_workspace_grant, revoke_grant,
+        revoke_workspace_grant, run_file_chooser, stat_path,
     },
-    system_files::EntryKind,
 };
 use rquickjs::{
     Array, Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Persistent, TypedArray,
@@ -37,59 +27,25 @@ use rquickjs::{
 };
 
 use super::{
-    Mode, Work,
-    coordinator::{ClockTag, PromiseSlot, Settled, SlotSpec},
+    FsBackend, FsEvent, GrantInfo, MAX_PENDING_WORKSPACE_OPS, MAX_WORKSPACE_HANDLES,
+    MAX_WORKSPACE_WATCHERS, OpenHandle, WorkspaceHandleId, WorkspaceValue, WorkspaceWatcher,
+    WorkspaceWatcherEntry,
+};
+use crate::work::{
+    Work,
+    coordinator::{ClockTag, Settled, SlotSpec},
     data_property, owner, service_error,
 };
-use crate::{
-    assets::{AssetSource, fixture::FixtureRuntime},
-    package::Package,
-};
-
-const MAX_FILE_HANDLES: usize = 256;
-const MAX_FS_WATCHERS: usize = 32;
-const MAX_PENDING_FILE_OPS: usize = 256;
 
 #[derive(Trace, JsLifetime)]
 #[rquickjs::class]
 struct FileHandleBrand {
     #[qjs(skip_trace)]
-    id: u64,
+    id: WorkspaceHandleId,
     #[qjs(skip_trace)]
     generation: u64,
     #[qjs(skip_trace)]
     kind: HandleKind,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct OpenHandle {
-    kind: HandleKind,
-    path: String,
-    mode: FileMode,
-    dropped: bool,
-}
-
-enum ActiveWatcher {
-    Live(DirectoryWatcher),
-    Preview(u64),
-}
-
-struct WatcherEntry {
-    watcher: ActiveWatcher,
-    callback: Persistent<Function<'static>>,
-}
-
-pub(crate) enum FileCompletionValue {
-    Void,
-    Bool(bool),
-    Text(String),
-    Count(usize),
-    Bytes(Vec<u8>),
-    Stat(FileStat),
-    DirEntries(Vec<DirEntry>),
-    Handle(Option<OpenHandle>),
-    BookmarkToken(String),
-    Grants(Vec<GrantInfo>),
 }
 
 #[derive(Clone, Copy)]
@@ -111,203 +67,8 @@ impl GrantInventory {
     }
 }
 
-pub(crate) struct GrantInfo {
-    token: String,
-    kind: &'static str,
-    label: String,
-    mode: FileMode,
-    created_ms: u64,
-}
-
-pub(crate) struct DroppedEntries<'js> {
-    pub(crate) files: Array<'js>,
-    pub(crate) directories: Array<'js>,
-    pub(crate) system_entries: Array<'js>,
-}
-
-pub(crate) enum FileEvent {
-    Completion {
-        op_id: u64,
-        result: Result<FileCompletionValue, ServiceError>,
-    },
-    Watch {
-        watcher_id: u64,
-        events: Vec<WatchEvent>,
-    },
-}
-
-enum FilesBackend {
-    Live {
-        app_id: String,
-        tx: SyncSender<FileEvent>,
-        rx: Receiver<FileEvent>,
-    },
-    Preview {
-        fixture: Rc<FixtureRuntime>,
-        vfs: RefCell<PreviewFs>,
-        queue: RefCell<VecDeque<FileEvent>>,
-    },
-}
-
-#[derive(Clone, Copy, Default)]
-pub(crate) struct FileCounts {
-    pub(crate) handles: usize,
-    pub(crate) watchers: usize,
-}
-
-pub(super) struct FilesState {
-    backend: FilesBackend,
-    grant_ceiling: WorkspaceGrantCeiling,
-    handles: RefCell<BTreeMap<u64, OpenHandle>>,
-    watchers: RefCell<BTreeMap<u64, WatcherEntry>>,
-    pending: RefCell<HashMap<u64, PromiseSlot>>,
-    ready: RefCell<Option<FileEvent>>,
-    watch_cursor: Cell<u64>,
-    next_id: Cell<u64>,
-}
-
-impl FilesState {
-    pub(super) fn new(
-        package: Option<&Package>,
-        grant_ceiling: WorkspaceGrantCeiling,
-        source: &AssetSource,
-        wake: std::sync::Arc<dyn Fn() + Send + Sync>,
-    ) -> Self {
-        let backend = match source {
-            AssetSource::Fixture(fixture) => {
-                let mut vfs = fixture.build_preview_fs();
-                vfs.set_wake(wake);
-                FilesBackend::Preview {
-                    fixture: Rc::clone(fixture),
-                    vfs: RefCell::new(vfs),
-                    queue: RefCell::new(VecDeque::new()),
-                }
-            }
-            AssetSource::Live(_) => {
-                let app_id = package
-                    .map(|p| p.manifest.id.clone())
-                    .unwrap_or_else(|| "zgui-app".to_owned());
-                let (tx, rx) = mpsc::sync_channel(512);
-                FilesBackend::Live { app_id, tx, rx }
-            }
-        };
-        Self {
-            backend,
-            grant_ceiling,
-            handles: RefCell::new(BTreeMap::new()),
-            watchers: RefCell::new(BTreeMap::new()),
-            pending: RefCell::new(HashMap::new()),
-            ready: RefCell::new(None),
-            watch_cursor: Cell::new(0),
-            next_id: Cell::new(1),
-        }
-    }
-
-    fn alloc_id(&self, ctx: &Ctx<'_>) -> rquickjs::Result<u64> {
-        let id = self.next_id.get();
-        let next = id
-            .checked_add(1)
-            .ok_or_else(|| Exception::throw_range(ctx, "file service identifiers exhausted"))?;
-        self.next_id.set(next);
-        Ok(id)
-    }
-
-    pub(super) fn counts(&self) -> FileCounts {
-        FileCounts {
-            handles: self.handles.borrow().len(),
-            watchers: self.watchers.borrow().len(),
-        }
-    }
-
-    fn take_event(&self) -> Option<FileEvent> {
-        if let Some(ev) = self.ready.borrow_mut().take() {
-            return Some(ev);
-        }
-        match &self.backend {
-            FilesBackend::Live { rx, .. } => {
-                if let Ok(ev) = rx.try_recv() {
-                    return Some(ev);
-                }
-            }
-            FilesBackend::Preview { queue, .. } => {
-                if let Some(ev) = queue.borrow_mut().pop_front() {
-                    return Some(ev);
-                }
-            }
-        }
-        // Poll active watchers fairly in round-robin order.
-        let cursor = self.watch_cursor.get();
-        let watcher_ids: Vec<u64> = {
-            let watchers = self.watchers.borrow();
-            watchers
-                .range((Excluded(cursor), Unbounded))
-                .chain(watchers.range((Unbounded, Included(cursor))))
-                .map(|(&id, _)| id)
-                .collect()
-        };
-        for watcher_id in watcher_ids {
-            let events = {
-                let watchers = self.watchers.borrow();
-                let Some(entry) = watchers.get(&watcher_id) else {
-                    continue;
-                };
-                match &entry.watcher {
-                    ActiveWatcher::Live(w) => w.try_recv(),
-                    ActiveWatcher::Preview(preview_id) => {
-                        if let FilesBackend::Preview { vfs, .. } = &self.backend {
-                            vfs.borrow_mut().take_watcher_events(*preview_id)
-                        } else {
-                            None
-                        }
-                    }
-                }
-            };
-            if let Some(events) = events {
-                self.watch_cursor.set(watcher_id);
-                return Some(FileEvent::Watch { watcher_id, events });
-            }
-        }
-        None
-    }
-
-    pub(super) fn has_events(&self) -> bool {
-        if self.ready.borrow().is_some() {
-            return true;
-        }
-        if let Some(ev) = self.take_event() {
-            *self.ready.borrow_mut() = Some(ev);
-            return true;
-        }
-        false
-    }
-
-    pub(super) fn stop_pending(&self) {
-        self.pending.borrow_mut().clear();
-        self.ready.borrow_mut().take();
-        if let FilesBackend::Preview { queue, .. } = &self.backend {
-            queue.borrow_mut().clear();
-        }
-    }
-
-    pub(super) fn clear(&self) {
-        let watchers = std::mem::take(&mut *self.watchers.borrow_mut());
-        for (_, entry) in watchers {
-            match entry.watcher {
-                ActiveWatcher::Live(w) => w.stop(),
-                ActiveWatcher::Preview(id) => {
-                    if let FilesBackend::Preview { vfs, .. } = &self.backend {
-                        vfs.borrow_mut().remove_watcher(id);
-                    }
-                }
-            }
-        }
-        self.handles.borrow_mut().clear();
-        self.stop_pending();
-    }
-}
-
 impl Work {
-    pub(super) fn install_files<'js>(
+    pub(super) fn install_workspace_fs<'js>(
         self: &Rc<Self>,
         services: &Object<'js>,
     ) -> rquickjs::Result<()> {
@@ -412,13 +173,6 @@ impl Work {
         )
     }
 
-    pub(crate) fn next_file_event(&self) -> Option<FileEvent> {
-        if self.mode.get() != Mode::Mounted {
-            return None;
-        }
-        self.files.take_event()
-    }
-
     fn require_file_gesture(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
         self.require_creation(ctx)?;
         if self.in_user_gesture() {
@@ -431,72 +185,37 @@ impl Work {
         ))
     }
 
-    fn create_file_request<'js>(
+    fn create_workspace_request<'js>(
         self: &Rc<Self>,
         ctx: &Ctx<'js>,
-    ) -> rquickjs::Result<(u64, Object<'js>)> {
+    ) -> rquickjs::Result<(u64, Arc<AtomicBool>, Object<'js>)> {
         self.require_creation(ctx)?;
-        if self.files.pending.borrow().len() >= MAX_PENDING_FILE_OPS {
+        if self.fs.workspace_pending.borrow().len() >= MAX_PENDING_WORKSPACE_OPS {
             return Err(Exception::throw_range(
                 ctx,
                 "concurrent file service operation limit reached",
             ));
         }
-        let op_id = self.files.alloc_id(ctx)?;
+        let op_id = self.fs.alloc_id(ctx)?;
         let weak = Rc::downgrade(self);
         let spec = SlotSpec::host_request(ClockTag::WallClock).with_on_cancel(move |_| {
             if let Some(work) = weak.upgrade() {
-                work.files.pending.borrow_mut().remove(&op_id);
+                work.fs.workspace_pending.borrow_mut().remove(&op_id);
             }
         });
-        let (slot, _, object) = self.admit_slot_request(ctx, spec, "file operation cancelled")?;
-        self.files.pending.borrow_mut().insert(op_id, slot);
-        Ok((op_id, object))
+        let (slot, cancelled, object) =
+            self.admit_slot_request(ctx, spec, "file operation cancelled")?;
+        self.fs.workspace_pending.borrow_mut().insert(op_id, slot);
+        Ok((op_id, cancelled, object))
     }
 
-    fn push_preview_completion(
+    fn queue_workspace_result(
         &self,
         op_id: u64,
-        result: Result<FileCompletionValue, ServiceError>,
+        result: Result<WorkspaceValue, ServiceError>,
     ) {
-        if let FilesBackend::Preview { queue, .. } = &self.files.backend {
-            queue
-                .borrow_mut()
-                .push_back(FileEvent::Completion { op_id, result });
-            (self.wake)();
-        }
-    }
-
-    fn spawn_live_op(
-        &self,
-        op_id: u64,
-        work: impl FnOnce() -> Result<FileCompletionValue, ServiceError> + Send + 'static,
-    ) {
-        if let FilesBackend::Live { tx, .. } = &self.files.backend {
-            let tx_worker = tx.clone();
-            let wake_worker = self.wake.clone();
-            let started = thread::Builder::new()
-                .name("zgui-file-io".to_owned())
-                .spawn(move || {
-                    let result = work();
-                    if tx_worker
-                        .send(FileEvent::Completion { op_id, result })
-                        .is_ok()
-                    {
-                        wake_worker();
-                    }
-                });
-            if let Err(err) = started {
-                let _ = tx.try_send(FileEvent::Completion {
-                    op_id,
-                    result: Err(ServiceError {
-                        code: "Io",
-                        message: err.to_string(),
-                    }),
-                });
-                (self.wake)();
-            }
-        }
+        self.fs
+            .push_ready(FsEvent::WorkspaceDone { op_id, result }, &self.wake);
     }
 
     fn start_dialog<'js>(
@@ -516,53 +235,58 @@ impl Work {
             PortalDialogKind::OpenFile | PortalDialogKind::SaveFile => HandleKind::File,
             PortalDialogKind::OpenDirectory => HandleKind::Dir,
         };
-        let (op_id, req) = self.create_file_request(ctx)?;
-        match &self.files.backend {
-            FilesBackend::Preview { vfs, .. } => {
+        let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
+        match &self.fs.backend {
+            FsBackend::Fixture { fs, .. } => {
                 let scripted_kind = match kind {
                     PortalDialogKind::OpenFile => ScriptedDialogKind::OpenFile,
                     PortalDialogKind::SaveFile => ScriptedDialogKind::SaveFile,
                     PortalDialogKind::OpenDirectory => ScriptedDialogKind::OpenDirectory,
                 };
-                let res = vfs.borrow_mut().take_dialog(scripted_kind).map(|maybe| {
-                    FileCompletionValue::Handle(maybe.map(|path| OpenHandle {
+                let res = fs.take_workspace_dialog(scripted_kind).map(|maybe| {
+                    WorkspaceValue::Handle(maybe.map(|path| OpenHandle {
                         kind: handle_kind,
                         path,
                         mode,
                         dropped: false,
                     }))
                 });
-                self.push_preview_completion(op_id, res);
+                self.queue_workspace_result(op_id, res);
             }
-            FilesBackend::Live { .. } => {
-                self.spawn_live_op(op_id, move || {
-                    let picked = run_file_chooser(kind, &options)?;
-                    let handle = match picked {
-                        None => None,
-                        Some(path) => {
-                            let canonical = if kind == PortalDialogKind::SaveFile {
-                                let parent = path.parent().ok_or_else(|| ServiceError {
-                                    code: "InvalidPath",
-                                    message: "save target has no parent directory".into(),
-                                })?;
-                                let leaf = path.file_name().ok_or_else(|| ServiceError {
-                                    code: "InvalidPath",
-                                    message: "save target has no filename".into(),
-                                })?;
-                                std::fs::canonicalize(parent)?.join(leaf)
-                            } else {
-                                std::fs::canonicalize(&path)?
-                            };
-                            Some(OpenHandle {
-                                kind: handle_kind,
-                                path: canonical.to_string_lossy().into_owned(),
-                                mode,
-                                dropped: false,
-                            })
-                        }
-                    };
-                    Ok(FileCompletionValue::Handle(handle))
-                });
+            FsBackend::Live { .. } => {
+                self.fs.dispatch_live_workspace_dialog(
+                    op_id,
+                    cancelled,
+                    self.wake.clone(),
+                    move || {
+                        let picked = run_file_chooser(kind, &options)?;
+                        let handle = match picked {
+                            None => None,
+                            Some(path) => {
+                                let canonical = if kind == PortalDialogKind::SaveFile {
+                                    let parent = path.parent().ok_or_else(|| ServiceError {
+                                        code: "InvalidPath",
+                                        message: "save target has no parent directory".into(),
+                                    })?;
+                                    let leaf = path.file_name().ok_or_else(|| ServiceError {
+                                        code: "InvalidPath",
+                                        message: "save target has no filename".into(),
+                                    })?;
+                                    std::fs::canonicalize(parent)?.join(leaf)
+                                } else {
+                                    std::fs::canonicalize(&path)?
+                                };
+                                Some(OpenHandle {
+                                    kind: handle_kind,
+                                    path: canonical.to_string_lossy().into_owned(),
+                                    mode,
+                                    dropped: false,
+                                })
+                            }
+                        };
+                        Ok(WorkspaceValue::Handle(handle))
+                    },
+                );
             }
         }
         Ok(req)
@@ -575,20 +299,28 @@ impl Work {
     ) -> rquickjs::Result<Object<'js>> {
         self.require_creation(ctx)?;
         let requested = read_bounded_utf8(ctx, path_val, 4096, "directory path")?;
-        let grant = self.resolved.file_directories().iter()
-            .find(|grant| grant.declaration == requested || grant.path.as_os_str() == requested.as_str())
-            .ok_or_else(|| throw_file_error(
-                ctx,
-                "E_CAPABILITY",
-                &format!("directory {requested:?} is not authorized by capabilities.files.directories"),
-            ))?;
-        let resolved_path = match &self.files.backend {
-            FilesBackend::Preview { vfs, .. } => {
+        let grant = self
+            .resolved
+            .file_directories()
+            .iter()
+            .find(|grant| {
+                grant.declaration == requested || grant.path.as_os_str() == requested.as_str()
+            })
+            .ok_or_else(|| {
+                throw_file_error(
+                    ctx,
+                    "E_CAPABILITY",
+                    &format!(
+                        "directory {requested:?} is not authorized by capabilities.files.directories"
+                    ),
+                )
+            })?;
+        let resolved_path = match &self.fs.backend {
+            FsBackend::Fixture { fs, .. } => {
                 let resolved = grant.path.to_str().ok_or_else(|| {
                     throw_file_error(ctx, "InvalidPath", "fixture directory path must be UTF-8")
                 })?;
-                vfs.borrow()
-                    .stat(resolved)
+                fs.stat_workspace(resolved)
                     .and_then(|s| {
                         if s.is_dir {
                             Ok(())
@@ -602,7 +334,7 @@ impl Work {
                     .map_err(|e| throw_file_error(ctx, e.code, &e.message))?;
                 resolved.to_owned()
             }
-            FilesBackend::Live { .. } => {
+            FsBackend::Live { .. } => {
                 let canonical = std::fs::canonicalize(&grant.path)
                     .map_err(|e| throw_file_error(ctx, "NotFound", &e.to_string()))?;
                 if !canonical.is_dir() {
@@ -615,7 +347,7 @@ impl Work {
                 canonical.to_string_lossy().into_owned()
             }
         };
-        self.register_handle(
+        self.register_workspace_handle(
             ctx,
             OpenHandle {
                 kind: HandleKind::Dir,
@@ -626,120 +358,13 @@ impl Work {
         )
     }
 
-    /// Reports directory MIME evidence without opening a dropped path or touching the live
-    /// filesystem in preview mode.
-    pub(crate) fn dropped_path_is_directory(&self, path: &Path) -> bool {
-        match &self.files.backend {
-            FilesBackend::Preview { vfs, .. } => path
-                .to_str()
-                .is_some_and(|path| vfs.borrow().stat(path).is_ok_and(|stat| stat.is_dir)),
-            FilesBackend::Live { .. } => {
-                std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
-            }
-        }
-    }
-
-    /// Mints confined read-only handles without exposing host paths.
-    pub(crate) fn mint_dropped_handles<'js>(
-        self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        paths: &[PathBuf],
-        action: zgui::platform::DragAction,
-    ) -> rquickjs::Result<Option<DroppedEntries<'js>>> {
-        let slots = MAX_FILE_HANDLES - self.files.handles.borrow().len();
-        let system_slots = self.system_files.dropped_root_slots();
-        let mut system = Vec::new();
-        let mut represented = 0;
-        let mut handles = Vec::new();
-        for raw_path in paths {
-            let located = self.system_files.locate_drop(raw_path);
-            let legacy = self.dropped_workspace_handle(raw_path, located.as_ref());
-            let root = located.and_then(|(path, kind)| self.system_files.dropped_root(path, kind));
-            if legacy.is_some() || root.is_some() {
-                represented += 1;
-            }
-            if let Some(handle) = legacy {
-                if handles.len() == slots {
-                    return Ok(None);
-                }
-                handles.push(handle);
-            }
-            if let Some(entry) = root {
-                if system.len() == system_slots {
-                    return Ok(None);
-                }
-                system.push(entry);
-            }
-        }
-        // A Move must never acknowledge a partial list: the source can discard its data
-        // after receiving the compositor's successful finish.
-        if represented == 0
-            || (action == zgui::platform::DragAction::Move && represented != paths.len())
-        {
-            return Ok(None);
-        }
-        let files = Array::new(ctx.clone())?;
-        let directories = Array::new(ctx.clone())?;
-        let (mut file_index, mut directory_index) = (0, 0);
-        for handle in handles {
-            let (array, index) = match handle.kind {
-                HandleKind::File => (&files, &mut file_index),
-                HandleKind::Dir => (&directories, &mut directory_index),
-            };
-            array.set(*index, self.register_handle(ctx, handle)?)?;
-            *index += 1;
-        }
-        let system_entries = self.system_entries(ctx, system)?;
-        Ok(Some(DroppedEntries {
-            files,
-            directories,
-            system_entries,
-        }))
-    }
-
-    fn dropped_workspace_handle(
-        &self,
-        raw_path: &Path,
-        located: Option<&(PathBuf, EntryKind)>,
-    ) -> Option<OpenHandle> {
-        let (path, kind) = match &self.files.backend {
-            FilesBackend::Preview { vfs, .. } => {
-                let path = raw_path.to_str()?;
-                let stat = vfs.borrow().stat(path).ok()?;
-                let kind = if stat.is_file {
-                    HandleKind::File
-                } else if stat.is_dir {
-                    HandleKind::Dir
-                } else {
-                    return None;
-                };
-                (path.to_owned(), kind)
-            }
-            FilesBackend::Live { .. } => {
-                let (path, kind) = located?;
-                let kind = match kind {
-                    EntryKind::File => HandleKind::File,
-                    EntryKind::Dir => HandleKind::Dir,
-                    EntryKind::Symlink | EntryKind::Other => return None,
-                };
-                (path.to_str()?.to_owned(), kind)
-            }
-        };
-        Some(OpenHandle {
-            kind,
-            path,
-            mode: FileMode::Read,
-            dropped: true,
-        })
-    }
-
     pub(super) fn dropped_directory_path(
         &self,
         ctx: &Ctx<'_>,
         handle: Value<'_>,
     ) -> rquickjs::Result<String> {
-        let id = self.extract_brand(ctx, handle, Some(HandleKind::Dir))?;
-        let handle = self.lookup_handle(ctx, id)?;
+        let id = self.extract_workspace_brand(ctx, handle, Some(HandleKind::Dir))?;
+        let handle = self.lookup_workspace_handle(ctx, id)?;
         if !handle.dropped {
             return Err(throw_file_error(
                 ctx,
@@ -754,58 +379,39 @@ impl Work {
         &self,
         ctx: &Ctx<'_>,
         value: &Value<'_>,
-    ) -> rquickjs::Result<Option<u64>> {
+    ) -> rquickjs::Result<Option<WorkspaceHandleId>> {
         if Class::<FileHandleBrand>::from_value(value).is_err() {
             return Ok(None);
         }
-        self.extract_brand(ctx, value.clone(), Some(HandleKind::File))
+        self.extract_workspace_brand(ctx, value.clone(), Some(HandleKind::File))
             .map(Some)
     }
 
-    pub(super) fn workspace_descriptor(
+    pub(super) fn lookup_workspace_handle(
         &self,
         ctx: &Ctx<'_>,
-        id: u64,
-    ) -> rquickjs::Result<super::system_files::DescriptorInput> {
-        use super::system_files::DescriptorInput;
-        let handle = self.lookup_handle(ctx, id)?;
-        let result = if let Some(vfs) = self.preview_workspace_files() {
-            vfs.borrow().stat(&handle.path).and_then(|stat| {
-                if stat.is_file {
-                    Ok(DescriptorInput::Fixture(PathBuf::from(handle.path)))
-                } else {
-                    Err(ServiceError {
-                        code: "InvalidPath",
-                        message: "expected a regular file".into(),
-                    })
-                }
-            })
-        } else {
-            host_services::system_files::open_workspace_regular_input(Path::new(&handle.path))
-                .map(DescriptorInput::Live)
-        };
-        result.map_err(|error| throw_file_error(ctx, error.code, &error.message))
+        handle_id: WorkspaceHandleId,
+    ) -> rquickjs::Result<OpenHandle> {
+        self.fs
+            .workspace_handles
+            .borrow()
+            .get(&handle_id)
+            .cloned()
+            .ok_or_else(|| throw_file_error(ctx, "InvalidState", "file handle is closed"))
     }
 
-    pub(super) fn preview_workspace_files(&self) -> Option<&RefCell<PreviewFs>> {
-        match &self.files.backend {
-            FilesBackend::Preview { vfs, .. } => Some(vfs),
-            FilesBackend::Live { .. } => None,
-        }
-    }
-
-    fn register_handle<'js>(
+    pub(super) fn register_workspace_handle<'js>(
         self: &Rc<Self>,
         ctx: &Ctx<'js>,
         handle: OpenHandle,
     ) -> rquickjs::Result<Object<'js>> {
-        if self.files.handles.borrow().len() >= MAX_FILE_HANDLES {
+        if self.fs.workspace_handles.borrow().len() >= MAX_WORKSPACE_HANDLES {
             return Err(Exception::throw_range(
                 ctx,
                 "maximum open file handle limit reached",
             ));
         }
-        let handle_id = self.files.alloc_id(ctx)?;
+        let handle_id = WorkspaceHandleId(self.fs.alloc_id(ctx)?);
         let kind = handle.kind;
         let mode = handle.mode;
         let name = handle
@@ -841,7 +447,7 @@ impl Work {
             "close",
             data_property(Func::from(move || {
                 if let Some(work) = weak.upgrade() {
-                    work.files.handles.borrow_mut().remove(&handle_id);
+                    work.fs.workspace_handles.borrow_mut().remove(&handle_id);
                 }
             })),
         )?;
@@ -964,25 +570,19 @@ impl Work {
                 )?;
             }
         }
-        self.files.handles.borrow_mut().insert(handle_id, handle);
+        self.fs
+            .workspace_handles
+            .borrow_mut()
+            .insert(handle_id, handle);
         Ok(obj)
     }
 
-    fn lookup_handle(&self, ctx: &Ctx<'_>, handle_id: u64) -> rquickjs::Result<OpenHandle> {
-        self.files
-            .handles
-            .borrow()
-            .get(&handle_id)
-            .cloned()
-            .ok_or_else(|| throw_file_error(ctx, "InvalidState", "file handle is closed"))
-    }
-
-    fn extract_brand(
+    fn extract_workspace_brand(
         &self,
         ctx: &Ctx<'_>,
         value: Value<'_>,
         expected_kind: Option<HandleKind>,
-    ) -> rquickjs::Result<u64> {
+    ) -> rquickjs::Result<WorkspaceHandleId> {
         let Ok(brand) = Class::<FileHandleBrand>::from_value(&value) else {
             return Err(Exception::throw_type(
                 ctx,
@@ -1008,39 +608,21 @@ impl Work {
     fn file_read_text<'js>(
         self: &Rc<Self>,
         ctx: &Ctx<'js>,
-        handle_id: u64,
+        handle_id: WorkspaceHandleId,
         rel_val: Option<Value<'js>>,
         opts_val: Option<Value<'js>>,
     ) -> rquickjs::Result<Object<'js>> {
-        let handle = self.lookup_handle(ctx, handle_id)?;
+        let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         let rel = parse_optional_rel(ctx, rel_val)?;
         let max_bytes = parse_max_bytes(ctx, opts_val)?;
-        let (op_id, req) = self.create_file_request(ctx)?;
-        match &self.files.backend {
-            FilesBackend::Preview { vfs, .. } => {
+        let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
+        match &self.fs.backend {
+            FsBackend::Fixture { fs, .. } => {
                 let res = (|| {
-                    let vfs = vfs.borrow();
                     let target = match (handle.kind, rel.as_deref()) {
                         (HandleKind::File, _) => handle.path.clone(),
-                        (HandleKind::Dir, Some(r)) => vfs.resolve_scoped(&handle.path, r, false)?,
-                        (HandleKind::Dir, None) => {
-                            return Err(ServiceError {
-                                code: "InvalidPath",
-                                message: "dir.readText requires a relative file path".into(),
-                            });
-                        }
-                    };
-                    vfs.read_text(&target, max_bytes)
-                        .map(FileCompletionValue::Text)
-                })();
-                self.push_preview_completion(op_id, res);
-            }
-            FilesBackend::Live { .. } => {
-                self.spawn_live_op(op_id, move || {
-                    let target = match (handle.kind, rel.as_deref()) {
-                        (HandleKind::File, _) => PathBuf::from(&handle.path),
                         (HandleKind::Dir, Some(r)) => {
-                            resolve_scoped_path(Path::new(&handle.path), r, false)?
+                            fs.resolve_workspace_scoped(&handle.path, r, false)?
                         }
                         (HandleKind::Dir, None) => {
                             return Err(ServiceError {
@@ -1049,8 +631,28 @@ impl Work {
                             });
                         }
                     };
-                    read_file_text(&target, max_bytes).map(FileCompletionValue::Text)
-                });
+                    fs.read_workspace_text(&target, max_bytes)
+                        .map(WorkspaceValue::Text)
+                })();
+                self.queue_workspace_result(op_id, res);
+            }
+            FsBackend::Live { .. } => {
+                self.fs
+                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                        let target = match (handle.kind, rel.as_deref()) {
+                            (HandleKind::File, _) => PathBuf::from(&handle.path),
+                            (HandleKind::Dir, Some(r)) => {
+                                resolve_scoped_path(Path::new(&handle.path), r, false)?
+                            }
+                            (HandleKind::Dir, None) => {
+                                return Err(ServiceError {
+                                    code: "InvalidPath",
+                                    message: "dir.readText requires a relative file path".into(),
+                                });
+                            }
+                        };
+                        read_file_text(&target, max_bytes).map(WorkspaceValue::Text)
+                    });
             }
         }
         Ok(req)
@@ -1059,39 +661,21 @@ impl Work {
     fn file_read_bytes<'js>(
         self: &Rc<Self>,
         ctx: &Ctx<'js>,
-        handle_id: u64,
+        handle_id: WorkspaceHandleId,
         rel_val: Option<Value<'js>>,
         opts_val: Option<Value<'js>>,
     ) -> rquickjs::Result<Object<'js>> {
-        let handle = self.lookup_handle(ctx, handle_id)?;
+        let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         let rel = parse_optional_rel(ctx, rel_val)?;
         let max_bytes = parse_max_bytes(ctx, opts_val)?;
-        let (op_id, req) = self.create_file_request(ctx)?;
-        match &self.files.backend {
-            FilesBackend::Preview { vfs, .. } => {
+        let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
+        match &self.fs.backend {
+            FsBackend::Fixture { fs, .. } => {
                 let res = (|| {
-                    let vfs = vfs.borrow();
                     let target = match (handle.kind, rel.as_deref()) {
                         (HandleKind::File, _) => handle.path.clone(),
-                        (HandleKind::Dir, Some(r)) => vfs.resolve_scoped(&handle.path, r, false)?,
-                        (HandleKind::Dir, None) => {
-                            return Err(ServiceError {
-                                code: "InvalidPath",
-                                message: "dir.readBytes requires a relative file path".into(),
-                            });
-                        }
-                    };
-                    vfs.read_bytes(&target, max_bytes)
-                        .map(FileCompletionValue::Bytes)
-                })();
-                self.push_preview_completion(op_id, res);
-            }
-            FilesBackend::Live { .. } => {
-                self.spawn_live_op(op_id, move || {
-                    let target = match (handle.kind, rel.as_deref()) {
-                        (HandleKind::File, _) => PathBuf::from(&handle.path),
                         (HandleKind::Dir, Some(r)) => {
-                            resolve_scoped_path(Path::new(&handle.path), r, false)?
+                            fs.resolve_workspace_scoped(&handle.path, r, false)?
                         }
                         (HandleKind::Dir, None) => {
                             return Err(ServiceError {
@@ -1100,8 +684,28 @@ impl Work {
                             });
                         }
                     };
-                    read_file_bytes(&target, max_bytes).map(FileCompletionValue::Bytes)
-                });
+                    fs.read_workspace_bytes(&target, max_bytes)
+                        .map(WorkspaceValue::Bytes)
+                })();
+                self.queue_workspace_result(op_id, res);
+            }
+            FsBackend::Live { .. } => {
+                self.fs
+                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                        let target = match (handle.kind, rel.as_deref()) {
+                            (HandleKind::File, _) => PathBuf::from(&handle.path),
+                            (HandleKind::Dir, Some(r)) => {
+                                resolve_scoped_path(Path::new(&handle.path), r, false)?
+                            }
+                            (HandleKind::Dir, None) => {
+                                return Err(ServiceError {
+                                    code: "InvalidPath",
+                                    message: "dir.readBytes requires a relative file path".into(),
+                                });
+                            }
+                        };
+                        read_file_bytes(&target, max_bytes).map(WorkspaceValue::Bytes)
+                    });
             }
         }
         Ok(req)
@@ -1110,11 +714,11 @@ impl Work {
     fn file_write_text<'js>(
         self: &Rc<Self>,
         ctx: &Ctx<'js>,
-        handle_id: u64,
+        handle_id: WorkspaceHandleId,
         rel_val: Option<Value<'js>>,
         text_val: Value<'js>,
     ) -> rquickjs::Result<Object<'js>> {
-        let handle = self.lookup_handle(ctx, handle_id)?;
+        let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         if !handle.mode.can_write() {
             return Err(throw_file_error(
                 ctx,
@@ -1130,11 +734,11 @@ impl Work {
     fn file_write_bytes<'js>(
         self: &Rc<Self>,
         ctx: &Ctx<'js>,
-        handle_id: u64,
+        handle_id: WorkspaceHandleId,
         rel_val: Option<Value<'js>>,
         bytes_val: Value<'js>,
     ) -> rquickjs::Result<Object<'js>> {
-        let handle = self.lookup_handle(ctx, handle_id)?;
+        let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         if !handle.mode.can_write() {
             return Err(throw_file_error(
                 ctx,
@@ -1166,32 +770,15 @@ impl Work {
         rel: Option<String>,
         bytes: Vec<u8>,
     ) -> rquickjs::Result<Object<'js>> {
-        let (op_id, req) = self.create_file_request(ctx)?;
-        match &self.files.backend {
-            FilesBackend::Preview { vfs, .. } => {
+        let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
+        match &self.fs.backend {
+            FsBackend::Fixture { fixture, fs, .. } => {
+                let now_ms = fixture.worker_now_ms();
                 let res = (|| {
-                    let mut vfs = vfs.borrow_mut();
                     let target = match (handle.kind, rel.as_deref()) {
                         (HandleKind::File, _) => handle.path.clone(),
-                        (HandleKind::Dir, Some(r)) => vfs.resolve_scoped(&handle.path, r, true)?,
-                        (HandleKind::Dir, None) => {
-                            return Err(ServiceError {
-                                code: "InvalidPath",
-                                message: "dir.write requires a relative file path".into(),
-                            });
-                        }
-                    };
-                    vfs.write_bytes(&target, bytes, 0)
-                        .map(|()| FileCompletionValue::Void)
-                })();
-                self.push_preview_completion(op_id, res);
-            }
-            FilesBackend::Live { .. } => {
-                self.spawn_live_op(op_id, move || {
-                    let target = match (handle.kind, rel.as_deref()) {
-                        (HandleKind::File, _) => PathBuf::from(&handle.path),
                         (HandleKind::Dir, Some(r)) => {
-                            resolve_scoped_path(Path::new(&handle.path), r, true)?
+                            fs.resolve_workspace_scoped(&handle.path, r, true)?
                         }
                         (HandleKind::Dir, None) => {
                             return Err(ServiceError {
@@ -1200,8 +787,28 @@ impl Work {
                             });
                         }
                     };
-                    atomic_write_bytes(&target, &bytes, None).map(|()| FileCompletionValue::Void)
-                });
+                    fs.write_workspace_bytes(&target, bytes, now_ms)
+                        .map(|()| WorkspaceValue::Void)
+                })();
+                self.queue_workspace_result(op_id, res);
+            }
+            FsBackend::Live { .. } => {
+                self.fs
+                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                        let target = match (handle.kind, rel.as_deref()) {
+                            (HandleKind::File, _) => PathBuf::from(&handle.path),
+                            (HandleKind::Dir, Some(r)) => {
+                                resolve_scoped_path(Path::new(&handle.path), r, true)?
+                            }
+                            (HandleKind::Dir, None) => {
+                                return Err(ServiceError {
+                                    code: "InvalidPath",
+                                    message: "dir.write requires a relative file path".into(),
+                                });
+                            }
+                        };
+                        atomic_write_bytes(&target, &bytes, None).map(|()| WorkspaceValue::Void)
+                    });
             }
         }
         Ok(req)
@@ -1210,36 +817,36 @@ impl Work {
     fn file_stat<'js>(
         self: &Rc<Self>,
         ctx: &Ctx<'js>,
-        handle_id: u64,
+        handle_id: WorkspaceHandleId,
         rel_val: Option<Value<'js>>,
     ) -> rquickjs::Result<Object<'js>> {
-        let handle = self.lookup_handle(ctx, handle_id)?;
+        let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         let rel = parse_optional_rel(ctx, rel_val)?;
-        let (op_id, req) = self.create_file_request(ctx)?;
-        match &self.files.backend {
-            FilesBackend::Preview { vfs, .. } => {
+        let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
+        match &self.fs.backend {
+            FsBackend::Fixture { fs, .. } => {
                 let res = (|| {
-                    let vfs = vfs.borrow();
                     let target = match (handle.kind, rel.as_deref()) {
                         (HandleKind::Dir, Some(r)) if !r.is_empty() => {
-                            vfs.resolve_scoped(&handle.path, r, false)?
+                            fs.resolve_workspace_scoped(&handle.path, r, false)?
                         }
                         _ => handle.path.clone(),
                     };
-                    vfs.stat(&target).map(FileCompletionValue::Stat)
+                    fs.stat_workspace(&target).map(WorkspaceValue::Stat)
                 })();
-                self.push_preview_completion(op_id, res);
+                self.queue_workspace_result(op_id, res);
             }
-            FilesBackend::Live { .. } => {
-                self.spawn_live_op(op_id, move || {
-                    let target = match (handle.kind, rel.as_deref()) {
-                        (HandleKind::Dir, Some(r)) if !r.is_empty() => {
-                            resolve_scoped_path(Path::new(&handle.path), r, false)?
-                        }
-                        _ => PathBuf::from(&handle.path),
-                    };
-                    stat_path(&target).map(FileCompletionValue::Stat)
-                });
+            FsBackend::Live { .. } => {
+                self.fs
+                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                        let target = match (handle.kind, rel.as_deref()) {
+                            (HandleKind::Dir, Some(r)) if !r.is_empty() => {
+                                resolve_scoped_path(Path::new(&handle.path), r, false)?
+                            }
+                            _ => PathBuf::from(&handle.path),
+                        };
+                        stat_path(&target).map(WorkspaceValue::Stat)
+                    });
             }
         }
         Ok(req)
@@ -1248,34 +855,36 @@ impl Work {
     fn dir_read_dir<'js>(
         self: &Rc<Self>,
         ctx: &Ctx<'js>,
-        handle_id: u64,
+        handle_id: WorkspaceHandleId,
         rel_val: Option<Value<'js>>,
     ) -> rquickjs::Result<Object<'js>> {
-        let handle = self.lookup_handle(ctx, handle_id)?;
+        let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         let rel = parse_optional_rel(ctx, rel_val)?;
-        let (op_id, req) = self.create_file_request(ctx)?;
-        match &self.files.backend {
-            FilesBackend::Preview { vfs, .. } => {
+        let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
+        match &self.fs.backend {
+            FsBackend::Fixture { fs, .. } => {
                 let res = (|| {
-                    let vfs = vfs.borrow();
                     let target = match rel.as_deref() {
-                        Some(r) if !r.is_empty() => vfs.resolve_scoped(&handle.path, r, false)?,
+                        Some(r) if !r.is_empty() => {
+                            fs.resolve_workspace_scoped(&handle.path, r, false)?
+                        }
                         _ => handle.path.clone(),
                     };
-                    vfs.read_dir(&handle.path, &target)
-                        .map(FileCompletionValue::DirEntries)
+                    fs.read_workspace_dir(&handle.path, &target)
+                        .map(WorkspaceValue::DirEntries)
                 })();
-                self.push_preview_completion(op_id, res);
+                self.queue_workspace_result(op_id, res);
             }
-            FilesBackend::Live { .. } => {
-                self.spawn_live_op(op_id, move || {
-                    let root = Path::new(&handle.path);
-                    let target = match rel.as_deref() {
-                        Some(r) if !r.is_empty() => resolve_scoped_path(root, r, false)?,
-                        _ => root.to_path_buf(),
-                    };
-                    read_dir_entries(root, &target).map(FileCompletionValue::DirEntries)
-                });
+            FsBackend::Live { .. } => {
+                self.fs
+                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                        let root = Path::new(&handle.path);
+                        let target = match rel.as_deref() {
+                            Some(r) if !r.is_empty() => resolve_scoped_path(root, r, false)?,
+                            _ => root.to_path_buf(),
+                        };
+                        read_dir_entries(root, &target).map(WorkspaceValue::DirEntries)
+                    });
             }
         }
         Ok(req)
@@ -1284,11 +893,11 @@ impl Work {
     fn dir_mkdir<'js>(
         self: &Rc<Self>,
         ctx: &Ctx<'js>,
-        handle_id: u64,
+        handle_id: WorkspaceHandleId,
         rel_val: Value<'js>,
         opts_val: Option<Value<'js>>,
     ) -> rquickjs::Result<Object<'js>> {
-        let handle = self.lookup_handle(ctx, handle_id)?;
+        let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         if !handle.mode.can_write() {
             return Err(throw_file_error(
                 ctx,
@@ -1298,20 +907,20 @@ impl Work {
         }
         let rel = read_bounded_utf8(ctx, rel_val, 4096, "relative directory path")?;
         let recursive = parse_recursive_option(ctx, opts_val)?;
-        let (op_id, req) = self.create_file_request(ctx)?;
-        match &self.files.backend {
-            FilesBackend::Preview { vfs, .. } => {
-                let res = vfs
-                    .borrow_mut()
-                    .mkdir(&handle.path, &rel, recursive)
-                    .map(|()| FileCompletionValue::Void);
-                self.push_preview_completion(op_id, res);
+        let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
+        match &self.fs.backend {
+            FsBackend::Fixture { fs, .. } => {
+                let res = fs
+                    .mkdir_workspace(&handle.path, &rel, recursive)
+                    .map(|()| WorkspaceValue::Void);
+                self.queue_workspace_result(op_id, res);
             }
-            FilesBackend::Live { .. } => {
-                self.spawn_live_op(op_id, move || {
-                    mkdir_scoped(Path::new(&handle.path), &rel, recursive)
-                        .map(|()| FileCompletionValue::Void)
-                });
+            FsBackend::Live { .. } => {
+                self.fs
+                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                        mkdir_scoped(Path::new(&handle.path), &rel, recursive)
+                            .map(|()| WorkspaceValue::Void)
+                    });
             }
         }
         Ok(req)
@@ -1320,11 +929,11 @@ impl Work {
     fn dir_rename<'js>(
         self: &Rc<Self>,
         ctx: &Ctx<'js>,
-        handle_id: u64,
+        handle_id: WorkspaceHandleId,
         from_val: Value<'js>,
         to_val: Value<'js>,
     ) -> rquickjs::Result<Object<'js>> {
-        let handle = self.lookup_handle(ctx, handle_id)?;
+        let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         if !handle.mode.can_write() {
             return Err(throw_file_error(
                 ctx,
@@ -1334,20 +943,20 @@ impl Work {
         }
         let from_rel = read_bounded_utf8(ctx, from_val, 4096, "rename source path")?;
         let to_rel = read_bounded_utf8(ctx, to_val, 4096, "rename target path")?;
-        let (op_id, req) = self.create_file_request(ctx)?;
-        match &self.files.backend {
-            FilesBackend::Preview { vfs, .. } => {
-                let res = vfs
-                    .borrow_mut()
-                    .rename(&handle.path, &from_rel, &to_rel)
-                    .map(|()| FileCompletionValue::Void);
-                self.push_preview_completion(op_id, res);
+        let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
+        match &self.fs.backend {
+            FsBackend::Fixture { fs, .. } => {
+                let res = fs
+                    .rename_workspace(&handle.path, &from_rel, &to_rel)
+                    .map(|()| WorkspaceValue::Void);
+                self.queue_workspace_result(op_id, res);
             }
-            FilesBackend::Live { .. } => {
-                self.spawn_live_op(op_id, move || {
-                    rename_scoped(Path::new(&handle.path), &from_rel, &to_rel)
-                        .map(|()| FileCompletionValue::Void)
-                });
+            FsBackend::Live { .. } => {
+                self.fs
+                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                        rename_scoped(Path::new(&handle.path), &from_rel, &to_rel)
+                            .map(|()| WorkspaceValue::Void)
+                    });
             }
         }
         Ok(req)
@@ -1356,11 +965,11 @@ impl Work {
     fn dir_remove<'js>(
         self: &Rc<Self>,
         ctx: &Ctx<'js>,
-        handle_id: u64,
+        handle_id: WorkspaceHandleId,
         rel_val: Value<'js>,
         opts_val: Option<Value<'js>>,
     ) -> rquickjs::Result<Object<'js>> {
-        let handle = self.lookup_handle(ctx, handle_id)?;
+        let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         if !handle.mode.can_write() {
             return Err(throw_file_error(
                 ctx,
@@ -1370,20 +979,20 @@ impl Work {
         }
         let rel = read_bounded_utf8(ctx, rel_val, 4096, "remove path")?;
         let recursive = parse_recursive_option(ctx, opts_val)?;
-        let (op_id, req) = self.create_file_request(ctx)?;
-        match &self.files.backend {
-            FilesBackend::Preview { vfs, .. } => {
-                let res = vfs
-                    .borrow_mut()
-                    .remove(&handle.path, &rel, recursive)
-                    .map(|()| FileCompletionValue::Void);
-                self.push_preview_completion(op_id, res);
+        let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
+        match &self.fs.backend {
+            FsBackend::Fixture { fs, .. } => {
+                let res = fs
+                    .remove_workspace(&handle.path, &rel, recursive)
+                    .map(|()| WorkspaceValue::Void);
+                self.queue_workspace_result(op_id, res);
             }
-            FilesBackend::Live { .. } => {
-                self.spawn_live_op(op_id, move || {
-                    remove_scoped(Path::new(&handle.path), &rel, recursive)
-                        .map(|()| FileCompletionValue::Void)
-                });
+            FsBackend::Live { .. } => {
+                self.fs
+                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                        remove_scoped(Path::new(&handle.path), &rel, recursive)
+                            .map(|()| WorkspaceValue::Void)
+                    });
             }
         }
         Ok(req)
@@ -1394,37 +1003,37 @@ impl Work {
         ctx: &Ctx<'js>,
         handle_val: Value<'js>,
     ) -> rquickjs::Result<Object<'js>> {
-        let handle_id = self.extract_brand(ctx, handle_val, None)?;
-        let handle = self.lookup_handle(ctx, handle_id)?;
-        let (op_id, req) = self.create_file_request(ctx)?;
-        let admission = self
-            .files
-            .grant_ceiling
-            .authorize(handle.kind.into(), handle.mode);
-        match &self.files.backend {
-            FilesBackend::Preview { vfs, fixture, .. } => {
+        let handle_id = self.extract_workspace_brand(ctx, handle_val, None)?;
+        let handle = self.lookup_workspace_handle(ctx, handle_id)?;
+        let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
+        let ceiling = self.fs.grant_ceiling;
+        match &self.fs.backend {
+            FsBackend::Fixture { fixture, fs, .. } => {
+                let now_ms = fixture.worker_now_ms();
                 let result = fixture.files_call(self.generation, "persistHandle", || {
-                    admission?;
-                    vfs.borrow_mut()
-                        .persist_bookmark(handle.kind, &handle.path, handle.mode, 0)
-                        .map(FileCompletionValue::BookmarkToken)
-                });
-                self.push_preview_completion(op_id, result);
-            }
-            FilesBackend::Live { app_id, .. } => {
-                let app_id = app_id.clone();
-                self.spawn_live_op(op_id, move || {
-                    admission?;
-                    let store = resolve_grant_store_path(&app_id)?;
-                    let rec = persist_grant(
-                        &store,
-                        &app_id,
+                    let grant = ceiling.authorize_persist(
                         handle.kind,
                         Path::new(&handle.path),
                         handle.mode,
                     )?;
-                    Ok(FileCompletionValue::BookmarkToken(rec.token))
+                    fs.persist_grant(grant, now_ms)
+                        .map(WorkspaceValue::BookmarkToken)
                 });
+                self.queue_workspace_result(op_id, result);
+            }
+            FsBackend::Live { app_id, .. } => {
+                let app_id = app_id.clone();
+                self.fs
+                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                        let grant = ceiling.authorize_persist(
+                            handle.kind,
+                            Path::new(&handle.path),
+                            handle.mode,
+                        )?;
+                        let store = resolve_grant_store_path(&app_id)?;
+                        let rec = persist_grant(&store, &app_id, grant)?;
+                        Ok(WorkspaceValue::BookmarkToken(rec.token))
+                    });
             }
         }
         Ok(req)
@@ -1436,42 +1045,42 @@ impl Work {
         token_val: Value<'js>,
     ) -> rquickjs::Result<Object<'js>> {
         let token = read_bounded_utf8(ctx, token_val, 256, "bookmark token")?;
-        let (op_id, req) = self.create_file_request(ctx)?;
-        let ceiling = self.files.grant_ceiling;
-        match &self.files.backend {
-            FilesBackend::Preview { vfs, fixture, .. } => {
+        let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
+        let ceiling = self.fs.grant_ceiling;
+        match &self.fs.backend {
+            FsBackend::Fixture { fixture, fs, .. } => {
                 let result = fixture.files_call(self.generation, "restoreBookmark", || {
-                    let vfs = vfs.borrow();
-                    let rec = vfs.restore_workspace_grant(&token, ceiling)?;
+                    let rec = fs.restore_workspace_grant(&token, ceiling)?;
                     let kind = rec
                         .kind
                         .workspace_kind()
                         .expect("authorized workspace kind");
-                    Ok(FileCompletionValue::Handle(Some(OpenHandle {
+                    Ok(WorkspaceValue::Handle(Some(OpenHandle {
                         kind,
-                        path: rec.scope.path.clone(),
+                        path: rec.scope.path,
                         mode: rec.mode,
                         dropped: false,
                     })))
                 });
-                self.push_preview_completion(op_id, result);
+                self.queue_workspace_result(op_id, result);
             }
-            FilesBackend::Live { app_id, .. } => {
+            FsBackend::Live { app_id, .. } => {
                 let app_id = app_id.clone();
-                self.spawn_live_op(op_id, move || {
-                    let store = resolve_grant_store_path(&app_id)?;
-                    let rec = restore_workspace_grant(&store, &token, ceiling)?;
-                    let canonical = std::fs::canonicalize(&rec.scope.path)?;
-                    Ok(FileCompletionValue::Handle(Some(OpenHandle {
-                        kind: rec
-                            .kind
-                            .workspace_kind()
-                            .expect("authorized workspace kind"),
-                        path: canonical.to_string_lossy().into_owned(),
-                        mode: rec.mode,
-                        dropped: false,
-                    })))
-                });
+                self.fs
+                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                        let store = resolve_grant_store_path(&app_id)?;
+                        let rec = restore_workspace_grant(&store, &token, ceiling)?;
+                        let canonical = std::fs::canonicalize(&rec.scope.path)?;
+                        Ok(WorkspaceValue::Handle(Some(OpenHandle {
+                            kind: rec
+                                .kind
+                                .workspace_kind()
+                                .expect("authorized workspace kind"),
+                            path: canonical.to_string_lossy().into_owned(),
+                            mode: rec.mode,
+                            dropped: false,
+                        })))
+                    });
             }
         }
         Ok(req)
@@ -1482,37 +1091,16 @@ impl Work {
         ctx: &Ctx<'js>,
         inventory: GrantInventory,
     ) -> rquickjs::Result<Object<'js>> {
-        let (op_id, req) = self.create_file_request(ctx)?;
-        match &self.files.backend {
-            FilesBackend::Preview { vfs, fixture, .. } => {
+        let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
+        match &self.fs.backend {
+            FsBackend::Fixture { fixture, fs, .. } => {
                 let method = match inventory {
                     GrantInventory::Bookmarks => "listBookmarks",
                     GrantInventory::All => "listGrants",
                 };
                 let result = fixture.files_call(self.generation, method, || {
-                    let grants = vfs
-                        .borrow()
+                    let grants = fs
                         .list_grants()
-                        .iter()
-                        .filter_map(|record| {
-                            Some(GrantInfo {
-                                kind: inventory.kind_label(record.kind)?,
-                                token: record.token.clone(),
-                                label: record.label.clone(),
-                                mode: record.mode,
-                                created_ms: record.created_ms,
-                            })
-                        })
-                        .collect();
-                    Ok(FileCompletionValue::Grants(grants))
-                });
-                self.push_preview_completion(op_id, result);
-            }
-            FilesBackend::Live { app_id, .. } => {
-                let app_id = app_id.clone();
-                self.spawn_live_op(op_id, move || {
-                    let store = resolve_grant_store_path(&app_id)?;
-                    let grants = list_grants(&store)?
                         .into_iter()
                         .filter_map(|record| {
                             Some(GrantInfo {
@@ -1524,8 +1112,29 @@ impl Work {
                             })
                         })
                         .collect();
-                    Ok(FileCompletionValue::Grants(grants))
+                    Ok(WorkspaceValue::Grants(grants))
                 });
+                self.queue_workspace_result(op_id, result);
+            }
+            FsBackend::Live { app_id, .. } => {
+                let app_id = app_id.clone();
+                self.fs
+                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                        let store = resolve_grant_store_path(&app_id)?;
+                        let grants = list_grants(&store)?
+                            .into_iter()
+                            .filter_map(|record| {
+                                Some(GrantInfo {
+                                    kind: inventory.kind_label(record.kind)?,
+                                    token: record.token,
+                                    label: record.label,
+                                    mode: record.mode,
+                                    created_ms: record.created_ms,
+                                })
+                            })
+                            .collect();
+                        Ok(WorkspaceValue::Grants(grants))
+                    });
             }
         }
         Ok(req)
@@ -1538,53 +1147,54 @@ impl Work {
         inventory: GrantInventory,
     ) -> rquickjs::Result<Object<'js>> {
         let token = read_bounded_utf8(ctx, token_val, 256, "bookmark token")?;
-        let (op_id, req) = self.create_file_request(ctx)?;
-        match &self.files.backend {
-            FilesBackend::Preview { vfs, fixture, .. } => {
+        let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
+        match &self.fs.backend {
+            FsBackend::Fixture { fixture, fs, .. } => {
                 let method = match inventory {
                     GrantInventory::Bookmarks => "revokeBookmark",
                     GrantInventory::All => "revokeGrant",
                 };
                 let result = fixture.files_call(self.generation, method, || {
-                    let mut vfs = vfs.borrow_mut();
                     let removed = match inventory {
-                        GrantInventory::Bookmarks => vfs.revoke_bookmark(&token),
-                        GrantInventory::All => vfs.revoke_grant(&token),
+                        GrantInventory::Bookmarks => fs.revoke_workspace_grant(&token),
+                        GrantInventory::All => fs.revoke_grant(&token),
                     };
-                    Ok(FileCompletionValue::Bool(removed))
+                    Ok(WorkspaceValue::Bool(removed))
                 });
-                self.push_preview_completion(op_id, result);
+                self.queue_workspace_result(op_id, result);
             }
-            FilesBackend::Live { app_id, .. } => {
+            FsBackend::Live { app_id, .. } => {
                 let app_id = app_id.clone();
-                self.spawn_live_op(op_id, move || {
-                    let store = resolve_grant_store_path(&app_id)?;
-                    match inventory {
-                        GrantInventory::Bookmarks => revoke_workspace_grant(&store, &token),
-                        GrantInventory::All => revoke_grant(&store, &token),
-                    }
-                    .map(FileCompletionValue::Bool)
-                });
+                self.fs
+                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                        let store = resolve_grant_store_path(&app_id)?;
+                        match inventory {
+                            GrantInventory::Bookmarks => revoke_workspace_grant(&store, &token),
+                            GrantInventory::All => revoke_grant(&store, &token),
+                        }
+                        .map(WorkspaceValue::Bool)
+                    });
             }
         }
         Ok(req)
     }
 
     fn clear_file_grants<'js>(self: &Rc<Self>, ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
-        let (op_id, request) = self.create_file_request(ctx)?;
-        match &self.files.backend {
-            FilesBackend::Preview { vfs, fixture, .. } => {
+        let (op_id, cancelled, request) = self.create_workspace_request(ctx)?;
+        match &self.fs.backend {
+            FsBackend::Fixture { fixture, fs, .. } => {
                 let result = fixture.files_call(self.generation, "clearGrants", || {
-                    Ok(FileCompletionValue::Count(vfs.borrow_mut().clear_grants()))
+                    Ok(WorkspaceValue::Count(fs.clear_grants()))
                 });
-                self.push_preview_completion(op_id, result);
+                self.queue_workspace_result(op_id, result);
             }
-            FilesBackend::Live { app_id, .. } => {
+            FsBackend::Live { app_id, .. } => {
                 let app_id = app_id.clone();
-                self.spawn_live_op(op_id, move || {
-                    clear_grants(&resolve_grant_store_path(&app_id)?)
-                        .map(FileCompletionValue::Count)
-                });
+                self.fs
+                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                        clear_grants(&resolve_grant_store_path(&app_id)?)
+                            .map(WorkspaceValue::Count)
+                    });
             }
         }
         Ok(request)
@@ -1598,23 +1208,23 @@ impl Work {
         callback: Function<'js>,
     ) -> rquickjs::Result<Function<'js>> {
         self.require_creation(ctx)?;
-        if self.files.watchers.borrow().len() >= MAX_FS_WATCHERS {
+        if self.fs.workspace_watchers.borrow().len() >= MAX_WORKSPACE_WATCHERS {
             return Err(Exception::throw_range(
                 ctx,
                 "maximum active directory watcher limit reached",
             ));
         }
-        let handle_id = self.extract_brand(ctx, handle_val, Some(HandleKind::Dir))?;
-        let handle = self.lookup_handle(ctx, handle_id)?;
+        let handle_id = self.extract_workspace_brand(ctx, handle_val, Some(HandleKind::Dir))?;
+        let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         let (recursive, debounce_ms) = parse_watch_options(ctx, options_val)?;
-        let watcher_id = self.files.alloc_id(ctx)?;
+        let watcher_id = self.fs.alloc_id(ctx)?;
 
-        let watcher = match &self.files.backend {
-            FilesBackend::Preview { vfs, .. } => {
-                let pid = vfs.borrow_mut().add_watcher(&handle.path, recursive);
-                ActiveWatcher::Preview(pid)
+        let watcher = match &self.fs.backend {
+            FsBackend::Fixture { fs, .. } => {
+                let pid = fs.add_workspace_watcher(&handle.path, recursive, self.wake.clone());
+                WorkspaceWatcher::Fixture(pid)
             }
-            FilesBackend::Live { .. } => {
+            FsBackend::Live { .. } => {
                 let live = DirectoryWatcher::start(
                     PathBuf::from(&handle.path),
                     recursive,
@@ -1622,13 +1232,13 @@ impl Work {
                     self.wake.clone(),
                 )
                 .map_err(|err| throw_file_error(ctx, err.code, &err.message))?;
-                ActiveWatcher::Live(live)
+                WorkspaceWatcher::Live(live)
             }
         };
 
-        self.files.watchers.borrow_mut().insert(
+        self.fs.workspace_watchers.borrow_mut().insert(
             watcher_id,
-            WatcherEntry {
+            WorkspaceWatcherEntry {
                 watcher,
                 callback: Persistent::save(ctx, callback),
             },
@@ -1637,13 +1247,13 @@ impl Work {
         let weak = Rc::downgrade(self);
         Function::new(ctx.clone(), move || {
             if let Some(work) = weak.upgrade()
-                && let Some(entry) = work.files.watchers.borrow_mut().remove(&watcher_id)
+                && let Some(entry) = work.fs.workspace_watchers.borrow_mut().remove(&watcher_id)
             {
                 match entry.watcher {
-                    ActiveWatcher::Live(w) => w.stop(),
-                    ActiveWatcher::Preview(pid) => {
-                        if let FilesBackend::Preview { vfs, .. } = &work.files.backend {
-                            vfs.borrow_mut().remove_watcher(pid);
+                    WorkspaceWatcher::Live(w) => w.stop(),
+                    WorkspaceWatcher::Fixture(pid) => {
+                        if let Some(fs) = work.fs.fixture_fs() {
+                            fs.remove_workspace_watcher(pid);
                         }
                     }
                 }
@@ -1651,71 +1261,65 @@ impl Work {
         })
     }
 
-    pub(crate) fn settle_file_event<'js>(
+    pub(super) fn settle_workspace_done<'js>(
         self: &Rc<Self>,
         ctx: &Ctx<'js>,
-        event: FileEvent,
+        op_id: u64,
+        result: Result<WorkspaceValue, ServiceError>,
     ) -> rquickjs::Result<()> {
-        if self.mode.get() != Mode::Mounted {
+        let Some(slot) = self.fs.workspace_pending.borrow_mut().remove(&op_id) else {
             return Ok(());
-        }
-        match event {
-            FileEvent::Completion { op_id, result } => {
-                let Some(slot) = self.files.pending.borrow_mut().remove(&op_id) else {
-                    return Ok(());
-                };
-                self.settle_slot_with(ctx, slot, |work, ctx, _| match result {
-                    Ok(value) => {
-                        let js_val = match value {
-                            FileCompletionValue::Void => Value::new_undefined(ctx.clone()),
-                            FileCompletionValue::Bool(b) => b.into_js(ctx)?,
-                            FileCompletionValue::Count(count) => count.into_js(ctx)?,
-                            FileCompletionValue::Text(s) => {
-                                js_runtime::alloc_string(ctx, &s)?.into_value()
-                            }
-                            FileCompletionValue::Bytes(b) => {
-                                js_runtime::alloc_bytes(ctx, &b)?.into_value()
-                            }
-                            FileCompletionValue::Stat(s) => stat_to_js(ctx, s)?.into_value(),
-                            FileCompletionValue::DirEntries(entries) => {
-                                dir_entries_to_js(ctx, entries)?.into_value()
-                            }
-                            FileCompletionValue::Handle(None) => Value::new_null(ctx.clone()),
-                            FileCompletionValue::Handle(Some(h)) => {
-                                work.register_handle(ctx, h)?.into_value()
-                            }
-                            FileCompletionValue::BookmarkToken(tok) => tok.into_js(ctx)?,
-                            FileCompletionValue::Grants(list) => {
-                                grants_to_js(ctx, list)?.into_value()
-                            }
-                        };
-                        Ok(Settled::Resolve(js_val))
+        };
+        self.settle_slot_with(ctx, slot, |work, ctx, _| match result {
+            Ok(value) => {
+                let js_val = match value {
+                    WorkspaceValue::Void => Value::new_undefined(ctx.clone()),
+                    WorkspaceValue::Bool(b) => b.into_js(ctx)?,
+                    WorkspaceValue::Count(count) => count.into_js(ctx)?,
+                    WorkspaceValue::Text(s) => js_runtime::alloc_string(ctx, &s)?.into_value(),
+                    WorkspaceValue::Bytes(b) => js_runtime::alloc_bytes(ctx, &b)?.into_value(),
+                    WorkspaceValue::Stat(s) => stat_to_js(ctx, s)?.into_value(),
+                    WorkspaceValue::DirEntries(entries) => {
+                        dir_entries_to_js(ctx, entries)?.into_value()
                     }
-                    Err(err) => Ok(Settled::Reject {
-                        code: err.code,
-                        message: err.message,
-                    }),
-                })?;
-                Ok(())
-            }
-            FileEvent::Watch { watcher_id, events } => {
-                let callback = self
-                    .files
-                    .watchers
-                    .borrow()
-                    .get(&watcher_id)
-                    .map(|entry| entry.callback.clone());
-                let Some(callback) = callback else {
-                    return Ok(());
+                    WorkspaceValue::Handle(None) => Value::new_null(ctx.clone()),
+                    WorkspaceValue::Handle(Some(h)) => {
+                        work.register_workspace_handle(ctx, h)?.into_value()
+                    }
+                    WorkspaceValue::BookmarkToken(tok) => tok.into_js(ctx)?,
+                    WorkspaceValue::Grants(list) => grants_to_js(ctx, list)?.into_value(),
                 };
-                let js_events = watch_events_to_js(ctx, events)?;
-                callback.restore(ctx)?.call::<_, ()>((js_events,))
+                Ok(Settled::Resolve(js_val))
             }
-        }
+            Err(err) => Ok(Settled::Reject {
+                code: err.code,
+                message: err.message,
+            }),
+        })?;
+        Ok(())
+    }
+
+    pub(super) fn settle_workspace_watch<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        watcher_id: u64,
+        events: Vec<WatchEvent>,
+    ) -> rquickjs::Result<()> {
+        let callback = self
+            .fs
+            .workspace_watchers
+            .borrow()
+            .get(&watcher_id)
+            .map(|entry| entry.callback.clone());
+        let Some(callback) = callback else {
+            return Ok(());
+        };
+        let js_events = watch_events_to_js(ctx, events)?;
+        callback.restore(ctx)?.call::<_, ()>((js_events,))
     }
 }
 
-pub(super) fn throw_file_error(ctx: &Ctx<'_>, code: &str, message: &str) -> rquickjs::Error {
+pub(crate) fn throw_file_error(ctx: &Ctx<'_>, code: &str, message: &str) -> rquickjs::Error {
     match service_error(ctx, code, message) {
         Ok(err) => ctx.throw(err.into_value()),
         Err(err) => err,
@@ -1743,6 +1347,28 @@ pub(super) fn read_bounded_utf8(
     std::str::from_utf8(raw)
         .map(str::to_owned)
         .map_err(|_| Exception::throw_type(ctx, &format!("{label} contains invalid UTF-8")))
+}
+
+pub(crate) fn parse_array<'js, T, R>(
+    ctx: &Ctx<'js>,
+    array: &Array<'js>,
+    min: u32,
+    max: u32,
+    mut item: impl FnMut(T) -> rquickjs::Result<R>,
+) -> rquickjs::Result<Vec<R>>
+where
+    T: rquickjs::FromJs<'js>,
+{
+    let count: u32 = array.as_object().get("length")?;
+    if !(min..=max).contains(&count) {
+        return Err(Exception::throw_range(
+            ctx,
+            &format!("expected {min}..={max} entries"),
+        ));
+    }
+    (0..count as usize)
+        .map(|index| item(array.get(index)?))
+        .collect()
 }
 
 fn parse_optional_rel(ctx: &Ctx<'_>, val: Option<Value<'_>>) -> rquickjs::Result<Option<String>> {

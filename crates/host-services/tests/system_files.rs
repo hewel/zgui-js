@@ -6,9 +6,8 @@ use std::{
 };
 
 use host_services::{
-    files::FileMode,
+    fs::{EntryKind, FileMode, ReadOptions, Root, Scope},
     locale::LocaleContext,
-    system_files::{EntryKind, ReadOptions, Root, Scope},
 };
 
 struct Temp(PathBuf);
@@ -120,7 +119,7 @@ fn recursive_removal_unlinks_only_the_symlink() {
 
 #[test]
 fn recursive_removal_cancels_between_unlinks_in_one_tree() {
-    use host_services::system_files::{EntryRef, Job, run_job};
+    use host_services::fs::{EntryRef, Job, run_job};
     use std::sync::atomic::AtomicBool;
 
     let temp = Temp::new();
@@ -150,7 +149,7 @@ fn recursive_removal_cancels_between_unlinks_in_one_tree() {
 
 #[test]
 fn copy_streams_large_files_and_cancels_without_publishing_partial_data() {
-    use host_services::system_files::{EntryRef, Job, Progress, run_job};
+    use host_services::fs::{EntryRef, Job, Progress, run_job};
     use sha2::{Digest, Sha256};
     use std::{
         io::{Read, Write},
@@ -212,7 +211,7 @@ fn copy_streams_large_files_and_cancels_without_publishing_partial_data() {
 
 #[test]
 fn conflicting_transfer_pauses_before_any_overwrite() {
-    use host_services::system_files::{ConflictAction, ConflictResolution, EntryRef, Job, run_job};
+    use host_services::fs::{ConflictAction, ConflictResolution, EntryRef, Job, run_job};
     use std::sync::{atomic::AtomicBool, mpsc::sync_channel};
     let temp = Temp::new();
     fs::create_dir(temp.0.join("src")).unwrap();
@@ -275,7 +274,7 @@ fn conflicting_transfer_pauses_before_any_overwrite() {
 
 #[test]
 fn freedesktop_trash_publishes_info_and_restores_the_original_path() {
-    use host_services::system_files::{EntryRef, Job, JobResult, Trash, run_job};
+    use host_services::fs::{EntryRef, Job, JobResult, Trash, run_job};
     use std::sync::atomic::AtomicBool;
     let temp = Temp::new();
     let data_home = temp.0.join("data");
@@ -333,7 +332,7 @@ fn freedesktop_trash_publishes_info_and_restores_the_original_path() {
 
 #[test]
 fn freedesktop_thumbnail_matches_source_seconds() {
-    use host_services::system_files::{ThumbnailSize, cached_thumbnail, thumbnail_key};
+    use host_services::fs::{ThumbnailSize, cached_thumbnail, thumbnail_key};
     use std::os::unix::fs::MetadataExt;
 
     let temp = Temp::new();
@@ -384,7 +383,7 @@ fn freedesktop_thumbnail_matches_source_seconds() {
 
 #[test]
 fn copy_overwrite_cannot_destroy_a_source_ancestor() {
-    use host_services::system_files::{ConflictAction, ConflictResolution, EntryRef, Job, run_job};
+    use host_services::fs::{ConflictAction, ConflictResolution, EntryRef, Job, run_job};
     use std::sync::atomic::AtomicBool;
     let temp = Temp::new();
     fs::create_dir_all(temp.0.join("same/same")).unwrap();
@@ -418,7 +417,7 @@ fn copy_overwrite_cannot_destroy_a_source_ancestor() {
 
 #[test]
 fn unsafe_home_trash_is_unavailable_without_deleting_source() {
-    use host_services::system_files::{EntryRef, Job, Trash, run_job};
+    use host_services::fs::{EntryRef, Job, Trash, run_job};
     use std::sync::atomic::AtomicBool;
     let temp = Temp::new();
     let data_home = temp.0.join("data");
@@ -467,7 +466,7 @@ fn cross_device_destination(from: &Temp) -> Option<Temp> {
 
 #[test]
 fn cross_device_move_streams_and_preserves_mode_and_mtime() {
-    use host_services::system_files::{EntryRef, Job, run_job};
+    use host_services::fs::{EntryRef, Job, run_job};
     use std::{
         os::unix::fs::{MetadataExt, PermissionsExt},
         sync::atomic::AtomicBool,
@@ -511,7 +510,7 @@ fn cross_device_move_streams_and_preserves_mode_and_mtime() {
 
 #[test]
 fn cross_device_move_preserves_a_modified_source_file() {
-    use host_services::system_files::{EntryRef, Job, run_job};
+    use host_services::fs::{EntryRef, Job, run_job};
     use std::{fs::FileTimes, sync::atomic::AtomicBool, time::SystemTime};
 
     let from = Temp::new();
@@ -547,7 +546,7 @@ fn cross_device_move_preserves_a_modified_source_file() {
 
 #[test]
 fn cross_device_directory_move_preserves_entries_added_after_copying_a_subdirectory() {
-    use host_services::system_files::{EntryRef, Job, run_job};
+    use host_services::fs::{EntryRef, Job, run_job};
     use std::sync::atomic::AtomicBool;
 
     let from = Temp::new();
@@ -668,11 +667,11 @@ fn authorized_regular_input_has_fresh_offsets_and_bounded_reads() {
     );
 }
 
-fn rename_items(pairs: &[(&str, &str)]) -> Vec<host_services::system_files::RenameItem> {
+fn rename_items(pairs: &[(&str, &str)]) -> Vec<host_services::fs::RenameItem> {
     pairs
         .iter()
         .map(
-            |(source, destination)| host_services::system_files::RenameItem {
+            |(source, destination)| host_services::fs::RenameItem {
                 source_name: (*source).into(),
                 destination_name: (*destination).into(),
             },
@@ -682,7 +681,7 @@ fn rename_items(pairs: &[(&str, &str)]) -> Vec<host_services::system_files::Rena
 
 #[test]
 fn rename_cycles_and_case_changes_use_only_same_parent_basenames() {
-    use host_services::system_files::{EntryRef, Job, JobResult, RenameOutcome, run_job};
+    use host_services::fs::{EntryRef, Job, JobResult, RenameOutcome, run_job};
     use std::sync::atomic::AtomicBool;
     let temp = Temp::new();
     fs::write(temp.0.join("a"), b"A").unwrap();
@@ -733,7 +732,7 @@ fn rename_cycles_and_case_changes_use_only_same_parent_basenames() {
 
 #[test]
 fn late_rename_collision_rolls_back_publications_and_preserves_external_backup() {
-    use host_services::system_files::{
+    use host_services::fs::{
         ConflictAction, ConflictResolution, EntryRef, Job, JobResult, RenameOutcome, run_job,
     };
     use std::sync::atomic::AtomicBool;
@@ -785,7 +784,7 @@ fn late_rename_collision_rolls_back_publications_and_preserves_external_backup()
 
 #[test]
 fn watch_reports_encoded_immediate_names_and_invalidates_the_original_directory() {
-    use host_services::system_files::SystemDirectoryWatcher;
+    use host_services::fs::SystemDirectoryWatcher;
     use std::{
         ffi::OsStr,
         os::unix::ffi::OsStrExt,
@@ -818,7 +817,7 @@ fn watch_reports_encoded_immediate_names_and_invalidates_the_original_directory(
         fs::write(watched.join(OsStr::from_bytes(b"bad-\xff")), b"visible").unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         let await_batch =
-            |accept: &dyn Fn(&host_services::system_files::SystemWatchBatch) -> bool| {
+            |accept: &dyn Fn(&host_services::fs::SystemWatchBatch) -> bool| {
                 loop {
                     if let Some(batch) = watch.try_recv() {
                         assert!(batch.events.iter().all(|event| !event.path.contains('/')));
@@ -848,22 +847,24 @@ fn watch_reports_encoded_immediate_names_and_invalidates_the_original_directory(
 
 #[test]
 fn preview_keeps_seeded_bytes_across_rename_and_coalesces_scripted_watch_overflow() {
-    use host_services::{
-        files::{WatchEvent, WatchEventKind},
-        system_files::{
-            ConflictResolution, EntryRef, Job, JobResult, PreviewSystemFiles, RenameOutcome,
-            SystemWatchBatch,
-        },
+    use host_services::fs::{
+        ConflictResolution, EntryRef, FixtureFs, Job, JobResult, RenameOutcome, SystemWatchBatch,
+        WatchEvent, WatchEventKind,
     };
     use std::{
         path::Path,
         sync::{Arc, atomic::AtomicBool},
     };
     let root = Path::new("/fixture");
-    let mut preview = PreviewSystemFiles::default();
-    preview.seed_file_bytes(&root.join("row"), Arc::from(b"hello".as_slice()));
-    preview.seed_file(&root.join("large"), 1 << 40);
-    let scope = Scope::new(preview.open(root, FileMode::ReadWrite).unwrap());
+    let mut builder = FixtureFs::builder();
+    builder
+        .seed_file_bytes(&root.join("row"), Arc::from(b"hello".as_slice()))
+        .unwrap();
+    builder
+        .seed_generated_file(&root.join("large"), 1 << 40)
+        .unwrap();
+    let preview = builder.build();
+    let scope = Scope::new(preview.open_system(root, FileMode::ReadWrite).unwrap());
     let entry = |name: &str| EntryRef::new(scope.clone(), name.into());
     assert_eq!(
         preview.read_file_text(&entry("row"), 4).unwrap_err().code,

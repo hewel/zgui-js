@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{
     fs::File,
     io::{self, Read},
@@ -5,7 +7,7 @@ use std::{
 };
 
 use super::Scope;
-use crate::{ServiceError, files::map_io_error};
+use crate::{ServiceError, fs::workspace::map_io_error};
 
 impl Scope {
     /// Read the entire regular file as UTF-8 on the caller's I/O worker.
@@ -51,7 +53,7 @@ impl Scope {
     }
 }
 
-pub(super) fn check_range(offset: u64, max_bytes: usize) -> Result<(), ServiceError> {
+pub(crate) fn check_range(offset: u64, max_bytes: usize) -> Result<(), ServiceError> {
     if offset.saturating_add(max_bytes.saturating_sub(1) as u64) > i64::MAX as u64 {
         return Err(ServiceError::new(
             "InvalidOffset",
@@ -61,11 +63,11 @@ pub(super) fn check_range(offset: u64, max_bytes: usize) -> Result<(), ServiceEr
     Ok(())
 }
 
-pub(super) fn decode_text(bytes: Vec<u8>) -> Result<String, ServiceError> {
+pub(crate) fn decode_text(bytes: Vec<u8>) -> Result<String, ServiceError> {
     String::from_utf8(bytes)
         .map_err(|_| ServiceError::new("InvalidUtf8", "file is not valid UTF-8"))
 }
 
-pub(super) fn too_large() -> ServiceError {
+pub(crate) fn too_large() -> ServiceError {
     ServiceError::new("TooLarge", "file exceeds the requested byte limit")
 }

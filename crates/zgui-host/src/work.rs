@@ -33,21 +33,20 @@ use zgui::{
 mod clipboard;
 mod coordinator;
 mod external;
-mod files;
 mod fonts;
+mod fs;
 mod invocation;
 mod locale;
 mod network;
 mod node_capture;
 mod sqlite;
-mod system_files;
 mod workers;
 
 use coordinator::{
     CancelOrigin, ClockTag, ImageLedger, ImagePool, PromiseSlot, PromiseSlots, SlotSpec,
 };
 pub(crate) use coordinator::{StopStage, WorkPhase};
-pub(crate) use files::DroppedEntries;
+pub(crate) use fs::DroppedEntries;
 pub(crate) use invocation::Launch;
 pub(crate) use node_capture::{CaptureTargetError, ResolvedCaptureTarget};
 pub(crate) use workers::WorkerStep;
@@ -133,12 +132,11 @@ pub(crate) struct Work {
     clipboard: clipboard::ClipboardState,
     fonts: fonts::FontsState,
     node_capture: node_capture::NodeCaptureState,
-    files: files::FilesState,
+    fs: fs::FsCoordinator,
     invocations: invocation::Invocations,
     locale: host_services::locale::LocaleContext,
     network: network::NetworkState,
     sqlite: sqlite::SqliteState,
-    system_files: system_files::SystemFilesState,
     workers: workers::WorkersState,
     external: external::External,
     resolved: ResolvedCapabilities,
@@ -200,18 +198,10 @@ impl Work {
             allow_offscreen_capture,
             offscreen_capture_supported,
         );
-        let files = files::FilesState::new(
+        let fs = fs::FsCoordinator::new(
             package.as_deref(),
             capabilities.files.workspace_grant_ceiling(),
-            &assets,
-            wake.clone(),
-        );
-        let system_files = system_files::SystemFilesState::new(
             capabilities.system_files.clone(),
-            package.as_ref().map_or_else(
-                || "zgui-app".to_owned(),
-                |package| package.manifest.id.clone(),
-            ),
             &assets,
         );
         let invocations = invocation::Invocations::new(&assets, launch);
@@ -243,13 +233,12 @@ impl Work {
             clipboard: clipboard::ClipboardState::new(allow_clipboard_read),
             fonts,
             node_capture,
-            files,
+            fs,
             invocations,
             locale,
             network,
             sqlite,
             workers,
-            system_files,
             external,
             resolved,
             error_stack_getter: RefCell::new(None),
@@ -544,7 +533,7 @@ impl Work {
         self.mode.get() == Mode::Mounted
             && self
                 .slots
-                .has_inflight_wall_clock(self.system_files.has_preview_worker())
+                .has_inflight_wall_clock(self.fs.has_preview_worker())
     }
 
     /// Owner-visible backlog. Live worker mailboxes contribute once an event
@@ -578,8 +567,7 @@ impl Work {
     fn service_resources(&self) -> ResourceCounts {
         let external = self.external.counts();
         let sqlite = self.sqlite.counts();
-        let files = self.files.counts();
-        let system_files = self.system_files.counts(&self.slots);
+        let fs = self.fs.counts(&self.slots);
         let network = self.network.counts();
         ResourceCounts {
             image_handles: self.image_blobs.len(),
@@ -590,12 +578,12 @@ impl Work {
             control_listeners: external.listeners,
             sqlite_databases: sqlite.databases,
             sqlite_transactions: sqlite.transactions,
-            file_handles: files.handles,
-            fs_watchers: files.watchers,
-            system_file_handles: system_files.handles,
-            file_jobs: system_files.jobs,
-            file_conflicts: system_files.conflicts,
-            volume_watchers: system_files.watchers,
+            file_handles: fs.workspace_handles,
+            fs_watchers: fs.workspace_watchers,
+            system_file_handles: fs.system_handles,
+            file_jobs: fs.file_jobs,
+            file_conflicts: fs.file_conflicts,
+            volume_watchers: fs.volume_watchers,
             http_requests: network.http_requests,
             event_streams: network.event_streams,
             web_sockets: network.web_sockets,
@@ -795,8 +783,7 @@ impl Work {
         self.install_clipboard(&services)?;
         self.install_fonts(&services)?;
         self.install_node_capture(&services)?;
-        self.install_files(&services)?;
-        self.install_system_files(&services)?;
+        self.install_fs(&services)?;
         self.install_invocations(&services)?;
         self.install_locale(&services)?;
         self.install_network(&services)?;

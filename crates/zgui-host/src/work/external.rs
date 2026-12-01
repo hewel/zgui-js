@@ -1,6 +1,5 @@
 //! Session-owned external endpoints and their bounded Bridge-turn deliveries.
-use super::files::throw_file_error;
-use super::system_files::{DescriptorInput, parse_array};
+use super::fs::{CommandFdBatch, HandoffBatch, parse_array, throw_file_error};
 use super::{
     Mode, Work,
     coordinator::{ClockTag, ImagePool, PromiseSlot, SlotSpec},
@@ -9,15 +8,15 @@ use super::{
 use crate::{
     assets::{
         AssetError, AssetSource,
-        fixture::{DescriptorHandoff, ExternalDelivery, FixtureRuntime, LogicalDescriptor},
+        fixture::{DescriptorHandoff, ExternalDelivery, FixtureRuntime},
     },
     package::Package,
 };
 use host_services::{
     ServiceError, command,
     control::{Inbound, MAX_REPLY_BYTES},
-    system_files::DescriptorRole,
-    unix_socket::{self, Framing, HandoffDescriptorRole},
+    fs::DescriptorRole,
+    unix_socket::{self, Framing},
 };
 use rquickjs::{
     Array, Ctx, Exception, Function, Object, Persistent, Value,
@@ -715,29 +714,12 @@ impl Work {
                 "descriptor handoff header exceeds the frame limit",
             ));
         }
-        let descriptors = self.descriptors(ctx, specs)?;
-        match endpoint {
-            Endpoint::Live(socket) => {
-                let descriptors = descriptors
-                    .into_iter()
-                    .map(|(input, role)| {
-                        let DescriptorInput::Live(fd) = input else {
-                            unreachable!("live descriptor admission")
-                        };
-                        let role = match role {
-                            DescriptorRole::RegularInput => HandoffDescriptorRole::RegularInput,
-                            DescriptorRole::ArchiveDestinationDir => {
-                                HandoffDescriptorRole::ArchiveDestinationDir
-                            }
-                        };
-                        (fd, role)
-                    })
-                    .collect();
-                socket
-                    .send_handoff(header_json.to_owned(), descriptors)
-                    .map_err(|error| thrown(ctx, &error))
-            }
-            Endpoint::Fixture => {
+        let batch = self.open_socket_handoff(ctx, specs)?;
+        match (endpoint, batch) {
+            (Endpoint::Live(socket), HandoffBatch::Live(descriptors)) => socket
+                .send_handoff(header_json.to_owned(), descriptors)
+                .map_err(|error| thrown(ctx, &error)),
+            (Endpoint::Fixture, HandoffBatch::Fixture(descriptors)) => {
                 if serde_json::from_str::<serde::de::IgnoredAny>(header_json).is_err() {
                     return Err(throw_file_error(
                         ctx,
@@ -745,15 +727,6 @@ impl Work {
                         "handoff header is not valid JSON",
                     ));
                 }
-                let descriptors = descriptors
-                    .into_iter()
-                    .map(|(input, role)| {
-                        let DescriptorInput::Fixture(logical_path) = input else {
-                            unreachable!("fixture descriptor admission")
-                        };
-                        LogicalDescriptor { role, logical_path }
-                    })
-                    .collect();
                 self.external
                     .fixture
                     .as_ref()
@@ -767,6 +740,11 @@ impl Work {
                     )
                     .map_err(|error| self.asset_error(ctx, AssetError::Contract(error)))
             }
+            _ => Err(throw_file_error(
+                ctx,
+                "InvalidState",
+                "socket endpoint mode does not match filesystem backend",
+            )),
         }
     }
 
@@ -897,20 +875,19 @@ impl Work {
         } else {
             command::Mode::Buffered
         };
-        let mut specs = Vec::new();
+        let mut sources = Vec::new();
         if let Some(settings) = settings {
             let fds: Value = settings.get("fds")?;
             if !fds.is_undefined() {
                 let fds = fds
                     .into_array()
                     .ok_or_else(|| Exception::throw_type(ctx, "command fds must be an array"))?;
-                specs = parse_array(ctx, &fds, 0, command::MAX_INPUT_FDS as u32, |value| {
-                    let role = DescriptorRole::RegularInput;
-                    Ok((self.parse_descriptor_source(ctx, value, role)?, role))
+                sources = parse_array(ctx, &fds, 0, command::MAX_INPUT_FDS as u32, |value| {
+                    self.parse_descriptor_source(ctx, value, DescriptorRole::RegularInput)
                 })?;
             }
         }
-        if !specs.is_empty()
+        if !sources.is_empty()
             && !self
                 .external
                 .capabilities
@@ -941,32 +918,17 @@ impl Work {
                 "command registration limit reached",
             ));
         }
-        let descriptors = self.descriptors(ctx, specs)?;
-        let endpoint = if let Some(fixture) = &self.external.fixture {
-            let paths: Vec<_> = descriptors
-                .into_iter()
-                .map(|(input, _)| {
-                    let DescriptorInput::Fixture(path) = input else {
-                        unreachable!("fixture command admission")
-                    };
-                    path
-                })
-                .collect();
-            fixture
-                .spawn_command(self.generation, id, program, &args, mode, &paths)
-                .map_err(|error| self.asset_error(ctx, AssetError::Contract(error)))?;
-            Endpoint::Fixture
-        } else {
-            let fds = descriptors
-                .into_iter()
-                .map(|(input, _)| {
-                    let DescriptorInput::Live(fd) = input else {
-                        unreachable!("live command admission")
-                    };
-                    fd
-                })
-                .collect();
-            Endpoint::Live(
+        let endpoint = match (
+            &self.external.fixture,
+            self.open_command_input_fds(ctx, sources)?,
+        ) {
+            (Some(fixture), CommandFdBatch::Fixture(paths)) => {
+                fixture
+                    .spawn_command(self.generation, id, program, &args, mode, &paths)
+                    .map_err(|error| self.asset_error(ctx, AssetError::Contract(error)))?;
+                Endpoint::Fixture
+            }
+            (None, CommandFdBatch::Live(fds)) => Endpoint::Live(
                 command::Process::spawn_with_fds(
                     program.to_owned(),
                     args,
@@ -975,7 +937,14 @@ impl Work {
                     self.wake.clone(),
                 )
                 .map_err(|error| thrown(ctx, &error.into()))?,
-            )
+            ),
+            _ => {
+                return Err(throw_file_error(
+                    ctx,
+                    "InvalidState",
+                    "command backend does not match filesystem backend",
+                ));
+            }
         };
         let object = Object::new(ctx.clone())?;
         let cancel = self.zero_arg_handle(ctx, id)?;

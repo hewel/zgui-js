@@ -171,7 +171,7 @@ crate::schema::object_struct! {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FileDirectoryGrant {
     pub path: String,
-    pub mode: host_services::files::FileMode,
+    pub mode: host_services::fs::FileMode,
 }
 }
 
@@ -227,7 +227,7 @@ impl SystemFilesCapabilities {
                 self.directories.iter().any(|grant| {
                     grant.path == wanted.path
                         && (grant.mode == wanted.mode
-                            || grant.mode == host_services::files::FileMode::ReadWrite)
+                            || grant.mode == host_services::fs::FileMode::ReadWrite)
                 })
             })
     }
@@ -259,8 +259,8 @@ impl FilesCapabilities {
 
     pub(crate) fn workspace_grant_ceiling(
         &self,
-    ) -> host_services::files::grants::WorkspaceGrantCeiling {
-        use host_services::files::grants::WorkspaceGrantCeiling;
+    ) -> host_services::fs::WorkspaceGrantCeiling {
+        use host_services::fs::WorkspaceGrantCeiling;
         if !self.allow_bookmarks {
             WorkspaceGrantCeiling::Disabled
         } else if self.read_only_grants {
@@ -628,7 +628,7 @@ impl Capabilities {
                 self.files.directories.iter().any(|grant| {
                     grant.path == wanted.path
                         && (grant.mode == wanted.mode
-                            || grant.mode == host_services::files::FileMode::ReadWrite)
+                            || grant.mode == host_services::fs::FileMode::ReadWrite)
                 })
             })
             && self.descriptor_handoff.covers(&other.descriptor_handoff)
@@ -672,8 +672,8 @@ impl Capabilities {
             .chain(&overlay.files.directories)
         {
             let entry = file_dirs.entry(grant.path.clone()).or_insert(grant.mode);
-            if matches!(grant.mode, host_services::files::FileMode::ReadWrite) {
-                *entry = host_services::files::FileMode::ReadWrite;
+            if matches!(grant.mode, host_services::fs::FileMode::ReadWrite) {
+                *entry = host_services::fs::FileMode::ReadWrite;
             }
         }
         let network = if overlay.network.is_empty() {
@@ -3107,7 +3107,7 @@ mod tests {
                 files: FilesCapabilities {
                     directories: vec![FileDirectoryGrant {
                         path: "$XDG_DATA_HOME/app".into(),
-                        mode: host_services::files::FileMode::ReadWrite,
+                        mode: host_services::fs::FileMode::ReadWrite,
                     }],
                     ..Default::default()
                 },
@@ -3116,7 +3116,7 @@ mod tests {
                     write: true,
                     directories: vec![FileDirectoryGrant {
                         path: "$HOME".into(),
-                        mode: host_services::files::FileMode::ReadWrite,
+                        mode: host_services::fs::FileMode::ReadWrite,
                     }],
                     ..Default::default()
                 },

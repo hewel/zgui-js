@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use host_services::files::FileMode;
+use host_services::fs::FileMode;
 
 use crate::{
     assets::ContractFailure,
@@ -554,7 +554,7 @@ mod tests {
     #[test]
     fn live_file_directories_keep_declarations_modes_and_skip_missing_roots() {
         use crate::package::{FileDirectoryGrant, FilesCapabilities};
-        use host_services::files::FileMode;
+        use host_services::fs::FileMode;
 
         let declarations = Capabilities {
             files: FilesCapabilities {

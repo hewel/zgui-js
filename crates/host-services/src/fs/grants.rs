@@ -16,78 +16,15 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     ServiceError,
-    files::{FileMode, HandleKind, atomic_write_bytes, map_io_error},
+    fs::{
+        authority::{FileMode, GrantKind, HandleKind, PersistableGrant, WorkspaceGrantCeiling},
+        workspace::{atomic_write_bytes, map_io_error},
+    },
     sqlite::is_safe_app_id,
 };
 
 pub const MAX_GRANTS_PER_APP: usize = 256;
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-/// Persistent filesystem authority, distinct from the kind of live handle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum GrantKind {
-    WorkspaceFile,
-    WorkspaceDir,
-    SystemDir,
-}
-
-impl From<HandleKind> for GrantKind {
-    fn from(kind: HandleKind) -> Self {
-        match kind {
-            HandleKind::File => Self::WorkspaceFile,
-            HandleKind::Dir => Self::WorkspaceDir,
-        }
-    }
-}
-
-impl GrantKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::WorkspaceFile => "workspace-file",
-            Self::WorkspaceDir => "workspace-dir",
-            Self::SystemDir => "system-dir",
-        }
-    }
-
-    pub const fn workspace_kind(self) -> Option<HandleKind> {
-        match self {
-            Self::WorkspaceFile => Some(HandleKind::File),
-            Self::WorkspaceDir => Some(HandleKind::Dir),
-            Self::SystemDir => None,
-        }
-    }
-}
-
-/// The active package's maximum authority for persisted workspace handles.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WorkspaceGrantCeiling {
-    Disabled,
-    ReadOnly,
-    #[default]
-    ReadWrite,
-}
-
-impl WorkspaceGrantCeiling {
-    /// Check authority before materializing a handle or persisting a new grant.
-    pub fn authorize(self, kind: GrantKind, mode: FileMode) -> Result<HandleKind, ServiceError> {
-        match kind.workspace_kind() {
-            Some(kind)
-                if match self {
-                    Self::ReadWrite => true,
-                    Self::ReadOnly => !mode.can_write(),
-                    Self::Disabled => false,
-                } =>
-            {
-                Ok(kind)
-            }
-            _ => Err(ServiceError::new(
-                "E_CAPABILITY",
-                "grant exceeds the package workspace grant capability",
-            )),
-        }
-    }
-}
 
 /// Serialized persistent grant record isolated per `appId`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,14 +232,15 @@ fn save_grant_file(store_path: &Path, data: &mut GrantFile) -> Result<(), Servic
     atomic_write_bytes(store_path, &bytes, Some(0o600))
 }
 
-/// Persists a filesystem grant, returning its opaque token and metadata.
+/// Persists a pre-authorized filesystem grant, returning its opaque token and metadata.
 pub fn persist_grant(
     store_path: &Path,
     app_id: &str,
-    kind: impl Into<GrantKind>,
-    canonical_path: &Path,
-    mode: FileMode,
+    grant: PersistableGrant<'_>,
 ) -> Result<GrantRecord, ServiceError> {
+    let kind = grant.kind();
+    let canonical_path = grant.path();
+    let mode = grant.mode();
     let parent = grant_parent(store_path)?;
     fs::DirBuilder::new()
         .recursive(true)
@@ -312,9 +250,11 @@ pub fn persist_grant(
     let _lock = lock_grant_directory(parent)?
         .ok_or_else(|| ServiceError::new("NotFound", "grant store directory disappeared"))?;
     let mut file = load_grant_file(store_path)?;
-    let kind = kind.into();
     if kind == GrantKind::SystemDir && canonical_path.to_str().is_none() {
-        return Err(ServiceError::new("InvalidPath", "system grants require a UTF-8 root path"));
+        return Err(ServiceError::new(
+            "InvalidPath",
+            "system grants require a UTF-8 root path",
+        ));
     }
     let path_str = canonical_path.to_string_lossy();
     let index = if let Some((index, _)) = matching_grant(&mut file.grants, kind, &path_str, mode) {
@@ -527,9 +467,9 @@ mod tests {
         let rec = persist_grant(
             &app_a,
             "app-a",
-            HandleKind::Dir,
-            target,
-            FileMode::ReadWrite,
+            WorkspaceGrantCeiling::ReadWrite
+                .authorize_persist(HandleKind::Dir, target, FileMode::ReadWrite)
+                .unwrap(),
         )
         .expect("persist grant");
         assert_eq!(rec.token.len(), 32);
@@ -567,12 +507,26 @@ mod tests {
         let app_a = dir.join("app-a.json");
         let app_b = dir.join("app-b.json");
         assert_eq!(clear_grants(&app_a).unwrap(), 0);
-        let workspace =
-            persist_grant(&app_a, "app-a", HandleKind::Dir, &dir, FileMode::Read).unwrap();
-        let system =
-            persist_grant(&app_a, "app-a", GrantKind::SystemDir, &dir, FileMode::Read).unwrap();
-        let other =
-            persist_grant(&app_b, "app-b", GrantKind::SystemDir, &dir, FileMode::Read).unwrap();
+        let workspace = persist_grant(
+            &app_a,
+            "app-a",
+            WorkspaceGrantCeiling::ReadWrite
+                .authorize_persist(HandleKind::Dir, &dir, FileMode::Read)
+                .unwrap(),
+        )
+        .unwrap();
+        let system = persist_grant(
+            &app_a,
+            "app-a",
+            PersistableGrant::new_system(&dir, FileMode::Read),
+        )
+        .unwrap();
+        let other = persist_grant(
+            &app_b,
+            "app-b",
+            PersistableGrant::new_system(&dir, FileMode::Read),
+        )
+        .unwrap();
         assert_eq!(clear_grants(&app_a).unwrap(), 2);
         assert_eq!(clear_grants(&app_a).unwrap(), 0);
         assert!(list_grants(&app_a).unwrap().is_empty());
@@ -592,26 +546,46 @@ mod tests {
         let store = dir.join("app.json");
         for i in 0..256 {
             let target = dir.join(i.to_string());
-            persist_grant(&store, "app", HandleKind::File, &target, FileMode::Read).unwrap();
+            persist_grant(
+                &store,
+                "app",
+                WorkspaceGrantCeiling::ReadWrite
+                    .authorize_persist(HandleKind::File, &target, FileMode::Read)
+                    .unwrap(),
+            )
+            .unwrap();
         }
         let extra = dir.join("overflow");
         assert_eq!(
-            persist_grant(&store, "app", HandleKind::File, &extra, FileMode::Read)
-                .unwrap_err()
-                .code,
+            persist_grant(
+                &store,
+                "app",
+                WorkspaceGrantCeiling::ReadWrite
+                    .authorize_persist(HandleKind::File, &extra, FileMode::Read)
+                    .unwrap(),
+            )
+            .unwrap_err()
+            .code,
             "E_LIMIT"
         );
         let first = persist_grant(
             &store,
             "app",
-            HandleKind::File,
-            &dir.join("0"),
-            FileMode::ReadWrite,
+            WorkspaceGrantCeiling::ReadWrite
+                .authorize_persist(HandleKind::File, &dir.join("0"), FileMode::ReadWrite)
+                .unwrap(),
         )
         .unwrap();
         assert_eq!(list_grants(&store).unwrap().len(), 256);
         assert!(revoke_grant(&store, &first.token).unwrap());
-        persist_grant(&store, "app", HandleKind::File, &extra, FileMode::Read).unwrap();
+        persist_grant(
+            &store,
+            "app",
+            WorkspaceGrantCeiling::ReadWrite
+                .authorize_persist(HandleKind::File, &extra, FileMode::Read)
+                .unwrap(),
+        )
+        .unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 }

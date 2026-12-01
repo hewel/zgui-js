@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{
     collections::BTreeMap,
     path::Path,
@@ -14,7 +16,7 @@ use super::{
 };
 use crate::{
     ServiceError,
-    files::{
+    fs::workspace::{
         MAX_WATCH_DEBOUNCE_MS, MIN_WATCH_DEBOUNCE_MS, WatchEvent, WatchEventKind, map_io_error,
     },
 };
@@ -41,7 +43,7 @@ pub struct SystemDirectoryWatcher {
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
-pub(super) struct WatchPort {
+pub(crate) struct WatchPort {
     state: Mutex<State>,
     signal: Condvar,
     wake: Wake,
@@ -198,7 +200,7 @@ impl SystemDirectoryWatcher {
         self.port.signal.notify_one();
     }
 
-    pub(super) fn preview(wake: Wake) -> (Self, Weak<WatchPort>) {
+    pub(crate) fn preview(wake: Wake) -> (Self, Weak<WatchPort>) {
         let port = Arc::new(WatchPort::new(wake));
         let feed = Arc::downgrade(&port);
         (Self { port }, feed)
@@ -296,7 +298,7 @@ impl WatchPort {
         }
     }
 
-    pub(super) fn publish_preview(&self, batch: &SystemWatchBatch) {
+    pub(crate) fn publish_preview(&self, batch: &SystemWatchBatch) {
         if batch.events.is_empty() && !batch.rescan && !batch.invalidated {
             return;
         }

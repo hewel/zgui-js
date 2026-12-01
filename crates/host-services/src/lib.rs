@@ -17,12 +17,11 @@
 pub mod command;
 pub mod compute_worker;
 pub mod control;
-pub mod files;
 pub mod frame_stream;
+pub mod fs;
 pub mod locale;
 pub mod network;
 pub mod sqlite;
-pub mod system_files;
 pub mod unix_socket;
 mod worker;
 
@@ -33,7 +32,9 @@ const _: () = {
     assert_send::<compute_worker::WorkerSessionMemoryBudget>();
     assert_send::<control::Inbound>();
     assert_send::<control::Listener>();
-    assert_send::<files::watcher::DirectoryWatcher>();
+    assert_send::<fs::DirectoryWatcher>();
+    assert_send::<fs::FixtureFs>();
+    assert_send::<fs::SystemDirectoryWatcher>();
     assert_send::<network::EventStreamHandle>();
     assert_send::<network::HttpHandle>();
     assert_send::<network::NetworkRuntime>();
@@ -46,7 +47,7 @@ const _: () = {
 use std::{
     error::Error,
     fmt,
-    fs::{self, File},
+    fs::File,
     io::{self, Read},
     path::{Component, Path, PathBuf},
     sync::{
@@ -232,7 +233,7 @@ fn read_text_asset(root: &Path, path: &str, max_bytes: usize) -> Result<String, 
     let mut parts = path.split('/').peekable();
     while let Some(part) = parts.next() {
         target.push(part);
-        let metadata = fs::symlink_metadata(&target)?;
+        let metadata = std::fs::symlink_metadata(&target)?;
         if metadata.file_type().is_symlink() {
             return Err(ServiceError::new(
                 "InvalidPath",

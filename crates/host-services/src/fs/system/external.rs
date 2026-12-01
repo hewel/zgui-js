@@ -1,6 +1,6 @@
+#![forbid(unsafe_code)]
+
 use std::{
-    io,
-    os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
     sync::{
         LazyLock,
@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use crate::ServiceError;
+use crate::{ServiceError, fs::sys};
 
 /// Admit only explicit HTTP(S) and mailto URLs, never an arbitrary command or file URI.
 pub fn external_url(value: &str) -> Result<String, ServiceError> {
@@ -74,17 +74,7 @@ pub fn launch_external(uri: &str, activation_token: Option<&str>) -> Result<(), 
     if let Some(token) = activation_token {
         command.env("XDG_ACTIVATION_TOKEN", token);
     }
-    // SAFETY: the pre-exec hook uses only the async-signal-safe setsid syscall.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        });
-    }
-    let child = command.spawn()?;
+    let child = sys::spawn_detached(&mut command)?;
     if let Err(mpsc::SendError(mut child)) = reaper.send(child) {
         let _ = child.kill();
         let _ = child.wait();

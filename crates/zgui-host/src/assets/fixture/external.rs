@@ -11,7 +11,7 @@ use crate::{
 };
 use host_services::{
     command, control,
-    system_files::{DescriptorRole, valid_preview_path},
+    fs::{DescriptorRole, valid_preview_path},
     unix_socket,
 };
 use serde::{Deserialize, Serialize};

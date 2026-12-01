@@ -14,7 +14,7 @@ use zbus::{
 
 use crate::{
     ServiceError,
-    files::{DialogFilter, DialogOptions},
+    fs::workspace::{DialogFilter, DialogOptions},
 };
 
 const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::{OsStr, OsString},
@@ -15,7 +17,7 @@ use super::{
     jobs::{Run, alternate_name, append_name, remove_tree},
     path::{decode_relative, encode_name, fd_path},
 };
-use crate::{ServiceError, files::map_io_error};
+use crate::{ServiceError, fs::workspace::map_io_error};
 
 /// A same-parent rename from and to a reversible encoded basename.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -59,12 +61,12 @@ pub struct RenameReport {
     pub items: Vec<RenameItemResult>,
 }
 
-pub(super) struct Snapshot<T> {
+pub(crate) struct Snapshot<T> {
     pub actual_name: OsString,
     pub token: T,
 }
 
-pub(super) struct Planned<T> {
+pub(crate) struct Planned<T> {
     pub source: OsString,
     pub destination: OsString,
     pub original: Option<Snapshot<T>>,
@@ -72,14 +74,14 @@ pub(super) struct Planned<T> {
     pub active: bool,
 }
 
-pub(super) struct Plan<T> {
+pub(crate) struct Plan<T> {
     pub entries: Vec<Planned<T>>,
     pub report: RenameReport,
     reserved: BTreeSet<OsString>,
 }
 
 /// Decode one basename; the same encoding is used in listings and watch batches.
-pub(super) fn basename(name: &str) -> Result<OsString, ServiceError> {
+pub(crate) fn basename(name: &str) -> Result<OsString, ServiceError> {
     if name.is_empty() || name.contains('/') {
         return Err(invalid_names());
     }
@@ -94,7 +96,7 @@ fn invalid_names() -> ServiceError {
 }
 
 impl<T> Plan<T> {
-    pub(super) fn new(items: Vec<RenameItem>) -> Result<Self, ServiceError> {
+    pub(crate) fn new(items: Vec<RenameItem>) -> Result<Self, ServiceError> {
         let mut sources = BTreeSet::new();
         let mut destinations = BTreeSet::new();
         let mut entries = Vec::with_capacity(items.len());
@@ -130,7 +132,7 @@ impl<T> Plan<T> {
         })
     }
 
-    pub(super) fn prepare(
+    pub(crate) fn prepare(
         &mut self,
         relative: &str,
         run: &mut Run<'_>,
@@ -210,7 +212,7 @@ impl<T> Plan<T> {
         Ok(())
     }
 
-    pub(super) fn fail(&mut self, i: usize, error: ServiceError) {
+    pub(crate) fn fail(&mut self, i: usize, error: ServiceError) {
         self.report.items[i].outcome = error.into();
     }
 }
@@ -501,7 +503,7 @@ fn recovery_error(previous: &RenameOutcome, name: &OsStr, error: ServiceError) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{system_files::ConflictResolution, worker::tests::TempDir};
+    use crate::{fs::ConflictResolution, worker::tests::TempDir};
 
     #[test]
     fn blocked_rollback_leaves_both_the_original_and_the_new_entry_intact() {
@@ -516,7 +518,7 @@ mod tests {
         .unwrap();
         let cancelled = AtomicBool::new(false);
         let mut conflict = |_| ConflictResolution::CANCEL;
-        let mut progress = |_: &crate::system_files::Progress| {};
+        let mut progress = |_: &crate::fs::Progress| {};
         let mut run = Run::new(&cancelled, &mut conflict, &mut progress);
         plan.prepare("", &mut run, |name| probe(&parent, name))
             .unwrap();

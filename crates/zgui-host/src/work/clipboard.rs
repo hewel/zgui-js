@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use host_services::files::FileMode;
+use host_services::fs::FileMode;
 use rquickjs::{
     Array, Ctx, Exception, Object, TypedArray, Value,
     function::{Func, Opt},
@@ -247,8 +247,8 @@ impl Work {
             ClipboardRequestKind::ReadText => ClipboardFormat::Text,
             ClipboardRequestKind::ReadImage => ClipboardFormat::Image,
             ClipboardRequestKind::ReadFiles => {
-                if !self.system_files.allows_read() {
-                    return Err(super::files::throw_file_error(
+                if !self.fs.allows_system_read() {
+                    return Err(super::fs::throw_file_error(
                         ctx,
                         "E_CAPABILITY",
                         "requires capabilities.systemFiles.read",

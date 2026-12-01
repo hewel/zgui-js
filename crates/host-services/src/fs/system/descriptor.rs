@@ -1,10 +1,9 @@
-use std::{
-    fs::File,
-    os::fd::{AsRawFd, OwnedFd},
-};
+#![forbid(unsafe_code)]
+
+use std::{fs::File, os::fd::OwnedFd};
 
 use super::path::{Access, Scope, fd_path};
-use crate::{ServiceError, files::map_io_error};
+use crate::{ServiceError, fs::sys, fs::workspace::map_io_error};
 
 /// Host-authored reason a scoped descriptor was opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -45,18 +44,7 @@ impl Scope {
                 "expected an archive destination directory",
             ));
         }
-        // SAFETY: the directory descriptor and constant C string are live for the call.
-        if unsafe {
-            libc::faccessat(
-                dir.as_raw_fd(),
-                c".".as_ptr(),
-                libc::W_OK | libc::X_OK,
-                libc::AT_EACCESS,
-            )
-        } != 0
-        {
-            return Err(map_io_error(std::io::Error::last_os_error()));
-        }
+        sys::check_dir_writable_exec(&dir).map_err(map_io_error)?;
         Ok(dir.into())
     }
 }
@@ -75,6 +63,6 @@ pub(super) fn reopen_regular_input(pinned: &File) -> Result<File, ServiceError> 
     File::open(fd_path(pinned)).map_err(map_io_error)
 }
 
-pub(super) fn not_regular() -> ServiceError {
+pub(crate) fn not_regular() -> ServiceError {
     ServiceError::new("InvalidPath", "expected a regular file")
 }

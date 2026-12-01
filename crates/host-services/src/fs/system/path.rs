@@ -1,10 +1,12 @@
+#![forbid(unsafe_code)]
+
 use std::sync::Arc;
 use std::{
-    ffi::{CString, OsStr, OsString},
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io,
     os::{
-        fd::{AsRawFd, FromRawFd},
+        fd::{AsFd, AsRawFd},
         unix::{
             ffi::{OsStrExt, OsStringExt},
             fs::OpenOptionsExt,
@@ -16,7 +18,11 @@ use std::{
 use super::EntryKind;
 use crate::{
     ServiceError,
-    files::{FileMode, map_io_error},
+    fs::{
+        authority::{FileMode, PersistableGrant},
+        sys,
+        workspace::map_io_error,
+    },
 };
 
 /// An explicitly authorized directory and its access mode.
@@ -48,7 +54,7 @@ impl Root {
     }
 
     /// Construct authority for a canonical path verified by a virtual filesystem.
-    pub(super) fn virtual_root(path: PathBuf, mode: FileMode) -> Self {
+    pub(crate) fn virtual_root(path: PathBuf, mode: FileMode) -> Self {
         Self {
             path: path.into(),
             mode,
@@ -86,6 +92,18 @@ impl Root {
             ));
         }
         Ok(())
+    }
+
+    /// Verify user authorization and write ceiling, minting a compile-time `PersistableGrant`.
+    pub fn as_persistable(&self, allow_write: bool) -> Result<PersistableGrant<'_>, ServiceError> {
+        self.require_user_authorization()?;
+        if self.mode.can_write() && !allow_write {
+            return Err(ServiceError::new(
+                "E_CAPABILITY",
+                "requires capabilities.systemFiles.write",
+            ));
+        }
+        Ok(PersistableGrant::new_system(&self.path, self.mode))
     }
 
     /// Restrict a dropped non-directory to exactly one child of this root.
@@ -130,7 +148,7 @@ pub fn locate_dropped_entry(path: &Path) -> Result<(PathBuf, EntryKind), Service
     )
 }
 
-pub(super) fn locate_drop(
+pub(crate) fn locate_drop(
     path: &Path,
     resolve: impl FnOnce(&Path) -> Result<PathBuf, ServiceError>,
     kind: impl FnOnce(&Path) -> Result<EntryKind, ServiceError>,
@@ -158,7 +176,7 @@ pub struct Scope {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Access {
+pub(crate) enum Access {
     Read,
     Write,
 }
@@ -187,7 +205,7 @@ impl Scope {
         Arc::make_mut(&mut self.other).push(root);
     }
 
-    pub(super) fn lexical(&self, relative: &str, access: Access) -> Result<PathBuf, ServiceError> {
+    pub(crate) fn lexical(&self, relative: &str, access: Access) -> Result<PathBuf, ServiceError> {
         authorize_mode(self.root.mode, access)?;
         let relative = decode_relative(relative)?;
         if self
@@ -268,8 +286,8 @@ impl Scope {
         for part in relative.components() {
             let name = part.as_os_str();
             let no_magic = libc::RESOLVE_NO_MAGICLINKS;
-            file = open_resolved(
-                file.as_raw_fd(),
+            file = sys::open_resolved(
+                Some(file.as_fd()),
                 name,
                 libc::O_PATH,
                 libc::RESOLVE_BENEATH | no_magic,
@@ -278,7 +296,7 @@ impl Scope {
                 if error.raw_os_error() == Some(libc::EXDEV) {
                     // An ordinary link may leave the current directory. Pin
                     // its destination before checking the active root set.
-                    open_resolved(file.as_raw_fd(), name, libc::O_PATH, no_magic)
+                    sys::open_resolved(Some(file.as_fd()), name, libc::O_PATH, no_magic)
                 } else {
                     Err(error)
                 }
@@ -337,7 +355,7 @@ impl Scope {
         })
     }
 
-    pub(super) fn resolve_with(
+    pub(crate) fn resolve_with(
         &self,
         path: &Path,
         access: Access,
@@ -387,14 +405,14 @@ impl Scope {
         Leaf::new(&canonical, name)
     }
 
-    pub(super) fn require_listable(&self) -> Result<(), ServiceError> {
+    pub(crate) fn require_listable(&self) -> Result<(), ServiceError> {
         if self.root.is_entry_only() {
             return Err(entry_only_denied());
         }
         Ok(())
     }
 
-    pub(super) fn check_leaf_kind(&self, kind: EntryKind) -> Result<(), ServiceError> {
+    pub(crate) fn check_leaf_kind(&self, kind: EntryKind) -> Result<(), ServiceError> {
         if self.root.is_entry_only() && !matches!(kind, EntryKind::File | EntryKind::Symlink) {
             return Err(entry_only_denied());
         }
@@ -410,11 +428,11 @@ fn authorize_mode(mode: FileMode, access: Access) -> Result<(), ServiceError> {
     }
 }
 
-pub(super) fn denied() -> ServiceError {
+pub(crate) fn denied() -> ServiceError {
     ServiceError::new("E_CAPABILITY", "system directory grant is read-only")
 }
 
-pub(super) fn entry_only_denied() -> ServiceError {
+pub(crate) fn entry_only_denied() -> ServiceError {
     ServiceError::new(
         "E_CAPABILITY",
         "external drop grants only the named entry, not its directory or symlink target",
@@ -467,40 +485,12 @@ pub(super) fn fd_path(fd: &File) -> PathBuf {
 // Re-open canonical paths without following replacements of any ancestor.
 // This also rejects magic links and fails closed on Linux without openat2.
 pub(super) fn pin(path: &Path, flags: i32) -> io::Result<File> {
-    open_resolved(
-        libc::AT_FDCWD,
-        path.as_os_str(),
-        flags,
-        libc::RESOLVE_NO_SYMLINKS,
-    )
-}
-
-fn open_resolved(dir: i32, path: &OsStr, flags: i32, resolve: u64) -> io::Result<File> {
-    let name = CString::new(path.as_bytes())?;
-    // SAFETY: open_how contains only integer request fields; zero is valid for all of them.
-    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (flags | libc::O_CLOEXEC) as u64;
-    how.resolve = resolve;
-    // SAFETY: a NUL-terminated path and initialized open_how live through the syscall.
-    let fd = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            dir,
-            name.as_ptr(),
-            &how,
-            size_of_val(&how),
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: successful openat2 transfers ownership of this descriptor.
-    Ok(unsafe { File::from_raw_fd(fd as i32) })
+    sys::open_resolved(None, path.as_os_str(), flags, libc::RESOLVE_NO_SYMLINKS)
 }
 
 // Backslash escaping keeps non-UTF-8 POSIX names addressable without aliasing a
 // different file whose actual name happens to contain replacement characters.
-pub(super) fn encode_name(name: &OsStr) -> String {
+pub(crate) fn encode_name(name: &OsStr) -> String {
     let mut encoded = String::with_capacity(name.len());
     push_encoded_name(&mut encoded, name);
     encoded

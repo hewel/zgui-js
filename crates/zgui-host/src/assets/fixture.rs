@@ -201,6 +201,9 @@ object_struct! {
         pub(crate) files: Option<FilesFixture>,
         #[serde(rename = "systemFiles", default, deserialize_with = "present_provider", skip_serializing_if = "Option::is_none")]
         system_files: Option<system_files::SystemFilesFixture>,
+        /// Optional top-level persistent filesystem grants shared by workspace and system tracks.
+        #[serde(default, deserialize_with = "present_provider", skip_serializing_if = "Option::is_none")]
+        pub(crate) grants: Option<Vec<GrantFixture>>,
         /// Optional deterministic network scripts (`http`, `sse`, `websockets`).
         #[serde(default, deserialize_with = "present_provider", skip_serializing_if = "Option::is_none")]
         pub(crate) network: Option<NetworkFixture>,
@@ -222,9 +225,9 @@ object_struct! {
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     pub(crate) struct BookmarkFixture {
         pub(crate) token: String,
-        pub(crate) kind: host_services::files::HandleKind,
+        pub(crate) kind: host_services::fs::HandleKind,
         pub(crate) path: String,
-        pub(crate) mode: host_services::files::FileMode,
+        pub(crate) mode: host_services::fs::FileMode,
     }
 }
 
@@ -232,9 +235,9 @@ object_struct! {
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     pub(crate) struct GrantFixture {
         pub(crate) token: String,
-        pub(crate) kind: host_services::files::grants::GrantKind,
+        pub(crate) kind: host_services::fs::GrantKind,
         pub(crate) path: String,
-        pub(crate) mode: host_services::files::FileMode,
+        pub(crate) mode: host_services::fs::FileMode,
         pub(crate) label: String,
         pub(crate) created_ms: u64,
     }
@@ -291,7 +294,7 @@ impl FilesFixture {
                 ));
             }
         }
-        use host_services::files::grants::MAX_GRANTS_PER_APP;
+        use host_services::fs::MAX_GRANTS_PER_APP;
         if self.bookmarks.len() + self.grants.len() > MAX_GRANTS_PER_APP {
             return Err("fixture files grant count exceeds the per-app limit".into());
         }
@@ -387,7 +390,7 @@ impl ClipboardFixture {
                 || files.paths.iter().any(|path| {
                     !path
                         .to_str()
-                        .is_some_and(host_services::system_files::valid_preview_path)
+                        .is_some_and(host_services::fs::valid_preview_path)
                 }))
         {
             return Err("fixture clipboard fileSelection requires 1..=4096 absolute paths".into());
@@ -723,10 +726,10 @@ impl ImageProvider {
 }
 impl FixtureDefinition {
     pub(crate) fn validate(&self) -> Result<(), String> {
-        self.validate_with_locale().map(drop)
+        self.validate_and_build().map(drop)
     }
 
-    fn validate_with_locale(&self) -> Result<LocaleContext, String> {
+    fn validate_and_build(&self) -> Result<(LocaleContext, Arc<host_services::fs::FixtureFs>), String> {
         if self.schema_version != 1 {
             return Err("unsupported fixture schemaVersion; expected 1".into());
         }
@@ -767,6 +770,7 @@ impl FixtureDefinition {
         if let Some(files) = &self.services.system_files {
             files.validate()?;
         }
+        let fs = self.services.build_fixture_fs()?;
         if let Some(network) = &self.services.network {
             network.validate()?;
         }
@@ -774,8 +778,9 @@ impl FixtureDefinition {
         for event in &self.events {
             self.validate_event(&event.update)?;
         }
-        LocaleContext::fixture(self.locale.as_deref(), self.time_zone.as_deref())
-            .map_err(|error| format!("invalid fixture: {error}"))
+        let locale = LocaleContext::fixture(self.locale.as_deref(), self.time_zone.as_deref())
+            .map_err(|error| format!("invalid fixture: {error}"))?;
+        Ok((locale, fs))
     }
     fn validate_event(&self, event: &StateEvent) -> Result<(), String> {
         match event {
@@ -847,12 +852,98 @@ struct State {
     failure: Option<ContractFailure>,
     disposed: bool,
 }
+impl Services {
+    fn build_fixture_fs(&self) -> Result<Arc<host_services::fs::FixtureFs>, String> {
+        use host_services::fs::{
+            FixtureFs, GrantRecord, GrantScope, ScriptedDialog, ScriptedDialogKind,
+        };
+        let mut builder = FixtureFs::builder();
+        if let Some(cfg) = &self.files {
+            for dir in &cfg.dirs {
+                builder.seed_dir(Path::new(dir))?;
+            }
+            for (path, text) in &cfg.files {
+                builder.seed_file_bytes(Path::new(path), Arc::from(text.as_bytes()))?;
+            }
+            for (path, target) in &cfg.symlinks {
+                builder.seed_symlink(Path::new(path), target.into())?;
+            }
+            for dialog in &cfg.dialogs {
+                let kind = match dialog.action.as_str() {
+                    "openFile" => ScriptedDialogKind::OpenFile,
+                    "saveFile" => ScriptedDialogKind::SaveFile,
+                    _ => ScriptedDialogKind::OpenDirectory,
+                };
+                builder.push_workspace_dialog(ScriptedDialog {
+                    kind,
+                    path: dialog.path.clone(),
+                });
+            }
+            for bm in &cfg.bookmarks {
+                let label = bm
+                    .path
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("/")
+                    .to_owned();
+                builder.seed_grant(GrantRecord {
+                    token: bm.token.clone(),
+                    kind: bm.kind.into(),
+                    scope: GrantScope {
+                        path: bm.path.clone(),
+                    },
+                    label,
+                    mode: bm.mode,
+                    created_ms: 0,
+                })?;
+            }
+            for grant in &cfg.grants {
+                builder.seed_grant(GrantRecord {
+                    token: grant.token.clone(),
+                    kind: grant.kind,
+                    scope: GrantScope {
+                        path: grant.path.clone(),
+                    },
+                    label: grant.label.clone(),
+                    mode: grant.mode,
+                    created_ms: grant.created_ms,
+                })?;
+            }
+        }
+        if let Some(grants) = &self.grants {
+            for grant in grants {
+                if !runtime_paths::canonical_absolute(&grant.path) {
+                    return Err(format!(
+                        "fixture services.grants path must be canonical absolute: {:?}",
+                        grant.path
+                    ));
+                }
+                builder.seed_grant(GrantRecord {
+                    token: grant.token.clone(),
+                    kind: grant.kind,
+                    scope: GrantScope {
+                        path: grant.path.clone(),
+                    },
+                    label: grant.label.clone(),
+                    mode: grant.mode,
+                    created_ms: grant.created_ms,
+                })?;
+            }
+        }
+        if let Some(system_files) = &self.system_files {
+            system_files.seed_into(&mut builder)?;
+        }
+        Ok(Arc::new(builder.build()))
+    }
+}
+
 pub(crate) struct FixtureRuntime {
     definition: FixtureDefinition,
     environment: Rc<Environment>,
     locale: LocaleContext,
     state: RefCell<State>,
-    system_files: Arc<host_services::system_files::PreviewSystemFiles>,
+    fs: Arc<host_services::fs::FixtureFs>,
 }
 fn failure(code: &'static str, message: impl Into<String>) -> ContractFailure {
     ContractFailure {
@@ -862,24 +953,14 @@ fn failure(code: &'static str, message: impl Into<String>) -> ContractFailure {
 }
 impl FixtureRuntime {
     pub(crate) fn new(definition: FixtureDefinition, environment: Rc<Environment>) -> Rc<Self> {
-        let (locale, system_files, invalid) =
-            match definition.validate_with_locale().and_then(|locale| {
-                let files = definition
-                    .services
-                    .system_files
-                    .as_ref()
-                    .map(system_files::SystemFilesFixture::build)
-                    .transpose()?
-                    .unwrap_or_default();
-                Ok((locale, files))
-            }) {
-                Ok((locale, system_files)) => (locale, system_files, None),
-                Err(message) => (
-                    LocaleContext::preview_default(),
-                    Arc::default(),
-                    Some(failure("E_FIXTURE_CONTRACT", message)),
-                ),
-            };
+        let (locale, fs, invalid) = match definition.validate_and_build() {
+            Ok((locale, fs)) => (locale, fs, None),
+            Err(message) => (
+                LocaleContext::preview_default(),
+                Arc::default(),
+                Some(failure("E_FIXTURE_CONTRACT", message)),
+            ),
+        };
         let scheduled = definition
             .events
             .iter()
@@ -916,7 +997,7 @@ impl FixtureRuntime {
             definition,
             environment,
             locale,
-            system_files,
+            fs,
         })
     }
 
@@ -924,8 +1005,9 @@ impl FixtureRuntime {
         &self.locale
     }
 
-    pub(crate) fn system_files(&self) -> &Arc<host_services::system_files::PreviewSystemFiles> {
-        &self.system_files
+    /// Run-wide unified virtual filesystem and grant ledger shared across `Generation` reloads.
+    pub(crate) fn fs(&self) -> &Arc<host_services::fs::FixtureFs> {
+        &self.fs
     }
 
     pub(crate) fn record_open_external(
@@ -1370,7 +1452,7 @@ impl FixtureRuntime {
             StateEvent::Control(message) => self.dispatch_control(state, message),
             StateEvent::Frame(frame) => self.dispatch_frame(state, frame),
             StateEvent::DirectoryWatch(event) => self
-                .system_files
+                .fs
                 .trigger_directory_watch(&event.directory, event.batch)
                 .map_err(|error| {
                     self.record_failure(state, failure("E_FIXTURE_CONTRACT", error.message))
@@ -1507,67 +1589,34 @@ impl FixtureRuntime {
         result
     }
 
-    /// Builds an isolated in-memory virtual filesystem seeded from `services.files`.
-    pub(crate) fn build_preview_fs(&self) -> host_services::files::vfs::PreviewFs {
-        use host_services::files::{
-            grants::{GrantRecord, GrantScope},
-            vfs::{PreviewFs, ScriptedDialog, ScriptedDialogKind},
-        };
-        let mut vfs = PreviewFs::default();
-        if let Some(cfg) = &self.definition.services.files {
-            for dir in &cfg.dirs {
-                vfs.seed_dir(dir);
-            }
-            for (path, text) in &cfg.files {
-                vfs.seed_file(path, text.as_bytes().to_vec(), 0);
-            }
-            for (path, target) in &cfg.symlinks {
-                vfs.seed_symlink(path, target.clone());
-            }
-            for dialog in &cfg.dialogs {
-                let kind = match dialog.action.as_str() {
-                    "openFile" => ScriptedDialogKind::OpenFile,
-                    "saveFile" => ScriptedDialogKind::SaveFile,
-                    _ => ScriptedDialogKind::OpenDirectory,
-                };
-                vfs.push_dialog(ScriptedDialog {
-                    kind,
-                    path: dialog.path.clone(),
-                });
-            }
-            for bm in &cfg.bookmarks {
-                let label = bm
-                    .path
-                    .rsplit('/')
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("/")
-                    .to_owned();
-                vfs.seed_grant(GrantRecord {
-                    token: bm.token.clone(),
-                    kind: bm.kind.into(),
-                    scope: GrantScope {
-                        path: bm.path.clone(),
-                    },
-                    label,
-                    mode: bm.mode,
-                    created_ms: 0,
-                });
-            }
-            for grant in &cfg.grants {
-                vfs.seed_grant(GrantRecord {
-                    token: grant.token.clone(),
-                    kind: grant.kind,
-                    scope: GrantScope {
-                        path: grant.path.clone(),
-                    },
-                    label: grant.label.clone(),
-                    mode: grant.mode,
-                    created_ms: grant.created_ms,
-                });
-            }
+    /// Record an admitted `system-files` service outcome (e.g. `persistSystemGrant`, `restoreSystemGrant`).
+    pub(crate) fn record_system_fs_call(
+        &self,
+        generation: u64,
+        method: &'static str,
+        error: Option<&'static str>,
+    ) -> Result<(), ServiceError> {
+        let id = self.registration_id().ok_or_else(|| ServiceError {
+            code: "E_LIMIT",
+            message: "fixture request limit reached".into(),
+        })?;
+        self.admission("system-files", method, id, generation)
+            .map_err(|error| ServiceError {
+                code: error.code,
+                message: error.message,
+            })?;
+        let mut state = self.state.borrow_mut();
+        if let Some(call) = state.calls.get_mut(&id) {
+            call.error = error;
+            // Policy denials and missing tokens are real service outcomes, not injected faults.
+            call.acknowledged = true;
         }
-        vfs
+        self.record(
+            &mut state,
+            "response",
+            json!({"requestId":id,"errorCode":error}),
+        );
+        Ok(())
     }
 
     pub(crate) fn dispose(&self) {
@@ -1631,7 +1680,10 @@ impl FixtureRuntime {
                         | "revokeGrant"
                         | "clearGrants"
                 )
-                | ("system-files", "openExternal")
+                | (
+                    "system-files",
+                    "openExternal" | "persistSystemGrant" | "restoreSystemGrant"
+                )
                 | (
                     "network",
                     "httpRequest" | "openEventStream" | "connectWebSocket"

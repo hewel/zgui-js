@@ -1,12 +1,11 @@
+#![forbid(unsafe_code)]
+
 use serde::{Deserialize, Serialize};
 use std::{
-    ffi::{CString, OsStr, OsString},
+    ffi::{OsStr, OsString},
     fs::{self, DirBuilder, File, FileTimes, Metadata, OpenOptions, Permissions},
     io::{self, Read, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
-    },
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
@@ -14,7 +13,7 @@ use std::{
 use super::path::{Access, Leaf, Scope, encode_name, fd_path, path_error};
 use super::{RenameItem, RenameReport, rename};
 use super::{Root, Trash, TrashEntry, trash::unavailable};
-use crate::{ServiceError, files::map_io_error};
+use crate::{ServiceError, fs::sys, fs::workspace::map_io_error};
 
 const CHUNK_BYTES: usize = 128 * 1024;
 
@@ -240,17 +239,17 @@ enum Transfer {
     Move,
 }
 
-pub(super) struct Run<'a> {
-    pub(super) cancelled: &'a AtomicBool,
-    pub(super) conflict: &'a mut dyn FnMut(Conflict) -> ConflictResolution,
-    pub(super) progress: &'a mut dyn FnMut(&Progress),
-    pub(super) state: Progress,
+pub(crate) struct Run<'a> {
+    pub(crate) cancelled: &'a AtomicBool,
+    pub(crate) conflict: &'a mut dyn FnMut(Conflict) -> ConflictResolution,
+    pub(crate) progress: &'a mut dyn FnMut(&Progress),
+    pub(crate) state: Progress,
     decision: Option<ConflictAction>,
     buffer: Vec<u8>,
 }
 
 impl<'a> Run<'a> {
-    pub(super) fn new(
+    pub(crate) fn new(
         cancelled: &'a AtomicBool,
         conflict: &'a mut dyn FnMut(Conflict) -> ConflictResolution,
         progress: &'a mut dyn FnMut(&Progress),
@@ -267,22 +266,22 @@ impl<'a> Run<'a> {
 }
 
 impl Run<'_> {
-    pub(super) fn check(&self) -> Result<(), ServiceError> {
+    pub(crate) fn check(&self) -> Result<(), ServiceError> {
         check_cancelled(self.cancelled)
     }
 
-    pub(super) fn item_done(&mut self, path: String) {
+    pub(crate) fn item_done(&mut self, path: String) {
         self.state.items_completed += 1;
         self.state.current_path = path;
         (self.progress)(&self.state);
     }
 
-    pub(super) fn single_done(&mut self, path: String) {
+    pub(crate) fn single_done(&mut self, path: String) {
         self.state.items_total = 1;
         self.item_done(path);
     }
 
-    pub(super) fn decide(
+    pub(crate) fn decide(
         &mut self,
         source_path: &str,
         destination_path: &str,
@@ -467,7 +466,7 @@ fn same_inode(a: &Metadata, b: &Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 
-pub(super) fn append_name(base: &str, name: &OsStr) -> String {
+pub(crate) fn append_name(base: &str, name: &OsStr) -> String {
     let name = encode_name(name);
     if base.is_empty() {
         name
@@ -476,7 +475,7 @@ pub(super) fn append_name(base: &str, name: &OsStr) -> String {
     }
 }
 
-pub(super) fn alternate_name(name: &OsStr, index: usize) -> OsString {
+pub(crate) fn alternate_name(name: &OsStr, index: usize) -> OsString {
     let path = Path::new(name);
     let mut result = path.file_stem().unwrap_or(name).to_os_string();
     result.push(format!(" ({index})"));
@@ -545,27 +544,7 @@ pub(super) fn remove_tree(
 }
 
 pub(super) fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
-    rename_flags(from, to, libc::RENAME_NOREPLACE)
-}
-
-fn rename_flags(from: &Path, to: &Path, flags: libc::c_uint) -> io::Result<()> {
-    let from = CString::new(from.as_os_str().as_bytes())?;
-    let to = CString::new(to.as_os_str().as_bytes())?;
-    // SAFETY: both paths are valid NUL-terminated strings for the duration of renameat2.
-    let result = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from.as_ptr(),
-            libc::AT_FDCWD,
-            to.as_ptr(),
-            flags,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    sys::rename_flags(from, to, libc::RENAME_NOREPLACE)
 }
 
 pub(super) fn publish(from: &Path, to: &Path, overwrite: bool) -> io::Result<()> {
@@ -583,7 +562,7 @@ pub(super) fn publish(from: &Path, to: &Path, overwrite: bool) -> io::Result<()>
     }
     // Exchange handles non-empty directories and type conflicts without deleting
     // the old destination until the replacement has been published.
-    match rename_flags(from, to, libc::RENAME_EXCHANGE) {
+    match sys::rename_flags(from, to, libc::RENAME_EXCHANGE) {
         Ok(()) if fs::symlink_metadata(from)?.is_dir() => fs::remove_dir_all(from),
         Ok(()) => fs::remove_file(from),
         Err(error) if error.kind() == io::ErrorKind::NotFound => rename_noreplace(from, to),
@@ -608,8 +587,7 @@ impl Stage {
                         .read(true)
                         .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY)
                         .open(&path)?;
-                    // SAFETY: geteuid takes no arguments and has no memory preconditions.
-                    if dir.metadata()?.uid() != unsafe { libc::geteuid() } {
+                    if dir.metadata()?.uid() != sys::geteuid() {
                         return Err(io::ErrorKind::PermissionDenied.into());
                     }
                     return Ok(Self { path, dir });

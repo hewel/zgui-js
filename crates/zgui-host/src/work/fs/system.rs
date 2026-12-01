@@ -1,37 +1,24 @@
-//! Session-owned system directory authority, worker completions, and conflict replies.
-
-mod worker;
+//! Desktop `systemFiles` JS bindings, file jobs, volumes, thumbnails, external launcher,
+//! drag-and-drop/clipboard redemption, and typed `Descriptor handoff` admission.
 
 use std::{
-    cell::{Cell, OnceCell, RefCell},
-    collections::{BTreeMap, VecDeque},
-    ops::Bound::{Excluded, Included, Unbounded},
-    os::fd::OwnedFd,
+    cell::OnceCell,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{
-        Arc,
-        mpsc::{Receiver, SyncSender},
-    },
-    thread::{self, JoinHandle},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use host_services::{
     ServiceError,
-    files::{
-        FileMode, MAX_READ_BYTES,
-        grants::{
-            GrantKind, authorize_system_grant, persist_grant, resolve_grant_store_path,
-            restore_system_grant,
-        },
-        portal::{PortalDialogKind, run_file_chooser},
+    fs::{
+        self as host_fs, ConflictAction, ConflictResolution, DescriptorRole, EntryKind, EntryRef,
+        FileMode, FixtureFs, HandleKind, Job, JobResult, MAX_READ_BYTES, PortalDialogKind,
+        Progress, ReadOptions, RenameItem, Root, SortBy, SortDirection, SystemDirectoryWatcher,
+        ThumbnailSize, Trash, Volume, open_workspace_regular_input, persist_grant,
+        resolve_grant_store_path, restore_system_grant, run_file_chooser,
     },
-    system_files::{
-        self as fs, ConflictResolution, DescriptorRole, EntryRef, Job, JobResult,
-        PreviewSystemFiles, ReadOptions, RenameItem, Root, Scope, SortBy, SortDirection,
-        SystemDirectoryWatcher, ThumbnailSize, Trash, Volume,
-    },
+    unix_socket::HandoffDescriptorRole,
 };
 use rquickjs::{
     Array, Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Persistent, Value,
@@ -40,73 +27,49 @@ use rquickjs::{
 };
 use serde::Serialize;
 
-use super::files::{
-    parse_dialog_options, parse_watch_options, read_bounded_utf8, throw_file_error,
-};
 use super::{
-    MAX_DIRECT_IMAGE_BYTES, Mode, Work,
-    coordinator::{ClockTag, ImageCommit, ImagePool, PromiseSlot, PromiseSlots, Settled, SlotSpec},
-    data_property, owner,
+    CommandFdBatch, DescriptorSource, DroppedEntries, FsEvent, HandoffBatch, MAX_SYSTEM_HANDLES,
+    MAX_SYSTEM_JOBS, MAX_SYSTEM_OPERATIONS, MAX_SYSTEM_WATCHERS, MAX_WORKSPACE_HANDLES, OpenHandle,
+    PendingSystem, SystemCompleted, SystemDirId, SystemDirectoryWatch, SystemOutcome, VolumeWatch,
+    worker::Control,
+    workspace::{
+        parse_array, parse_dialog_options, parse_watch_options, read_bounded_utf8, throw_file_error,
+    },
 };
 use crate::{
-    assets::{AssetSource, fixture::FixtureRuntime},
-    package::SystemFilesCapabilities,
+    assets::fixture::LogicalDescriptor,
+    work::{
+        MAX_DIRECT_IMAGE_BYTES, Work,
+        coordinator::{ClockTag, ImageCommit, ImagePool, Settled, SlotSpec},
+        data_property, owner,
+    },
 };
-pub(crate) use worker::Event;
-use worker::{Control, IoPool, PreviewWorker};
 
-const MAX_OPERATIONS: usize = 128;
-const MAX_HANDLES: usize = 256;
-const MAX_JOBS: usize = 8;
-const MAX_WATCHERS: usize = 16;
 const MAX_ENTRIES_PER_JOB: u32 = 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_EXTERNAL_TOKENS: usize = 32;
 const DEFAULT_SYSTEM_BYTE_READ: usize = 4 * 1024 * 1024;
 const MAX_CLIPBOARD_ENTRIES: u32 = 4096;
 
-pub(super) enum DescriptorInput {
-    Live(OwnedFd),
-    Fixture(PathBuf),
-}
-
-pub(super) enum DescriptorSource {
-    Workspace(u64),
-    System(SystemEntry),
-}
-
-pub(super) struct SystemEntry {
-    id: u64,
-    path: String,
-}
-
 #[derive(Trace, JsLifetime)]
 #[rquickjs::class]
 struct SystemDirBrand {
     #[qjs(skip_trace)]
-    id: u64,
+    id: SystemDirId,
     #[qjs(skip_trace)]
     generation: u64,
 }
 
-pub(crate) enum Completed {
-    Void,
-    Json(Vec<u8>),
-    Text(String),
-    Bytes(Vec<u8>),
-    Directory(Option<Root>),
-    Image(Option<Arc<[u8]>>),
-    External {
-        uri: Result<String, ServiceError>,
-        token_present: bool,
-    },
+type JobCallbacks<'js> = (Option<Function<'js>>, Option<Function<'js>>);
+
+enum ExternalTarget {
+    Url(String),
+    Entry(EntryRef),
 }
 
-type Outcome = Result<Completed, ServiceError>;
-
-fn json(value: &impl Serialize) -> Outcome {
+fn json(value: &impl Serialize) -> SystemOutcome {
     serde_json::to_vec(value)
-        .map(Completed::Json)
+        .map(SystemCompleted::Json)
         .map_err(|error| fault("Io", error.to_string()))
 }
 
@@ -116,378 +79,16 @@ fn fault(code: &'static str, message: impl Into<String>) -> ServiceError {
         message: message.into(),
     }
 }
+
 fn cancelled() -> ServiceError {
     fault("Cancelled", "system files request cancelled")
 }
+
 fn throw(ctx: &Ctx<'_>, error: ServiceError) -> rquickjs::Error {
     throw_file_error(ctx, error.code, &error.message)
 }
 
-struct Pending {
-    slot: PromiseSlot,
-    on_progress: Option<Persistent<Function<'static>>>,
-    on_conflict: Option<Persistent<Function<'static>>>,
-    control: Arc<Control>,
-    job: bool,
-}
-
-type JobCallbacks<'js> = (Option<Function<'js>>, Option<Function<'js>>);
-
-struct DirectoryWatch {
-    directory: u64,
-    callback: Persistent<Function<'static>>,
-    watcher: SystemDirectoryWatcher,
-}
-
-struct Watch {
-    callback: Persistent<Function<'static>>,
-    control: Arc<Control>,
-}
-
-struct Background {
-    worker: JoinHandle<()>,
-    job: bool,
-}
-
-#[derive(Default)]
-pub(super) struct Counts {
-    pub handles: usize,
-    pub jobs: usize,
-    pub conflicts: usize,
-    pub watchers: usize,
-}
-
-pub(super) struct SystemFilesState {
-    capabilities: SystemFilesCapabilities,
-    app_id: String,
-    fixture: Option<Rc<FixtureRuntime>>,
-    roots: RefCell<BTreeMap<u64, Root>>,
-    pending: RefCell<BTreeMap<u64, Pending>>,
-    external_tokens: RefCell<VecDeque<String>>,
-    watches: RefCell<BTreeMap<u64, Watch>>,
-    directory_watches: RefCell<BTreeMap<u64, DirectoryWatch>>,
-    workers: RefCell<Vec<Background>>,
-    watch_cursor: Cell<u64>,
-    next: Cell<u64>,
-    tx: SyncSender<Event>,
-    rx: Receiver<Event>,
-    ready: RefCell<VecDeque<Event>>,
-    pool: OnceCell<IoPool>,
-    preview_worker: OnceCell<PreviewWorker>,
-}
-
-impl SystemFilesState {
-    pub(super) fn new(
-        capabilities: SystemFilesCapabilities,
-        app_id: String,
-        source: &AssetSource,
-    ) -> Self {
-        let (tx, rx) = worker::mailbox();
-        Self {
-            capabilities,
-            app_id,
-            fixture: match source {
-                AssetSource::Live(_) => None,
-                AssetSource::Fixture(fixture) => Some(fixture.clone()),
-            },
-            roots: RefCell::default(),
-            pending: RefCell::default(),
-            watches: RefCell::default(),
-            directory_watches: RefCell::default(),
-            workers: RefCell::default(),
-            watch_cursor: Cell::new(0),
-            next: Cell::new(1),
-            external_tokens: RefCell::default(),
-            tx,
-            rx,
-            ready: RefCell::default(),
-            pool: OnceCell::new(),
-            preview_worker: OnceCell::new(),
-        }
-    }
-
-    fn id(&self) -> u64 {
-        let id = self.next.get();
-        self.next.set(
-            id.checked_add(1)
-                .expect("system files identifier space exhausted"),
-        );
-        id
-    }
-
-    fn preview(&self) -> Option<&Arc<PreviewSystemFiles>> {
-        self.fixture.as_ref().map(|fixture| fixture.system_files())
-    }
-
-    pub(super) fn dropped_root_slots(&self) -> usize {
-        MAX_HANDLES - self.roots.borrow().len()
-    }
-
-    fn reopen(&self, path: PathBuf, mode: FileMode) -> Result<Root, ServiceError> {
-        match self.preview() {
-            Some(fs) => fs.reopen(&path, mode),
-            None => Root::reopen(path, mode),
-        }
-    }
-
-    pub(super) fn allows_read(&self) -> bool {
-        self.capabilities.read
-    }
-
-    pub(super) fn locate_drop(&self, path: &Path) -> Option<(PathBuf, fs::EntryKind)> {
-        match self.preview() {
-            Some(fs) if self.capabilities.read => fs.locate_dropped_entry(path).ok(),
-            Some(_) => None,
-            None => fs::locate_dropped_entry(path).ok(),
-        }
-    }
-
-    pub(super) fn dropped_root(
-        &self,
-        path: PathBuf,
-        kind: fs::EntryKind,
-    ) -> Option<(Root, String)> {
-        if !self.capabilities.read {
-            return None;
-        }
-        if kind == fs::EntryKind::Other {
-            return None;
-        }
-        if let Some(root) = self
-            .roots
-            .borrow()
-            .values()
-            .filter(|root| !root.is_entry_only() && path.starts_with(root.path()))
-            .max_by_key(|root| (root.mode().can_write(), root.path().as_os_str().len()))
-        {
-            return Some((root.clone(), root.relative_path(&path)?));
-        }
-        if kind == fs::EntryKind::Dir {
-            let root = self
-                .reopen(path, FileMode::Read)
-                .ok()?
-                .with_user_authorization();
-            return Some((root, String::new()));
-        }
-        let parent = self
-            .reopen(path.parent()?.to_owned(), FileMode::Read)
-            .ok()?;
-        let relative = parent.relative_path(&path)?;
-        Some((parent.confine_to_entry(path.file_name()?), relative))
-    }
-
-    fn active_roots(&self) -> Vec<Root> {
-        self.roots
-            .borrow()
-            .values()
-            .filter(|root| !root.is_entry_only())
-            .cloned()
-            .collect()
-    }
-
-    fn scope(
-        &self,
-        ctx: &Ctx<'_>,
-        id: u64,
-        mode: FileMode,
-        active: Arc<Vec<Root>>,
-    ) -> rquickjs::Result<Scope> {
-        let roots = self.roots.borrow();
-        let root = roots
-            .get(&id)
-            .ok_or_else(|| throw_file_error(ctx, "InvalidState", "system directory is closed"))?;
-        self.require_mode(ctx, mode)?;
-        if mode.can_write() && !root.mode().can_write() {
-            return Err(throw_file_error(
-                ctx,
-                "E_CAPABILITY",
-                "system directory grant is read-only",
-            ));
-        }
-        Ok(Scope::with_roots(root.clone(), active))
-    }
-
-    fn require_mode(&self, ctx: &Ctx<'_>, mode: FileMode) -> rquickjs::Result<()> {
-        require(ctx, self.capabilities.read, "read")?;
-        if mode.can_write() {
-            require(ctx, self.capabilities.write, "write")?;
-        }
-        Ok(())
-    }
-
-    fn reap(&self) {
-        self.workers
-            .borrow_mut()
-            .retain(|worker| !worker.worker.is_finished());
-    }
-
-    pub(super) fn pending_count(&self) -> usize {
-        self.pending.borrow().len()
-    }
-
-    pub(super) fn has_preview_worker(&self) -> bool {
-        self.preview_worker.get().is_some()
-    }
-
-    pub(super) fn has_events(&self) -> bool {
-        self.reap();
-        if !self.ready.borrow().is_empty() {
-            return true;
-        }
-        if let Some(event) = self.poll_event() {
-            self.ready.borrow_mut().push_back(event);
-            return true;
-        }
-        false
-    }
-
-    fn next_event(&self) -> Option<Event> {
-        self.ready
-            .borrow_mut()
-            .pop_front()
-            .or_else(|| self.poll_event())
-    }
-
-    fn poll_event(&self) -> Option<Event> {
-        if let Ok(event) = self.rx.try_recv() {
-            return Some(event);
-        }
-        let cursor = self.watch_cursor.get();
-        let watches = self.directory_watches.borrow();
-        for (&id, watch) in watches
-            .range((Excluded(cursor), Unbounded))
-            .chain(watches.range((Unbounded, Included(cursor))))
-        {
-            if let Some(batch) = watch.watcher.try_recv() {
-                self.watch_cursor.set(id);
-                return Some(Event::Directory(id, batch));
-            }
-        }
-        None
-    }
-
-    fn watch_count(&self) -> usize {
-        self.directory_watches.borrow().len()
-            + self.watches.borrow().len().max(
-                self.workers
-                    .borrow()
-                    .iter()
-                    .filter(|worker| !worker.job)
-                    .count(),
-            )
-    }
-
-    fn close_root(&self, id: u64) {
-        self.roots.borrow_mut().remove(&id);
-        self.directory_watches
-            .borrow_mut()
-            .retain(|_, watch| watch.directory != id);
-    }
-
-    pub(super) fn stop(&self) {
-        for pending in std::mem::take(&mut *self.pending.borrow_mut()).into_values() {
-            pending.control.cancel();
-        }
-        if let Some(worker) = self.preview_worker.get() {
-            worker.stop();
-        }
-        for watch in self.watches.borrow().values() {
-            watch.control.cancel();
-        }
-        for watch in self.directory_watches.borrow().values() {
-            watch.watcher.stop();
-        }
-    }
-
-    fn job_count(&self) -> usize {
-        self.workers
-            .borrow()
-            .iter()
-            .filter(|worker| worker.job)
-            .count()
-            + self.preview_worker.get().map_or(0, PreviewWorker::jobs)
-    }
-
-    pub(super) fn counts(&self, slots: &PromiseSlots) -> Counts {
-        self.reap();
-        Counts {
-            handles: self.roots.borrow().len(),
-            jobs: self.job_count(),
-            conflicts: slots.paused_count(),
-            watchers: self.watch_count(),
-        }
-    }
-
-    pub(super) fn wait_for_shutdown(&self) {
-        // Waiting workers are explicitly woken before disposal. Bound teardown if
-        // a live filesystem blocks a syscall; counts still report that worker.
-        let end = Instant::now() + Duration::from_millis(75);
-        loop {
-            while self.rx.try_recv().is_ok() {}
-            self.reap();
-            if (self.workers.borrow().is_empty()
-                && self
-                    .preview_worker
-                    .get()
-                    .is_none_or(PreviewWorker::is_finished))
-                || Instant::now() >= end
-            {
-                break;
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    pub(super) fn clear(&self) {
-        self.external_tokens.borrow_mut().clear();
-        self.roots.borrow_mut().clear();
-        self.watches.borrow_mut().clear();
-        self.directory_watches.borrow_mut().clear();
-        self.ready.borrow_mut().clear();
-        while self.rx.try_recv().is_ok() {}
-    }
-
-    fn preview_worker(&self) -> std::io::Result<&PreviewWorker> {
-        if self.preview_worker.get().is_none() {
-            self.preview_worker
-                .set(PreviewWorker::new()?)
-                .unwrap_or_else(|_| unreachable!("owner-thread fixture worker admission"));
-        }
-        Ok(self
-            .preview_worker
-            .get()
-            .expect("fixture worker initialized"))
-    }
-
-    fn spawn(&self, task: worker::Task, tracked: Option<bool>) -> std::io::Result<()> {
-        if let Some(job) = tracked {
-            let kind = if job { "job" } else { "volumes" };
-            let worker = thread::Builder::new()
-                .name(format!("zgui-system-{kind}"))
-                .spawn(task)?;
-            self.workers.borrow_mut().push(Background { worker, job });
-            return Ok(());
-        }
-        if self.pool.get().is_none() {
-            self.pool
-                .set(IoPool::new()?)
-                .unwrap_or_else(|_| unreachable!("owner-thread pool admission"));
-        }
-        self.pool
-            .get()
-            .expect("metadata workers initialized")
-            .submit(task)
-    }
-
-    fn opened(&self, path: &Path, mode: FileMode) -> Result<Root, ServiceError> {
-        match self.preview() {
-            Some(fs) => fs.open(path, mode),
-            None => Root::open(path, mode),
-        }
-    }
-}
-
-fn require(ctx: &Ctx<'_>, allowed: bool, capability: &str) -> rquickjs::Result<()> {
+pub(super) fn require_cap(ctx: &Ctx<'_>, allowed: bool, capability: &str) -> rquickjs::Result<()> {
     if allowed {
         Ok(())
     } else {
@@ -500,7 +101,7 @@ fn require(ctx: &Ctx<'_>, allowed: bool, capability: &str) -> rquickjs::Result<(
 }
 
 impl Work {
-    pub(super) fn install_system_files<'js>(
+    pub(super) fn install_system_fs<'js>(
         self: &Rc<Self>,
         services: &Object<'js>,
     ) -> rquickjs::Result<()> {
@@ -524,11 +125,11 @@ impl Work {
             data_property(Func::from(move |ctx: Ctx<'js>, handle: Value<'js>| {
                 let work = owner(&weak, &ctx)?;
                 work.require_creation(&ctx)?;
-                work.system_files.require_mode(&ctx, FileMode::Read)?;
+                work.fs.require_system_mode(&ctx, FileMode::Read)?;
                 let path = work.dropped_directory_path(&ctx, handle)?;
                 let dir = work
-                    .system_files
-                    .reopen(path.into(), FileMode::Read)
+                    .fs
+                    .reopen_system(path.into(), FileMode::Read)
                     .map_err(|error| throw(&ctx, error))?
                     .with_user_authorization();
                 work.system_handle(&ctx, dir)
@@ -562,7 +163,7 @@ impl Work {
             "listVolumes",
             data_property(Func::from(move |ctx: Ctx<'js>| {
                 let work = owner(&weak, &ctx)?;
-                require(&ctx, work.system_files.capabilities.volumes, "volumes")?;
+                require_cap(&ctx, work.fs.system_caps.volumes, "volumes")?;
                 work.system_read(&ctx, |preview| json(&volumes(preview)?))
             })),
         )?;
@@ -633,20 +234,14 @@ impl Work {
         )
     }
 
-    pub(crate) fn next_system_file_event(&self) -> Option<Event> {
-        (self.mode.get() == Mode::Mounted)
-            .then(|| self.system_files.next_event())
-            .flatten()
-    }
-
-    pub(crate) fn settle_system_file_event<'js>(
+    pub(super) fn settle_system_event<'js>(
         self: &Rc<Self>,
         ctx: &Ctx<'js>,
-        event: Event,
+        event: FsEvent,
     ) -> rquickjs::Result<()> {
         match event {
-            Event::Done(id, result) => {
-                let Some(pending) = self.system_files.pending.borrow_mut().remove(&id) else {
+            FsEvent::SystemDone(id, result) => {
+                let Some(pending) = self.fs.system_pending.borrow_mut().remove(&id) else {
                     return Ok(());
                 };
                 self.settle_slot_with(ctx, pending.slot, |work, ctx, commit| {
@@ -657,7 +252,7 @@ impl Work {
                             Ok(value)
                         }
                     }) {
-                        Ok(value) => work.system_value(ctx, commit, value).map(Settled::Resolve),
+                        Ok(value) => work.system_value(ctx, commit, value),
                         Err(error) => Ok(Settled::Reject {
                             code: error.code,
                             message: error.message,
@@ -666,10 +261,10 @@ impl Work {
                 })?;
                 Ok(())
             }
-            Event::Progress(id, progress) => {
+            FsEvent::SystemProgress(id, progress) => {
                 let callback = self
-                    .system_files
-                    .pending
+                    .fs
+                    .system_pending
                     .borrow()
                     .get(&id)
                     .filter(|request| !request.control.cancelled())
@@ -681,10 +276,10 @@ impl Work {
                 }
                 Ok(())
             }
-            Event::Conflict(id, conflict) => {
+            FsEvent::SystemConflict(id, conflict) => {
                 let Some((control, callback)) = self
-                    .system_files
-                    .pending
+                    .fs
+                    .system_pending
                     .borrow()
                     .get(&id)
                     .and_then(|request| {
@@ -731,10 +326,10 @@ impl Work {
                 }
                 Ok(())
             }
-            Event::Volumes(id, volumes) => {
+            FsEvent::SystemVolumes(id, volumes) => {
                 let callback = self
-                    .system_files
-                    .watches
+                    .fs
+                    .volume_watches
                     .borrow()
                     .get(&id)
                     .map(|watch| watch.callback.clone());
@@ -745,9 +340,9 @@ impl Work {
                 }
                 Ok(())
             }
-            Event::Directory(id, batch) => {
+            FsEvent::SystemDirectory(id, batch) => {
                 let callback = {
-                    let mut watches = self.system_files.directory_watches.borrow_mut();
+                    let mut watches = self.fs.system_dir_watches.borrow_mut();
                     if batch.invalidated {
                         watches.remove(&id).map(|watch| watch.callback)
                     } else {
@@ -761,6 +356,9 @@ impl Work {
                 }
                 Ok(())
             }
+            FsEvent::WorkspaceDone { .. } | FsEvent::WorkspaceWatch { .. } => {
+                unreachable!("workspace events routed before settle_system_event")
+            }
         }
     }
 
@@ -768,37 +366,97 @@ impl Work {
         self: &Rc<Self>,
         ctx: &Ctx<'js>,
         commit: &mut ImageCommit<'_>,
-        value: Completed,
-    ) -> rquickjs::Result<Value<'js>> {
+        value: SystemCompleted,
+    ) -> rquickjs::Result<Settled<'js>> {
         match value {
-            Completed::Void => ().into_js(ctx),
-            Completed::Json(bytes) => js_runtime::parse_json_bytes(ctx, &bytes),
-            Completed::Text(text) => js_runtime::alloc_string(ctx, &text).map(|s| s.into_value()),
-            Completed::Bytes(bytes) => {
-                js_runtime::alloc_bytes(ctx, &bytes).map(|array| array.into_value())
+            SystemCompleted::Void => Ok(Settled::Resolve(().into_js(ctx)?)),
+            SystemCompleted::Json(bytes) => {
+                Ok(Settled::Resolve(js_runtime::parse_json_bytes(ctx, &bytes)?))
             }
-            Completed::Directory(Some(root)) => {
-                self.system_handle(ctx, root).map(Object::into_value)
+            SystemCompleted::Text(text) => Ok(Settled::Resolve(
+                js_runtime::alloc_string(ctx, &text)?.into_value(),
+            )),
+            SystemCompleted::Bytes(bytes) => Ok(Settled::Resolve(
+                js_runtime::alloc_bytes(ctx, &bytes)?.into_value(),
+            )),
+            SystemCompleted::Directory(Some(root)) => Ok(Settled::Resolve(
+                self.system_handle(ctx, root)?.into_value(),
+            )),
+            SystemCompleted::Directory(None) | SystemCompleted::Image(None) => {
+                Ok(Settled::Resolve(Value::new_null(ctx.clone())))
             }
-            Completed::Directory(None) | Completed::Image(None) => Ok(Value::new_null(ctx.clone())),
-            Completed::Image(Some(bytes)) => {
+            SystemCompleted::Image(Some(bytes)) => {
                 u32::try_from(bytes.len())
                     .ok()
                     .filter(|len| *len <= MAX_DIRECT_IMAGE_BYTES)
                     .ok_or_else(|| {
                         Exception::throw_range(ctx, "thumbnail exceeds the direct image limit")
                     })?;
-                self.lease_committed_image(ctx, commit, bytes)
-                    .map(Object::into_value)
+                Ok(Settled::Resolve(
+                    self.lease_committed_image(ctx, commit, bytes)?.into_value(),
+                ))
             }
-            Completed::External { uri, token_present } => {
-                if let Some(fixture) = &self.system_files.fixture {
-                    fixture
-                        .record_open_external(self.generation, &uri, token_present)
-                        .map_err(|error| throw(ctx, error))?;
+            SystemCompleted::External { uri, token_present } => {
+                if let Some(fixture) = self.fs.fixture_runtime()
+                    && let Err(error) =
+                        fixture.record_open_external(self.generation, &uri, token_present)
+                {
+                    return Ok(Settled::Reject {
+                        code: error.code,
+                        message: error.message,
+                    });
                 }
-                uri.map_err(|error| throw(ctx, error))?;
-                ().into_js(ctx)
+                match uri {
+                    Ok(_) => Ok(Settled::Resolve(().into_js(ctx)?)),
+                    Err(error) => Ok(Settled::Reject {
+                        code: error.code,
+                        message: error.message,
+                    }),
+                }
+            }
+            SystemCompleted::SystemGrantPersist(result) => {
+                if let Some(fixture) = self.fs.fixture_runtime()
+                    && let Err(error) = fixture.record_system_fs_call(
+                        self.generation,
+                        "persistSystemGrant",
+                        result.as_ref().err().map(|err| err.code),
+                    )
+                {
+                    return Ok(Settled::Reject {
+                        code: error.code,
+                        message: error.message,
+                    });
+                }
+                match result {
+                    Ok(token) => Ok(Settled::Resolve(token.into_js(ctx)?)),
+                    Err(error) => Ok(Settled::Reject {
+                        code: error.code,
+                        message: error.message,
+                    }),
+                }
+            }
+            SystemCompleted::SystemGrantRestore(result) => {
+                if let Some(fixture) = self.fs.fixture_runtime()
+                    && let Err(error) = fixture.record_system_fs_call(
+                        self.generation,
+                        "restoreSystemGrant",
+                        result.as_ref().err().map(|err| err.code),
+                    )
+                {
+                    return Ok(Settled::Reject {
+                        code: error.code,
+                        message: error.message,
+                    });
+                }
+                match result {
+                    Ok(root) => Ok(Settled::Resolve(
+                        self.system_handle(ctx, root)?.into_value(),
+                    )),
+                    Err(error) => Ok(Settled::Reject {
+                        code: error.code,
+                        message: error.message,
+                    }),
+                }
             }
         }
     }
@@ -820,8 +478,7 @@ impl Work {
         reservation: Option<(ImagePool, usize)>,
     ) -> rquickjs::Result<(u64, Arc<Control>, Object<'js>)> {
         self.require_creation(ctx)?;
-        let state = &self.system_files;
-        if state.pending_count() >= MAX_OPERATIONS {
+        if self.fs.system_pending.borrow().len() >= MAX_SYSTEM_OPERATIONS {
             return Err(throw_file_error(
                 ctx,
                 "E_LIMIT",
@@ -829,7 +486,7 @@ impl Work {
             ));
         }
         let (on_progress, on_conflict) = callbacks.unwrap_or_default();
-        let id = state.id();
+        let id = self.fs.next_internal_id();
         let control = Arc::new(Control::default());
         let pause_ctl = Arc::clone(&control);
         let cancel_ctl = Arc::clone(&control);
@@ -840,7 +497,7 @@ impl Work {
             .with_on_cancel(move |_| {
                 cancel_ctl.cancel();
                 if let Some(work) = weak_hook.upgrade() {
-                    work.system_files.pending.borrow_mut().remove(&id);
+                    work.fs.system_pending.borrow_mut().remove(&id);
                 }
             });
         if let Some((pool, bytes)) = reservation {
@@ -871,7 +528,7 @@ impl Work {
                     "cancel",
                     data_property(Func::from(move || {
                         if let Some(work) = weak.upgrade()
-                            && let Some(pending) = work.system_files.pending.borrow().get(&id)
+                            && let Some(pending) = work.fs.system_pending.borrow().get(&id)
                         {
                             pending.control.cancel();
                         }
@@ -898,9 +555,9 @@ impl Work {
             }
         };
 
-        state.pending.borrow_mut().insert(
+        self.fs.system_pending.borrow_mut().insert(
             id,
-            Pending {
+            PendingSystem {
                 slot,
                 on_progress: on_progress.map(|cb| Persistent::save(ctx, cb)),
                 on_conflict: on_conflict.map(|cb| Persistent::save(ctx, cb)),
@@ -914,7 +571,7 @@ impl Work {
     fn system_read<'js>(
         self: &Rc<Self>,
         ctx: &Ctx<'js>,
-        run: impl FnOnce(Option<&PreviewSystemFiles>) -> Outcome + Send + 'static,
+        run: impl FnOnce(Option<&FixtureFs>) -> SystemOutcome + Send + 'static,
     ) -> rquickjs::Result<Object<'js>> {
         let (id, control, request) = self.system_request(ctx, None, false)?;
         self.dispatch_system_read(id, control, run);
@@ -925,55 +582,50 @@ impl Work {
         &self,
         id: u64,
         control: Arc<Control>,
-        run: impl FnOnce(Option<&PreviewSystemFiles>) -> Outcome + Send + 'static,
+        run: impl FnOnce(Option<&FixtureFs>) -> SystemOutcome + Send + 'static,
     ) {
-        let state = &self.system_files;
-        let preview = state.preview().cloned();
+        let preview = self.fs.fixture_fs().cloned();
         let deterministic = preview.is_some();
-        let tx = state.tx.clone();
+        let tx = self.fs.tx.clone();
         let wake = self.wake.clone();
         let task = Box::new(move || {
             if !control.cancelled() {
                 let result = run(preview.as_deref());
-                if !control.cancelled() && tx.send(Event::Done(id, result)).is_ok() {
+                if !control.cancelled() && tx.send(FsEvent::SystemDone(id, result)).is_ok() {
                     wake();
                 }
             }
         });
         let result = if deterministic {
-            state
+            self.fs
                 .preview_worker()
                 .and_then(|worker| worker.submit(id, false, task))
         } else {
-            state.spawn(task, None)
+            self.fs.submit_live_io(task)
         };
         if let Err(error) = result {
             self.queue_system_result(id, Err(error.into()));
         }
     }
 
-    fn queue_system_result(&self, id: u64, result: Outcome) {
-        self.system_files
-            .ready
-            .borrow_mut()
-            .push_back(Event::Done(id, result));
-        (self.wake)();
+    fn queue_system_result(&self, id: u64, result: SystemOutcome) {
+        self.fs
+            .push_ready(FsEvent::SystemDone(id, result), &self.wake);
     }
 
-    pub(super) fn system_handle<'js>(
+    fn system_handle<'js>(
         self: &Rc<Self>,
         ctx: &Ctx<'js>,
         root: Root,
     ) -> rquickjs::Result<Object<'js>> {
-        let state = &self.system_files;
-        if state.roots.borrow().len() >= MAX_HANDLES {
+        if self.fs.system_roots.borrow().len() >= MAX_SYSTEM_HANDLES {
             return Err(throw_file_error(
                 ctx,
                 "E_LIMIT",
                 "too many open system directories",
             ));
         }
-        let id = state.id();
+        let id = SystemDirId(self.fs.next_internal_id());
         let name = root
             .path()
             .file_name()
@@ -997,7 +649,7 @@ impl Work {
             "close",
             data_property(Func::from(move || {
                 if let Some(work) = weak.upgrade() {
-                    work.system_files.close_root(id);
+                    work.fs.close_system_root(id);
                 }
             })),
         )?;
@@ -1006,11 +658,11 @@ impl Work {
             "lstat",
             data_property(Func::from(move |ctx: Ctx<'js>, rel: Opt<Value<'js>>| {
                 let work = owner(&weak, &ctx)?;
-                let scope = work.system_files.scope(
+                let scope = work.fs.system_scope(
                     &ctx,
                     id,
                     FileMode::Read,
-                    Arc::new(work.system_files.active_roots()),
+                    Arc::new(work.fs.active_system_roots()),
                 )?;
                 let entry = EntryRef::new(scope, read_relative(&ctx, rel.0)?);
                 work.system_read(&ctx, move |preview| {
@@ -1028,11 +680,11 @@ impl Work {
             data_property(Func::from(
                 move |ctx: Ctx<'js>, rel: Opt<Value<'js>>, opts: Opt<Option<Object<'js>>>| {
                     let work = owner(&weak, &ctx)?;
-                    let scope = work.system_files.scope(
+                    let scope = work.fs.system_scope(
                         &ctx,
                         id,
                         FileMode::Read,
-                        Arc::new(work.system_files.active_roots()),
+                        Arc::new(work.fs.active_system_roots()),
                     )?;
                     let entry = EntryRef::new(scope, read_relative(&ctx, rel.0)?);
                     let options = read_options(&ctx, opts.0.flatten())?;
@@ -1049,11 +701,11 @@ impl Work {
                 },
             )),
         )?;
-        state.roots.borrow_mut().insert(id, root);
+        self.fs.system_roots.borrow_mut().insert(id, root);
         Ok(handle)
     }
 
-    fn system_handle_id(&self, ctx: &Ctx<'_>, value: Value<'_>) -> rquickjs::Result<u64> {
+    fn system_handle_id(&self, ctx: &Ctx<'_>, value: Value<'_>) -> rquickjs::Result<SystemDirId> {
         let brand = Class::<SystemDirBrand>::from_value(&value)
             .map_err(|_| Exception::throw_type(ctx, "invalid or forged SystemDirHandle"))?;
         let brand = brand.borrow();
@@ -1071,156 +723,22 @@ impl Work {
         &self,
         ctx: &Ctx<'_>,
         value: &Object<'_>,
-    ) -> rquickjs::Result<SystemEntry> {
+    ) -> rquickjs::Result<(SystemDirId, String)> {
         let path = read_relative(ctx, value.get("relativePath")?)?;
-        let id = self.system_handle_id(ctx, value.get("dir")?)?;
-        Ok(SystemEntry { id, path })
+        let dir = self.system_handle_id(ctx, value.get("dir")?)?;
+        Ok((dir, path))
     }
 
     fn scoped_entry(
         &self,
         ctx: &Ctx<'_>,
-        entry: SystemEntry,
+        dir: SystemDirId,
+        path: String,
         mode: FileMode,
         roots: &Arc<Vec<Root>>,
     ) -> rquickjs::Result<EntryRef> {
-        let scope = self
-            .system_files
-            .scope(ctx, entry.id, mode, roots.clone())?;
-        Ok(EntryRef::new(scope, entry.path))
-    }
-
-    pub(super) fn parse_descriptor_source(
-        &self,
-        ctx: &Ctx<'_>,
-        value: Value<'_>,
-        role: DescriptorRole,
-    ) -> rquickjs::Result<DescriptorSource> {
-        if role == DescriptorRole::RegularInput
-            && let Some(id) = self.workspace_descriptor_id(ctx, &value)?
-        {
-            return Ok(DescriptorSource::Workspace(id));
-        }
-        let entry = value
-            .into_object()
-            .ok_or_else(|| Exception::throw_type(ctx, "expected a descriptor source handle"))?;
-        self.parse_system_entry(ctx, &entry)
-            .map(DescriptorSource::System)
-    }
-
-    pub(super) fn descriptors(
-        &self,
-        ctx: &Ctx<'_>,
-        specs: Vec<(DescriptorSource, DescriptorRole)>,
-    ) -> rquickjs::Result<Vec<(DescriptorInput, DescriptorRole)>> {
-        self.require_creation(ctx)?;
-        let state = &self.system_files;
-        let roots = OnceCell::new();
-        specs
-            .into_iter()
-            .map(|(source, role)| {
-                let input = match source {
-                    DescriptorSource::Workspace(id) => self.workspace_descriptor(ctx, id)?,
-                    DescriptorSource::System(entry) => {
-                        let mode = match role {
-                            DescriptorRole::RegularInput => FileMode::Read,
-                            DescriptorRole::ArchiveDestinationDir => FileMode::ReadWrite,
-                        };
-                        let entry = self.scoped_entry(
-                            ctx,
-                            entry,
-                            mode,
-                            roots.get_or_init(|| Arc::new(state.active_roots())),
-                        )?;
-                        let input = if let Some(preview) = state.preview() {
-                            preview
-                                .descriptor_path(&entry, role)
-                                .map(DescriptorInput::Fixture)
-                        } else {
-                            match role {
-                                DescriptorRole::RegularInput => {
-                                    entry.scope.open_regular_input(&entry.relative_path)
-                                }
-                                DescriptorRole::ArchiveDestinationDir => entry
-                                    .scope
-                                    .open_archive_destination_dir(&entry.relative_path),
-                            }
-                            .map(DescriptorInput::Live)
-                        };
-                        input.map_err(|error| throw(ctx, error))?
-                    }
-                };
-                Ok((input, role))
-            })
-            .collect()
-    }
-
-    pub(super) fn system_entries<'js>(
-        self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        roots: Vec<(Root, String)>,
-    ) -> rquickjs::Result<Array<'js>> {
-        let entries = Array::new(ctx.clone())?;
-        for (index, (root, relative)) in (0_u32..).zip(roots) {
-            let entry = Object::new(ctx.clone())?;
-            entry.prop("dir", data_property(self.system_handle(ctx, root)?))?;
-            entry.prop("relativePath", data_property(relative))?;
-            entries.as_object().prop(index, data_property(entry))?;
-        }
-        Ok(entries)
-    }
-
-    pub(super) fn redeem_system_paths<'js>(
-        self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        paths: &[PathBuf],
-    ) -> rquickjs::Result<Array<'js>> {
-        let state = &self.system_files;
-        let mut roots = Vec::new();
-        if state.allows_read() {
-            let slots = state.dropped_root_slots();
-            for path in paths {
-                if let Some((path, kind)) = state.locate_drop(path)
-                    && let Some(root) = state.dropped_root(path, kind)
-                {
-                    if roots.len() == slots {
-                        return Err(throw_file_error(
-                            ctx,
-                            "E_LIMIT",
-                            "too many open system directories",
-                        ));
-                    }
-                    roots.push(root);
-                }
-            }
-        }
-        self.system_entries(ctx, roots)
-    }
-
-    pub(super) fn clipboard_system_paths<'js>(
-        &self,
-        ctx: &Ctx<'js>,
-        entries: Array<'js>,
-        mode: FileMode,
-    ) -> rquickjs::Result<Vec<PathBuf>> {
-        let state = &self.system_files;
-        state.require_mode(ctx, mode)?;
-        let entries = parse_array(ctx, &entries, 1, MAX_CLIPBOARD_ENTRIES, |entry: Object| {
-            self.parse_system_entry(ctx, &entry)
-        })?;
-        self.require_creation(ctx)?;
-        let roots = Arc::new(state.active_roots());
-        entries
-            .into_iter()
-            .map(|entry| {
-                let entry = self.scoped_entry(ctx, entry, mode, &roots)?;
-                match state.preview() {
-                    Some(fs) => fs.selection_path(&entry, mode),
-                    None => entry.scope.selection_path(&entry.relative_path, mode),
-                }
-                .map_err(|error| throw(ctx, error))
-            })
-            .collect()
+        let scope = self.fs.system_scope(ctx, dir, mode, roots.clone())?;
+        Ok(EntryRef::new(scope, path))
     }
 
     fn entry_ref(
@@ -1230,7 +748,8 @@ impl Work {
         mode: FileMode,
         roots: &Arc<Vec<Root>>,
     ) -> rquickjs::Result<EntryRef> {
-        self.scoped_entry(ctx, self.parse_system_entry(ctx, value)?, mode, roots)
+        let (dir, path) = self.parse_system_entry(ctx, value)?;
+        self.scoped_entry(ctx, dir, path, mode, roots)
     }
 
     fn open_system_directory<'js>(
@@ -1239,7 +758,7 @@ impl Work {
         path: Value<'js>,
     ) -> rquickjs::Result<Object<'js>> {
         self.require_creation(ctx)?;
-        self.system_files.require_mode(ctx, FileMode::Read)?;
+        self.fs.require_system_mode(ctx, FileMode::Read)?;
         let path = read_bounded_utf8(ctx, path, 4096, "system directory declaration")?;
         let grant = self
             .resolved
@@ -1253,10 +772,10 @@ impl Work {
                     "system directory is not declared in the package",
                 )
             })?;
-        self.system_files.require_mode(ctx, grant.mode)?;
+        self.fs.require_system_mode(ctx, grant.mode)?;
         let root = self
-            .system_files
-            .opened(&grant.path, grant.mode)
+            .fs
+            .open_system(&grant.path, grant.mode)
             .map_err(|error| throw(ctx, error))?;
         self.system_handle(ctx, root)
     }
@@ -1266,7 +785,7 @@ impl Work {
         ctx: &Ctx<'js>,
         opts: Option<Value<'js>>,
     ) -> rquickjs::Result<Object<'js>> {
-        self.system_files.require_mode(ctx, FileMode::Read)?;
+        self.fs.require_system_mode(ctx, FileMode::Read)?;
         if !self.in_user_gesture() {
             return Err(throw_file_error(
                 ctx,
@@ -1275,38 +794,47 @@ impl Work {
             ));
         }
         let (options, read_only) = parse_dialog_options(ctx, opts)?;
-        let mode = if read_only || !self.system_files.capabilities.write {
+        let mode = if read_only || !self.fs.system_caps.write {
             FileMode::Read
         } else {
             FileMode::ReadWrite
         };
         let (id, control, request) = self.system_request(ctx, None, false)?;
-        let scripted = self.system_files.preview().map(|fs| {
-            fs.dialogs
-                .lock()
-                .expect("fixture system directory dialog queue poisoned")
-                .pop_front()
-                .ok_or_else(|| {
-                    fault(
-                        "E_FIXTURE_MISSING_SERVICE",
-                        "fixture has no system directory dialog response",
-                    )
-                })
-        });
-        self.dispatch_system_read(id, control, move |preview| {
-            let root = match preview {
-                Some(fs) => scripted
-                    .expect("fixture dialog admitted with a scripted response")?
-                    .map(|path| fs.open(&path, mode))
-                    .transpose()?,
-                None => run_file_chooser(PortalDialogKind::OpenDirectory, &options)?
-                    .map(|path| Root::open(&path, mode))
-                    .transpose()?,
-            };
-            Ok(Completed::Directory(
-                root.map(Root::with_user_authorization),
-            ))
-        });
+        if let Some(fs) = self.fs.fixture_fs() {
+            let scripted = fs.take_system_dialog();
+            self.dispatch_system_read(id, control, move |preview| {
+                let fs = preview.expect("fixture dialog runs on fixture fs");
+                let root = scripted?
+                    .map(|path| fs.open_system(&path, mode))
+                    .transpose()?;
+                Ok(SystemCompleted::Directory(
+                    root.map(Root::with_user_authorization),
+                ))
+            });
+        } else {
+            // Blocking XDG FileChooser portal dialogs run off-pool so they never starve `FsIoPool`.
+            let tx = self.fs.tx.clone();
+            let wake = self.wake.clone();
+            let result = self.fs.spawn_live_dialog(Box::new(move || {
+                if control.cancelled() {
+                    return;
+                }
+                let outcome = (|| {
+                    let root = run_file_chooser(PortalDialogKind::OpenDirectory, &options)?
+                        .map(|path| Root::open(&path, mode))
+                        .transpose()?;
+                    Ok(SystemCompleted::Directory(
+                        root.map(Root::with_user_authorization),
+                    ))
+                })();
+                if !control.cancelled() && tx.send(FsEvent::SystemDone(id, outcome)).is_ok() {
+                    wake();
+                }
+            }));
+            if let Err(error) = result {
+                self.queue_system_result(id, Err(error.into()));
+            }
+        }
         Ok(request)
     }
 
@@ -1315,40 +843,38 @@ impl Work {
         ctx: &Ctx<'js>,
         value: Value<'js>,
     ) -> rquickjs::Result<Object<'js>> {
-        self.system_files.require_mode(ctx, FileMode::Read)?;
+        self.fs.require_system_mode(ctx, FileMode::Read)?;
         let id = self.system_handle_id(ctx, value)?;
-        let state = &self.system_files;
-        let root =
-            state.roots.borrow().get(&id).cloned().ok_or_else(|| {
-                throw_file_error(ctx, "InvalidState", "system directory is closed")
-            })?;
-        state.require_mode(ctx, root.mode())?;
-        root.require_user_authorization()
+        let root = self
+            .fs
+            .system_roots
+            .borrow()
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| throw_file_error(ctx, "InvalidState", "system directory is closed"))?;
+        let allow_write = self.fs.system_caps.write;
+        // Compile-time persistence gate: verifies user authorization + write ceiling synchronously.
+        root.as_persistable(allow_write)
             .map_err(|error| throw(ctx, error))?;
-        if let Some(vfs) = self.preview_workspace_files() {
-            let (id, _, request) = self.system_request(ctx, None, false)?;
-            let result = vfs
-                .borrow_mut()
-                .persist_bookmark(
-                    GrantKind::SystemDir,
-                    root.path().to_str().expect("fixture paths are UTF-8"),
-                    root.mode(),
-                    0,
-                )
-                .and_then(|token| json(&token));
-            self.queue_system_result(id, result);
-            return Ok(request);
+        if let Some(fixture) = self.fs.fixture_runtime() {
+            let now_ms = fixture.worker_now_ms();
+            return self.system_read(ctx, move |preview| {
+                let fs = preview.expect("fixture grant persists into unified FixtureFs");
+                let res = root
+                    .as_persistable(allow_write)
+                    .and_then(|grant| fs.persist_grant(grant, now_ms));
+                Ok(SystemCompleted::SystemGrantPersist(res))
+            });
         }
-        let app_id = state.app_id.clone();
+        let app_id = self
+            .fs
+            .live_app_id()
+            .expect("live backend has app_id")
+            .to_owned();
         self.system_read(ctx, move |_| {
+            let grant = root.as_persistable(allow_write)?;
             let store = resolve_grant_store_path(&app_id)?;
-            let record = persist_grant(
-                &store,
-                &app_id,
-                GrantKind::SystemDir,
-                root.path(),
-                root.mode(),
-            )?;
+            let record = persist_grant(&store, &app_id, grant)?;
             json(&record.token)
         })
     }
@@ -1358,35 +884,25 @@ impl Work {
         ctx: &Ctx<'js>,
         token: Value<'js>,
     ) -> rquickjs::Result<Object<'js>> {
-        self.system_files.require_mode(ctx, FileMode::Read)?;
+        self.fs.require_system_mode(ctx, FileMode::Read)?;
         let token = read_bounded_utf8(ctx, token, 256, "system grant token")?;
-        let state = &self.system_files;
-        let allow_write = state.capabilities.write;
-        if let Some(vfs) = self.preview_workspace_files() {
-            let (id, _, request) = self.system_request(ctx, None, false)?;
-            let result = (|| {
-                let vfs = vfs.borrow();
-                let record = vfs
-                    .list_grants()
-                    .iter()
-                    .find(|record| record.token == token)
-                    .ok_or_else(|| fault("NotFound", "system grant is missing or revoked"))?;
-                authorize_system_grant(record, allow_write)?;
-                let root = state
-                    .preview()
-                    .expect("workspace and system files use the same fixture run")
-                    .reopen(Path::new(&record.scope.path), record.mode)?
-                    .with_user_authorization();
-                Ok(Completed::Directory(Some(root)))
-            })();
-            self.queue_system_result(id, result);
-            return Ok(request);
+        let allow_write = self.fs.system_caps.write;
+        if self.fs.fixture_fs().is_some() {
+            return self.system_read(ctx, move |preview| {
+                let fs = preview.expect("fixture grant restores from unified FixtureFs");
+                let res = fs.restore_system_grant(&token, allow_write);
+                Ok(SystemCompleted::SystemGrantRestore(res))
+            });
         }
-        let app_id = state.app_id.clone();
+        let app_id = self
+            .fs
+            .live_app_id()
+            .expect("live backend has app_id")
+            .to_owned();
         self.system_read(ctx, move |_| {
             let record =
                 restore_system_grant(&resolve_grant_store_path(&app_id)?, &token, allow_write)?;
-            Ok(Completed::Directory(Some(
+            Ok(SystemCompleted::Directory(Some(
                 Root::reopen(record.scope.path.into(), record.mode)?.with_user_authorization(),
             )))
         })
@@ -1399,20 +915,19 @@ impl Work {
         callbacks: Option<Object<'js>>,
     ) -> rquickjs::Result<Object<'js>> {
         self.require_creation(ctx)?;
-        let state = &self.system_files;
-        state.require_mode(ctx, FileMode::Read)?;
+        self.fs.require_system_mode(ctx, FileMode::Read)?;
         let method =
             read_bounded_utf8(ctx, spec.get("operation")?, 32, "system file job operation")?;
         let read = FileMode::Read;
         let write = FileMode::ReadWrite;
         if matches!(method.as_str(), "trash" | "listTrash" | "restoreFromTrash") {
-            require(ctx, state.capabilities.trash, "trash")?;
+            require_cap(ctx, self.fs.system_caps.trash, "trash")?;
         }
         if method != "listTrash" {
-            state.require_mode(ctx, write)?;
+            self.fs.require_system_mode(ctx, write)?;
         }
-        state.reap();
-        if state.job_count() >= MAX_JOBS {
+        self.fs.reap();
+        if self.fs.system_job_count() >= MAX_SYSTEM_JOBS {
             return Err(throw_file_error(
                 ctx,
                 "E_LIMIT",
@@ -1424,7 +939,7 @@ impl Work {
                 Ok::<_, rquickjs::Error>((options.get("onProgress")?, options.get("onConflict")?))
             })
             .transpose()?;
-        let roots = Arc::new(state.active_roots());
+        let roots = Arc::new(self.fs.active_system_roots());
         let entry = |key| self.entry_ref(ctx, &spec.get::<_, Object>(key)?, write, &roots);
         let entries = |key, mode| {
             let array: Array = spec.get(key)?;
@@ -1497,14 +1012,14 @@ impl Work {
         };
         let (id, control, request) = self.system_request(ctx, callbacks, true)?;
         let (conflict_handler, progress_handler) = {
-            let pending = state.pending.borrow();
+            let pending = self.fs.system_pending.borrow();
             let pending = &pending[&id];
             (pending.on_conflict.is_some(), pending.on_progress.is_some())
         };
-        let preview = state.preview().cloned();
+        let preview = self.fs.fixture_fs().cloned();
         let deterministic = preview.is_some();
         let fixture_worker = if deterministic {
-            match state.preview_worker() {
+            match self.fs.preview_worker() {
                 Ok(worker) => Some(worker),
                 Err(error) => {
                     self.queue_system_result(id, Err(error.into()));
@@ -1515,7 +1030,7 @@ impl Work {
             None
         };
         let fixture_tasks = fixture_worker.map(|worker| worker.tasks.clone());
-        let tx = state.tx.clone();
+        let tx = self.fs.tx.clone();
         let wake = self.wake.clone();
         let task = Box::new(move || {
             let conflict = |info| {
@@ -1526,16 +1041,21 @@ impl Work {
                 }
             };
             let mut last = None::<Instant>;
-            let progress = |progress: &fs::Progress| {
+            let progress = |progress: &Progress| {
                 if !progress_handler {
                     return;
                 }
                 if deterministic || progress.items_completed == progress.items_total {
-                    if tx.send(Event::Progress(id, progress.clone())).is_ok() {
+                    if tx
+                        .send(FsEvent::SystemProgress(id, progress.clone()))
+                        .is_ok()
+                    {
                         wake();
                     }
                 } else if last.is_none_or(|sent| sent.elapsed() >= PROGRESS_INTERVAL)
-                    && tx.try_send(Event::Progress(id, progress.clone())).is_ok()
+                    && tx
+                        .try_send(FsEvent::SystemProgress(id, progress.clone()))
+                        .is_ok()
                 {
                     last = Some(Instant::now());
                     wake();
@@ -1543,7 +1063,7 @@ impl Work {
             };
             let result = match preview {
                 Some(fs) => fs.run_job(job, control.flag(), conflict, progress),
-                None => fs::run_job(
+                None => host_fs::run_job(
                     job,
                     Trash::from_environment().as_ref(),
                     control.flag(),
@@ -1552,18 +1072,18 @@ impl Work {
                 ),
             }
             .and_then(|result| match result {
-                JobResult::Done => Ok(Completed::Void),
+                JobResult::Done => Ok(SystemCompleted::Void),
                 JobResult::Trash(entries) => json(&entries),
                 JobResult::Rename(report) => json(&report),
             });
-            if tx.send(Event::Done(id, result)).is_ok() {
+            if tx.send(FsEvent::SystemDone(id, result)).is_ok() {
                 wake();
             }
         });
         let result = if let Some(worker) = fixture_worker {
             worker.submit(id, true, task)
         } else {
-            state.spawn(task, Some(true))
+            self.fs.spawn_background(task, true)
         };
         if let Err(error) = result {
             self.queue_system_result(id, Err(error.into()));
@@ -1577,51 +1097,49 @@ impl Work {
         callback: Function<'js>,
     ) -> rquickjs::Result<Function<'js>> {
         self.require_creation(ctx)?;
-        let state = &self.system_files;
-        require(ctx, state.capabilities.volumes, "volumes")?;
-        state.reap();
-        if state.watch_count() >= MAX_WATCHERS {
+        require_cap(ctx, self.fs.system_caps.volumes, "volumes")?;
+        self.fs.reap();
+        if self.fs.system_watch_count() >= MAX_SYSTEM_WATCHERS {
             return Err(throw_file_error(ctx, "E_LIMIT", "too many volume watches"));
         }
-        let id = state.id();
+        let id = self.fs.next_internal_id();
         let control = Arc::new(Control::default());
         let weak = Rc::downgrade(self);
         let stop = Function::new(ctx.clone(), move || {
             if let Some(work) = weak.upgrade()
-                && let Some(watch) = work.system_files.watches.borrow_mut().remove(&id)
+                && let Some(watch) = work.fs.volume_watches.borrow_mut().remove(&id)
             {
                 watch.control.cancel();
             }
         })?;
-        if let Some(preview) = state.preview() {
-            state
-                .ready
-                .borrow_mut()
-                .push_back(Event::Volumes(id, preview.volumes.clone()));
-            state.watches.borrow_mut().insert(
+        if let Some(preview) = self.fs.fixture_fs() {
+            self.fs
+                .push_ready(FsEvent::SystemVolumes(id, preview.volumes.clone()), &self.wake);
+            self.fs.volume_watches.borrow_mut().insert(
                 id,
-                Watch {
+                VolumeWatch {
                     callback: Persistent::save(ctx, callback),
                     control,
                 },
             );
-            (self.wake)();
             return Ok(stop);
         }
-        let tx = state.tx.clone();
+        let tx = self.fs.tx.clone();
         let wake = self.wake.clone();
         let watch_control = control.clone();
-        state
-            .spawn(
+        self.fs
+            .spawn_background(
                 Box::new(move || {
                     let mut prior = None;
                     loop {
                         if watch_control.cancelled() {
                             return;
                         }
-                        if let Ok(values) = fs::list_volumes()
+                        if let Ok(values) = host_fs::list_volumes()
                             && prior.as_ref() != Some(&values)
-                            && tx.try_send(Event::Volumes(id, values.clone())).is_ok()
+                            && tx
+                                .try_send(FsEvent::SystemVolumes(id, values.clone()))
+                                .is_ok()
                         {
                             prior = Some(values);
                             wake();
@@ -1631,12 +1149,12 @@ impl Work {
                         }
                     }
                 }),
-                Some(false),
+                false,
             )
             .map_err(|error| throw(ctx, error.into()))?;
-        state.watches.borrow_mut().insert(
+        self.fs.volume_watches.borrow_mut().insert(
             id,
-            Watch {
+            VolumeWatch {
                 callback: Persistent::save(ctx, callback),
                 control,
             },
@@ -1660,24 +1178,23 @@ impl Work {
         }
         self.require_creation(ctx)?;
         let directory = self.system_handle_id(ctx, dir)?;
-        let state = &self.system_files;
-        if state.watch_count() >= MAX_WATCHERS {
+        if self.fs.system_watch_count() >= MAX_SYSTEM_WATCHERS {
             return Err(throw_file_error(ctx, "E_LIMIT", "too many system watches"));
         }
-        let scope = state.scope(
+        let scope = self.fs.system_scope(
             ctx,
             directory,
             FileMode::Read,
-            Arc::new(state.active_roots()),
+            Arc::new(self.fs.active_system_roots()),
         )?;
-        let id = state.id();
+        let id = self.fs.next_internal_id();
         let weak = Rc::downgrade(self);
         let stop = Function::new(ctx.clone(), move || {
             if let Some(work) = weak.upgrade() {
-                work.system_files.directory_watches.borrow_mut().remove(&id);
+                work.fs.system_dir_watches.borrow_mut().remove(&id);
             }
         })?;
-        let watcher = match state.preview() {
+        let watcher = match self.fs.fixture_fs() {
             Some(fs) => fs.watch_directory(
                 &EntryRef::new(scope, String::new()),
                 debounce,
@@ -1686,9 +1203,9 @@ impl Work {
             None => SystemDirectoryWatcher::start(&scope, "", debounce, self.wake.clone()),
         }
         .map_err(|error| throw(ctx, error))?;
-        state.directory_watches.borrow_mut().insert(
+        self.fs.system_dir_watches.borrow_mut().insert(
             id,
-            DirectoryWatch {
+            SystemDirectoryWatch {
                 directory,
                 callback: Persistent::save(ctx, callback),
                 watcher,
@@ -1702,13 +1219,14 @@ impl Work {
         ctx: &Ctx<'_>,
         entry: &Object<'_>,
     ) -> rquickjs::Result<EntryRef> {
-        let entry = self.parse_system_entry(ctx, entry)?;
+        let (dir, path) = self.parse_system_entry(ctx, entry)?;
         self.require_creation(ctx)?;
         self.scoped_entry(
             ctx,
-            entry,
+            dir,
+            path,
             FileMode::Read,
-            &Arc::new(self.system_files.active_roots()),
+            &Arc::new(self.fs.active_system_roots()),
         )
     }
 
@@ -1731,7 +1249,7 @@ impl Work {
                 Some(fs) => fs.read_file_text(&entry, max),
                 None => entry.scope.read_file_text(&entry.relative_path, max),
             }?;
-            Ok(Completed::Text(text))
+            Ok(SystemCompleted::Text(text))
         })
     }
 
@@ -1751,7 +1269,7 @@ impl Work {
         )? as usize;
         let entry = self.readable_system_entry(ctx, &entry)?;
         self.system_read(ctx, move |preview| {
-            read_bytes(preview, &entry, offset, max).map(Completed::Bytes)
+            read_bytes(preview, &entry, offset, max).map(SystemCompleted::Bytes)
         })
     }
 
@@ -1787,7 +1305,7 @@ impl Work {
                     "invalid or unsupported image header",
                 ));
             }
-            Ok(Completed::Image(Some(Arc::from(bytes))))
+            Ok(SystemCompleted::Image(Some(Arc::from(bytes))))
         });
         Ok(request)
     }
@@ -1797,24 +1315,27 @@ impl Work {
         ctx: &Ctx<'js>,
         options: Object<'js>,
     ) -> rquickjs::Result<Object<'js>> {
-        require(ctx, self.system_files.capabilities.thumbnails, "thumbnails")?;
+        require_cap(ctx, self.fs.system_caps.thumbnails, "thumbnails")?;
         let size = thumbnail_size(ctx, &options)?;
         let source = options.get("png")?;
-        let entry = self.parse_system_entry(ctx, &options)?;
+        let (dir, path) = self.parse_system_entry(ctx, &options)?;
         let bytes = self.image_source_bytes(ctx, source)?;
         self.require_creation(ctx)?;
         let entry = self.scoped_entry(
             ctx,
-            entry,
+            dir,
+            path,
             FileMode::Read,
-            &Arc::new(self.system_files.active_roots()),
+            &Arc::new(self.fs.active_system_roots()),
         )?;
         self.system_read(ctx, move |preview| {
             match preview {
                 Some(fs) => fs.save_cached_thumbnail(&entry, size, &bytes),
-                None => fs::save_cached_thumbnail(&entry.scope, &entry.relative_path, size, &bytes),
+                None => {
+                    host_fs::save_cached_thumbnail(&entry.scope, &entry.relative_path, size, &bytes)
+                }
             }?;
-            Ok(Completed::Void)
+            Ok(SystemCompleted::Void)
         })
     }
 
@@ -1823,31 +1344,33 @@ impl Work {
         ctx: &Ctx<'js>,
         options: Object<'js>,
     ) -> rquickjs::Result<Object<'js>> {
-        require(ctx, self.system_files.capabilities.thumbnails, "thumbnails")?;
+        require_cap(ctx, self.fs.system_caps.thumbnails, "thumbnails")?;
         let size = thumbnail_size(ctx, &options)?;
         let entry = self.readable_system_entry(ctx, &options)?;
         self.system_read(ctx, move |preview| {
             let bytes = match preview {
                 Some(fs) => fs.thumbnail(&entry, size)?,
-                None => match fs::cache_home() {
-                    Some(cache) => {
-                        fs::cached_thumbnail(&entry.scope, &entry.relative_path, size, &cache)?
-                            .map(Arc::from)
-                    }
+                None => match host_fs::cache_home() {
+                    Some(cache) => host_fs::cached_thumbnail(
+                        &entry.scope,
+                        &entry.relative_path,
+                        size,
+                        &cache,
+                    )?
+                    .map(Arc::from),
                     None => None,
                 },
             };
-            Ok(Completed::Image(bytes))
+            Ok(SystemCompleted::Image(bytes))
         })
     }
 
     /// Only tokens minted from a trusted native gesture can replace a gesture.
     pub(crate) fn remember_external_activation(&self, token: &str) {
-        let state = &self.system_files;
-        if !state.capabilities.open_external || token.is_empty() || token.len() > 4096 {
+        if !self.fs.system_caps.open_external || token.is_empty() || token.len() > 4096 {
             return;
         }
-        let mut tokens = state.external_tokens.borrow_mut();
+        let mut tokens = self.fs.external_tokens.borrow_mut();
         if tokens.iter().any(|issued| issued == token) {
             return;
         }
@@ -1863,11 +1386,7 @@ impl Work {
         options: Object<'js>,
     ) -> rquickjs::Result<Object<'js>> {
         self.require_creation(ctx)?;
-        require(
-            ctx,
-            self.system_files.capabilities.open_external,
-            "openExternal",
-        )?;
+        require_cap(ctx, self.fs.system_caps.open_external, "openExternal")?;
         let token = options
             .get::<_, Option<Value>>("activationToken")?
             .map(|v| read_bounded_utf8(ctx, v, 4096, "activation token"))
@@ -1891,17 +1410,17 @@ impl Work {
         let target = match url {
             Some(value) => {
                 let raw = read_bounded_utf8(ctx, value, 8192, "external URL")?;
-                External::Url(fs::external_url(&raw).map_err(|error| throw(ctx, error))?)
+                ExternalTarget::Url(host_fs::external_url(&raw).map_err(|error| throw(ctx, error))?)
             }
-            None => External::Entry(self.entry_ref(
+            None => ExternalTarget::Entry(self.entry_ref(
                 ctx,
                 &options,
                 FileMode::Read,
-                &Arc::new(self.system_files.active_roots()),
+                &Arc::new(self.fs.active_system_roots()),
             )?),
         };
         if let Some(token) = &token {
-            let mut tokens = self.system_files.external_tokens.borrow_mut();
+            let mut tokens = self.fs.external_tokens.borrow_mut();
             let index = tokens
                 .iter()
                 .position(|issued| issued == token)
@@ -1916,20 +1435,105 @@ impl Work {
         }
         self.system_read(ctx, move |preview| {
             let uri = match target {
-                External::Url(url) => Ok(url),
-                External::Entry(entry) => {
-                    follow(preview, &entry, FileMode::Read).and_then(|path| fs::file_uri(&path))
+                ExternalTarget::Url(url) => Ok(url),
+                ExternalTarget::Entry(entry) => {
+                    follow(preview, &entry, FileMode::Read).and_then(|path| host_fs::file_uri(&path))
                 }
             };
             if preview.is_some() {
-                return Ok(Completed::External {
+                return Ok(SystemCompleted::External {
                     uri,
                     token_present: token.is_some(),
                 });
             }
-            fs::launch_external(&uri?, token.as_deref())?;
-            Ok(Completed::Void)
+            host_fs::launch_external(&uri?, token.as_deref())?;
+            Ok(SystemCompleted::Void)
         })
+    }
+
+    // -------------------------------------------------------------------------
+    // Cross-module entry points (DnD, clipboard, invocation, descriptor handoff)
+    // -------------------------------------------------------------------------
+
+    /// Reports directory MIME evidence without following a symlink or touching the host FS in preview.
+    ///
+    /// Queries the single unified `FixtureFs` tree in preview mode, recognizing directories seeded
+    /// under either `services.files` or `services.systemFiles`.
+    pub(crate) fn dropped_path_is_directory(&self, path: &Path) -> bool {
+        match self.fs.fixture_fs() {
+            Some(fs) => fs.is_dir_no_follow(path),
+            None => std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()),
+        }
+    }
+
+    /// Mints confined read-only workspace handles and scoped system entries for accepted drops.
+    pub(crate) fn mint_dropped_handles<'js>(
+        self: &Rc<Self>,
+        ctx: &Ctx<'js>,
+        paths: &[PathBuf],
+        action: zgui::platform::DragAction,
+    ) -> rquickjs::Result<Option<DroppedEntries<'js>>> {
+        let slots = MAX_WORKSPACE_HANDLES - self.fs.workspace_handles.borrow().len();
+        let system_slots = MAX_SYSTEM_HANDLES - self.fs.system_roots.borrow().len();
+        let mut system = Vec::new();
+        let mut represented = 0;
+        let mut handles = Vec::new();
+        for raw_path in paths {
+            let located = self.fs.locate_drop(raw_path);
+            let legacy = located.as_ref().and_then(|(path, kind)| {
+                let kind = match kind {
+                    EntryKind::File => HandleKind::File,
+                    EntryKind::Dir => HandleKind::Dir,
+                    EntryKind::Symlink | EntryKind::Other => return None,
+                };
+                Some(OpenHandle {
+                    kind,
+                    path: path.to_str()?.to_owned(),
+                    mode: FileMode::Read,
+                    dropped: true,
+                })
+            });
+            let root = located.and_then(|(path, kind)| self.fs.dropped_system_root(path, kind));
+            if legacy.is_some() || root.is_some() {
+                represented += 1;
+            }
+            if let Some(handle) = legacy {
+                if handles.len() == slots {
+                    return Ok(None);
+                }
+                handles.push(handle);
+            }
+            if let Some(entry) = root {
+                if system.len() == system_slots {
+                    return Ok(None);
+                }
+                system.push(entry);
+            }
+        }
+        // A Move must never acknowledge a partial list: the source can discard its data
+        // after receiving the compositor's successful finish.
+        if represented == 0
+            || (action == zgui::platform::DragAction::Move && represented != paths.len())
+        {
+            return Ok(None);
+        }
+        let files = Array::new(ctx.clone())?;
+        let directories = Array::new(ctx.clone())?;
+        let (mut file_index, mut directory_index) = (0, 0);
+        for handle in handles {
+            let (array, index) = match handle.kind {
+                HandleKind::File => (&files, &mut file_index),
+                HandleKind::Dir => (&directories, &mut directory_index),
+            };
+            array.set(*index, self.register_workspace_handle(ctx, handle)?)?;
+            *index += 1;
+        }
+        let system_entries = self.system_entries(ctx, system)?;
+        Ok(Some(DroppedEntries {
+            files,
+            directories,
+            system_entries,
+        }))
     }
 
     pub(crate) fn system_drag_uris<'js>(
@@ -1939,12 +1543,12 @@ impl Work {
         mode: FileMode,
     ) -> rquickjs::Result<Vec<u8>> {
         self.require_creation(ctx)?;
-        self.system_files.require_mode(ctx, mode)?;
-        let roots = Arc::new(self.system_files.active_roots());
+        self.fs.require_system_mode(ctx, mode)?;
+        let roots = Arc::new(self.fs.active_system_roots());
         let uris = bounded_array(ctx, &entries, |object| {
             let entry = self.entry_ref(ctx, &object, mode, &roots)?;
-            follow(self.system_files.preview().map(Arc::as_ref), &entry, mode)
-                .and_then(|path| fs::file_uri(&path))
+            follow(self.fs.fixture_fs().map(Arc::as_ref), &entry, mode)
+                .and_then(|path| host_fs::file_uri(&path))
                 .map_err(|error| throw(ctx, error))
         })?;
         let bytes: usize = uris.iter().map(|uri| uri.len() + 2).sum();
@@ -1955,15 +1559,226 @@ impl Work {
         }
         Ok(payload)
     }
-}
 
-enum External {
-    Url(String),
-    Entry(EntryRef),
+    pub(super) fn system_entries<'js>(
+        self: &Rc<Self>,
+        ctx: &Ctx<'js>,
+        roots: Vec<(Root, String)>,
+    ) -> rquickjs::Result<Array<'js>> {
+        let entries = Array::new(ctx.clone())?;
+        for (index, (root, relative)) in (0_u32..).zip(roots) {
+            let entry = Object::new(ctx.clone())?;
+            entry.prop("dir", data_property(self.system_handle(ctx, root)?))?;
+            entry.prop("relativePath", data_property(relative))?;
+            entries.as_object().prop(index, data_property(entry))?;
+        }
+        Ok(entries)
+    }
+
+    pub(in crate::work) fn redeem_system_paths<'js>(
+        self: &Rc<Self>,
+        ctx: &Ctx<'js>,
+        paths: &[PathBuf],
+    ) -> rquickjs::Result<Array<'js>> {
+        let mut roots = Vec::new();
+        if self.fs.allows_system_read() {
+            let slots = MAX_SYSTEM_HANDLES - self.fs.system_roots.borrow().len();
+            for path in paths {
+                if let Some((path, kind)) = self.fs.locate_drop(path)
+                    && let Some(root) = self.fs.dropped_system_root(path, kind)
+                {
+                    if roots.len() == slots {
+                        return Err(throw_file_error(
+                            ctx,
+                            "E_LIMIT",
+                            "too many open system directories",
+                        ));
+                    }
+                    roots.push(root);
+                }
+            }
+        }
+        self.system_entries(ctx, roots)
+    }
+
+    pub(in crate::work) fn clipboard_system_paths<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        entries: Array<'js>,
+        mode: FileMode,
+    ) -> rquickjs::Result<Vec<PathBuf>> {
+        self.fs.require_system_mode(ctx, mode)?;
+        let entries = parse_array(ctx, &entries, 1, MAX_CLIPBOARD_ENTRIES, |entry: Object| {
+            self.parse_system_entry(ctx, &entry)
+        })?;
+        self.require_creation(ctx)?;
+        let roots = Arc::new(self.fs.active_system_roots());
+        entries
+            .into_iter()
+            .map(|(dir, path)| {
+                let entry = self.scoped_entry(ctx, dir, path, mode, &roots)?;
+                match self.fs.fixture_fs() {
+                    Some(fs) => fs.selection_path(&entry, mode),
+                    None => entry.scope.selection_path(&entry.relative_path, mode),
+                }
+                .map_err(|error| throw(ctx, error))
+            })
+            .collect()
+    }
+
+    pub(in crate::work) fn parse_descriptor_source(
+        &self,
+        ctx: &Ctx<'_>,
+        value: Value<'_>,
+        role: DescriptorRole,
+    ) -> rquickjs::Result<DescriptorSource> {
+        if role == DescriptorRole::RegularInput
+            && let Some(id) = self.workspace_descriptor_id(ctx, &value)?
+        {
+            return Ok(DescriptorSource::Workspace(id));
+        }
+        let entry = value
+            .into_object()
+            .ok_or_else(|| Exception::throw_type(ctx, "expected a descriptor source handle"))?;
+        let (dir, path) = self.parse_system_entry(ctx, &entry)?;
+        Ok(DescriptorSource::System { dir, path })
+    }
+
+    /// Admit a typed batch of descriptors for `sendDescriptorHandoff` (socket SCM_RIGHTS or fixture).
+    pub(in crate::work) fn open_socket_handoff(
+        &self,
+        ctx: &Ctx<'_>,
+        specs: Vec<(DescriptorSource, DescriptorRole)>,
+    ) -> rquickjs::Result<HandoffBatch> {
+        self.require_creation(ctx)?;
+        let roots = OnceCell::new();
+        if let Some(fs) = self.fs.fixture_fs() {
+            let mut out = Vec::with_capacity(specs.len());
+            for (source, role) in specs {
+                let logical_path = self.fixture_descriptor_path(ctx, fs, source, role, &roots)?;
+                out.push(LogicalDescriptor { role, logical_path });
+            }
+            Ok(HandoffBatch::Fixture(out))
+        } else {
+            let mut out = Vec::with_capacity(specs.len());
+            for (source, role) in specs {
+                let fd = self.live_descriptor_fd(ctx, source, role, &roots)?;
+                let wire_role = match role {
+                    DescriptorRole::RegularInput => HandoffDescriptorRole::RegularInput,
+                    DescriptorRole::ArchiveDestinationDir => {
+                        HandoffDescriptorRole::ArchiveDestinationDir
+                    }
+                };
+                out.push((fd, wire_role));
+            }
+            Ok(HandoffBatch::Live(out))
+        }
+    }
+
+    /// Admit a typed batch of regular-input descriptors for `spawnCommand({ fds })`.
+    pub(in crate::work) fn open_command_input_fds(
+        &self,
+        ctx: &Ctx<'_>,
+        sources: Vec<DescriptorSource>,
+    ) -> rquickjs::Result<CommandFdBatch> {
+        self.require_creation(ctx)?;
+        let roots = OnceCell::new();
+        let role = DescriptorRole::RegularInput;
+        if let Some(fs) = self.fs.fixture_fs() {
+            let mut paths = Vec::with_capacity(sources.len());
+            for source in sources {
+                paths.push(self.fixture_descriptor_path(ctx, fs, source, role, &roots)?);
+            }
+            Ok(CommandFdBatch::Fixture(paths))
+        } else {
+            let mut fds = Vec::with_capacity(sources.len());
+            for source in sources {
+                fds.push(self.live_descriptor_fd(ctx, source, role, &roots)?);
+            }
+            Ok(CommandFdBatch::Live(fds))
+        }
+    }
+
+    fn fixture_descriptor_path(
+        &self,
+        ctx: &Ctx<'_>,
+        fs: &FixtureFs,
+        source: DescriptorSource,
+        role: DescriptorRole,
+        roots: &OnceCell<Arc<Vec<Root>>>,
+    ) -> rquickjs::Result<PathBuf> {
+        match source {
+            DescriptorSource::Workspace(id) => {
+                let handle = self.lookup_workspace_handle(ctx, id)?;
+                fs.stat_workspace(&handle.path)
+                    .and_then(|stat| {
+                        if stat.is_file {
+                            Ok(PathBuf::from(handle.path))
+                        } else {
+                            Err(fault("InvalidPath", "expected a regular file"))
+                        }
+                    })
+                    .map_err(|error| throw(ctx, error))
+            }
+            DescriptorSource::System { dir, path } => {
+                let mode = match role {
+                    DescriptorRole::RegularInput => FileMode::Read,
+                    DescriptorRole::ArchiveDestinationDir => FileMode::ReadWrite,
+                };
+                let entry = self.scoped_entry(
+                    ctx,
+                    dir,
+                    path,
+                    mode,
+                    roots.get_or_init(|| Arc::new(self.fs.active_system_roots())),
+                )?;
+                fs.descriptor_path(&entry, role)
+                    .map_err(|error| throw(ctx, error))
+            }
+        }
+    }
+
+    fn live_descriptor_fd(
+        &self,
+        ctx: &Ctx<'_>,
+        source: DescriptorSource,
+        role: DescriptorRole,
+        roots: &OnceCell<Arc<Vec<Root>>>,
+    ) -> rquickjs::Result<std::os::fd::OwnedFd> {
+        match source {
+            DescriptorSource::Workspace(id) => {
+                let handle = self.lookup_workspace_handle(ctx, id)?;
+                open_workspace_regular_input(Path::new(&handle.path))
+                    .map_err(|error| throw(ctx, error))
+            }
+            DescriptorSource::System { dir, path } => {
+                let mode = match role {
+                    DescriptorRole::RegularInput => FileMode::Read,
+                    DescriptorRole::ArchiveDestinationDir => FileMode::ReadWrite,
+                };
+                let entry = self.scoped_entry(
+                    ctx,
+                    dir,
+                    path,
+                    mode,
+                    roots.get_or_init(|| Arc::new(self.fs.active_system_roots())),
+                )?;
+                match role {
+                    DescriptorRole::RegularInput => {
+                        entry.scope.open_regular_input(&entry.relative_path)
+                    }
+                    DescriptorRole::ArchiveDestinationDir => entry
+                        .scope
+                        .open_archive_destination_dir(&entry.relative_path),
+                }
+                .map_err(|error| throw(ctx, error))
+            }
+        }
+    }
 }
 
 fn read_bytes(
-    preview: Option<&PreviewSystemFiles>,
+    preview: Option<&FixtureFs>,
     entry: &EntryRef,
     offset: u64,
     max: usize,
@@ -2013,7 +1828,7 @@ fn thumbnail_size(ctx: &Ctx<'_>, options: &Object<'_>) -> rquickjs::Result<Thumb
 }
 
 fn follow(
-    preview: Option<&PreviewSystemFiles>,
+    preview: Option<&FixtureFs>,
     entry: &EntryRef,
     mode: FileMode,
 ) -> Result<PathBuf, ServiceError> {
@@ -2024,8 +1839,8 @@ fn follow(
     }
 }
 
-fn volumes(preview: Option<&PreviewSystemFiles>) -> Result<Vec<Volume>, ServiceError> {
-    preview.map_or_else(fs::list_volumes, |fs| Ok(fs.volumes.clone()))
+fn volumes(preview: Option<&FixtureFs>) -> Result<Vec<Volume>, ServiceError> {
+    preview.map_or_else(host_fs::list_volumes, |fs| Ok(fs.volumes.clone()))
 }
 
 fn read_relative(ctx: &Ctx<'_>, value: Option<Value<'_>>) -> rquickjs::Result<String> {
@@ -2046,28 +1861,6 @@ where
     parse_array(ctx, array, 1, MAX_ENTRIES_PER_JOB, item)
 }
 
-pub(super) fn parse_array<'js, T, R>(
-    ctx: &Ctx<'js>,
-    array: &Array<'js>,
-    min: u32,
-    max: u32,
-    mut item: impl FnMut(T) -> rquickjs::Result<R>,
-) -> rquickjs::Result<Vec<R>>
-where
-    T: rquickjs::FromJs<'js>,
-{
-    let count: u32 = array.as_object().get("length")?;
-    if !(min..=max).contains(&count) {
-        return Err(Exception::throw_range(
-            ctx,
-            &format!("expected {min}..={max} entries"),
-        ));
-    }
-    (0..count as usize)
-        .map(|index| item(array.get(index)?))
-        .collect()
-}
-
 fn serialize<'js>(ctx: &Ctx<'js>, value: &impl Serialize) -> rquickjs::Result<Value<'js>> {
     let bytes = serde_json::to_vec(value)
         .map_err(|error| Exception::throw_type(ctx, &error.to_string()))?;
@@ -2075,7 +1868,6 @@ fn serialize<'js>(ctx: &Ctx<'js>, value: &impl Serialize) -> rquickjs::Result<Va
 }
 
 fn decision(value: &Value<'_>) -> ConflictResolution {
-    use fs::ConflictAction;
     let read = || -> rquickjs::Result<ConflictResolution> {
         let Some(value) = value.as_object() else {
             return Ok(ConflictResolution::CANCEL);

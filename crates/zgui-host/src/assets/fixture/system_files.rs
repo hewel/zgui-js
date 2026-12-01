@@ -1,5 +1,5 @@
-use host_services::system_files::{
-    PreviewSystemFiles, SystemWatchBatch, ThumbnailSize, Volume, valid_preview_path,
+use host_services::fs::{
+    FixtureFsBuilder, SystemWatchBatch, ThumbnailSize, Volume, valid_preview_path,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -150,50 +150,45 @@ impl SystemFilesFixture {
         Ok(())
     }
 
-    pub(super) fn build(&self) -> Result<Arc<PreviewSystemFiles>, String> {
-        let mut preview = PreviewSystemFiles::default();
+    pub(super) fn seed_into(&self, builder: &mut FixtureFsBuilder) -> Result<(), String> {
         for dir in &self.dirs {
-            preview.seed_directory(Path::new(dir));
+            builder.seed_dir(Path::new(dir))?;
         }
         for group in &self.generated {
-            preview.seed_directory(&group.directory);
+            builder.seed_dir(&group.directory)?;
             for i in 1..=group.count {
-                preview.seed_file(
+                builder.seed_generated_file(
                     &group
                         .directory
                         .join(format!("{}{i}{}", group.prefix, group.suffix)),
                     0,
-                );
+                )?;
             }
         }
         for (path, value) in &self.files {
-            preview.seed_file_bytes(Path::new(path), Arc::from(value.as_bytes()));
+            builder.seed_file_bytes(Path::new(path), Arc::from(value.as_bytes()))?;
         }
         for (path, value) in &self.files_base64 {
-            preview.seed_file_bytes(Path::new(path), Arc::from(decode_base64(value)?));
+            builder.seed_file_bytes(Path::new(path), Arc::from(decode_base64(value)?))?;
         }
         for (path, target) in &self.symlinks {
-            preview.seed_symlink(Path::new(path), target.into());
+            builder.seed_symlink(Path::new(path), target.into())?;
         }
         for (path, metadata) in &self.metadata {
-            preview
-                .seed_metadata(Path::new(path), metadata.mode, metadata.modified_ms)
-                .map_err(|error| format!("fixture systemFiles metadata {path:?}: {error}"))?;
+            builder.seed_metadata(Path::new(path), metadata.mode, metadata.modified_ms)?;
         }
         for entry in &self.thumbnails {
             let bytes = decode_base64(&entry.png)?;
             if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
                 return Err("fixture thumbnail is not a PNG".into());
             }
-            preview.seed_thumbnail(entry.path.clone(), entry.size, entry.mtime, bytes);
+            builder.seed_thumbnail(entry.path.clone(), entry.size, entry.mtime, bytes);
         }
-        preview.trash_unavailable = self.trash_unavailable;
-        preview.volumes.clone_from(&self.volumes);
-        preview
-            .dialogs
-            .get_mut()
-            .expect("private fixture initialization")
-            .extend(self.dialogs.iter().cloned());
-        Ok(Arc::new(preview))
+        builder.set_trash_unavailable(self.trash_unavailable);
+        builder.set_volumes(self.volumes.clone());
+        for dialog in &self.dialogs {
+            builder.push_system_dialog(dialog.clone());
+        }
+        Ok(())
     }
 }

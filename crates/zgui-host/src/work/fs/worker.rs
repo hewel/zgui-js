@@ -1,3 +1,6 @@
+//! Shared bounded I/O worker pool, off-pool portal dialog spawner, deterministic `PreviewWorker`,
+//! and conflict-resolution control gate for `work::fs`.
+
 use std::{
     collections::VecDeque,
     io,
@@ -10,23 +13,35 @@ use std::{
     time::Duration,
 };
 
-use host_services::system_files::{
-    Conflict, ConflictResolution, Progress, SystemWatchBatch, Volume,
+use host_services::{
+    ServiceError,
+    fs::{Conflict, ConflictResolution, Progress, SystemWatchBatch, Volume, WatchEvent},
 };
 
-use super::Outcome;
+use super::{SystemOutcome, WorkspaceValue};
 
 pub(super) type Wake = Arc<dyn Fn() + Send + Sync>;
 pub(super) type Task = Box<dyn FnOnce() + Send>;
 
 const MAILBOX: usize = 512;
+const IO_POOL_THREADS: usize = 4;
+const IO_POOL_QUEUE: usize = 256;
 
-pub(crate) enum Event {
-    Done(u64, Outcome),
-    Progress(u64, Progress),
-    Conflict(u64, Conflict),
-    Volumes(u64, Vec<Volume>),
-    Directory(u64, SystemWatchBatch),
+/// Unified completion and watcher mailbox events delivered on `WorkPhase::HostIo`.
+pub(in crate::work) enum FsEvent {
+    WorkspaceDone {
+        op_id: u64,
+        result: Result<WorkspaceValue, ServiceError>,
+    },
+    WorkspaceWatch {
+        watcher_id: u64,
+        events: Vec<WatchEvent>,
+    },
+    SystemDone(u64, SystemOutcome),
+    SystemProgress(u64, Progress),
+    SystemConflict(u64, Conflict),
+    SystemVolumes(u64, Vec<Volume>),
+    SystemDirectory(u64, SystemWatchBatch),
 }
 
 /// Cancellation and a single conflict reply slot, shared only with the I/O worker.
@@ -54,18 +69,20 @@ impl Control {
     pub(super) fn flag(&self) -> &AtomicBool {
         &self.cancelled
     }
+
     pub(super) fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
+
     pub(super) fn waiting(&self) -> bool {
         matches!(
-            *self.gate.lock().expect("system Files gate poisoned"),
+            *self.gate.lock().expect("fs control gate poisoned"),
             Gate::Waiting(_)
         )
     }
 
     pub(super) fn cancel(&self) {
-        let mut gate = self.gate.lock().expect("system Files gate poisoned");
+        let mut gate = self.gate.lock().expect("fs control gate poisoned");
         self.cancelled.store(true, Ordering::Release);
         // Clear the pending reply before releasing the owner-side callbacks.
         if let Gate::Waiting(Some(preview)) = &*gate {
@@ -76,17 +93,17 @@ impl Control {
     }
 
     pub(super) fn stop_or_timeout(&self, timeout: Duration) -> bool {
-        let guard = self.gate.lock().expect("system Files gate poisoned");
+        let guard = self.gate.lock().expect("fs control gate poisoned");
         drop(
             self.notify
                 .wait_timeout_while(guard, timeout, |_| !self.cancelled())
-                .expect("system Files gate poisoned"),
+                .expect("fs control gate poisoned"),
         );
         self.cancelled()
     }
 
     pub(super) fn resolve(&self, decision: ConflictResolution) {
-        let mut gate = self.gate.lock().expect("system Files gate poisoned");
+        let mut gate = self.gate.lock().expect("fs control gate poisoned");
         if let Gate::Waiting(preview) = &*gate {
             let through = preview.as_ref().map_or(0, |preview| {
                 // Reads queued before the answer always see the paused state,
@@ -104,12 +121,12 @@ impl Control {
         &self,
         conflict: Conflict,
         id: u64,
-        tx: &SyncSender<Event>,
+        tx: &SyncSender<FsEvent>,
         wake: &Wake,
         preview: Option<&Arc<PreviewTasks>>,
     ) -> ConflictResolution {
-        let mut gate = self.gate.lock().expect("system Files gate poisoned");
-        if self.cancelled() || tx.try_send(Event::Conflict(id, conflict)).is_err() {
+        let mut gate = self.gate.lock().expect("fs control gate poisoned");
+        if self.cancelled() || tx.try_send(FsEvent::SystemConflict(id, conflict)).is_err() {
             return ConflictResolution::CANCEL;
         }
         *gate = Gate::Waiting(preview.map(|tasks| PreviewWait {
@@ -128,13 +145,13 @@ impl Control {
                 } else {
                     thread::park();
                 }
-                gate = self.gate.lock().expect("system Files gate poisoned");
+                gate = self.gate.lock().expect("fs control gate poisoned");
             }
         } else {
             gate = self
                 .notify
                 .wait_while(gate, |state| matches!(state, Gate::Waiting(_)))
-                .expect("system Files gate poisoned");
+                .expect("fs control gate poisoned");
         }
         let answer = std::mem::take(&mut *gate);
         drop(gate);
@@ -155,24 +172,25 @@ impl Control {
     }
 }
 
-pub(super) fn mailbox() -> (SyncSender<Event>, Receiver<Event>) {
+pub(super) fn mailbox() -> (SyncSender<FsEvent>, Receiver<FsEvent>) {
     mpsc::sync_channel(MAILBOX)
 }
 
-/// Dedicated bounded metadata/cache lane; a paused transfer cannot exhaust it.
-pub(super) struct IoPool(SyncSender<Task>);
+/// Shared bounded non-blocking I/O pool across live workspace, system metadata/read/thumbnail,
+/// and persistent grant operations. Blocking portal dialogs never run here.
+pub(super) struct FsIoPool(SyncSender<Task>);
 
-impl IoPool {
+impl FsIoPool {
     pub(super) fn new() -> io::Result<Self> {
-        let (tx, rx) = mpsc::sync_channel::<Task>(128);
+        let (tx, rx) = mpsc::sync_channel::<Task>(IO_POOL_QUEUE);
         let rx = Arc::new(Mutex::new(rx));
-        for i in 0..4 {
+        for i in 0..IO_POOL_THREADS {
             let rx = rx.clone();
             thread::Builder::new()
-                .name(format!("zgui-system-io-{i}"))
+                .name(format!("zgui-fs-io-{i}"))
                 .spawn(move || {
                     loop {
-                        let task = rx.lock().expect("system Files task queue poisoned").recv();
+                        let task = rx.lock().expect("fs I/O task queue poisoned").recv();
                         let Ok(task) = task else {
                             return;
                         };
@@ -186,11 +204,20 @@ impl IoPool {
     pub(super) fn submit(&self, task: Task) -> io::Result<()> {
         self.0
             .try_send(task)
-            .map_err(|_| io::Error::other("system files I/O queue is full"))
+            .map_err(|_| io::Error::other("filesystem I/O queue is full"))
     }
 }
 
-/// One ordered fixture lane shared by metadata and mutation jobs.
+/// Dedicated off-pool spawner for blocking XDG FileChooser Portal dialogs so modal pickers
+/// never occupy or starve `FsIoPool` threads.
+pub(super) fn spawn_dialog(task: Task) -> io::Result<()> {
+    thread::Builder::new()
+        .name("zgui-fs-dialog".into())
+        .spawn(task)
+        .map(drop)
+}
+
+/// One ordered fixture lane shared by system metadata reads, mutation jobs, and system grants.
 pub(super) struct PreviewWorker {
     pub(super) tasks: Arc<PreviewTasks>,
     worker: JoinHandle<()>,
@@ -237,7 +264,7 @@ impl PreviewWorker {
         let tasks = Arc::new(PreviewTasks::default());
         let work = tasks.clone();
         let worker = thread::Builder::new()
-            .name("zgui-system-fixture".into())
+            .name("zgui-fs-fixture".into())
             .spawn(move || {
                 loop {
                     let task = {

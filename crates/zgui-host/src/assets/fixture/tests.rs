@@ -980,3 +980,102 @@ fn map_only_decoding_preserves_duplicate_field_rejection_at_nested_boundaries() 
     rejects::<AssetBehavior>(r#"{"error":null,"error":null}"#);
     rejects::<InjectedError>(r#"{"code":"Io","code":"TooLarge","message":"failure"}"#);
 }
+
+#[test]
+fn fixture_fs_merges_identical_seeds_accepts_top_level_grants_and_rejects_conflicts() {
+    let merged = definition(
+        json!({
+            "files": {
+                "dirs": ["/work"],
+                "files": { "/work/shared.txt": "same" },
+                "symlinks": { "/work/link": "/work/shared.txt" },
+                "bookmarks": [{ "token": "bm-1", "kind": "dir", "path": "/work", "mode": "read" }]
+            },
+            "systemFiles": {
+                "dirs": ["/work", "/sys-only"],
+                "files": { "/work/shared.txt": "same" },
+                "symlinks": { "/work/link": "/work/shared.txt" }
+            },
+            "grants": [
+                {
+                    "token": "top-sys-1",
+                    "kind": "system-dir",
+                    "path": "/sys-only",
+                    "mode": "read",
+                    "label": "sys-only",
+                    "createdMs": 99
+                }
+            ]
+        }),
+        json!([]),
+    );
+    merged.validate().expect("identical entries and top-level grants must validate");
+
+    let env = Environment::new(Arc::new(VirtualClock::new()), Some(0), 0);
+    let runtime = FixtureRuntime::new(merged, env);
+    assert!(runtime.contract_failure().is_none());
+    assert!(runtime.fs().is_dir_no_follow(Path::new("/sys-only")));
+    assert_eq!(runtime.fs().list_grants().len(), 2);
+
+    let raw = |services: Value| -> FixtureDefinition {
+        serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "id": "conflict-check",
+            "events": [],
+            "services": services
+        }))
+        .unwrap()
+    };
+
+    // Differing file bytes across services.files and services.systemFiles must fail loudly.
+    let byte_conflict = raw(json!({
+        "files": { "files": { "/work/doc.txt": "alpha" } },
+        "systemFiles": { "files": { "/work/doc.txt": "beta" } }
+    }));
+    assert!(
+        byte_conflict.validate().is_err(),
+        "conflicting bytes between files and systemFiles must fail validation"
+    );
+
+    // File vs directory conflict across services.files and services.systemFiles must fail loudly.
+    let kind_conflict = raw(json!({
+        "files": { "files": { "/work/item": "file" } },
+        "systemFiles": { "dirs": ["/work/item"] }
+    }));
+    assert!(
+        kind_conflict.validate().is_err(),
+        "file-vs-directory conflict must fail validation"
+    );
+
+    // Symlink target conflict across services.files and services.systemFiles must fail loudly.
+    let symlink_conflict = raw(json!({
+        "files": { "symlinks": { "/work/link": "/a" } },
+        "systemFiles": { "symlinks": { "/work/link": "/b" } }
+    }));
+    assert!(
+        symlink_conflict.validate().is_err(),
+        "symlink target conflict must fail validation"
+    );
+
+    // Duplicate token across services.files.bookmarks and top-level services.grants must fail loudly.
+    let duplicate_token = raw(json!({
+        "files": {
+            "dirs": ["/work"],
+            "bookmarks": [{ "token": "dup", "kind": "dir", "path": "/work", "mode": "read" }]
+        },
+        "grants": [
+            {
+                "token": "dup",
+                "kind": "system-dir",
+                "path": "/work",
+                "mode": "read",
+                "label": "work",
+                "createdMs": 1
+            }
+        ]
+    }));
+    assert!(
+        duplicate_token.validate().is_err(),
+        "duplicate grant token across services.files and services.grants must fail validation"
+    );
+}

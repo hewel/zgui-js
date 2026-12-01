@@ -369,9 +369,9 @@ impl Session {
         };
         let items = if system_paths {
             let mode = if allowed_actions.contains(DragAction::Move) {
-                host_services::files::FileMode::ReadWrite
+                host_services::fs::FileMode::ReadWrite
             } else {
-                host_services::files::FileMode::Read
+                host_services::fs::FileMode::Read
             };
             let uris = self.work.system_drag_uris(ctx, options.get("entries")?, mode)?;
             vec![("text/uri-list".into(), uris)]

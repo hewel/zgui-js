@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use serde::{Deserialize, Serialize};
 use std::{
     fmt::Write as _,
@@ -13,7 +15,7 @@ use super::{
     path::{Access, Scope, fd_path},
     trash::{encode_path, xdg_path},
 };
-use crate::{ServiceError, files::map_io_error};
+use crate::{ServiceError, fs::sys, fs::workspace::map_io_error};
 
 const MAX_THUMBNAIL_BYTES: usize = 8 * 1024 * 1024;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -33,7 +35,7 @@ pub enum ThumbnailSize {
     XxLarge,
 }
 impl ThumbnailSize {
-    pub(super) fn folder(self) -> &'static str {
+    pub(crate) fn folder(self) -> &'static str {
         match self {
             Self::Normal => "normal",
             Self::Large => "large",
@@ -190,8 +192,7 @@ fn private_dir(path: &Path) -> Result<File, ServiceError> {
         .open(path)
         .map_err(map_io_error)?;
     let meta = dir.metadata().map_err(map_io_error)?;
-    // SAFETY: geteuid takes no arguments and does not access Rust memory.
-    if meta.uid() != unsafe { libc::geteuid() } {
+    if meta.uid() != sys::geteuid() {
         return Err(ServiceError::new(
             "PermissionDenied",
             "thumbnail cache directory is not owned by this user",
@@ -230,7 +231,7 @@ fn reserve_temp(tier: &Path) -> Result<(PathBuf, File), ServiceError> {
     }
 }
 
-pub(super) fn prepare_thumbnail(
+pub(crate) fn prepare_thumbnail(
     uri: &str,
     mtime: i64,
     bytes: &[u8],
@@ -647,8 +648,7 @@ fn md5(bytes: &[u8]) -> [u8; 16] {
 mod tests {
     use super::*;
     use crate::{
-        files::FileMode,
-        system_files::{EntryRef, PreviewSystemFiles, Root},
+        fs::{EntryRef, FileMode, FixtureFs, Root},
         worker::tests::TempDir,
     };
     use std::sync::Arc;
@@ -728,14 +728,17 @@ mod tests {
         assert_eq!(fs::read(&cached).unwrap(), published);
         assert_eq!(fs::read_dir(&tier).unwrap().count(), 1);
 
-        let mut preview = PreviewSystemFiles::default();
+        let mut builder = FixtureFs::builder();
         let virtual_file = Path::new("/fixture/image.png");
-        preview.seed_file_bytes(virtual_file, Arc::from(b"image".as_slice()));
-        preview
+        builder
+            .seed_file_bytes(virtual_file, Arc::from(b"image".as_slice()))
+            .unwrap();
+        builder
             .seed_metadata(virtual_file, None, Some(42_001))
             .unwrap();
+        let preview = builder.build();
         let root = preview
-            .open(virtual_file.parent().unwrap(), FileMode::Read)
+            .open_system(virtual_file.parent().unwrap(), FileMode::Read)
             .unwrap();
         let entry = EntryRef::new(Scope::new(root), "image.png".into());
         preview
