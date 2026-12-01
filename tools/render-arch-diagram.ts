@@ -205,9 +205,22 @@ function sketchFrame(
   amp = 1.25,
   radius = 10,
 ): string {
+  const d = framePath(x, y, w, h, seed, amp, radius);
+  return `<path d="${d}" fill="${fill}" stroke="${stroke}" stroke-width="${strokeWidth}" stroke-linecap="round" stroke-linejoin="round"/>`;
+}
+
+function framePath(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  seed: number,
+  amp: number,
+  radius: number,
+): string {
   // Single continuous hand-wobbled rounded path so fill and stroke share exact corner contours
   const r = Math.min(radius, w / 4, h / 4);
-  const d = [
+  return [
     `M${(x + r).toFixed(1)} ${y.toFixed(1)}`,
     sketchSegment(x + r, y, x + w - r, y, seed + 1, amp),
     `Q${(x + w).toFixed(1)} ${y.toFixed(1)} ${(x + w).toFixed(1)} ${(y + r).toFixed(1)}`,
@@ -218,7 +231,6 @@ function sketchFrame(
     sketchSegment(x, y + h - r, x, y + r, seed + 37, amp),
     `Q${x.toFixed(1)} ${y.toFixed(1)} ${(x + r).toFixed(1)} ${y.toFixed(1)} Z`,
   ].join(" ");
-  return `<path d="${d}" fill="${fill}" stroke="${stroke}" stroke-width="${strokeWidth}" stroke-linecap="round" stroke-linejoin="round"/>`;
 }
 
 function organicHighlighter(
@@ -470,6 +482,7 @@ function bulletDotSvg(fill: string, ink: string): string {
 interface OverlaySpec {
   width: number;
   height: number;
+  paperSvg: string | null;
   backgroundSvg: string;
   foregroundSvg: string;
   forkLiveLeft: number;
@@ -503,6 +516,11 @@ function buildStylesheet(theme: ThemeName, hermetic: boolean): string {
   top: 0;
   left: 0;
   z-index: 0;
+}
+
+.paper-layer {
+  --zgui-filter: paper-grain;
+  --paper-grain-strength: ${theme === "light" ? -0.065 : 0.035};
 }
 
 .fg-layer {
@@ -941,6 +959,18 @@ function buildDocumentTree(theme: ThemeName, overlay?: OverlaySpec): StaticNode 
   const children: StaticNode[] = [];
 
   if (overlay) {
+    if (overlay.paperSvg) {
+      children.push({
+        key: "paper",
+        tag: "vector",
+        classes: ["bg-layer", "paper-layer"],
+        style: [
+          ["width", `${overlay.width}px`],
+          ["height", `${overlay.height}px`],
+        ],
+        svg: overlay.paperSvg,
+      });
+    }
     children.push({
       key: "bg",
       tag: "vector",
@@ -1564,7 +1594,11 @@ function rectOf(nodes: Record<string, LayoutMetrics>, key: string): Rect {
   return entry.borderBox;
 }
 
-function buildOverlay(theme: ThemeName, nodes: Record<string, LayoutMetrics>): OverlaySpec {
+function buildOverlay(
+  theme: ThemeName,
+  nodes: Record<string, LayoutMetrics>,
+  paperGrain: boolean,
+): OverlaySpec {
   const c = PALETTES[theme];
   const canvas = rectOf(nodes, "canvas");
   const w = Math.ceil(canvas.width);
@@ -1593,8 +1627,13 @@ function buildOverlay(theme: ThemeName, nodes: Record<string, LayoutMetrics>): O
   const bgParts: string[] = [];
   const fgParts: string[] = [];
 
-  // Hand-drawn outer zine frame
-  bgParts.push(sketchFrame(10, 10, w - 20, h - 20, 1, c.ink, c.paper, 2.9, 1.8));
+  const wrapSvg = (paths: string) =>
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">${paths}</svg>`;
+  const frame = framePath(10, 10, w - 20, h - 20, 1, 1.8, 10);
+  const paperSvg = paperGrain ? wrapSvg(`<path d="${frame}" fill="${c.paper}"/>`) : null;
+  bgParts.push(
+    `<path d="${frame}" fill="${paperGrain ? "none" : c.paper}" stroke="${c.ink}" stroke-width="2.9" stroke-linecap="round" stroke-linejoin="round"/>`,
+  );
 
   // Masthead: raw pink multi-stroke highlight behind "ACTUALLY WORKS!", waving teal brush underline, starburst
   bgParts.push(
@@ -1846,8 +1885,9 @@ function buildOverlay(theme: ThemeName, nodes: Record<string, LayoutMetrics>): O
   return {
     width: w,
     height: h,
-    backgroundSvg: `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">${bgParts.join("")}</svg>`,
-    foregroundSvg: `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">${fgParts.join("")}</svg>`,
+    paperSvg,
+    backgroundSvg: wrapSvg(bgParts.join("")),
+    foregroundSvg: wrapSvg(fgParts.join("")),
     forkLiveLeft,
     forkPrevLeft,
   };
@@ -1908,7 +1948,7 @@ class StaticRenderClient {
     });
   }
 
-  static async spawn(binaryPath: string): Promise<StaticRenderClient> {
+  static async spawn(binaryPath: string, paperGrain: boolean): Promise<StaticRenderClient> {
     const workDir = path.join(repoRoot, "target", `arch-render-${process.pid}-${Date.now()}`);
     await mkdir(workDir, { recursive: true });
     const sockPath = path.join(workDir, "control.sock");
@@ -1929,19 +1969,23 @@ class StaticRenderClient {
       });
     });
 
-    const proc = Bun.spawn([binaryPath, "--control-socket", sockPath], {
-      stdout: "inherit",
-      stderr: "inherit",
-    });
-
-    const socket = await Promise.race([
-      connPromise,
-      proc.exited.then(code => {
-        throw new Error(`zgui-static-render exited (${code}) before connecting`);
-      }),
-    ]);
-
-    return new StaticRenderClient(socket, server, proc, workDir);
+    try {
+      const args = [binaryPath, "--control-socket", sockPath];
+      if (paperGrain)
+        args.push("--shader-manifest", path.join(repoRoot, "tools/arch-shaders/effects.json"));
+      const proc = Bun.spawn(args, { stdout: "inherit", stderr: "inherit" });
+      const socket = await Promise.race([
+        connPromise,
+        proc.exited.then(code => {
+          throw new Error(`zgui-static-render exited (${code}) before connecting`);
+        }),
+      ]);
+      return new StaticRenderClient(socket, server, proc, workDir);
+    } catch (error) {
+      server.close();
+      await rm(workDir, { recursive: true, force: true });
+      throw error;
+    }
   }
 
   async call<T>(op: Record<string, unknown>): Promise<T> {
@@ -2003,6 +2047,7 @@ async function renderTheme(
   scale: number,
   hermetic: boolean,
   outDir: string,
+  paperGrain: boolean,
 ): Promise<{ outputPath: string; pixelWidth: number; pixelHeight: number }> {
   const stylesheet = buildStylesheet(theme, hermetic);
 
@@ -2016,7 +2061,7 @@ async function renderTheme(
     stylesheets: [stylesheet],
     root: buildDocumentTree(theme),
   });
-  const overlay = buildOverlay(theme, pass1.nodes);
+  const overlay = buildOverlay(theme, pass1.nodes, paperGrain);
   await client.call({ op: "release", layoutId: pass1.layoutId });
 
   const pass2 = await client.call<PrepareResult>({
@@ -2060,6 +2105,7 @@ async function main(): Promise<void> {
   let binary: string | undefined;
   let themes: ThemeName[] = ["dark", "light"];
   let hermetic = false;
+  let paperGrain = true;
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
@@ -2088,9 +2134,11 @@ async function main(): Promise<void> {
       }
     } else if (arg === "--hermetic") {
       hermetic = true;
+    } else if (arg === "--no-paper-grain") {
+      paperGrain = false;
     } else if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: bun tools/render-arch-diagram.ts [--out DIR] [--scale N] [--theme dark|light|both] [--hermetic] [--binary PATH]",
+        "Usage: bun tools/render-arch-diagram.ts [--out DIR] [--scale N] [--theme dark|light|both] [--hermetic] [--no-paper-grain] [--binary PATH]",
       );
       return;
     } else {
@@ -2099,7 +2147,7 @@ async function main(): Promise<void> {
   }
 
   const binaryPath = resolveBinary(binary);
-  const client = await StaticRenderClient.spawn(binaryPath);
+  const client = await StaticRenderClient.spawn(binaryPath, paperGrain);
   try {
     await client.call({ op: "hello", protocolVersion: 1 });
     const resources = await client.call<{ resourceSetId: string }>({
@@ -2116,6 +2164,7 @@ async function main(): Promise<void> {
         scale,
         hermetic,
         outDir,
+        paperGrain,
       );
       console.log(
         `Rendered ${theme}: ${path.relative(repoRoot, result.outputPath)} (${result.pixelWidth}x${result.pixelHeight})`,
