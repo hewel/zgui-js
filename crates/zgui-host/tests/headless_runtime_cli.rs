@@ -533,9 +533,18 @@ export function mount(root) {
     let ready = read_json_line(&mut reader, &mut child, "primary ready");
     assert_eq!(ready["event"], "ready");
 
-    // Let post-mount work settle, then measure process CPU ticks across a 350ms idle window to
-    // prove the Condvar-backed headless loop blocks instead of spinning a core.
-    thread::sleep(Duration::from_millis(80));
+    // Wait until initial frame/shader compilation finishes (software Lavapipe on CI can exceed
+    // 80ms after the RAF ready signal), then verify a full 350ms idle window stays parked.
+    let settle_deadline = Instant::now() + Duration::from_secs(4);
+    let mut prev_ticks = read_process_cpu_ticks(pid);
+    loop {
+        thread::sleep(Duration::from_millis(80));
+        let now_ticks = read_process_cpu_ticks(pid);
+        if now_ticks.saturating_sub(prev_ticks) <= 1 || Instant::now() >= settle_deadline {
+            break;
+        }
+        prev_ticks = now_ticks;
+    }
     let ticks_before = read_process_cpu_ticks(pid);
     thread::sleep(Duration::from_millis(350));
     let ticks_after = read_process_cpu_ticks(pid);
