@@ -1225,6 +1225,9 @@ composedSignal.throwIfAborted();
 const randU8: Uint8Array = crypto.getRandomValues(new Uint8Array(16));
 const randBig: BigUint64Array = crypto.getRandomValues(new BigUint64Array(2));
 const uuidStr: `${string}-${string}-${string}-${string}-${string}` = crypto.randomUUID();
+const globalCrypto: typeof globalThis.crypto = globalThis.crypto;
+const globalPerf: typeof globalThis.performance = globalThis.performance;
+const globalConsole: typeof globalThis.console = globalThis.console;
 void [
   sortedNums,
   reversedNums,
@@ -1242,4 +1245,7 @@ void [
   randU8,
   randBig,
   uuidStr,
+  globalCrypto,
+  globalPerf,
+  globalConsole,
 ];

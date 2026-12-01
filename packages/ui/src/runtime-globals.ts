@@ -2,7 +2,7 @@
 export {};
 
 declare global {
-  const console: {
+  var console: {
     log(...values: unknown[]): void;
     info(...values: unknown[]): void;
     warn(...values: unknown[]): void;
@@ -12,7 +12,7 @@ declare global {
   interface Performance {
     readonly now: () => number;
   }
-  const performance: Performance;
+  var performance: Performance;
 
   function setTimeout(callback: () => void, delay?: number): number;
   function clearTimeout(handle?: number): void;
@@ -185,7 +185,7 @@ declare global {
     readonly getRandomValues: <T extends CryptoRandomTypedArray>(array: T) => T;
     readonly randomUUID: () => `${string}-${string}-${string}-${string}-${string}`;
   }
-  const crypto: Crypto;
+  var crypto: Crypto;
 
   class URL {
     constructor(url: string | URL, base?: string | URL);
