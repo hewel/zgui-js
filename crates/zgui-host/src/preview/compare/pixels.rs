@@ -257,15 +257,7 @@ impl Write for LimitedOutput {
 
 fn encode_diff(rgba: &[u8], width: u32, height: u32, limit: u64) -> Result<Vec<u8>, Error> {
     let mut output = LimitedOutput { bytes:Vec::new(), limit, limited:false };
-    let result = (|| -> Result<(), png::EncodingError> {
-        let mut encoder = png::Encoder::new(&mut output, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header()?;
-        writer.write_image_data(rgba)?;
-        writer.finish()
-    })();
-    if let Err(error) = result {
+    if let Err(error) = zgui_static_core::capture::encode_rgba_png_into(rgba, width, height, &mut output) {
         return Err(Error::new(if output.limited { "E_OUTPUT_LIMIT" } else { "E_OUTPUT_IO" }, 8, format!("cannot encode comparison diff PNG: {error}")));
     }
     Ok(output.bytes)

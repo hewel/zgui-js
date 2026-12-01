@@ -6445,6 +6445,7 @@ dependencies = [
  "zgui-profile",
  "zgui-render-vector-vello",
  "zgui-render-wgpu",
+ "zgui-static-core",
  "zgui-style",
  "zgui-testkit-scene",
  "zgui-text-style",
@@ -6829,11 +6830,16 @@ name = "zgui-static-core"
 version = "0.1.4"
 dependencies = [
  "cssparser",
+ "png 0.18.1",
  "resvg",
  "roxmltree 0.21.2",
  "rustix 1.1.6",
+ "zgui-dom",
  "zgui-geom",
  "zgui-image",
+ "zgui-layout",
+ "zgui-paint",
+ "zgui-scene",
  "zgui-text",
 ]
 

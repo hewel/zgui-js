@@ -2,6 +2,8 @@
 
 use std::{error::Error, fmt};
 
+#[cfg(feature = "capture")]
+pub mod capture;
 pub mod files;
 pub mod svg;
 

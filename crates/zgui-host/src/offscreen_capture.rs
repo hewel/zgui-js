@@ -8,19 +8,37 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc, time::Duration};
 use zgui::{
     atlas::TextureSink,
     bits::DamageSet,
-    platform::SurfaceId,
+    geom::{DevicePx, Point, Size},
+    platform::{Clock, SurfaceEvent, SurfaceId},
     render::{self, FrameOutcome, RenderTarget, Renderer},
+    runtime::Window,
     scene::Scene,
+    view::{NodeId, ViewHost},
 };
 use zgui_render_wgpu::{Builder, Pixels, WgpuRenderer, wgpu};
+pub(crate) use zgui_static_core::capture::{round_ratio_to_byte, straight_channel};
+use zgui_static_core::capture::{
+    AlphaPolicy, BufferOrigin, CaptureCoreError, ClearedRegion, PixelFormat, PixelRect, PixelView,
+    SceneGeometry, encode_full_png,
+};
 
-/// Pixel rectangle within a presented offscreen target, in physical device pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CropRect {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
+/// Outcome of servicing one pending `captureNodePng` request against a live window.
+pub(crate) enum NodeCaptureOutcome {
+    Ready(Vec<u8>),
+    NeedsFrame,
+    Failed(&'static str, String),
+}
+
+/// Borrowed inputs for servicing one offscreen node capture without exposing GPU/frame mechanics
+/// to `SessionHost`.
+pub(crate) struct NodeCaptureRequest<'a> {
+    pub window: &'a mut Window,
+    pub capture_handle: &'a CaptureHandle,
+    pub headless: Option<&'a zgui_platform_headless::Headless>,
+    pub clock: &'a dyn Clock,
+    pub native: NodeId,
+    pub requested_scale: Option<f64>,
+    pub requested_opaque: Option<bool>,
 }
 
 /// A readback belongs to a successful presentation, not merely the latest draw attempt.
@@ -163,7 +181,7 @@ impl CaptureRegistry {
 pub(crate) fn coherence_probe() -> Rc<dyn zgui::runtime::FrameProbe> {
     struct CoherenceProbe;
     impl zgui::runtime::FrameProbe for CoherenceProbe {
-        fn frame_ended(&self, _window: &zgui::runtime::Window) {}
+        fn frame_ended(&self, _window: &Window) {}
     }
     Rc::new(CoherenceProbe)
 }
@@ -346,147 +364,251 @@ impl Renderer for CaptureRenderer {
     }
 }
 
-pub(crate) fn round_ratio_to_byte(numerator: u32, denominator: u32) -> u8 {
-    let Some(rounded) = numerator
-        .saturating_add(denominator / 2)
-        .checked_div(denominator)
-    else {
-        return 0;
-    };
-    u8::try_from(rounded.min(u32::from(u8::MAX))).unwrap_or(u8::MAX)
-}
-
-pub(crate) fn straight_channel(channel: u8, alpha: u8) -> u8 {
-    // At alpha zero RGB is canonical black.
-    round_ratio_to_byte(u32::from(channel) * 255, u32::from(alpha))
-}
-
-pub(crate) fn convert_full_rgba(
-    bytes: &[u8],
-    width: u32,
-    height: u32,
-    bgra: bool,
-    opaque: bool,
-) -> Result<Vec<u8>, String> {
-    let length = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4))
-        .filter(|_| width > 0 && height > 0)
-        .ok_or_else(|| "invalid readback extent".to_owned())?;
-    if bytes.len() != length {
-        return Err("readback rows are not tightly packed at the reported extent".to_owned());
-    }
-    let mut output = Vec::with_capacity(length);
-    for pixel in bytes.as_chunks::<4>().0 {
-        let [r, g, b, a] = if bgra {
-            [pixel[2], pixel[1], pixel[0], pixel[3]]
-        } else {
-            [pixel[0], pixel[1], pixel[2], pixel[3]]
-        };
-        if opaque && a != 255 {
-            return Err("opaque capture contains a pixel whose alpha is not 255".to_owned());
-        }
-        output.extend_from_slice(&[
-            straight_channel(r, a),
-            straight_channel(g, a),
-            straight_channel(b, a),
-            a,
-        ]);
-    }
-    Ok(output)
-}
-
-pub(crate) fn rgba(pixels: &Pixels, opaque: bool) -> Result<Vec<u8>, String> {
+fn pixels_view(pixels: &Pixels) -> Result<PixelView<'_>, String> {
     let size = pixels.size();
     let width = u32::try_from(size.width).map_err(|_| "invalid readback width".to_owned())?;
     let height = u32::try_from(size.height).map_err(|_| "invalid readback height".to_owned())?;
-    convert_full_rgba(pixels.bytes(), width, height, pixels.is_bgra(), opaque)
-}
-
-pub(crate) fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
-    let mut output = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut output, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().map_err(|error| error.to_string())?;
-        writer
-            .write_image_data(rgba)
-            .map_err(|error| error.to_string())?;
-        writer.finish().map_err(|error| error.to_string())?;
-    }
-    Ok(output)
+    let format = if pixels.is_bgra() {
+        PixelFormat::BgraPremul
+    } else {
+        PixelFormat::RgbaPremul
+    };
+    PixelView::new(pixels.bytes(), width, height, format).map_err(|err| err.to_string())
 }
 
 pub(crate) fn png(pixels: &Pixels, opaque: bool) -> Result<Vec<u8>, String> {
-    let rgba = rgba(pixels, opaque)?;
-    let size = pixels.size();
-    encode_rgba_png(&rgba, size.width as u32, size.height as u32)
+    let view = pixels_view(pixels)?;
+    let policy = if opaque {
+        AlphaPolicy::RequireOpaque
+    } else {
+        AlphaPolicy::StraightAlpha
+    };
+    encode_full_png(view, policy).map_err(|err| err.to_string())
 }
 
-/// Crops `rect` from premultiplied offscreen `pixels` and encodes an 8-bit RGBA PNG.
-///
-/// When `opaque` is `true`, translucent premultiplied pixels are composited over opaque white
-/// `[255, 255, 255, 255]` so capturing a node on a transparent root surface always succeeds.
-/// When `opaque` is `false`, premultiplied pixels are converted to straight-alpha RGBA.
-pub(crate) fn crop_png(pixels: &Pixels, rect: CropRect, opaque: bool) -> Result<Vec<u8>, String> {
-    let size = pixels.size();
-    let full_w = u32::try_from(size.width).map_err(|_| "invalid readback width".to_owned())?;
-    let full_h = u32::try_from(size.height).map_err(|_| "invalid readback height".to_owned())?;
-    if rect.width == 0 || rect.height == 0 {
-        return Err("crop rectangle must have positive width and height".to_owned());
+/// Service one `captureNodePng` request: gates on frame coherence and image barriers, optionally
+/// pumps a temporary `--headless` scale override with guaranteed restoration, verifies fragment-
+/// level Secure ink (including overlapping siblings, portals, backdrop/filter halos, shadows,
+/// and perspective transforms), and crops + encodes 8-bit RGBA PNG bytes.
+pub(crate) fn capture_node_png(req: NodeCaptureRequest<'_>) -> NodeCaptureOutcome {
+    let NodeCaptureRequest {
+        window,
+        capture_handle,
+        headless,
+        clock,
+        native,
+        requested_scale,
+        requested_opaque,
+    } = req;
+
+    if crate::native_snapshot::is_secure_subtree(window, native) {
+        return NodeCaptureOutcome::Failed(
+            "E_CAPABILITY",
+            "captureNodePng refuses to capture secure password controls".into(),
+        );
     }
-    let end_x = rect
-        .x
-        .checked_add(rect.width)
-        .filter(|&end| end <= full_w)
-        .ok_or_else(|| "crop rectangle exceeds presented width".to_owned())?;
-    let end_y = rect
-        .y
-        .checked_add(rect.height)
-        .filter(|&end| end <= full_h)
-        .ok_or_else(|| "crop rectangle exceeds presented height".to_owned())?;
-    let bytes = pixels.bytes();
-    let expected_len = (full_w as usize)
-        .checked_mul(full_h as usize)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| "invalid readback byte length".to_owned())?;
-    if bytes.len() != expected_len {
-        return Err("readback rows are not tightly packed at the reported extent".to_owned());
+
+    let coherent = crate::native_snapshot::is_window_coherent(window)
+        && capture_handle.state().presented_draw.is_some()
+        && window.poll_image_barrier();
+    if !coherent {
+        window.request_frame();
+        window.surface().request_redraw();
+        return NodeCaptureOutcome::NeedsFrame;
     }
-    let out_len = (rect.width as usize)
-        .checked_mul(rect.height as usize)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| "cropped RGBA buffer exceeds addressable size".to_owned())?;
-    let mut cropped = Vec::with_capacity(out_len);
-    let bgra = pixels.is_bgra();
-    let row_stride = (full_w as usize) * 4;
-    for y in rect.y..end_y {
-        let row_start = (y as usize) * row_stride + (rect.x as usize) * 4;
-        let row_end = (y as usize) * row_stride + (end_x as usize) * 4;
-        for pixel in bytes[row_start..row_end].as_chunks::<4>().0 {
-            let [r, g, b, a] = if bgra {
-                [pixel[2], pixel[1], pixel[0], pixel[3]]
-            } else {
-                [pixel[0], pixel[1], pixel[2], pixel[3]]
-            };
-            if opaque {
-                let bg = 255_u8.saturating_sub(a);
-                cropped.extend_from_slice(&[
-                    r.saturating_add(bg),
-                    g.saturating_add(bg),
-                    b.saturating_add(bg),
-                    255,
-                ]);
-            } else {
-                cropped.extend_from_slice(&[
-                    straight_channel(r, a),
-                    straight_channel(g, a),
-                    straight_channel(b, a),
-                    a,
-                ]);
+
+    match capture_window_node(
+        window,
+        capture_handle,
+        headless,
+        clock,
+        native,
+        requested_scale,
+        requested_opaque,
+    ) {
+        Ok(bytes) => NodeCaptureOutcome::Ready(bytes),
+        Err((code, message)) => NodeCaptureOutcome::Failed(code, message),
+    }
+}
+
+fn capture_window_node(
+    window: &mut Window,
+    capture_handle: &CaptureHandle,
+    headless: Option<&zgui_platform_headless::Headless>,
+    clock: &dyn Clock,
+    native: NodeId,
+    requested_scale: Option<f64>,
+    requested_opaque: Option<bool>,
+) -> Result<Vec<u8>, (&'static str, String)> {
+    let current_scale = window.surface().scale_factor();
+    if let Some(target_scale) = requested_scale.filter(|s| (*s - current_scale).abs() > 1e-4) {
+        let Some(offscreen) = headless.and_then(|h| h.offscreen(window.surface().id())) else {
+            return Err((
+                "E_UNSUPPORTED",
+                "custom captureNodePng scale override requires --headless mode".into(),
+            ));
+        };
+        let orig_scale = current_scale;
+        let orig_size = window.surface().size();
+        let logical_w = f64::from(orig_size.width.0) / orig_scale;
+        let logical_h = f64::from(orig_size.height.0) / orig_scale;
+        let scaled_size = Size::new(
+            DevicePx((logical_w * target_scale).round().max(1.0) as f32),
+            DevicePx((logical_h * target_scale).round().max(1.0) as f32),
+        );
+
+        offscreen.set_scale_factor(target_scale);
+        offscreen.resize(scaled_size);
+        let _ = window.queue(SurfaceEvent::ScaleFactorChanged {
+            scale_factor: target_scale,
+            size: scaled_size,
+        });
+        window.request_frame();
+        for _ in 0..4 {
+            let report = window.frame(clock);
+            if capture_handle.state().presented_draw.is_none() {
+                window.present_held(clock);
             }
+            let ready = crate::native_snapshot::is_window_coherent(window)
+                && capture_handle.state().presented_draw.is_some();
+            if ready && !report.needs_another_frame {
+                break;
+            }
+            window.request_frame();
         }
+
+        let result = read_and_crop_node(window, capture_handle, native, requested_opaque);
+
+        offscreen.set_scale_factor(orig_scale);
+        offscreen.resize(orig_size);
+        let _ = window.queue(SurfaceEvent::ScaleFactorChanged {
+            scale_factor: orig_scale,
+            size: orig_size,
+        });
+        window.request_frame();
+        let _restore_report = window.frame(clock);
+        if capture_handle.state().presented_draw.is_none() {
+            window.present_held(clock);
+        }
+        let _ = offscreen.take_pending_redraw();
+        return result;
     }
-    encode_rgba_png(&cropped, rect.width, rect.height)
+
+    read_and_crop_node(window, capture_handle, native, requested_opaque)
+}
+
+fn read_and_crop_node(
+    window: &Window,
+    capture_handle: &CaptureHandle,
+    native: NodeId,
+    requested_opaque: Option<bool>,
+) -> Result<Vec<u8>, (&'static str, String)> {
+    let bounds = ViewHost::window_box(window.host().as_ref(), native).ok_or_else(|| {
+        (
+            "E_LAYOUT",
+            "target node has no laid-out window box".to_owned(),
+        )
+    })?;
+    if !bounds.origin.x.0.is_finite()
+        || !bounds.origin.y.0.is_finite()
+        || !bounds.size.width.0.is_finite()
+        || !bounds.size.height.0.is_finite()
+        || bounds.size.width.0 <= 0.0
+        || bounds.size.height.0 <= 0.0
+    {
+        return Err((
+            "E_LAYOUT",
+            "target node has zero or non-positive layout bounds".into(),
+        ));
+    }
+
+    let presented = capture_handle
+        .read_current(window.renderer())
+        .map_err(|msg| ("E_CAPTURE", msg))?;
+    let target_w = i64::from(presented.target.size.width);
+    let target_h = i64::from(presented.target.size.height);
+    if target_w <= 0 || target_h <= 0 {
+        return Err((
+            "E_LAYOUT",
+            "presented surface has empty dimensions".into(),
+        ));
+    }
+
+    let x0 = (f64::from(bounds.origin.x.0).round() as i64).clamp(0, target_w);
+    let y0 = (f64::from(bounds.origin.y.0).round() as i64).clamp(0, target_h);
+    let x1 = (f64::from(bounds.origin.x.0 + bounds.size.width.0).round() as i64).clamp(0, target_w);
+    let y1 =
+        (f64::from(bounds.origin.y.0 + bounds.size.height.0).round() as i64).clamp(0, target_h);
+    if x1 <= x0 || y1 <= y0 {
+        return Err((
+            "E_LAYOUT",
+            "target node lies outside presented surface bounds".into(),
+        ));
+    }
+
+    let interior = PixelRect::new(
+        Point::new(x0 as i32, y0 as i32),
+        Size::new((x1 - x0) as i32, (y1 - y0) as i32),
+    );
+    let cleared = {
+        let document = window.document().borrow();
+        let layout = window.layout().borrow();
+        let placements = window.placements();
+        let scene = SceneGeometry {
+            layout: &layout,
+            placements: &placements,
+            surface: Size::new(
+                DevicePx(presented.target.size.width as f32),
+                DevicePx(presented.target.size.height as f32),
+            ),
+            scale: window.surface().scale_factor() as f32,
+        };
+        ClearedRegion::verify(&scene, interior, None, |fragment| {
+            zgui_layout::fragment::hit::element_of(&layout, fragment.key)
+                .is_some_and(|key| crate::native_snapshot::is_secure_doc_key(window, &document, key))
+        })
+    };
+    let cleared = match cleared {
+        Ok(region) => region,
+        Err(CaptureCoreError::SecureInk) => {
+            return Err((
+                "E_CAPABILITY",
+                "captureNodePng refuses to capture secure ink".into(),
+            ));
+        }
+        Err(err) => return Err(("E_CAPTURE", err.to_string())),
+    };
+
+    let view = pixels_view(&presented.pixels).map_err(|msg| ("E_CAPTURE", msg))?;
+    let opaque = requested_opaque.unwrap_or(presented.target.opaque);
+    let policy = if opaque {
+        AlphaPolicy::CompositeOver([255, 255, 255])
+    } else {
+        AlphaPolicy::StraightAlpha
+    };
+    cleared
+        .crop_png(view, BufferOrigin::Surface, policy)
+        .map_err(|err| ("E_CAPTURE", err.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::capture_alpha_mode;
+    use zgui_render_wgpu::wgpu::CompositeAlphaMode;
+
+    #[test]
+    fn readback_alpha_mode_tracks_the_target_not_the_offscreen_swapchain() {
+        let opaque = zgui::render::RenderTarget::new(
+            zgui::geom::Size::new(257, 193),
+            zgui::geom::Scale::new(1.0),
+        );
+        assert_eq!(
+            capture_alpha_mode(opaque, CompositeAlphaMode::Opaque),
+            CompositeAlphaMode::Opaque
+        );
+        assert_eq!(
+            capture_alpha_mode(opaque.translucent(), CompositeAlphaMode::Opaque),
+            CompositeAlphaMode::PreMultiplied
+        );
+    }
 }

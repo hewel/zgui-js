@@ -38,15 +38,18 @@ use crate::{
     session_host::{MountRegion, Root},
 };
 
-mod capture;
 mod inspect;
 mod ledger;
 mod semantics;
 
-use capture::{CaptureHandle, PresentedPixels};
-pub(super) use capture::{round_ratio_to_byte, straight_channel};
+use crate::offscreen_capture::{self as capture, CaptureHandle, PresentedPixels};
+pub(super) use crate::offscreen_capture::{round_ratio_to_byte, straight_channel};
 use ledger::{CommittedMeta, FrameInput, FrameLedger, FrameStatus, SettledQuery};
 use semantics::SemanticModel;
+
+fn capture_error(message: impl Into<String>) -> Error {
+    Error::new("E_CAPTURE", 7, message)
+}
 
 pub(crate) struct CaptureRequest<'a> {
     pub id: &'a str,
@@ -515,7 +518,7 @@ impl StaticPreview {
     }
 
     pub fn encode_png(&self, frame: &StaticFrame, opaque: bool) -> Result<Vec<u8>, Error> {
-        capture::png(&frame.0.pixels, opaque)
+        capture::png(&frame.0.pixels, opaque).map_err(capture_error)
     }
 
     pub fn metadata(&self) -> Value {
@@ -676,7 +679,7 @@ impl FrameObservers {
             .0
             .capture
             .clone();
-        self.0.capture_registry.insert(surface, handle.0.clone());
+        self.0.capture_registry.insert(surface, handle.clone());
         handle
     }
 
@@ -1235,7 +1238,11 @@ impl FrameObserver {
         request: CaptureRequest<'_>,
     ) -> Result<Value, Fault> {
         let owned = settled.owned();
-        let pixels = self.0.capture.read_current(window.renderer())?;
+        let pixels = self
+            .0
+            .capture
+            .read_current(window.renderer())
+            .map_err(capture_error)?;
         if pixels.pixels.size().width != request.dimensions.0 as i32
             || pixels.pixels.size().height != request.dimensions.1 as i32
         {
@@ -1246,7 +1253,7 @@ impl FrameObserver {
             )
             .into());
         }
-        let png = capture::png(&pixels.pixels, pixels.target.opaque)?;
+        let png = capture::png(&pixels.pixels, pixels.target.opaque).map_err(capture_error)?;
         if owned.presentation != pixels.presentation_id
             || owned.configuration != pixels.configuration_id
         {
@@ -1310,7 +1317,7 @@ impl FrameObserver {
                 pixels.presentation_id == last.presentation
                     && pixels.configuration_id == last.configuration
             })
-            .map(|pixels| capture::png(&pixels.pixels, pixels.target.opaque))
+            .map(|pixels| capture::png(&pixels.pixels, pixels.target.opaque).map_err(capture_error))
             .transpose()?;
         self.0.context.sink.borrow_mut().publish_historical(
             &last.tree,

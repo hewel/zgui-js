@@ -18,6 +18,7 @@ mod inspector;
 mod instance;
 mod integration;
 mod invocation;
+mod native_snapshot;
 #[cfg(test)]
 mod native_tests;
 mod offscreen_capture;

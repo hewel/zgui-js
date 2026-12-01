@@ -18,6 +18,7 @@ sha2.workspace = true
 rquickjs.workspace = true
 sourcemap.workspace = true
 host-services.workspace = true
+zgui-static-core = { path = "../zgui-static-core", features = ["capture"] }
 jiff.workspace = true
 jiff-icu.workspace = true
 icu_calendar.workspace = true

@@ -53,6 +53,9 @@ _Avoid_: Panel window, popup window
 
 **Session lock**: An exclusive compositor lock under which only lock surfaces are presented across outputs until explicitly unlocked.
 
+**Secure ink**: Pixels rendered by a secure control, its descendants, or any filter or backdrop read intersecting them, which must be rejected from offscreen captures.
+_Avoid_: Masked text, password redaction
+
 **Capability**: A package-declared ceiling on the categories of host authority a session may exercise or request.
 _Avoid_: Runtime permission, user grant
 

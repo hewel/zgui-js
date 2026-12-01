@@ -5,12 +5,15 @@ use zgui_atlas::AtlasLimits;
 use zgui_bits::DamageSet;
 use zgui_color::Color;
 use zgui_dom::host::replaced::ReplacedId;
-use zgui_geom::{Device, DevicePx, Edges, Matrix4, Point, Rect, Scale, Size};
-use zgui_layout::fragment::{ink::shadow_extent, transform::placed};
-use zgui_paint::{ContentCache, PaintInput, Painter, VectorCache, read_extent_of};
+use zgui_geom::{Device, DevicePx, Matrix4, Point, Rect, Scale, Size};
+use zgui_paint::{ContentCache, PaintInput, Painter, VectorCache};
 use zgui_render::{FrameOutcome, RenderTarget, Renderer};
 use zgui_render_wgpu::{SharedGraphics, wgpu::TextureFormat};
 use zgui_scene::{Paint, Placements, Quad};
+use zgui_static_core::capture::{
+    AlphaPolicy, BufferOrigin, CaptureCoreError, ClearedRegion, PixelFormat, PixelView,
+    SceneGeometry, WorkingLimits,
+};
 
 use crate::{
     document::Frame,
@@ -96,7 +99,8 @@ impl Graphics {
         request: &'a Raster,
     ) -> Result<RasterResult<'a>> {
         let interior = pixel_cover(logical, request.scale)?;
-        let working = working_rect(frame, interior)?;
+        let cleared = clear_region(frame, interior)?;
+        let working = cleared.working();
         let pixel_width = interior.size.width as u32;
         let pixel_height = interior.size.height as u32;
         let socket_frame = match &request.delivery {
@@ -218,7 +222,19 @@ impl Graphics {
                 .ok_or_else(|| Fault::new(DEVICE_LOST, "offscreen readback failed"))
         })();
         frame.scene.spatial.place(document_space, original);
-        let mut pixels = crop_rgba(pixels?, working, interior);
+        let readback = pixels?;
+        let format = if readback.is_bgra() {
+            PixelFormat::BgraPremul
+        } else {
+            PixelFormat::RgbaPremul
+        };
+        let view = PixelView::new(
+            readback.bytes(),
+            readback.size().width as u32,
+            readback.size().height as u32,
+            format,
+        )
+        .map_err(map_capture_error)?;
         let mut output = RasterResult {
             layout_id,
             raster_key: None,
@@ -233,14 +249,28 @@ impl Graphics {
         };
         match &request.delivery {
             Delivery::PngBytes => {
-                output.png_base64 = Some(encode_png(&mut pixels, pixel_width, pixel_height)?);
+                let png = cleared
+                    .crop_png(view, BufferOrigin::Working, AlphaPolicy::StraightAlpha)
+                    .map_err(map_capture_error)?;
+                if png.len().div_ceil(3) * 4 > wire::FRAME_LIMIT - 4096 {
+                    return Err(Fault::limit("base64 PNG exceeds the control frame limit"));
+                }
+                output.png_base64 = Some(STANDARD.encode(png));
                 output.premultiplied = false;
             }
-            Delivery::RawRgbaBase64 => output.raw_rgba_base64 = Some(STANDARD.encode(pixels)),
+            Delivery::RawRgbaBase64 => {
+                let raw = cleared
+                    .crop_premultiplied_rgba(view, BufferOrigin::Working)
+                    .map_err(map_capture_error)?;
+                output.raw_rgba_base64 = Some(STANDARD.encode(raw));
+            }
             Delivery::RasterSocket { ticket, raster_key } => {
+                let raw = cleared
+                    .crop_premultiplied_rgba(view, BufferOrigin::Working)
+                    .map_err(map_capture_error)?;
                 let (socket, frame) =
                     socket_frame.expect("rasterSocket delivery was checked before rendering");
-                socket.send(&frame, &pixels)?;
+                socket.send(&frame, &raw)?;
                 output.raster_key = Some(raster_key);
                 output.ticket = Some(ticket);
             }
@@ -343,108 +373,31 @@ fn secure_denied() -> Fault {
     )
 }
 
-fn working_rect(frame: &Frame, interior: PixelRect) -> Result<PixelRect> {
-    let extent = frame.content_surface();
-    let window = PixelRect::new(
-        Point::new(0, 0),
-        Size::new(
-            (extent.width.0.round() as i32).max(interior.right()),
-            (extent.height.0.round() as i32).max(interior.bottom()),
-        ),
-    );
-    let mut working = interior;
-    let mut reads = Vec::new();
-    let mut secure = Vec::new();
-    let target = device_rect(interior);
-    frame.layout.each_fragment(|fragment| {
-        if let Some(extent) = read_extent_of(&frame.layout, fragment.key, frame.scale) {
-            let bounds = fragment.on_device(extent.bounds, &frame.placements);
-            let source = fragment.on_device(extent.source, &frame.placements);
-            reads.push((bounds, source));
-        }
-        if let Some(box_) = frame.layout.get(fragment.box_)
-            && matches!(fragment.kind, zgui_layout::FragmentKind::Box)
-            && let Some(shadow) = shadow_extent(&box_.style, fragment.border_box, frame.scale)
-        {
-            let shadow = placed::onto_device(shadow, fragment.transform, &frame.placements);
-            if shadow.intersects(target) {
-                // The caster need not be resident: the shader evaluates it analytically. Keep
-                // the coverage fringe where it reaches this region, not the whole caster.
-                let fringe = PixelRect::from_corners(
-                    Point::new(interior.left() - 1, interior.top() - 1),
-                    Point::new(interior.right() + 1, interior.bottom() + 1),
-                );
-                if let Some(extra) = rounded_out(shadow)
-                    .intersection(fringe)
-                    .and_then(|r| r.intersection(window))
-                {
-                    working = working.union(extra);
-                }
-            }
-        }
-        if frame.secure_fragment(fragment) {
-            let matrix = fragment.transform.and_then(|id| frame.placements.get(id));
-            // The projection of a perspective transform crossing the eye is not bounded by its
-            // corners. Treat uncertain coverage as secure rather than certifying it clear.
-            let unbounded = matrix.is_some_and(|m| {
-                m.columns[0][3] != 0.0 || m.columns[1][3] != 0.0 || m.columns[3][3] <= 0.0
-            });
-            let ink = fragment.device_ink(&frame.placements);
-            secure.push((ink, unbounded));
-        }
-    });
-    // Each finite-support effect can contribute its halo at most once to a dependency path.
-    // Sum the halos of reachable effects, not their entire panel areas: a 23k-wide backdrop
-    // doesn't need a 23k-wide buffer to resolve a tile in its middle.
-    let seed = working;
-    let mut halo: Edges<DevicePx> = Edges::ZERO;
-    loop {
-        let region = device_rect(working);
-        let mut reached = false;
-        reads.retain(|(bounds, source)| {
-            if !bounds.intersects(region) {
-                return true;
-            }
-            halo.left.0 += (bounds.left().0 - source.left().0).max(0.0);
-            halo.top.0 += (bounds.top().0 - source.top().0).max(0.0);
-            halo.right.0 += (source.right().0 - bounds.right().0).max(0.0);
-            halo.bottom.0 += (source.bottom().0 - bounds.bottom().0).max(0.0);
-            reached = true;
-            false
-        });
-        if !reached {
-            break;
-        }
-        if let Some(source) = rounded_out(device_rect(seed).outset(halo)).intersection(window) {
-            working = working.union(source);
-        }
-        // A translated odd origin would rephase half-resolution blur and group sampling.
-        working = PixelRect::from_corners(
-            Point::new(working.left() & !1, working.top() & !1),
-            Point::new(working.right(), working.bottom()),
-        );
-        if !allowed_size(working) {
-            break;
-        }
-    }
-    if secure
-        .into_iter()
-        .any(|(ink, unbounded)| unbounded || !finite(ink) || ink.intersects(device_rect(working)))
-    {
-        return Err(secure_denied());
-    }
-    if !allowed_size(working) {
-        return Err(Fault::limit(
-            "raster working rectangle exceeds 8192 pixels per axis or 64 MiB",
-        ));
-    }
-    Ok(working)
+fn clear_region(frame: &Frame, interior: PixelRect) -> Result<ClearedRegion> {
+    let scene = SceneGeometry {
+        layout: &frame.layout,
+        placements: &frame.placements,
+        surface: frame.content_surface(),
+        scale: frame.scale,
+    };
+    let limits = WorkingLimits {
+        max_axis: wire::MAX_RAW_DIMENSION,
+        max_bytes: wire::MAX_RASTER_BYTES,
+    };
+    ClearedRegion::verify(&scene, interior, Some(limits), |fragment| {
+        frame.secure_fragment(fragment)
+    })
+    .map_err(map_capture_error)
 }
 
-fn finite(rect: DeviceRect) -> bool {
-    [rect.left(), rect.top(), rect.right(), rect.bottom()]
-        .into_iter()
-        .all(|v| v.0.is_finite())
+fn map_capture_error(error: CaptureCoreError) -> Fault {
+    match error {
+        CaptureCoreError::SecureInk => secure_denied(),
+        CaptureCoreError::WorkingLimitExceeded => {
+            Fault::limit("raster working rectangle exceeds 8192 pixels per axis or 64 MiB")
+        }
+        other => Fault::invalid(other.to_string()),
+    }
 }
 
 fn pixel_cover(rect: wire::Rect, scale: f64) -> Result<PixelRect> {
@@ -474,14 +427,6 @@ fn pixel_cover(rect: wire::Rect, scale: f64) -> Result<PixelRect> {
     Ok(out)
 }
 
-fn rounded_out(rect: DeviceRect) -> PixelRect {
-    let bound = |v: f32| v.clamp(-(1 << 25) as f32, (1 << 25) as f32) as i32;
-    PixelRect::from_corners(
-        Point::new(bound(rect.left().0.floor()), bound(rect.top().0.floor())),
-        Point::new(bound(rect.right().0.ceil()), bound(rect.bottom().0.ceil())),
-    )
-}
-
 fn device_rect(rect: PixelRect) -> DeviceRect {
     Rect::new(
         Point::new(
@@ -503,57 +448,4 @@ fn allowed_size(rect: PixelRect) -> bool {
     (1..=wire::MAX_RAW_DIMENSION).contains(&rect.size.width)
         && (1..=wire::MAX_RAW_DIMENSION).contains(&rect.size.height)
         && raw_bytes(rect) <= wire::MAX_RASTER_BYTES
-}
-
-fn crop_rgba(
-    readback: zgui_render_wgpu::Pixels,
-    working: PixelRect,
-    interior: PixelRect,
-) -> Vec<u8> {
-    let bgra = readback.is_bgra();
-    let mut bytes = readback.into_bytes();
-    if working != interior {
-        let x = (interior.origin.x - working.origin.x) as usize * 4;
-        let y = (interior.origin.y - working.origin.y) as usize;
-        let stride = working.size.width as usize * 4;
-        let row = interior.size.width as usize * 4;
-        for i in 0..interior.size.height as usize {
-            let first = (y + i) * stride + x;
-            bytes.copy_within(first..first + row, i * row);
-        }
-        bytes.truncate(raw_bytes(interior));
-    }
-    if bgra {
-        for pixel in bytes.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
-        }
-    }
-    bytes
-}
-
-fn encode_png(pixels: &mut [u8], width: u32, height: u32) -> Result<String> {
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        let a = u16::from(pixel[3]);
-        if a == 255 {
-            continue;
-        }
-        for channel in &mut pixel[..3] {
-            *channel = (u16::from(*channel) * 255 + a / 2)
-                .checked_div(a)
-                .unwrap_or(0)
-                .min(255) as u8;
-        }
-    }
-    let mut png = Vec::new();
-    let mut encoder = png::Encoder::new(&mut png, width, height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder
-        .write_header()
-        .and_then(|mut writer| writer.write_image_data(pixels))
-        .map_err(|error| Fault::invalid(format!("PNG encoding failed: {error}")))?;
-    if png.len().div_ceil(3) * 4 > wire::FRAME_LIMIT - 4096 {
-        return Err(Fault::limit("base64 PNG exceeds the control frame limit"));
-    }
-    Ok(STANDARD.encode(png))
 }

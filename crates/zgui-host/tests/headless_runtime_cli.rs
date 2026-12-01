@@ -773,3 +773,171 @@ export function mount() {
         "headless pure-shell exited non-zero ({status}): {stderr_text}"
     );
 }
+
+#[test]
+fn headless_capture_node_png_rejects_overlapping_portal_and_backdrop_halo_secure_ink() {
+    let _gpu_guard = HEADLESS_GPU_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ws = TempWorkspace::new("secure-ink");
+    let sock_path = ws.0.join("ctl.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind unix listener");
+    listener.set_nonblocking(true).expect("nonblocking");
+
+    let css = r#"
+:root { display: block; width: 100%; height: 100%; background: #ffffff; }
+.stage { position: relative; width: 320px; height: 240px; }
+.clean { position: absolute; left: 10px; top: 10px; width: 40px; height: 40px; background: #10b981; }
+.under-sibling { position: absolute; left: 80px; top: 10px; width: 50px; height: 30px; background: #3b82f6; }
+.sibling-secret { position: absolute; left: 90px; top: 15px; width: 40px; height: 20px; }
+.under-portal { position: absolute; left: 160px; top: 10px; width: 50px; height: 30px; background: #f59e0b; }
+.portal-secret { position: fixed; left: 165px; top: 15px; width: 40px; height: 20px; }
+.halo-secret { position: absolute; left: 10px; top: 120px; width: 40px; height: 30px; }
+.backdrop-neighbor { position: absolute; left: 54px; top: 120px; width: 40px; height: 30px; backdrop-filter: blur(20px); background: rgba(255, 255, 255, 0.25); }
+"#;
+
+    let app_js = r#"
+export const hostApiVersion = 1;
+
+export function mount(root) {
+    const ui = globalThis.__zgui;
+    const svc = globalThis.__zguiServices;
+
+    const stage = ui.createElement("box");
+    ui.setProperty(stage, "class", "stage");
+
+    const clean = ui.createElement("box");
+    ui.setProperty(clean, "class", "clean");
+    ui.insertNode(stage, clean, null);
+
+    const underSibling = ui.createElement("box");
+    ui.setProperty(underSibling, "class", "under-sibling");
+    ui.insertNode(stage, underSibling, null);
+
+    const siblingSecret = ui.createElement("field");
+    ui.setProperty(siblingSecret, "class", "sibling-secret");
+    ui.setProperty(siblingSecret, "secure", true);
+    ui.setProperty(siblingSecret, "value", "sib-secret");
+    ui.insertNode(stage, siblingSecret, null);
+
+    const underPortal = ui.createElement("box");
+    ui.setProperty(underPortal, "class", "under-portal");
+    ui.insertNode(stage, underPortal, null);
+
+    const portal = ui.createPortal("popover");
+    const portalSecret = ui.createElement("field");
+    ui.setProperty(portalSecret, "class", "portal-secret");
+    ui.setProperty(portalSecret, "secure", true);
+    ui.setProperty(portalSecret, "value", "portal-secret");
+    ui.insertNode(portal, portalSecret, null);
+    ui.insertNode(stage, portal, null);
+
+    const haloSecret = ui.createElement("field");
+    ui.setProperty(haloSecret, "class", "halo-secret");
+    ui.setProperty(haloSecret, "secure", true);
+    ui.setProperty(haloSecret, "value", "halo-secret");
+    ui.insertNode(stage, haloSecret, null);
+
+    const backdropNeighbor = ui.createElement("box");
+    ui.setProperty(backdropNeighbor, "class", "backdrop-neighbor");
+    ui.insertNode(stage, backdropNeighbor, null);
+
+    ui.insertNode(root, stage, null);
+
+    const endpoint = svc.getAuthorizedEndpoint("ctl");
+    const tryCapture = async (node) => {
+        try {
+            const bytes = await svc.captureNodePng(node).promise;
+            return { ok: true, len: bytes.length };
+        } catch (err) {
+            return { ok: false, code: err && err.code ? err.code : String(err) };
+        }
+    };
+
+    const sock = svc.connectUnixSocket(endpoint, {
+        framing: "line",
+        onMessage(line) {
+            if (line.trim() !== "audit") return;
+            Promise.all([
+                tryCapture(clean),
+                tryCapture(underSibling),
+                tryCapture(underPortal),
+                tryCapture(backdropNeighbor),
+            ]).then(([cleanRes, siblingRes, portalRes, haloRes]) => {
+                sock.send(JSON.stringify({
+                    event: "audit",
+                    cleanRes,
+                    siblingRes,
+                    portalRes,
+                    haloRes,
+                }));
+                ui.closeWindow(true);
+            });
+        },
+    });
+
+    globalThis.requestAnimationFrame(() => {
+        sock.send(JSON.stringify({ event: "ready" }));
+    });
+
+    return () => {
+        sock.close();
+        ui.clearRoot(root);
+    };
+}
+"#;
+
+    let bundle = ws.write_bundle(
+        "bundle",
+        app_js,
+        css,
+        json!({
+            "offscreenCapture": true,
+            "namedSockets": ["ctl"]
+        }),
+        Some(json!({
+            "title": "Secure Ink Guard",
+            "width": 320,
+            "height": 240
+        })),
+        true,
+    );
+
+    let mut cmd = ws.headless_command(&bundle);
+    cmd.args(["--exit-after-ms", "5000"])
+        .arg("--bind-socket")
+        .arg(format!("ctl={}", sock_path.display()))
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn headless secure-ink zgui-host");
+
+    let mut stream = accept_with_child(&listener, &mut child, Duration::from_secs(10));
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+
+    let ready = read_json_line(&mut reader, &mut child, "secure-ink ready");
+    assert_eq!(ready["event"], "ready");
+
+    stream.write_all(b"audit\n").unwrap();
+    stream.flush().unwrap();
+
+    let audit = read_json_line(&mut reader, &mut child, "secure-ink audit");
+    assert_eq!(audit["event"], "audit", "unexpected reply: {audit}");
+    assert_eq!(audit["cleanRes"]["ok"], true, "distant clean node should capture: {audit}");
+    assert_eq!(audit["siblingRes"]["ok"], false, "overlapping sibling secure ink must fail: {audit}");
+    assert_eq!(audit["siblingRes"]["code"], "E_CAPABILITY");
+    assert_eq!(audit["portalRes"]["ok"], false, "overlay_root portal secure ink must fail: {audit}");
+    assert_eq!(audit["portalRes"]["code"], "E_CAPABILITY");
+    assert_eq!(audit["haloRes"]["ok"], false, "backdrop-filter halo intersecting secure ink must fail: {audit}");
+    assert_eq!(audit["haloRes"]["code"], "E_CAPABILITY");
+
+    let stderr_handle = child.stderr.take().unwrap();
+    let status = wait_for_exit(child, Duration::from_secs(5));
+    let mut stderr_text = String::new();
+    std::io::Read::read_to_string(&mut BufReader::new(stderr_handle), &mut stderr_text).unwrap();
+    assert!(
+        status.success(),
+        "headless secure-ink exited non-zero ({status}): {stderr_text}"
+    );
+}
