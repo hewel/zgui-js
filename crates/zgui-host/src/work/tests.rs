@@ -589,3 +589,160 @@ fn console_formatting_surfaces_own_error_message_and_stack_without_calling_gette
     assert!(!has_exc);
     assert_eq!(session.work.counts(), (0, 0, 0));
 }
+
+#[test]
+fn set_interval_rearms_single_in_flight_supports_cross_cancellation_and_abort_timeout() {
+    let assets = Assets::new();
+    let mut session = Session::new(assets.package(), 10);
+
+    // Preflight rejects setInterval and AbortSignal.timeout with TypeError without retaining roots.
+    let token = session.root_token();
+    assert_eq!(
+        session.script(
+            r#"
+            const results = [];
+            for (const fn of [
+                () => setInterval((t => () => t())(rootToken), 10),
+                () => AbortSignal.timeout(10),
+            ]) {
+                try { fn(); results.push('ok'); }
+                catch (e) { results.push(e instanceof TypeError ? 'TypeError' : e.name); }
+            }
+            delete globalThis.rootToken;
+            results.join(',');
+        "#,
+        ),
+        "TypeError,TypeError"
+    );
+    session.collect();
+    assert_eq!(Rc::strong_count(&token), 1, "preflight rejection retained closure");
+    assert_eq!(session.work.counts(), (0, 0, 0));
+
+    session.work.mounted();
+
+    // Delay validation matches setTimeout (finite nonnegative within u32 range).
+    assert_eq!(
+        session.script(
+            r#"
+            const errs = [];
+            for (const bad of [-1, NaN, Infinity, -Infinity, 0x1_0000_0000]) {
+                try { setInterval(() => {}, bad); errs.push('ok'); }
+                catch (e) { errs.push(e.name); }
+            }
+            try { setInterval('not-a-fn', 10); errs.push('ok'); }
+            catch (e) { errs.push(e.name); }
+            clearTimeout(undefined);
+            clearInterval(undefined);
+            clearInterval(null);
+            errs.join(',');
+        "#,
+        ),
+        "RangeError,RangeError,RangeError,RangeError,RangeError,TypeError"
+    );
+
+    // Single-in-flight re-arming + self-cancellation via cross-alias clearTimeout(intervalId).
+    let interval_token = session.root_token();
+    session.script(
+        r#"
+        globalThis.ticks = 0;
+        globalThis.iv = setInterval((t => () => {
+            t();
+            ticks++;
+            if (ticks === 2) clearTimeout(iv);
+        })(rootToken), 0);
+        delete globalThis.rootToken;
+        'armed';
+    "#,
+    );
+    let iv_id = session.id("iv");
+    assert_eq!(session.work.counts(), (1, 0, 0));
+    assert_eq!(session.host.live_timers(), 1);
+
+    // Firing while already InFlight does not enqueue a duplicate burst.
+    session.work.fire(iv_id, Arguments::Timer);
+    session.work.fire(iv_id, Arguments::Timer);
+    assert_eq!(session.work.counts(), (1, 0, 0));
+    assert_eq!(session.work.ready.borrow().len(), 1);
+
+    // Tick 1 runs and re-arms next native timer.
+    assert!(
+        session
+            .engine
+            .with_context(|ctx| session.work.step_phase(WorkPhase::ScheduledCalls, &ctx))
+            .unwrap()
+    );
+    assert_eq!(session.script("ticks"), "1");
+    assert_eq!(session.work.counts(), (1, 0, 0));
+    assert_eq!(session.host.live_timers(), 2); // StubHost counts uncancelled schedules (tick 1 wasn't cancelled, it fired)
+
+    // Tick 2 self-cancels via clearTimeout(iv) and must NOT re-arm or retain callback root.
+    session.work.fire(iv_id, Arguments::Timer);
+    assert!(
+        session
+            .engine
+            .with_context(|ctx| session.work.step_phase(WorkPhase::ScheduledCalls, &ctx))
+            .unwrap()
+    );
+    assert_eq!(session.script("ticks"), "2");
+    assert_eq!(session.work.counts(), (0, 0, 0));
+    session.collect();
+    assert_eq!(
+        Rc::strong_count(&interval_token),
+        1,
+        "self-cancelled interval retained its JS closure"
+    );
+
+    // Cancelling an interval while a tick is queued in `ready` cancels BOTH queued tick and future ticks.
+    session.script(
+        r#"
+        globalThis.readyCancelled = 0;
+        globalThis.ivReady = setInterval(() => { readyCancelled++; }, 5);
+        globalThis.toId = setTimeout(() => { readyCancelled += 100; }, 5);
+        if (ivReady === toId) throw Error('timer IDs collided');
+        'ok';
+    "#,
+    );
+    let iv_ready_id = session.id("ivReady");
+    let to_id = session.id("toId");
+    assert_ne!(iv_ready_id, to_id);
+    session.work.fire(iv_ready_id, Arguments::Timer);
+    session.script("clearInterval(ivReady); clearInterval(toId); 'cleared'");
+    assert_eq!(session.work.counts(), (0, 0, 0));
+    assert!(
+        !session
+            .engine
+            .with_context(|ctx| session.work.step_phase(WorkPhase::ScheduledCalls, &ctx))
+            .unwrap()
+    );
+    assert_eq!(session.script("readyCancelled"), "0");
+
+    // AbortSignal.timeout(10) uses Work's controlled timer and aborts with TimeoutError.
+    session.script(
+        r#"
+        globalThis.timeoutSeen = null;
+        globalThis.tsig = AbortSignal.timeout(10);
+        tsig.addEventListener('abort', () => {
+            globalThis.timeoutSeen = `${tsig.aborted}:${tsig.reason instanceof DOMException}:${tsig.reason.name}:${tsig.reason.code}`;
+        });
+        'armed';
+    "#,
+    );
+    assert_eq!(session.work.counts(), (1, 0, 0));
+    let timeout_reg_id = *session.work.registrations.borrow().keys().next().unwrap();
+    session.work.fire(timeout_reg_id, Arguments::Timer);
+    assert!(
+        session
+            .engine
+            .with_context(|ctx| session.work.step_phase(WorkPhase::ScheduledCalls, &ctx))
+            .unwrap()
+    );
+    assert_eq!(session.script("timeoutSeen"), "true:true:TimeoutError:23");
+    assert_eq!(session.work.counts(), (0, 0, 0));
+
+    // Nullish clearTimeout / clearInterval are safe no-ops; leaving a keep-alive interval open at retirement cleans up cleanly.
+    session.script("clearTimeout(); clearTimeout(undefined); clearInterval(null); globalThis.keepAlive = setInterval(() => {}, 1000); 'alive'");
+    assert_eq!(session.work.counts(), (1, 0, 0));
+    let leaked = session.work.finish_stop();
+    assert_eq!(leaked.timers, 0, "parked keep-alive interval must not cause E_TEARDOWN");
+    assert_eq!(session.work.counts(), (0, 0, 0));
+}

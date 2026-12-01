@@ -13,6 +13,8 @@ const globals = new Set([
   "performance",
   "setTimeout",
   "clearTimeout",
+  "setInterval",
+  "clearInterval",
   "requestAnimationFrame",
   "cancelAnimationFrame",
   "queueMicrotask",
@@ -22,6 +24,7 @@ const globals = new Set([
   "Symbol",
   "Error",
   "AggregateError",
+  "DOMException",
   "EvalError",
   "RangeError",
   "ReferenceError",
@@ -57,6 +60,12 @@ const globals = new Set([
   "URLSearchParams",
   "TextEncoder",
   "TextDecoder",
+  "Event",
+  "CustomEvent",
+  "EventTarget",
+  "AbortController",
+  "AbortSignal",
+  "crypto",
   "Atomics",
   "JSON",
   "Promise",
@@ -82,6 +91,8 @@ const workerDisallowedGlobals = new Set([
   "performance",
   "setTimeout",
   "clearTimeout",
+  "setInterval",
+  "clearInterval",
   "requestAnimationFrame",
   "cancelAnimationFrame",
 ]);
@@ -339,41 +350,73 @@ function hasArgumentsBinding(ancestors: readonly AncestorFrame[]): boolean {
   return false;
 }
 
-function hasTypeofCheck(expr: unknown, name: string, expectedUndefined: boolean): boolean {
+const definedTypeofValues = new Set([
+  "object",
+  "function",
+  "string",
+  "number",
+  "boolean",
+  "symbol",
+  "bigint",
+]);
+
+function isTypeofIdentifier(node: unknown, name: string): boolean {
+  return (
+    isAstNode(node) &&
+    node.type === "UnaryExpression" &&
+    node.operator === "typeof" &&
+    isAstNode(node.argument) &&
+    node.argument.type === "Identifier" &&
+    node.argument.name === name
+  );
+}
+
+function matchTypeofComparison(
+  expr: AstNode,
+  name: string,
+): { equal: boolean; literal: string } | null {
+  if (expr.type !== "BinaryExpression") return null;
+  const op = expr.operator;
+  const equal = op === "===" || op === "==";
+  const notEqual = op === "!==" || op === "!=";
+  if (!equal && !notEqual) return null;
+  if (isTypeofIdentifier(expr.left, name) && isStringLiteral(expr.right)) {
+    return { equal, literal: expr.right.value };
+  }
+  if (isTypeofIdentifier(expr.right, name) && isStringLiteral(expr.left)) {
+    return { equal, literal: expr.left.value };
+  }
+  return null;
+}
+
+// True when `expr` evaluating to `whenTruthy` guarantees `typeof <name> !== "undefined"`.
+function provesDefinedWhen(expr: unknown, name: string, whenTruthy: boolean): boolean {
   if (!isAstNode(expr)) return false;
   if (expr.type === "ParenthesizedExpression") {
-    return hasTypeofCheck(expr.expression, name, expectedUndefined);
+    return provesDefinedWhen(expr.expression, name, whenTruthy);
   }
-  if (expr.type === "LogicalExpression" && expr.operator === "&&" && !expectedUndefined) {
-    return hasTypeofCheck(expr.left, name, false) || hasTypeofCheck(expr.right, name, false);
+  if (expr.type === "UnaryExpression" && expr.operator === "!") {
+    return provesDefinedWhen(expr.argument, name, !whenTruthy);
   }
-  if (expr.type === "LogicalExpression" && expr.operator === "||" && expectedUndefined) {
-    return hasTypeofCheck(expr.left, name, true) || hasTypeofCheck(expr.right, name, true);
+  if (expr.type === "LogicalExpression") {
+    if (expr.operator === "&&") {
+      return whenTruthy
+        ? provesDefinedWhen(expr.left, name, true) || provesDefinedWhen(expr.right, name, true)
+        : provesDefinedWhen(expr.left, name, false) && provesDefinedWhen(expr.right, name, false);
+    }
+    if (expr.operator === "||") {
+      return whenTruthy
+        ? provesDefinedWhen(expr.left, name, true) && provesDefinedWhen(expr.right, name, true)
+        : provesDefinedWhen(expr.left, name, false) || provesDefinedWhen(expr.right, name, false);
+    }
+    return false;
   }
-  if (expr.type !== "BinaryExpression") return false;
-  const op = expr.operator;
-  const matches = expectedUndefined ? op === "===" || op === "==" : op === "!==" || op === "!=";
-  if (!matches) return false;
-  const left = expr.left;
-  const right = expr.right;
-  return (
-    (isAstNode(left) &&
-      left.type === "UnaryExpression" &&
-      left.operator === "typeof" &&
-      isAstNode(left.argument) &&
-      left.argument.type === "Identifier" &&
-      left.argument.name === name &&
-      isStringLiteral(right) &&
-      right.value === "undefined") ||
-    (isAstNode(right) &&
-      right.type === "UnaryExpression" &&
-      right.operator === "typeof" &&
-      isAstNode(right.argument) &&
-      right.argument.type === "Identifier" &&
-      right.argument.name === name &&
-      isStringLiteral(left) &&
-      left.value === "undefined")
-  );
+  const cmp = matchTypeofComparison(expr, name);
+  if (!cmp) return false;
+  if (whenTruthy) {
+    return cmp.equal ? definedTypeofValues.has(cmp.literal) : cmp.literal === "undefined";
+  }
+  return cmp.equal && cmp.literal === "undefined";
 }
 
 function isTypeofGuarded(name: string, ancestors: readonly AncestorFrame[]): boolean {
@@ -388,23 +431,25 @@ function isTypeofGuarded(name: string, ancestors: readonly AncestorFrame[]): boo
   }
   for (let i = ancestors.length - 1; i >= 0; i--) {
     const frame = ancestors[i]!;
-    if (frame.node.type === "LogicalExpression") {
-      if (
-        (frame.node.operator === "||" &&
-          frame.key === "right" &&
-          hasTypeofCheck(frame.node.left, name, true)) ||
-        (frame.node.operator === "&&" &&
-          frame.key === "right" &&
-          hasTypeofCheck(frame.node.left, name, false))
-      ) {
+    if (frame.node.type === "LogicalExpression" && frame.key === "right") {
+      if (frame.node.operator === "&&" && provesDefinedWhen(frame.node.left, name, true)) {
+        return true;
+      }
+      if (frame.node.operator === "||" && provesDefinedWhen(frame.node.left, name, false)) {
         return true;
       }
     }
     if (frame.node.type === "IfStatement" || frame.node.type === "ConditionalExpression") {
-      if (frame.key === "consequent" && hasTypeofCheck(frame.node.test, name, false)) return true;
-      if (frame.key === "alternate" && hasTypeofCheck(frame.node.test, name, true)) return true;
+      if (frame.key === "consequent" && provesDefinedWhen(frame.node.test, name, true)) return true;
+      if (frame.key === "alternate" && provesDefinedWhen(frame.node.test, name, false)) return true;
     }
-    if (isFunctionNode(frame.node) || frame.node.type === "Program") break;
+    if (
+      isFunctionNode(frame.node) ||
+      frame.node.type === "StaticBlock" ||
+      frame.node.type === "Program"
+    ) {
+      break;
+    }
   }
   return false;
 }
@@ -516,8 +561,8 @@ export function validateModule(
     }
   };
 
-  function checkIdentifierReference(name: string, scope: Scope): void {
-    if (isTypeofGuarded(name, ancestors)) return;
+  function checkIdentifierReference(name: string, scope: Scope, allowTypeofGuard = true): void {
+    if (allowTypeofGuard && isTypeofGuarded(name, ancestors)) return;
     if (
       bundled &&
       !hasBinding(scope, name) &&
@@ -558,7 +603,7 @@ export function validateModule(
           if (isAssignmentTarget) {
             const name = pattern.name as string;
             markWrite(name, scope);
-            checkIdentifierReference(name, scope);
+            checkIdentifierReference(name, scope, false);
           }
           break;
         case "MemberExpression":
@@ -867,10 +912,7 @@ export function validateModule(
         pushAndWalk(node, "right", node.right, scope);
         break;
       case "UpdateExpression":
-        if (isAstNode(node.argument) && node.argument.type === "Identifier") {
-          markWrite(node.argument.name as string, scope);
-        }
-        pushAndWalk(node, "argument", node.argument, scope);
+        walkPattern(node, "argument", node.argument, scope, true);
         break;
       case "MemberExpression":
         pushAndWalk(node, "object", node.object, scope);

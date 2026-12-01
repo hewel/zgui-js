@@ -1358,6 +1358,110 @@ test("Stage 1 TS-aware validation and Stage 2 scope analysis handle type imports
   );
 });
 
+test("path-sensitive typeof guards and UI/worker global allowlists enforce sound boundaries", () => {
+  // Positive path-sensitive typeof narrowing cases.
+  validateModule(
+    `${entry}
+    function probe() {
+      const a = typeof process === "object" && process !== null && "hrtime" in process && process.hrtime();
+      const b = "function" === typeof customHook && customHook();
+      const c = typeof envStr === "string" ? envStr.length : 0;
+      const d = typeof envNum === "number" && envNum > 0;
+      const e = typeof envBool === "boolean" && envBool;
+      const f = typeof envSym === "symbol" && String(envSym);
+      const g = typeof envBig === "bigint" && envBig;
+      const h = (typeof envEither === "object" || typeof envEither === "function") && envEither;
+      const i = !(typeof envNeg === "undefined") && envNeg.ok;
+      let j = null;
+      if (typeof process === "object" && process !== null) { j = process.version; }
+      let k = null;
+      if (typeof maybeHost === "undefined") { k = 0; } else { k = maybeHost.id; }
+      return [a, b, c, d, e, f, g, h, i, j, k];
+    }
+    void probe;`,
+    { bundled: true, entry: true },
+  );
+
+  // Positive global allowlists: UI gets intervals + events/abort/crypto; workers get events/abort/crypto.
+  validateModule(
+    `${entry}
+    function useAllUiGlobals() {
+      const err = new DOMException("x", "AbortError");
+      const ev = new CustomEvent("ping", { detail: 1 });
+      const et = new EventTarget();
+      const ac = new AbortController();
+      const any = AbortSignal.any([ac.signal]);
+      const id = setInterval(() => {}, 10);
+      clearInterval(id);
+      return [err, ev, et, any, crypto.randomUUID(), performance.now()];
+    }
+    void useAllUiGlobals;`,
+    { bundled: true, entry: true },
+  );
+  validateModule(
+    `export function onMessage() {
+      const err = new DOMException("x", "NotSupportedError");
+      const ev = new CustomEvent("ping", { detail: 1 });
+      const et = new EventTarget();
+      const ac = new AbortController();
+      const any = AbortSignal.any([ac.signal]);
+      postMessage([err.name, ev.type, Boolean(et), any.aborted, crypto.randomUUID()]);
+    }`,
+    { bundled: true, worker: true },
+  );
+
+  // Negative typeof guard cases: disjunction, else branch, sibling global, function boundary, writes.
+  for (const [label, snippet, expectedGlobal] of [
+    ["disjunction after typeof === object", `void (typeof x === "object" || x.bad());`, "x"],
+    ["alternate after typeof === object", `if (typeof x === "object") {} else { void x; }`, "x"],
+    ["sibling undeclared global", `void (typeof x === "object" && y.bad());`, "y"],
+    ["nested function boundary", `if (typeof x === "object") { (() => x.bad())(); }`, "x"],
+    ["inequality against object", `if (typeof x !== "object") { void x; }`, "x"],
+    ["guarded assignment", `if (typeof x === "object") x = 1;`, "x"],
+    ["guarded update ++", `if (typeof x === "number") x++;`, "x"],
+    ["guarded destructuring write", `if (typeof x === "object") ({ a: x } = {});`, "x"],
+    ["guarded for-of target", `if (typeof x === "object") { for (x of []) {} }`, "x"],
+    ["assignment inside typeof", `void typeof (x = 1);`, "x"],
+    ["disjunction with unknown branch", `if (typeof x === "object" || flag) { void x; }`, "x"],
+    [
+      "ECMA-402 Intl remains rejected at bundle time",
+      `void new Intl.DateTimeFormat("en-US");`,
+      "Intl",
+    ],
+  ]) {
+    assert.throws(
+      () =>
+        validateModule(`${entry}\nconst flag = true;\n${snippet}`, {
+          bundled: true,
+          entry: true,
+        }),
+      new RegExp(`Unsupported runtime global: ${expectedGlobal}`),
+      `expected rejection for ${label}`,
+    );
+  }
+
+  // Workers must continue rejecting timers and performance.
+  for (const forbidden of [
+    "setInterval",
+    "clearInterval",
+    "setTimeout",
+    "clearTimeout",
+    "performance",
+    "requestAnimationFrame",
+    "cancelAnimationFrame",
+  ]) {
+    assert.throws(
+      () =>
+        validateModule(`export function onMessage() { void ${forbidden}; }`, {
+          bundled: true,
+          worker: true,
+        }),
+      new RegExp(`Unsupported runtime global: ${forbidden}`),
+      `worker must reject ${forbidden}`,
+    );
+  }
+});
+
 test("Rolldown onlyRemoveTypeImports erases import type while preserving non-type side-effect imports", async t => {
   const directory = await fixture(t);
   await writeFile(

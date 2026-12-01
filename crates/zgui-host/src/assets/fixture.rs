@@ -1150,11 +1150,17 @@ impl FixtureRuntime {
     pub(crate) fn contract_failure(&self) -> Option<ContractFailure> {
         self.state.borrow().failure.clone()
     }
+    pub(crate) fn is_virtual(&self) -> bool {
+        self.environment.is_virtual()
+    }
     pub(crate) fn worker_now_ms(&self) -> u64 {
         self.environment.virtual_now_ms()
     }
     pub(crate) fn next_worker_seed(&self) -> u64 {
         self.environment.next_seed()
+    }
+    pub(crate) fn next_worker_crypto_seed(&self) -> u64 {
+        self.environment.next_worker_crypto_seed()
     }
     /// Retains a capability denial even when application code catches it.
     pub(crate) fn deny_capability(&self, message: &str) -> ContractFailure {

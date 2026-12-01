@@ -14,6 +14,11 @@
 
 mod web_globals;
 
+pub use web_globals::{
+    CRYPTO_STREAM_TAG, fill_splitmix64_bytes, set_abort_timeout_scheduler,
+    set_deterministic_crypto, splitmix64_next,
+};
+
 use rquickjs::{
     Context, Ctx, Exception, Function, Module, Object, Persistent, Runtime, TypedArray, Value,
     WriteOptions,

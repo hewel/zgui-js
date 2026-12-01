@@ -1160,3 +1160,86 @@ void (
     </MenuListPrimitive>
   </MenuRootPrimitive>
 );
+
+// ES2023.Array & ES2023.Collection builtins (without ES2023.Intl).
+const sortedNums: number[] = [3, 1, 2].toSorted((a, b) => a - b);
+const reversedNums: number[] = [1, 2, 3].toReversed();
+const splicedNums: number[] = [1, 2, 3].toSpliced(1, 1, 9);
+const replacedNums: number[] = [1, 2, 3].with(0, 7);
+const lastNum: number | undefined = [1, 2, 3].findLast(n => n > 1);
+const lastNumIdx: number = [1, 2, 3].findLastIndex(n => n > 1);
+const symKey = Symbol("weak-key");
+const symWeakMap = new WeakMap<symbol, number>();
+symWeakMap.set(symKey, 1);
+const symWeakSet = new WeakSet<symbol>();
+symWeakSet.add(symKey);
+
+// Ambient runtime globals: performance, intervals, DOMException, Event/CustomEvent/EventTarget, AbortController/AbortSignal, crypto.
+const elapsedMs: number = performance.now();
+const ivHandle: number = setInterval(() => {}, 16);
+clearInterval(ivHandle);
+clearInterval(undefined);
+clearTimeout(undefined);
+const domErr: DOMException = new DOMException("aborted", "AbortError");
+const domAsErr: Error = domErr;
+const domCodes: readonly number[] = [
+  domErr.code,
+  DOMException.NOT_SUPPORTED_ERR,
+  DOMException.TYPE_MISMATCH_ERR,
+  DOMException.ABORT_ERR,
+  DOMException.QUOTA_EXCEEDED_ERR,
+  DOMException.TIMEOUT_ERR,
+];
+const plainEvent: Event = new Event("ping", { bubbles: true, cancelable: true, composed: false });
+const customEvent: CustomEvent<{ readonly count: number }> = new CustomEvent("custom", {
+  detail: { count: 1 },
+  cancelable: true,
+});
+const customDetailCount: number = customEvent.detail.count;
+const target: EventTarget = new EventTarget();
+class CustomBus extends EventTarget {
+  override dispatchEvent(event: Event): boolean {
+    return super.dispatchEvent(event);
+  }
+}
+const customBusResult: boolean = new CustomBus().dispatchEvent(plainEvent);
+const controller: AbortController = new AbortController();
+const signal: AbortSignal = controller.signal;
+signal.onabort = ev => {
+  void ev.type;
+};
+target.addEventListener("ping", ev => ev.preventDefault(), {
+  capture: false,
+  once: true,
+  passive: false,
+  signal,
+});
+target.addEventListener("ping", { handleEvent: ev => void ev.target }, false);
+target.removeEventListener("ping", null, false);
+const notCancelled: boolean = target.dispatchEvent(plainEvent);
+const abortedSignal: AbortSignal = AbortSignal.abort("reason");
+const composedSignal: AbortSignal = AbortSignal.any([signal, abortedSignal]);
+const deadlineSignal: AbortSignal = AbortSignal.timeout(50);
+controller.abort("done");
+composedSignal.throwIfAborted();
+const randU8: Uint8Array = crypto.getRandomValues(new Uint8Array(16));
+const randBig: BigUint64Array = crypto.getRandomValues(new BigUint64Array(2));
+const uuidStr: `${string}-${string}-${string}-${string}-${string}` = crypto.randomUUID();
+void [
+  sortedNums,
+  reversedNums,
+  splicedNums,
+  replacedNums,
+  lastNum,
+  lastNumIdx,
+  elapsedMs,
+  domAsErr,
+  domCodes,
+  customDetailCount,
+  customBusResult,
+  notCancelled,
+  deadlineSignal,
+  randU8,
+  randBig,
+  uuidStr,
+];

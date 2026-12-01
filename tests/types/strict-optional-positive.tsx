@@ -45,6 +45,7 @@ import { createRouter, RouterProvider, Outlet } from "@hewel/zgui/router";
 import {
   createHostQuery,
   createKvState,
+  createScopedFetch,
   httpRequest,
   openKvStore,
   readTextAsset,
@@ -125,6 +126,48 @@ export function strictOptionalProbe(root: NativeNode) {
   ];
   void httpRequest;
   void spawnWorker;
+
+  // Verify new ambient globals and AbortSignal -> createScopedFetch under exactOptionalPropertyTypes: true.
+  const strictErr = new DOMException(undefined, undefined);
+  const strictEvent = new Event("strict", {
+    bubbles: undefined,
+    cancelable: undefined,
+    composed: undefined,
+  });
+  const strictCustom = new CustomEvent<string | undefined>("strict-custom", { detail: undefined });
+  const strictTarget = new EventTarget();
+  const strictAc = new AbortController();
+  const strictSignal: AbortSignal = strictAc.signal;
+  strictTarget.addEventListener("strict", () => {}, {
+    capture: undefined,
+    once: undefined,
+    passive: undefined,
+    signal: undefined,
+  });
+  strictTarget.addEventListener("strict", () => {}, { signal: strictSignal });
+  strictTarget.removeEventListener("strict", () => {}, { capture: undefined });
+  const strictAny: AbortSignal = AbortSignal.any([strictSignal, AbortSignal.abort(undefined)]);
+  const strictTimeout: AbortSignal = AbortSignal.timeout(25);
+  const strictIv = setInterval(() => {}, undefined);
+  clearInterval(strictIv);
+  clearInterval(undefined);
+  clearTimeout(undefined);
+  const strictScopedFetch = createScopedFetch({ baseUrl: "https://api.example.com" });
+  const strictFetchPromise = strictScopedFetch("/items", { signal: strictSignal });
+  const strictNow: number = performance.now();
+  const strictUuid: string = crypto.randomUUID();
+  const strictBytes: Uint8Array = crypto.getRandomValues(new Uint8Array(8));
+  void [
+    strictErr,
+    strictEvent,
+    strictCustom,
+    strictAny,
+    strictTimeout,
+    strictFetchPromise,
+    strictNow,
+    strictUuid,
+    strictBytes,
+  ];
 
   return renderApp(
     () => (

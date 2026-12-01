@@ -22,6 +22,10 @@
         "message": "Do not call raw setInterval in components or apps; use createInterval() or createDelay() from @hewel/zgui instead of unguarded polling."
       },
       {
+        "name": "clearInterval",
+        "message": "Do not manage raw interval handles in components or apps; use createInterval() from @hewel/zgui so intervals cancel when owners dispose."
+      },
+      {
         "name": "requestAnimationFrame",
         "message": "Do not call raw requestAnimationFrame in components or apps; use createSpring() for motion."
       },

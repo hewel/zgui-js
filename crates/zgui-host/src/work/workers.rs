@@ -177,6 +177,9 @@ impl WorkersState {
                 config.deterministic_env = Some(DeterministicWorkerEnv {
                     initial_epoch_ms: fixture.worker_now_ms(),
                     rng_seed: fixture.next_worker_seed(),
+                    crypto_seed: fixture
+                        .is_virtual()
+                        .then(|| fixture.next_worker_crypto_seed()),
                 });
                 let handle = LockstepWorker::new(config, budget)?;
                 Ok(WorkerHandleKind::Lockstep(Box::new(handle)))

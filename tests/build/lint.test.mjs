@@ -249,6 +249,20 @@ const negativeCases = [
     guidance: /createDelay\(\)/,
   },
   {
+    name: "no-restricted-globals (setInterval)",
+    file: "interval.tsx",
+    code: "export function poll() { return setInterval(() => {}, 10); }\n",
+    expected: /eslint\(no-restricted-globals\)/,
+    guidance: /createInterval\(\)/,
+  },
+  {
+    name: "no-restricted-globals (clearInterval)",
+    file: "clear-interval.tsx",
+    code: "export function stop(id: number) { clearInterval(id); }\n",
+    expected: /eslint\(no-restricted-globals\)/,
+    guidance: /createInterval\(\)/,
+  },
+  {
     name: "no-restricted-globals (requestAnimationFrame)",
     file: "raf.ts",
     code: "export function tick() { return requestAnimationFrame(() => {}); }\n",

@@ -296,8 +296,9 @@ fn plan_rect(
                 if boundary.is_start {
                     let reach = nested.get(*index).copied().unwrap_or(0);
                     let plain = stack.is_empty() && is_plain(boundary);
-                    let (group, unisolated) =
-                        begin_group(builder, scene, boundary, current, scissor, used, reach, plain);
+                    let (group, unisolated) = begin_group(
+                        builder, scene, boundary, current, scissor, used, reach, plain,
+                    );
                     if unisolated {
                         builder.note_unisolated();
                     }

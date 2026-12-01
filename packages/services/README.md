@@ -9,7 +9,7 @@ bun add @hewel/zgui-services
 ```
 
 `@hewel/zgui-services` is separate from `@hewel/zgui`. Its implementation and public types
-are authored in strict ES2022 TypeScript without browser or Node globals, and compiled into
+are authored in strict ES2022 + ES2023 array/collection TypeScript without browser or Node globals, and compiled into
 `dist/*.js` + `dist/*.d.ts` (`bun run build:packages`) with `#solid` zero-DOM isolation for
 both `tsrs` and standard `tsc` consumers. Importing the module
 does not inspect the host. Calling a service forwards to the private native
@@ -430,11 +430,4 @@ This package provides generic resource and communication services, not
 window-manager integrations. Platform and compositor support, including
 layer-shell capabilities, comes from upstream zgui.
 
-The UI SDK declares `setTimeout`, `clearTimeout`, `requestAnimationFrame`,
-`cancelAnimationFrame` and `queueMicrotask` as existing host globals. These are
-native registrations, not browser APIs. Timer delays are minimum delays, not
-exact deadlines; native work can delay execution. Frame callbacks run before
-native layout and do not promise that presentation is complete. Register them
-inside the UI lifecycle and explicitly cancel pending timers, frames and service
-requests in `onCleanup`. Neither `window`, `document`, `fetch`, `process` nor
-`setInterval` is part of this environment.
+The UI SDK declares `performance.now()`, `setTimeout`, `clearTimeout`, `setInterval`, `clearInterval`, `requestAnimationFrame`, `cancelAnimationFrame`, and `queueMicrotask` as host-controlled UI globals, plus zero-authority Web globals (`URL`, `URLSearchParams`, `TextEncoder`, `TextDecoder`, `DOMException`, `Event`, `CustomEvent`, `EventTarget`, `AbortController`, `AbortSignal`, and `crypto.getRandomValues` / `crypto.randomUUID`) shared with compute workers. `AbortSignal.timeout(ms)` uses host timers in UI sessions and throws `DOMException(..., "NotSupportedError")` in timerless compute workers; `createScopedFetch` accepts standard `AbortSignal` directly. Timer delays are minimum delays, repeating intervals clamp below `1 ms` to `1 ms` without burst catch-up, and frame callbacks run before native layout. Application components should prefer owner-scoped `createDelay()`, `createTimeout()`, and `createInterval()` from `@hewel/zgui` and cancel pending service requests in `onCleanup`. Neither `window`, `document`, `fetch`, `process`, nor `Intl` is part of this environment.

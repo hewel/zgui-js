@@ -885,11 +885,16 @@ impl Work {
                 let Some(call) = self.next_call() else {
                     return Ok(false);
                 };
+                let id = call.id;
                 let callback = call.callback.restore(ctx)?;
-                match call.arguments {
-                    Arguments::Timer => callback.call::<_, ()>(())?,
-                    Arguments::Frame(timestamp) => callback.call::<_, ()>((timestamp,))?,
+                let result = match call.arguments {
+                    Arguments::Timer => callback.call::<_, ()>(()),
+                    Arguments::Frame(timestamp) => callback.call::<_, ()>((timestamp,)),
+                };
+                if matches!(call.arguments, Arguments::Timer) {
+                    self.rearm_interval_if_active(id);
                 }
+                result?;
                 Ok(true)
             }
             WorkPhase::HostIo => {

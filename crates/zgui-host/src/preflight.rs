@@ -82,7 +82,7 @@ impl Waker for NoWake {
 
 fn preflight_workers(package: &Package) -> Result<(), Box<dyn Error>> {
     let budget = package.manifest.resource_profile.worker_session_budget();
-    for declaration in &package.manifest.workers {
+    for (index, declaration) in package.manifest.workers.iter().enumerate() {
         let name = &declaration.name;
         let (module_id, payload) = package.load_worker_payload(name)?;
         // WorkerConfig supplies the default heap; WorkerEngine fixes the stack budget.
@@ -90,7 +90,14 @@ fn preflight_workers(package: &Package) -> Result<(), Box<dyn Error>> {
             VerifiedModulePayload::Source(source) => WorkerConfig::new(name, module_id, source),
             VerifiedModulePayload::Bytecode(bytes) => WorkerConfig::new(name, module_id, "").with_bytecode(bytes),
         };
-        config.deterministic_env = Some(DeterministicWorkerEnv { initial_epoch_ms: 0, rng_seed: 1 });
+        config.deterministic_env = Some(DeterministicWorkerEnv {
+            initial_epoch_ms: 0,
+            rng_seed: 1,
+            crypto_seed: Some(crate::environment::derive_worker_crypto_seed(
+                1,
+                (index as u64) + 1,
+            )),
+        });
         let mut worker = LockstepWorker::new(config, &budget)?;
         worker.step_quantum(0);
         while let Some(event) = worker.try_recv() {

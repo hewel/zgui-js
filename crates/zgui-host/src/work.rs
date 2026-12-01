@@ -76,8 +76,16 @@ pub(super) struct ScheduledCall {
     pub callback: Persistent<Function<'static>>,
     pub arguments: Arguments,
 }
+enum IntervalSchedule {
+    Armed(TimerId),
+    InFlight,
+}
 enum NativeRegistration {
     Timer(TimerId),
+    Interval {
+        schedule: IntervalSchedule,
+        period: Duration,
+    },
     Frame {
         host: HostHandle,
         id: FrameRequestId,
@@ -549,19 +557,47 @@ impl Work {
     pub(crate) fn counts(&self) -> (usize, usize, usize) {
         let registrations = self.registrations.borrow();
         let ready = self.ready.borrow();
-        let timers = registrations
+        let active_timers = registrations
             .values()
-            .filter(|item| matches!(item.native, NativeRegistration::Timer(_)))
+            .filter(|item| {
+                matches!(
+                    item.native,
+                    NativeRegistration::Timer(_)
+                        | NativeRegistration::Interval {
+                            schedule: IntervalSchedule::Armed(_),
+                            ..
+                        }
+                )
+            })
+            .count();
+        let ready_timers = ready
+            .iter()
+            .filter(|item| matches!(item.arguments, Arguments::Timer))
+            .count();
+        let executing_intervals = registrations
+            .iter()
+            .filter(|(id, item)| {
+                matches!(
+                    item.native,
+                    NativeRegistration::Interval {
+                        schedule: IntervalSchedule::InFlight,
+                        ..
+                    }
+                ) && !ready
+                    .iter()
+                    .any(|call| call.id == **id && matches!(call.arguments, Arguments::Timer))
+            })
+            .count();
+        let timers = active_timers + ready_timers + executing_intervals;
+        let frames = registrations
+            .values()
+            .filter(|item| matches!(item.native, NativeRegistration::Frame { .. }))
             .count()
             + ready
                 .iter()
-                .filter(|item| matches!(item.arguments, Arguments::Timer))
+                .filter(|item| matches!(item.arguments, Arguments::Frame(_)))
                 .count();
-        (
-            timers,
-            registrations.len() + ready.len() - timers,
-            self.slots.counted_requests(),
-        )
+        (timers, frames, self.slots.counted_requests())
     }
 
     fn service_resources(&self) -> ResourceCounts {
@@ -650,10 +686,22 @@ impl Work {
         let weak = Rc::downgrade(self);
         ctx.globals().set("setTimeout", Func::from(move |ctx: Ctx<'js>, callback: Function<'js>, delay: Opt<f64>| {
             let owner = owner(&weak, &ctx)?;
-            let delay = delay.0.unwrap_or(0.0);
-            if !delay.is_finite() || !(0.0..=u32::MAX as f64).contains(&delay) { return Err(Exception::throw_range(&ctx, "timeout delay must be finite nonnegative milliseconds within u32 range")); }
-            owner.register_timer(&ctx, callback, Duration::from_secs_f64(delay / 1000.0))
+            let delay = validate_timer_delay(&ctx, delay.0)?;
+            owner.register_timer(&ctx, callback, Duration::from_secs_f64(delay / 1000.0), None)
         }))?;
+        let weak = Rc::downgrade(self);
+        ctx.globals().set("setInterval", Func::from(move |ctx: Ctx<'js>, callback: Function<'js>, delay: Opt<f64>| {
+            let owner = owner(&weak, &ctx)?;
+            let delay = validate_timer_delay(&ctx, delay.0)?;
+            let period = Duration::from_secs_f64(delay.max(1.0) / 1000.0);
+            owner.register_timer(&ctx, callback, period, Some(period))
+        }))?;
+        let weak = Rc::downgrade(self);
+        js_runtime::set_abort_timeout_scheduler(ctx, move |ctx, callback, delay_ms| {
+            let owner = owner(&weak, ctx)?;
+            owner.register_timer(ctx, callback, Duration::from_secs_f64(delay_ms / 1000.0), None)?;
+            Ok(())
+        })?;
         let weak = Rc::downgrade(self);
         ctx.globals().set(
             "requestAnimationFrame",
@@ -661,17 +709,31 @@ impl Work {
                 owner(&weak, &ctx)?.register_frame(&ctx, callback, None)
             }),
         )?;
-        for (name, frame) in [("clearTimeout", false), ("cancelAnimationFrame", true)] {
+        for name in ["clearTimeout", "clearInterval"] {
             let weak = Rc::downgrade(self);
             ctx.globals().set(
                 name,
-                Func::from(move |ctx: Ctx<'js>, value: f64| {
-                    let id = registration_id(&ctx, value)?;
-                    owner(&weak, &ctx)?.cancel_registration(id, frame);
+                Func::from(move |ctx: Ctx<'js>, value: Opt<Value<'js>>| {
+                    let owner = owner(&weak, &ctx)?;
+                    let Some(value) = value.0.filter(|v| !v.is_undefined() && !v.is_null()) else {
+                        return Ok::<(), rquickjs::Error>(());
+                    };
+                    let number: f64 = rquickjs::FromJs::from_js(&ctx, value)?;
+                    let id = registration_id(&ctx, number)?;
+                    owner.cancel_registration(id, false);
                     Ok::<(), rquickjs::Error>(())
                 }),
             )?;
         }
+        let weak = Rc::downgrade(self);
+        ctx.globals().set(
+            "cancelAnimationFrame",
+            Func::from(move |ctx: Ctx<'js>, value: f64| {
+                let id = registration_id(&ctx, value)?;
+                owner(&weak, &ctx)?.cancel_registration(id, true);
+                Ok::<(), rquickjs::Error>(())
+            }),
+        )?;
         let services = Object::new(ctx.clone())?;
         let weak = Rc::downgrade(self);
         services.set(
@@ -840,13 +902,34 @@ impl Work {
 
     fn reserve_callback_id(&self, ctx: &Ctx<'_>) -> rquickjs::Result<u64> {
         self.require_creation(ctx)?;
-        if self.registrations.borrow().len() + self.ready.borrow().len() >= MAX_CALLBACKS {
+        let registrations = self.registrations.borrow();
+        let ready = self.ready.borrow();
+        let distinct_ready = ready
+            .iter()
+            .filter(|call| !registrations.contains_key(&call.id))
+            .count();
+        if registrations.len() + distinct_ready >= MAX_CALLBACKS {
             return Err(Exception::throw_range(
                 ctx,
                 "native scheduled callback limit reached",
             ));
         }
+        drop(ready);
+        drop(registrations);
         self.id(ctx)
+    }
+
+    fn schedule_native_timer(self: &Rc<Self>, id: u64, delay: Duration) -> Option<TimerId> {
+        let weak = Rc::downgrade(self);
+        let native_cb = Rc::new(move || {
+            if let Some(owner) = weak.upgrade() {
+                owner.fire(id, Arguments::Timer);
+            }
+        });
+        match &self.scheduler {
+            Scheduler::Window(host) => Some(host.schedule(delay, Repeat::Once, native_cb)),
+            Scheduler::Shell(timers) => timers.schedule(delay, native_cb),
+        }
     }
 
     fn register_timer<'js>(
@@ -854,28 +937,69 @@ impl Work {
         ctx: &Ctx<'js>,
         callback: Function<'js>,
         delay: Duration,
+        repeat: Option<Duration>,
     ) -> rquickjs::Result<f64> {
         let id = self.reserve_callback_id(ctx)?;
-        let weak = Rc::downgrade(self);
-        let native_cb = Rc::new(move || {
-            if let Some(owner) = weak.upgrade() {
-                owner.fire(id, Arguments::Timer);
-            }
-        });
-        let timer = match &self.scheduler {
-            Scheduler::Window(host) => host.schedule(delay, Repeat::Once, native_cb),
-            Scheduler::Shell(timers) => timers.schedule(delay, native_cb).ok_or_else(|| {
-                Exception::throw_reference(ctx, "application timer scheduler is unavailable")
-            })?,
+        let timer = self.schedule_native_timer(id, delay).ok_or_else(|| {
+            Exception::throw_reference(ctx, "application timer scheduler is unavailable")
+        })?;
+        let native = match repeat {
+            Some(period) => NativeRegistration::Interval {
+                schedule: IntervalSchedule::Armed(timer),
+                period,
+            },
+            None => NativeRegistration::Timer(timer),
         };
         self.registrations.borrow_mut().insert(
             id,
             Registration {
-                native: NativeRegistration::Timer(timer),
+                native,
                 callback: Persistent::save(ctx, callback),
             },
         );
         Ok(id as f64)
+    }
+
+    pub(super) fn rearm_interval_if_active(self: &Rc<Self>, id: u64) {
+        if self.mode.get() != Mode::Mounted {
+            let mut registrations = self.registrations.borrow_mut();
+            if matches!(
+                registrations.get(&id).map(|reg| &reg.native),
+                Some(NativeRegistration::Interval {
+                    schedule: IntervalSchedule::InFlight,
+                    ..
+                })
+            ) {
+                registrations.remove(&id);
+            }
+            return;
+        }
+        let period = match self.registrations.borrow().get(&id).map(|reg| &reg.native) {
+            Some(NativeRegistration::Interval {
+                schedule: IntervalSchedule::InFlight,
+                period,
+            }) => *period,
+            _ => return,
+        };
+        let Some(timer) = self.schedule_native_timer(id, period) else {
+            self.registrations.borrow_mut().remove(&id);
+            return;
+        };
+        let mut registrations = self.registrations.borrow_mut();
+        if let Some(Registration {
+            native:
+                NativeRegistration::Interval {
+                    schedule: schedule @ IntervalSchedule::InFlight,
+                    ..
+                },
+            ..
+        }) = registrations.get_mut(&id)
+        {
+            *schedule = IntervalSchedule::Armed(timer);
+        } else {
+            drop(registrations);
+            self.cancel_native_timer(timer);
+        }
     }
 
     fn register_frame<'js>(
@@ -913,18 +1037,37 @@ impl Work {
     }
 
     fn fire(&self, id: u64, arguments: Arguments) {
-        let registration = self.registrations.borrow_mut().remove(&id);
-        let Some(registration) = registration else {
-            return;
+        let callback = {
+            let mut registrations = self.registrations.borrow_mut();
+            let Entry::Occupied(mut entry) = registrations.entry(id) else {
+                return;
+            };
+            match &mut entry.get_mut().native {
+                NativeRegistration::Interval { schedule, .. } => {
+                    if self.mode.get() != Mode::Mounted {
+                        entry.remove();
+                        return;
+                    }
+                    if matches!(schedule, IntervalSchedule::InFlight) {
+                        return;
+                    }
+                    *schedule = IntervalSchedule::InFlight;
+                    entry.get().callback.clone()
+                }
+                NativeRegistration::Timer(_) | NativeRegistration::Frame { .. } => {
+                    let registration = entry.remove();
+                    if self.mode.get() != Mode::Mounted {
+                        return;
+                    }
+                    registration.callback
+                }
+            }
         };
-        if self.mode.get() != Mode::Mounted {
-            return;
-        }
         // The owner checkpoint follows native delivery. Drain the batch with
         // a shared budget, rather than resetting a budget per timer or frame.
         self.ready.borrow_mut().push_back(ScheduledCall {
             id,
-            callback: registration.callback,
+            callback,
             arguments,
         });
         if matches!(self.scheduler, Scheduler::Shell(_)) && matches!(arguments, Arguments::Timer) {
@@ -932,31 +1075,38 @@ impl Work {
         }
     }
     fn cancel_registration(&self, id: u64, frame: bool) {
-        let mut ready = self.ready.borrow_mut();
-        if let Some(index) = ready.iter().position(|call| {
-            call.id == id && matches!(call.arguments, Arguments::Frame(_)) == frame
-        }) {
-            ready.remove(index);
-            return;
-        }
-        drop(ready);
+        self.ready.borrow_mut().retain(|call| {
+            !(call.id == id && matches!(call.arguments, Arguments::Frame(_)) == frame)
+        });
         let mut registrations = self.registrations.borrow_mut();
         let Entry::Occupied(entry) = registrations.entry(id) else {
             return;
         };
-        if matches!(entry.get().native, NativeRegistration::Timer(_)) == frame {
+        let is_frame = matches!(entry.get().native, NativeRegistration::Frame { .. });
+        if is_frame != frame {
             return;
         }
         let registration = entry.remove();
         drop(registrations);
         self.cancel_native(registration.native);
     }
+    fn cancel_native_timer(&self, id: TimerId) {
+        match &self.scheduler {
+            Scheduler::Window(host) => host.cancel_timer(id),
+            Scheduler::Shell(timers) => timers.cancel(id),
+        }
+    }
     fn cancel_native(&self, native: NativeRegistration) {
         match native {
-            NativeRegistration::Timer(id) => match &self.scheduler {
-                Scheduler::Window(host) => host.cancel_timer(id),
-                Scheduler::Shell(timers) => timers.cancel(id),
-            },
+            NativeRegistration::Timer(id)
+            | NativeRegistration::Interval {
+                schedule: IntervalSchedule::Armed(id),
+                ..
+            } => self.cancel_native_timer(id),
+            NativeRegistration::Interval {
+                schedule: IntervalSchedule::InFlight,
+                ..
+            } => {}
             NativeRegistration::Frame { host, id, .. } => host.cancel_frame_callback(id),
         }
     }
@@ -1113,6 +1263,16 @@ impl Drop for Work {
 fn owner(weak: &Weak<Work>, ctx: &Ctx<'_>) -> rquickjs::Result<Rc<Work>> {
     weak.upgrade()
         .ok_or_else(|| Exception::throw_reference(ctx, "host work session is disposed"))
+}
+fn validate_timer_delay(ctx: &Ctx<'_>, delay: Option<f64>) -> rquickjs::Result<f64> {
+    let delay = delay.unwrap_or(0.0);
+    if !delay.is_finite() || !(0.0..=u32::MAX as f64).contains(&delay) {
+        return Err(Exception::throw_range(
+            ctx,
+            "timeout delay must be finite nonnegative milliseconds within u32 range",
+        ));
+    }
+    Ok(delay)
 }
 fn registration_id(ctx: &Ctx<'_>, value: f64) -> rquickjs::Result<u64> {
     if !value.is_finite() || value.fract() != 0.0 || !(1.0..=MAX_SAFE_ID as f64).contains(&value) {

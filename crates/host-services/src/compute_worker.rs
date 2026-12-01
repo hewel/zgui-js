@@ -100,6 +100,9 @@ pub enum WorkerEvent {
 pub struct DeterministicWorkerEnv {
     pub initial_epoch_ms: u64,
     pub rng_seed: u64,
+    /// Seed for deterministic `crypto` byte stream in virtual-time mode.
+    /// `None` (live and wall-clock preview) keeps OS CSPRNG.
+    pub crypto_seed: Option<u64>,
 }
 
 /// Configuration for a verified compute worker module.
@@ -506,6 +509,8 @@ fn install_worker_globals<'js>(
     });
     globals.set("postMessage", post_fn)?;
     globals.set("self", globals.clone())?;
+    // Compute workers intentionally omit timers and wall-clock performance counters.
+    globals.remove("performance")?;
 
     // Minimal bounded console for worker diagnostics; never grants host capabilities.
     let console = Object::new(ctx.clone())?;
@@ -534,6 +539,9 @@ fn install_worker_globals<'js>(
                 (bits as f64) / ((1u64 << 53) as f64)
             }),
         )?;
+        if let Some(crypto_seed) = env.crypto_seed {
+            js_runtime::set_deterministic_crypto(ctx, Rc::new(Cell::new(crypto_seed)))?;
+        }
     }
 
     Ok(())
@@ -927,6 +935,7 @@ mod tests {
         config.deterministic_env = Some(DeterministicWorkerEnv {
             initial_epoch_ms: 1_700_000_000_000,
             rng_seed: 42,
+            crypto_seed: Some(42u64 ^ js_runtime::CRYPTO_STREAM_TAG),
         });
 
         let mut w1 = LockstepWorker::new(config.clone(), &budget).expect("w1");
@@ -1058,5 +1067,124 @@ mod tests {
             "expected clean JS stack overflow error, got: {overflow:?}",
         );
         handle.terminate();
+    }
+
+    #[test]
+    fn worker_crypto_routes_by_clock_mode_independent_of_math_random_and_backend() {
+        let budget = WorkerSessionMemoryBudget::default();
+        let script = r#"
+            export function onMessage(msg) {
+                if (msg.useCrypto) {
+                    const b3 = [...crypto.getRandomValues(new Uint8Array(3))];
+                    const b10 = [...crypto.getRandomValues(new Uint8Array(10))];
+                    const uuid = crypto.randomUUID();
+                    let timeoutName = null;
+                    try {
+                        AbortSignal.timeout(10);
+                    } catch (err) {
+                        timeoutName = err instanceof DOMException ? err.name : String(err);
+                    }
+                    const noTimers =
+                        typeof globalThis.setTimeout === "undefined" &&
+                        typeof globalThis.setInterval === "undefined" &&
+                        typeof globalThis.clearInterval === "undefined" &&
+                        typeof globalThis.performance === "undefined";
+                    postMessage({ b3, b10, uuid, rand: Math.random(), timeoutName, noTimers });
+                } else {
+                    postMessage({ rand: Math.random() });
+                }
+            }
+        "#;
+
+        // 1. Virtual-mode LockstepWorker matches pinned splitmix64-v1 vectors without perturbing Math.random.
+        let mut virtual_cfg = WorkerConfig::new("v", "workers/v.mjs", script);
+        virtual_cfg.deterministic_env = Some(DeterministicWorkerEnv {
+            initial_epoch_ms: 1_700_000_000_000,
+            rng_seed: 99,
+            crypto_seed: Some(42u64 ^ js_runtime::CRYPTO_STREAM_TAG),
+        });
+        let mut baseline_worker = LockstepWorker::new(virtual_cfg.clone(), &budget).unwrap();
+        assert!(baseline_worker.step_quantum(1_700_000_000_000));
+        baseline_worker.post_message(r#"{"useCrypto":false}"#.into()).unwrap();
+        assert!(baseline_worker.step_quantum(1_700_000_000_000));
+        let WorkerEvent::Message(base_json) = baseline_worker.try_recv().unwrap() else {
+            panic!("expected baseline message");
+        };
+        let base_val: serde_json::Value = serde_json::from_str(&base_json).unwrap();
+        baseline_worker.terminate();
+
+        let mut det_worker = LockstepWorker::new(virtual_cfg, &budget).unwrap();
+        assert!(det_worker.step_quantum(1_700_000_000_000));
+        det_worker.post_message(r#"{"useCrypto":true}"#.into()).unwrap();
+        assert!(det_worker.step_quantum(1_700_000_000_000));
+        let WorkerEvent::Message(det_json) = det_worker.try_recv().unwrap() else {
+            panic!("expected virtual worker message");
+        };
+        let det_val: serde_json::Value = serde_json::from_str(&det_json).unwrap();
+        det_worker.terminate();
+
+        assert_eq!(det_val["b3"], serde_json::json!([69, 201, 20]));
+        assert_eq!(
+            det_val["b10"],
+            serde_json::json!([221, 79, 254, 90, 229, 172, 38, 68, 147, 123])
+        );
+        assert_eq!(det_val["uuid"], "7fd11a1c-423b-4fa7-a058-2662b94b2209");
+        assert_eq!(det_val["timeoutName"], "NotSupportedError");
+        assert_eq!(det_val["noTimers"], true);
+        assert_eq!(
+            det_val["rand"], base_val["rand"],
+            "crypto calls must not perturb worker Math.random()"
+        );
+
+        // 2. Wall-clock LockstepWorker (crypto_seed: None) draws OS CSPRNG even with identical rng_seed.
+        let mut wall_cfg = WorkerConfig::new("w", "workers/w.mjs", script);
+        wall_cfg.deterministic_env = Some(DeterministicWorkerEnv {
+            initial_epoch_ms: 0,
+            rng_seed: 99,
+            crypto_seed: None,
+        });
+        let run_lockstep = |cfg: WorkerConfig| -> serde_json::Value {
+            let mut w = LockstepWorker::new(cfg, &budget).unwrap();
+            assert!(w.step_quantum(0));
+            w.post_message(r#"{"useCrypto":true}"#.into()).unwrap();
+            assert!(w.step_quantum(0));
+            let WorkerEvent::Message(raw) = w.try_recv().unwrap() else {
+                panic!("expected wall lockstep message");
+            };
+            w.terminate();
+            serde_json::from_str(&raw).unwrap()
+        };
+        let wall_a = run_lockstep(wall_cfg.clone());
+        let wall_b = run_lockstep(wall_cfg);
+        assert_ne!(
+            wall_a["uuid"], wall_b["uuid"],
+            "wall-clock LockstepWorker must draw OS CSPRNG, not seeded PRNG"
+        );
+        assert_ne!(wall_a["uuid"], "7fd11a1c-423b-4fa7-a058-2662b94b2209");
+
+        // 3. Live OS-thread worker draws OS CSPRNG.
+        let run_live = || -> serde_json::Value {
+            let cfg = WorkerConfig::new("live", "workers/live.mjs", script);
+            let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+            let mut handle = LiveWorkerHandle::spawn(cfg, &budget, wake).unwrap();
+            handle.post_message(r#"{"useCrypto":true}"#.into()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let reply = loop {
+                if let Some(event) = handle.try_recv() {
+                    break event;
+                }
+                assert!(Instant::now() < deadline, "live worker timed out");
+                thread::sleep(Duration::from_millis(5));
+            };
+            handle.terminate();
+            let WorkerEvent::Message(raw) = reply else {
+                panic!("expected live worker message, got {reply:?}");
+            };
+            serde_json::from_str(&raw).unwrap()
+        };
+        let live_a = run_live();
+        let live_b = run_live();
+        assert_ne!(live_a["uuid"], live_b["uuid"], "live workers must draw OS CSPRNG");
+        assert_eq!(live_a["timeoutName"], "NotSupportedError");
     }
 }

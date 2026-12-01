@@ -272,10 +272,17 @@ pub fn worker(args: impl Iterator<Item=String>) -> supervisor::Report {
             environment["inputPolicy"]["surfaceFocus"] = json!("selected-surface");
         }
         environment["timingDeterministic"]=json!(profile.profile.clock.is_virtual());
+        let clock_epoch = match profile.profile.clock {
+            profile::Clock::Virtual { epoch_ms, .. } => Some(epoch_ms),
+            profile::Clock::Wall {} => None,
+        };
         environment["clock"]=crate::environment::Environment::configuration(
-            match profile.profile.clock { profile::Clock::Virtual{epoch_ms,..}=>Some(epoch_ms),profile::Clock::Wall{}=>None },
+            clock_epoch,
             profile.profile.random.seed);
         environment["random"]=environment["clock"]["random"].clone();
+        environment["crypto"]=crate::environment::Environment::crypto_configuration(
+            clock_epoch,
+            profile.profile.random.seed);
         environment["resourcePublication"]=json!("complete-batch-launch-order-v1");
         environment["graphicsEvidence"]=json!("graphics.json");
         resolved_environment = Some(environment);

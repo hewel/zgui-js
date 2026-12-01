@@ -16,8 +16,6 @@ document.createElement("div");
 window.requestAnimationFrame(() => {});
 // @ts-expect-error No browser element types leak through SDK declarations.
 let browserElement: HTMLElement;
-// @ts-expect-error Browser Event is not a native event.
-let browserEvent: Event;
 // @ts-expect-error Browser events do not leak through control-flow declarations.
 let pointerEvent: PointerEvent;
 // @ts-expect-error Node process is not a host global.
@@ -26,8 +24,16 @@ process.exit(0);
 fetch("https://example.test");
 // @ts-expect-error No browser scheduler facilities are exposed.
 new MessageChannel();
-// @ts-expect-error Only implemented timer APIs are declared.
-setInterval(() => {}, 1);
+// @ts-expect-error ES2023.Intl is deliberately omitted from the native ES2023 lib subset.
+new Intl.NumberFormat("en-US").formatRange(1, 2);
+// @ts-expect-error crypto.subtle is intentionally omitted.
+crypto.subtle.digest("SHA-256", new Uint8Array(4));
+// @ts-expect-error crypto.getRandomValues rejects Float32Array views.
+crypto.getRandomValues(new Float32Array(4));
+// @ts-expect-error crypto.getRandomValues rejects DataView.
+crypto.getRandomValues(new DataView(new ArrayBuffer(8)));
+// @ts-expect-error AbortSignal cannot be constructed directly from user code.
+new AbortSignal();
 // @ts-expect-error Unknown tags must not be swallowed by an index signature.
 const html = <div />;
 // @ts-expect-error Native text fields own their descendants.
@@ -139,7 +145,7 @@ const contextRelease = <box onContextMenu={event => event.releasePointer()} />;
 const contextCapture = <box onContextMenu={event => event.capturePointer()} />;
 // @ts-expect-error Reactive roots are owned by renderApp, not the application API.
 import { createRoot } from "@hewel/zgui";
-void [browserElement, browserEvent, pointerEvent, html, editing, image, property, className, handler, ref, id, createDeferred,
+void [browserElement, pointerEvent, html, editing, image, property, className, handler, ref, id, createDeferred,
   vectorChildren, vectorPropChildren, boxPath, boxViewBox, boxSvg, boxCanvas, rawCanvas, fabricatedCanvas,
   checkedString, roleString, roleCase, orientationString, dataBoolean, dataNumber,
   contextRelease, contextCapture];

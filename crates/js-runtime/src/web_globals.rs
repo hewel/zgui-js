@@ -1,10 +1,103 @@
 //! Web primitives in every QuickJS context, including compute workers.
 
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+
 use rquickjs::{
     Array, Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, TypedArray, Value,
     class::Trace, function::Opt,
 };
 use url::{Url, form_urlencoded, quirks};
+
+/// Domain separation tag XORed with the run seed for deterministic virtual-time `crypto`.
+pub const CRYPTO_STREAM_TAG: u64 = 0x6372_7970_746f_5f76;
+
+const MAX_RANDOM_BYTES: usize = 65_536;
+
+/// Advances a `splitmix64-v1` state and returns the next 64-bit output word.
+pub fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Fills `dest` sequentially with little-endian 64-bit words from `splitmix64-v1`,
+/// discarding unused trailing bytes of the final word per call.
+pub fn fill_splitmix64_bytes(state: &mut u64, dest: &mut [u8]) {
+    for chunk in dest.chunks_mut(8) {
+        let word = splitmix64_next(state).to_le_bytes();
+        chunk.copy_from_slice(&word[..chunk.len()]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn fill_os_random(mut dest: &mut [u8]) -> Result<(), String> {
+    unsafe extern "C" {
+        fn getrandom(buf: *mut core::ffi::c_void, buflen: usize, flags: u32) -> isize;
+    }
+    while !dest.is_empty() {
+        // SAFETY: `dest` is a valid mutable byte slice of length `dest.len()`.
+        let n = unsafe { getrandom(dest.as_mut_ptr().cast(), dest.len(), 0) };
+        if n > 0 {
+            let written = usize::try_from(n).unwrap_or(0);
+            if written == 0 || written > dest.len() {
+                return Err("OS CSPRNG returned invalid byte count".into());
+            }
+            dest = &mut dest[written..];
+        } else if n == 0 {
+            return Err("OS CSPRNG returned unexpected EOF".into());
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("OS CSPRNG unavailable: {err}"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn fill_os_random(_dest: &mut [u8]) -> Result<(), String> {
+    Err("OS CSPRNG is unsupported on this platform".into())
+}
+
+enum CryptoSource {
+    OsCsprng,
+    Deterministic(Rc<Cell<u64>>),
+}
+
+impl CryptoSource {
+    fn fill_bytes(&self, dest: &mut [u8]) -> Result<(), String> {
+        match self {
+            Self::OsCsprng => fill_os_random(dest),
+            Self::Deterministic(cell) => {
+                let mut state = cell.get();
+                fill_splitmix64_bytes(&mut state, dest);
+                cell.set(state);
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(JsLifetime)]
+struct CryptoState {
+    source: Rc<RefCell<CryptoSource>>,
+}
+
+type AbortTimeoutScheduler =
+    dyn for<'js> Fn(&Ctx<'js>, Function<'js>, f64) -> rquickjs::Result<()>;
+
+#[derive(JsLifetime)]
+struct AbortTimeoutState {
+    scheduler: Rc<RefCell<Option<Box<AbortTimeoutScheduler>>>>,
+}
 
 #[derive(Trace, JsLifetime)]
 #[rquickjs::class]
@@ -198,11 +291,130 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         component,
     ))?;
     let initialize: Function<'js> = ctx.eval(include_str!("web_text.js"))?;
-    initialize.call((
+    initialize.call::<_, ()>((
         Function::new(ctx.clone(), encode_utf8)?,
         Function::new(ctx.clone(), create_decoder)?,
         Function::new(ctx.clone(), decode_utf8)?,
-    ))
+    ))?;
+
+    let timeout_scheduler: Rc<RefCell<Option<Box<AbortTimeoutScheduler>>>> =
+        Rc::new(RefCell::new(None));
+    let _ = ctx.store_userdata(AbortTimeoutState {
+        scheduler: Rc::clone(&timeout_scheduler),
+    });
+    let schedule_abort = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, callback: Function<'js>, ms: f64| -> rquickjs::Result<bool> {
+            let borrowed = timeout_scheduler.borrow();
+            let Some(scheduler) = borrowed.as_deref() else {
+                return Ok(false);
+            };
+            scheduler(&ctx, callback, ms)?;
+            Ok(true)
+        },
+    )?;
+    let initialize: Function<'js> = ctx.eval(include_str!("web_events.js"))?;
+    let dom_exception: Value<'js> = initialize.call((schedule_abort,))?;
+
+    let crypto_source = Rc::new(RefCell::new(CryptoSource::OsCsprng));
+    let _ = ctx.store_userdata(CryptoState {
+        source: Rc::clone(&crypto_source),
+    });
+    let fill_source = Rc::clone(&crypto_source);
+    let fill_fn = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'js>, bytes: TypedArray<'js, u8>| -> rquickjs::Result<()> {
+            fill_random_bytes(&ctx, &fill_source, bytes)
+        },
+    )?;
+    let uuid_source = crypto_source;
+    let uuid_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<String> {
+        generate_random_uuid(&ctx, &uuid_source)
+    })?;
+    let initialize: Function<'js> = ctx.eval(include_str!("web_crypto.js"))?;
+    initialize.call::<_, ()>((dom_exception, fill_fn, uuid_fn))?;
+    Ok(())
+}
+
+/// Switches this context's `globalThis.crypto` byte source to a deterministic
+/// `splitmix64-v1` stream (used strictly in virtual-time preview and preflight).
+pub fn set_deterministic_crypto(ctx: &Ctx<'_>, state: Rc<Cell<u64>>) -> rquickjs::Result<()> {
+    let Some(crypto) = ctx.userdata::<CryptoState>() else {
+        return Err(Exception::throw_internal(
+            ctx,
+            "web globals crypto state is not initialized",
+        ));
+    };
+    *crypto.source.borrow_mut() = CryptoSource::Deterministic(state);
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+fn fill_random_bytes<'js>(
+    ctx: &Ctx<'js>,
+    source: &RefCell<CryptoSource>,
+    bytes: TypedArray<'js, u8>,
+) -> rquickjs::Result<()> {
+    let Some(mut raw) = bytes.as_raw() else {
+        return Err(Exception::throw_type(
+            ctx,
+            "crypto.getRandomValues cannot write to a detached ArrayBuffer",
+        ));
+    };
+    if raw.len() > MAX_RANDOM_BYTES {
+        return Err(Exception::throw_range(
+            ctx,
+            "crypto.getRandomValues byteLength exceeds 65536 bytes",
+        ));
+    }
+    // SAFETY: `web_crypto.js` validates a fixed, non-shared, non-detached `ArrayBuffer`
+    // before invoking this helper, and no JS runs while `slice` is borrowed.
+    let slice = unsafe { raw.as_mut() };
+    source
+        .borrow()
+        .fill_bytes(slice)
+        .map_err(|msg| Exception::throw_internal(ctx, &msg))
+}
+
+fn generate_random_uuid(ctx: &Ctx<'_>, source: &RefCell<CryptoSource>) -> rquickjs::Result<String> {
+    let mut bytes = [0u8; 16];
+    source
+        .borrow()
+        .fill_bytes(&mut bytes)
+        .map_err(|msg| Exception::throw_internal(ctx, &msg))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(format_uuid_v4(&bytes))
+}
+
+fn format_uuid_v4(bytes: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 36];
+    let mut pos = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            out[pos] = b'-';
+            pos += 1;
+        }
+        out[pos] = HEX[(byte >> 4) as usize];
+        out[pos + 1] = HEX[(byte & 0x0f) as usize];
+        pos += 2;
+    }
+    String::from_utf8(out.to_vec()).expect("hex ASCII UUID is valid UTF-8")
+}
+
+pub fn set_abort_timeout_scheduler<'js>(
+    ctx: &Ctx<'js>,
+    scheduler: impl for<'a> Fn(&Ctx<'a>, Function<'a>, f64) -> rquickjs::Result<()> + 'static,
+) -> rquickjs::Result<()> {
+    let Some(state) = ctx.userdata::<AbortTimeoutState>() else {
+        return Err(Exception::throw_internal(
+            ctx,
+            "web globals abort timeout state is not initialized",
+        ));
+    };
+    *state.scheduler.borrow_mut() = Some(Box::new(scheduler));
+    Ok(())
 }
 
 fn encode_utf8(ctx: Ctx<'_>, input: String) -> rquickjs::Result<TypedArray<'_, u8>> {
