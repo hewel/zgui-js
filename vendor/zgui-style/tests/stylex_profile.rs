@@ -137,6 +137,18 @@ fn summary_reports_static_named_fonts_from_native_parsed_declarations() {
     assert_eq!(summary.font_families, ["App Sans", "App Display", "serif", "App Animated"]);
 }
 
+#[test]
+fn repeated_preflight_uses_exact_text_and_returns_independent_summaries() {
+    let sheet = ".x { font-family: Alpha }";
+    let other = ".x { font-family: Omega }";
+    let invalid = ".x { fake-family: Alpha }";
+    let mut first = preflight_stylesheet(sheet).expect("valid sheet");
+    first.font_families.clear();
+    assert_eq!(preflight_stylesheet(other).expect("different sheet").font_families, ["Omega"]);
+    assert!(preflight_stylesheet(invalid).is_err());
+    assert_eq!(preflight_stylesheet(sheet).expect("original sheet").font_families, ["Alpha"]);
+}
+
 const DYNAMIC_REGISTRATION: &str = r#"@property --dynamic { syntax: "*"; inherits: false; }"#;
 
 #[test]

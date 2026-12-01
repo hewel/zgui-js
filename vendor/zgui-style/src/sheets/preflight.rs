@@ -1,5 +1,8 @@
 //! Strict, installation-free parsing for the native StyleX v1 capability profile.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
+
 use cssparser::{Parser, ParserInput, SourceLocation, Token};
 use style::properties::{PropertyDeclaration, PropertyDeclarationBlock};
 use style::properties_and_values::rule::Inherits;
@@ -23,6 +26,15 @@ pub struct StylesheetSummary {
     pub font_families: Vec<String>,
 }
 
+// Only the fixed native profile is shared. Document state, resource policy and installed
+// Stylo rules belong to the caller. Bound both tiny dynamic sheets and large bundle sheets.
+const MAX_ENTRIES: usize = 16;
+const MAX_CSS_BYTES: usize = 1024 * 1024;
+
+thread_local! {
+    static ACCEPTED: RefCell<VecDeque<(Box<str>, StylesheetSummary)>> = const { RefCell::new(VecDeque::new()) };
+}
+
 /// Parses a candidate with the installation parser, rejecting every drop and unsupported v1 feature.
 ///
 /// No rules are installed, imports are never fetched, and selectors are never rewritten. Success
@@ -34,6 +46,26 @@ pub struct StylesheetSummary {
 /// Returns all parser complaints and native-profile rejections with generated CSS locations.
 pub fn preflight_stylesheet(css: &str) -> Result<StylesheetSummary, CssDiagnostics> {
     zgui_css::enable_css_features();
+    if css.len() > MAX_CSS_BYTES {
+        return parse_stylesheet(css);
+    }
+    if let Some(summary) = ACCEPTED.with_borrow(|sheets| {
+        sheets.iter().rev().find(|(text, _)| text.as_ref() == css).map(|(_, summary)| summary.clone())
+    }) {
+        return Ok(summary);
+    }
+    let summary = parse_stylesheet(css)?;
+    ACCEPTED.with_borrow_mut(|sheets| {
+        let mut bytes = css.len() + sheets.iter().map(|(text, _)| text.len()).sum::<usize>();
+        while sheets.len() >= MAX_ENTRIES || bytes > MAX_CSS_BYTES {
+            bytes -= sheets.pop_front().expect("cache exceeds its budget").0.len();
+        }
+        sheets.push_back((css.into(), summary.clone()));
+    });
+    Ok(summary)
+}
+
+fn parse_stylesheet(css: &str) -> Result<StylesheetSummary, CssDiagnostics> {
     let document = zgui_dom::Document::new();
     let lock = document.store().lock();
     let url = base_url();

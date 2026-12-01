@@ -415,6 +415,8 @@ Regression gates:
 
 The runtime advances a per-document style revision only for applied stylesheet mutations. Identical replacements and absent removals are no-ops, same-name replacement retains cascade position, and frame observations include the consumed revision plus pending-sheet state. Removal also invalidates stale rule-chain caches before early frame filtering.
 
+Opening another surface used to reparse the same application CSS during preflight. The fixed native profile now reuses successful summaries for byte-identical text on the calling thread (at most 16 sheets and 1 MiB of source). This does not cache document rules, change rejection diagnostics, or replace per-window resource audits or bundle-specific font checks.
+
 Regression gates:
 
     cargo test -j 4 --manifest-path vendor/zgui-style/Cargo.toml --test stylex_profile --offline
