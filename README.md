@@ -10,15 +10,16 @@
 
 ## How it works
 
-```mermaid
-flowchart TB
-    Source["Application: TSX, TypeScript, CSS Modules (*.module.css), assets"] --> Build["packages/build: tsrs + @solidjs/compiler (Oxc) + Lightning CSS + Rolldown"]
-    Build --> Package["Immutable package: JS or .qjsb bytecode, sourcemaps, CSS, assets, manifest"]
-    Package --> Host["zgui-host: QuickJS-NG session, Solid 2.0, ui-bridge, host-services"]
-    Host <--> Native["Upstream zgui: native tree, Stylo CSS, Parley text, wgpu/Vello"]
-    Native -->|Live application| Desktop["Native platform backend: desktop / Wayland"]
-    Native -->|Offscreen preview| Preview["Headless platform: real GPU frames and sealed evidence"]
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.png" />
+  <img
+    alt="zgui-js architecture: Bun compiles TSX, TypeScript, and CSS Modules via packages/build into a SHA-256-sealed package; at runtime Bun stops and a single Rust zgui-host process runs QuickJS-NG, Solid 2.0, and capability-gated host-services across ui-bridge into upstream zgui (Native UI Tree, Stylo CSS, Taffy/Parley, wgpu/Vello), driving both live Wayland desktop/shell surfaces and headless offscreen previews."
+    src="docs/assets/architecture-light.png"
+  />
+</picture>
+
+_Rendered natively by [`crates/zgui-static-render`](crates/zgui-static-render) (Stylo, Taffy, Parley, and Vello/wgpu) — regenerate both light and dark plates with `bun tools/render-arch-diagram.ts`._
 
 Bun runs **only at build/CLI time**; application code executes on the Rust host's owner UI thread inside QuickJS-NG, driving native nodes across [`crates/ui-bridge`](crates/ui-bridge) rather than mutating a browser DOM. Platform and window-manager capabilities come from the pinned upstream `zgui` backend—`zgui-js` does not ship desktop environment adapters or compositor-specific daemons.
 
@@ -62,14 +63,14 @@ No Rust or C/C++ toolchain is required on Linux `x86_64` (`glibc >= 2.39`):
 
 All 6 public packages are published in lockstep on npmjs.org (see [`CHANGELOG.md`](CHANGELOG.md) and [`docs/development/npm-release.md`](docs/development/npm-release.md)):
 
-| Package                                                                                  | Purpose                                                                                                                                        |
-| ---------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`@hewel/zgui`](https://www.npmjs.com/package/@hewel/zgui)                               | Zero-DOM Solid 2.0 native UI SDK, renderer, themed components, headless primitives, router, icons, `tsconfig.native.json`, and `oxlint` preset |
-| [`@hewel/zgui-services`](https://www.npmjs.com/package/@hewel/zgui-services)             | Capability-gated host service APIs (HTTP/SSE/WS, SQLite/KV, files/bookmarks, clipboard, sockets, commands, workers)                            |
-| [`@hewel/zgui-build`](https://www.npmjs.com/package/@hewel/zgui-build)                   | Programmatic compiler (`@solidjs/compiler`, Lightning CSS, Rolldown), `tsrs` typechecker, host resolver, and packager                          |
-| [`@hewel/zgui-cli`](https://www.npmjs.com/package/@hewel/zgui-cli)                       | `zgui-js` CLI (`init`, `dev`, `build`, `preview`, `package`, `doctor`, `inspect`, `smoke`) with prebuilt Inspector UI                          |
-| [`create-zgui-js`](https://www.npmjs.com/package/create-zgui-js)                         | Project scaffolder (`bun create zgui-js`)                                                                                                      |
-| [`@hewel/zgui-host-linux-x64`](https://www.npmjs.com/package/@hewel/zgui-host-linux-x64) | Prebuilt Linux `x86_64` glibc `zgui-host` binary (installed automatically via `@hewel/zgui-cli` `optionalDependencies`)                        |
+| Package                                                                                  | Purpose                                                                                                                                            |
+| ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`@hewel/zgui`](https://www.npmjs.com/package/@hewel/zgui)                               | Zero-DOM Solid 2.0 native UI SDK, renderer, themed components, headless primitives, router, icons, `tsconfig.native.json`, and `oxlint` preset     |
+| [`@hewel/zgui-services`](https://www.npmjs.com/package/@hewel/zgui-services)             | Capability-gated host service APIs (HTTP/SSE/WS, SQLite/KV, files/bookmarks, clipboard, sockets, commands, workers)                                |
+| [`@hewel/zgui-build`](https://www.npmjs.com/package/@hewel/zgui-build)                   | Programmatic compiler (`@solidjs/compiler`, Lightning CSS, Rolldown), `tsrs` typechecker, host resolver, and packager                              |
+| [`@hewel/zgui-cli`](https://www.npmjs.com/package/@hewel/zgui-cli)                       | `zgui-js` CLI (`init`, `dev`, `build`, `preview`, `package`, `doctor`, `inspect`, `smoke`) with prebuilt Inspector UI                              |
+| [`create-zgui-js`](https://www.npmjs.com/package/create-zgui-js)                         | Project scaffolder (`bun create zgui-js`)                                                                                                          |
+| [`@hewel/zgui-host-linux-x64`](https://www.npmjs.com/package/@hewel/zgui-host-linux-x64) | Prebuilt Linux `x86_64` glibc `zgui-host` and `zgui-static-render` binaries (installed automatically via `@hewel/zgui-cli` `optionalDependencies`) |
 
 ## Quick start
 
@@ -180,37 +181,39 @@ bun run test:preview  # build counter + zgui-host and run headless GPU preview s
 
 ## Repository layout
 
-| Path                                                 | Purpose                                                                                                               |
-| ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| [`crates/zgui-host`](crates/zgui-host)               | Package/bytecode loader, Wayland/desktop hosting, atomic & CSS-only reload, dev banner, visual inspector, preview     |
-| [`crates/js-runtime`](crates/js-runtime)             | Embedded QuickJS-NG runtime, verified module/bytecode evaluation, turn guards, and rejection tracking                 |
-| [`crates/ui-bridge`](crates/ui-bridge)               | Native node handles, properties, event dispatch, geometry queries, canvas, and document selection                     |
-| [`crates/host-services`](crates/host-services)       | Rust-backed async network, SQLite, files/bookmarks, clipboard, sockets, commands, and compute workers                 |
-| [`packages/ui`](packages/ui)                         | `@hewel/zgui` TSX SDK, renderer, router, primitives, components, icons, and `oxlint` preset                           |
-| [`packages/services`](packages/services)             | `@hewel/zgui-services` typed host-service client APIs                                                                 |
-| [`packages/build`](packages/build)                   | `@hewel/zgui-build` programmatic compiler (`@solidjs/compiler`, Lightning CSS, Rolldown), typecheck, packager         |
-| [`packages/cli`](packages/cli)                       | `@hewel/zgui-cli` npm CLI (`zgui-js`: `init`, `dev`, `build`, `preview`, `package`, `doctor`, `inspect`, `smoke`)     |
-| [`packages/create-zgui-js`](packages/create-zgui-js) | `create-zgui-js` project scaffolder (`bun create zgui-js`)                                                            |
-| [`packages/host-linux-x64`](packages/host-linux-x64) | Prebuilt Linux x64 `zgui-host` npm `optionalDependencies` package                                                     |
-| [`apps/devtools/inspector`](apps/devtools/inspector) | Self-hosted `zgui-js` visual Inspector window (`zgui-js inspect --ui`)                                                |
-| [`apps/examples`](apps/examples)                     | Runnable example applications                                                                                         |
-| [`preview`](preview)                                 | Preview profiles (`default.json`, `functional.json`), fixtures, scenarios, Noto fonts, comparison policies            |
-| [`schemas/preview`](schemas/preview)                 | JSON Schemas for preview inputs and sealed output contracts                                                           |
-| [`tests`](tests)                                     | Build, strict type, native-fixture, and GPU preview integration tests                                                 |
-| [`tools`](tools)                                     | Release orchestration (`release.ts`, `verify-release-artifacts.ts`), vendor test runner (`test-vendor.mjs`), profiler |
-| [`vendor`](vendor)                                   | Pinned upstream `zgui` crates with documented local patches ([`vendor/README.md`](vendor/README.md))                  |
-| [`docs/adr`](docs/adr)                               | Architecture Decision Records (`ADR-0001`–`ADR-0008`)                                                                 |
-| [`docs/development`](docs/development)               | Engineering specifications, crate/component maps, baseline contracts, and preview verification                        |
-| [`docs/agents`](docs/agents)                         | GitHub issue/Project conventions ([`issue-tracker.md`](docs/agents/issue-tracker.md)), triage labels, domain rules    |
-| [`GLOSSARY.md`](GLOSSARY.md)                         | Canonical domain terminology shared across code and documentation                                                     |
-| [`llms.txt`](llms.txt)                               | Machine-checked SDK & CLI reference for developers and coding agents                                                  |
+| Path                                                     | Purpose                                                                                                                                                                             |
+| -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`crates/zgui-host`](crates/zgui-host)                   | Package/bytecode loader, Wayland/desktop hosting, atomic & CSS-only reload, dev banner, visual inspector, preview                                                                   |
+| [`crates/js-runtime`](crates/js-runtime)                 | Embedded QuickJS-NG runtime, verified module/bytecode evaluation, turn guards, and rejection tracking                                                                               |
+| [`crates/ui-bridge`](crates/ui-bridge)                   | Native node handles, properties, event dispatch, geometry queries, canvas, and document selection                                                                                   |
+| [`crates/host-services`](crates/host-services)           | Rust-backed async network, SQLite, files/bookmarks, clipboard, sockets, commands, and compute workers                                                                               |
+| [`crates/zgui-static-render`](crates/zgui-static-render) | Standalone headless static layout, hit-testing, and GPU rasterization binary ([v1 control protocol](crates/zgui-static-render/PROTOCOL.md))                                         |
+| [`crates/zgui-static-core`](crates/zgui-static-core)     | Shared static resource validation, SVG sanitization, and offscreen pixel capture helpers                                                                                            |
+| [`packages/ui`](packages/ui)                             | `@hewel/zgui` TSX SDK, renderer, router, primitives, components, icons, and `oxlint` preset                                                                                         |
+| [`packages/services`](packages/services)                 | `@hewel/zgui-services` typed host-service client APIs                                                                                                                               |
+| [`packages/build`](packages/build)                       | `@hewel/zgui-build` programmatic compiler (`@solidjs/compiler`, Lightning CSS, Rolldown), typecheck, packager                                                                       |
+| [`packages/cli`](packages/cli)                           | `@hewel/zgui-cli` npm CLI (`zgui-js`: `init`, `dev`, `build`, `preview`, `package`, `doctor`, `inspect`, `smoke`)                                                                   |
+| [`packages/create-zgui-js`](packages/create-zgui-js)     | `create-zgui-js` project scaffolder (`bun create zgui-js`)                                                                                                                          |
+| [`packages/host-linux-x64`](packages/host-linux-x64)     | Prebuilt Linux x64 `zgui-host` and `zgui-static-render` npm `optionalDependencies` package                                                                                          |
+| [`apps/devtools/inspector`](apps/devtools/inspector)     | Self-hosted `zgui-js` visual Inspector window (`zgui-js inspect --ui`)                                                                                                              |
+| [`apps/examples`](apps/examples)                         | Runnable example applications                                                                                                                                                       |
+| [`preview`](preview)                                     | Preview profiles (`default.json`, `functional.json`), fixtures, scenarios, Noto fonts, comparison policies                                                                          |
+| [`schemas/preview`](schemas/preview)                     | JSON Schemas for preview inputs and sealed output contracts                                                                                                                         |
+| [`tests`](tests)                                         | Build, strict type, native-fixture, and GPU preview integration tests                                                                                                               |
+| [`tools`](tools)                                         | Release orchestration (`release.ts`, `verify-release-artifacts.ts`), vendor test runner (`test-vendor.mjs`), architecture diagram renderer (`render-arch-diagram.ts`), and profiler |
+| [`vendor`](vendor)                                       | Pinned upstream `zgui` crates with documented local patches ([`vendor/README.md`](vendor/README.md))                                                                                |
+| [`docs/adr`](docs/adr)                                   | Architecture Decision Records (`ADR-0001`–`ADR-0013`)                                                                                                                               |
+| [`docs/development`](docs/development)                   | Engineering specifications, crate/component maps, baseline contracts, and preview verification                                                                                      |
+| [`docs/agents`](docs/agents)                             | GitHub issue/Project conventions ([`issue-tracker.md`](docs/agents/issue-tracker.md)), triage labels, domain rules                                                                  |
+| [`GLOSSARY.md`](GLOSSARY.md)                             | Canonical domain terminology shared across code and documentation                                                                                                                   |
+| [`llms.txt`](llms.txt)                                   | Machine-checked SDK & CLI reference for developers and coding agents                                                                                                                |
 
 ## Documentation
 
 - [`CHANGELOG.md`](CHANGELOG.md) — release history and published package highlights.
 - [`llms.txt`](llms.txt) — concise SDK, primitives, services, and CLI reference.
 - [`GLOSSARY.md`](GLOSSARY.md) — shared domain vocabulary.
-- [`docs/adr/`](docs/adr) — architectural decisions (`ADR-0001` Solid 2.0 through `ADR-0008` Wave 3 DX & Primitives).
+- [`docs/adr/`](docs/adr) — architectural decisions (`ADR-0001` Solid 2.0 through `ADR-0013` compile and dev memory guardrails).
 - [`docs/development/crate-map.md`](docs/development/crate-map.md) & [`docs/development/component-map.md`](docs/development/component-map.md) — package/crate layout and component parity map.
 - [`packages/ui/README.md`](packages/ui/README.md), [`packages/services/README.md`](packages/services/README.md), & [`packages/build/README.md`](packages/build/README.md) — package contracts.
 - [`docs/development/styling.md`](docs/development/styling.md) — styling guide, `NativeStyle` contracts, Stylo fast paths, and `@hewel/zgui/oxlint/strict` presets.
@@ -226,3 +229,4 @@ Third-party and upstream attributions are collected in [`NOTICE`](NOTICE) and [`
 
 - Vendored native crates under `vendor/` and adapted UI resources under `packages/ui/src/components/generated/` originate from [`zortax/zgui`](https://github.com/zortax/zgui) (`Apache-2.0`, rev `ee29c7dc66206eb04ba7bcf514058a278c9070ba`; see [`vendor/README.md`](vendor/README.md) and [`packages/ui/upstream/ORIGIN`](packages/ui/upstream/ORIGIN)), including file-scoped `MPL-2.0` code in [`vendor/zgui-style/src/driver/recalc.rs`](vendor/zgui-style/src/driver/recalc.rs).
 - Unmodified preview fixture fonts under `preview/fonts/` are redistributed under the **SIL Open Font License 1.1** (see [`preview/fonts/PROVENANCE.md`](preview/fonts/PROVENANCE.md)).
+- Bundled architecture diagram fonts under `tools/arch-fonts/` (`Caveat Brush` and `Patrick Hand`) are redistributed under the **SIL Open Font License 1.1** (see [`tools/arch-fonts/CaveatBrush-OFL.txt`](tools/arch-fonts/CaveatBrush-OFL.txt) and [`tools/arch-fonts/PatrickHand-OFL.txt`](tools/arch-fonts/PatrickHand-OFL.txt)).
