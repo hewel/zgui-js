@@ -31,7 +31,14 @@ const ALL_WORKSPACE_PACKAGES = [
   { name: "@hewel/zgui-host-linux-arm64", dir: "packages/host-linux-arm64" },
 ] as const;
 
-const WORKSPACE_CRATES = ["zgui-host", "js-runtime", "ui-bridge", "host-services"] as const;
+const WORKSPACE_CRATES = [
+  "zgui-host",
+  "js-runtime",
+  "ui-bridge",
+  "host-services",
+  "zgui-static-core",
+  "zgui-static-render",
+] as const;
 
 interface PackageJsonShape {
   name?: string;

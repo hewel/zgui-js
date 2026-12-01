@@ -13,12 +13,12 @@
   "jsHeapPostDisposeBytes": 603331,
   "jsMemoryLimitBytes": 67108864,
   "jsStackLimitBytes": 1048576,
-  "maxJsEntryDurationUs": 407,
+  "maxJsEntryDurationUs": 403,
   "nativeFrames": 4,
-  "privateDirtyBytes": 38563840,
-  "pssAnonBytes": 38563840,
-  "pssBytes": 84450304,
-  "pssFileBytes": 45886464,
-  "rssBytes": 129306624,
-  "wallDurationUs": 409851
+  "privateDirtyBytes": 38547456,
+  "pssAnonBytes": 38547456,
+  "pssBytes": 84415488,
+  "pssFileBytes": 45868032,
+  "rssBytes": 129224704,
+  "wallDurationUs": 412381
 }

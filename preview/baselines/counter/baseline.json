@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "run": "run",
-  "artifactsDigest": "sha256:934b503eeb04589756549cf121a0e53766510e9d3e81bffa66c2c929ef4015f2",
+  "artifactsDigest": "sha256:e306b8bc49e1e2ba4aab18f74846f2d6f4ed74aaef77209d34cf97e76783b242",
   "policyDigest": "sha256:618dc201dcc2cc976d3b0ff41d440eca02b71b68c79b01d10814734b044bbeb9",
   "review": {
     "by": "coding-assistant",
-    "at": "2026-12-01T09:02:15Z",
-    "summary": "Reseal counter baseline for zortax/zgui b985e192 (PR #100 perf/cheap-mount), passive Bridge turn batching, strict SharedBlocks, and VirtualList MAX_EXTENT compression. Verified initial.png (51a9fcdd04...) and after-increment.png (420d80053e...) are byte-for-byte identical to the previously reviewed captures.",
+    "at": "2026-12-01T09:05:30Z",
+    "summary": "Reseal counter baseline for v0.1.5 lockstep version bump (Cargo.lock / bun.lock digests). Verified initial.png (51a9fcdd04...) and after-increment.png (420d80053e...) are byte-for-byte identical to the previously reviewed captures.",
     "buildId": "sha256:d8244affbd5ad98f3817cb56cc0162e429da97cf78f442e2f852be4bbc7a71d0",
     "captures": [
       {

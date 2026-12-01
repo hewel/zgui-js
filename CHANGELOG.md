@@ -7,6 +7,8 @@ packages version in lockstep using [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-01
+
 ### Added
 
 - Hand off scoped file descriptors to explicitly allowlisted Unix socket peers and child
@@ -14,17 +16,34 @@ packages version in lockstep using [Semantic Versioning](https://semver.org/).
   system entries, without granting write access to uncovered paths.
 - Add bounded system file reads, image registration, Freedesktop thumbnail publication,
   non-recursive directory watches, and same-directory batch rename with recovery reports.
+- Add headless static renderer (`zgui-static-render`, shipped alongside `zgui-host` in
+  `@hewel/zgui-host-linux-x64`), raw raster socket streaming, raw immutable RGBA8 image blobs,
+  and headless runtime/introspection APIs.
+- Add GPU surface cache, restyle-free imperative 2D transform overrides, Wayland pinch gesture
+  delivery, and accelerated transform pan/zoom frame rendering.
+- Add tiered resource profiles, compile-time and dev memory guardrails (ADR-0013), and
+  `namedImagePrefixes` capability with inline preview image files.
+- Add `MAX_EXTENT = 4,000,000` single-pane compressed sub-row scrolling and logical-to-physical
+  scroll anchoring for `VirtualList` (fixed-stride and measured) and `VirtualGrid`.
 
 ### Changed
 
-- Live and Preview use an edge-to-edge root canvas with lower-priority host CSS.
+- Live and Preview use an edge-to-edge root canvas with lower-priority host CSS (ADR-0011).
   Mount content can fill fixed-size surfaces without preventing auto-height popups from
   shrinking to their content. The counter owns its demo styling.
+- Upgrade pinned upstream `zortax/zgui` from `ee29c7dc` to `b985e192` (PR #100 `perf/cheap-mount`),
+  add passive Bridge turn batching (`Document::batch_writes` / `Dom::batch_writes`) across
+  `UiBridge` and `BridgeGroup`, extend `SharedBlocks` with isolated strict sharing for
+  `replace_inline_style`, and cache thread-local preflight stylesheet summaries in `zgui-style`.
 
 ### Fixed
 
 - Avoid Solid development-mode strict-read warnings when passing reactive JSX spread props to
   `PopoverTrigger`, while keeping prop overrides and defaults reactive.
+- Keep `layout_metrics` `contentSize` and `textTruncated` scale-invariant, raise the standalone
+  image atlas per-pool texture ceiling, release thread-local `SYNTHESISED` style arcs via
+  `LayoutStore::recycle` in `zgui-static-render` `Frame::build`, and include `zgui-static-core`
+  and `zgui-static-render` in lockstep release checks (`tools/release.ts`).
 
 ## [0.1.4] - 2026-11-28
 
@@ -167,7 +186,8 @@ All 6 public packages publish in lockstep at `0.1.0`:
   Rust/vendor verification, `ldd`/glibc audit, isolated clean-runner installation verification,
   idempotent fail-closed SRI publishing, and npm Trusted Publishing (OIDC `--provenance`).
 
-[Unreleased]: https://github.com/hewel/zgui-js/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/hewel/zgui-js/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/hewel/zgui-js/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/hewel/zgui-js/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/hewel/zgui-js/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/hewel/zgui-js/compare/v0.1.0...v0.1.2

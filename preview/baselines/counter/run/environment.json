@@ -59,8 +59,8 @@
     "timeZone": "UTC"
   },
   "dependencies": {
-    "bunLockDigest": "sha256:a280da5e5a02ba7f476537b3cebc1014574afb37e541011d204e317a20b7cb37",
-    "cargoLockDigest": "sha256:da9544b614d314046054be4ec3dce5ef5850ec9921d380d99ecbf411dad353a2",
+    "bunLockDigest": "sha256:4d4583926a3bfa401112dba8b1142837a4b111d440df82493ca575d7785badf7",
+    "cargoLockDigest": "sha256:0a4481b64f9d2e074e81ad5dcabdca8c56d4df81eb2ec18f79df4e6f735ca3a2",
     "javascriptIdentityKind": "exact bun lockfile v2 package resolution keys",
     "quickJsEngineRevision": "6d46d07d04041b40f4f49eaa7fdebe44c314c699",
     "resolvedCargoPackages": [
@@ -1097,7 +1097,7 @@
       },
       {
         "name": "host-services",
-        "version": "0.1.4"
+        "version": "0.1.5"
       },
       {
         "checksum": "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0",
@@ -1437,7 +1437,7 @@
       },
       {
         "name": "js-runtime",
-        "version": "0.1.4"
+        "version": "0.1.5"
       },
       {
         "checksum": "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a",
@@ -2913,7 +2913,7 @@
       },
       {
         "name": "ui-bridge",
-        "version": "0.1.4"
+        "version": "0.1.5"
       },
       {
         "checksum": "7c8a2469e56e6e5095c82ccd3afb98dad95f7af7929aab6d8ba8d6e0f73657da",
@@ -3704,7 +3704,7 @@
       },
       {
         "name": "zgui-host",
-        "version": "0.1.4"
+        "version": "0.1.5"
       },
       {
         "name": "zgui-image",
@@ -3802,11 +3802,11 @@
       },
       {
         "name": "zgui-static-core",
-        "version": "0.1.4"
+        "version": "0.1.5"
       },
       {
         "name": "zgui-static-render",
-        "version": "0.1.4"
+        "version": "0.1.5"
       },
       {
         "name": "zgui-style",
@@ -4257,10 +4257,10 @@
   "host": {
     "profile": "debug",
     "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
-    "sourceTreeDigest": "sha256:bd5e6224946ed21a1801dd43d35d0f82c4f97ade12cb951b5975ab9caeaedd49",
+    "sourceTreeDigest": "sha256:9c9c878f4cb5f45fb4ed7b8e5838fa57f18cb5e763723de7660d6f39bd48eb08",
     "sourceTreeScope": "workspace Rust sources, manifests, lockfiles and local native patches; includes test sources",
     "target": "x86_64-unknown-linux-gnu",
-    "version": "0.1.4"
+    "version": "0.1.5"
   },
   "hostRootStyleDigest": "sha256:f9f310698f42981f41770f1f9a3bd8ab899ea21ef94f64e5b8c14b9a3b31322e",
   "inputPolicy": {
