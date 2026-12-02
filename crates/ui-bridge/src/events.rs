@@ -130,6 +130,7 @@ fn event_property(ctx: &Ctx<'_>, name: &str) -> rquickjs::Result<(EventKind, boo
     let (name, capture) = name.strip_suffix("Capture").map_or((name, false), |name| (name, true));
     let kind = match name {
         "onClick" => EventKind::Click,
+        "onDblClick" => EventKind::DoubleClick,
         "onPointerDown" => EventKind::PointerDown,
         "onPointerMove" => EventKind::PointerMove,
         "onPointerEnter" => EventKind::PointerEnter,

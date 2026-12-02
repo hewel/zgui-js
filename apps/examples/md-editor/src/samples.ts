@@ -73,6 +73,8 @@ flowchart TD
   Log -->|需要复查| Check
 \`\`\`
 
+Double-click a label to select all its text, or drag to select part of it. Press Ctrl+C to copy.
+
 Edit a node or edge label in the source pane to redraw the flowchart. Unsupported Mermaid syntax stays visible as a code block.
 `,
   },

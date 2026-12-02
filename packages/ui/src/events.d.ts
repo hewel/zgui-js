@@ -236,6 +236,7 @@ export interface NativeDropEvent {
 }
 interface EventMap {
   onClick: NativeEvent;
+  onDblClick: NativeEvent;
   onPointerDown: NativePointerDownEvent;
   onPointerMove: NativePointerEvent;
   onPointerEnter: NativePointerBoundaryEvent;

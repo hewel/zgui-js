@@ -493,6 +493,7 @@
 
 .md-mermaid-scene {
   position: relative;
+  user-select: text;
   background-color: #f8fafc;
   color: #172437;
 }
@@ -514,6 +515,7 @@
 
 .md-mermaid-vector {
   display: block;
+  user-select: none;
   position: absolute;
   inset: 0;
   width: 100%;

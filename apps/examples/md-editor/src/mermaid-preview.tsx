@@ -1,4 +1,13 @@
-import { For, Show, createMemo, createSignal, observeGeometry, untrack } from "@hewel/zgui";
+import {
+  For,
+  Show,
+  createMemo,
+  createSignal,
+  getDocumentSelection,
+  observeGeometry,
+  setDocumentSelection,
+  untrack,
+} from "@hewel/zgui";
 import type { Accessor, NativeChild, NativeNode, NativeSize } from "@hewel/zgui";
 import { flowchartLabels, layoutFlowchart, parseFlowchart } from "./flowchart.js";
 import type { Flowchart, FlowchartLabel, MeasuredFlowchartLabel } from "./flowchart.js";
@@ -91,6 +100,7 @@ function FlowchartDiagram(props: DiagramProps & { readonly chart: Flowchart }) {
           >
             <box
               class="md-mermaid-scene"
+              documentSelection
               data-dark={props.dark() ? "true" : undefined}
               style={{ width: `${drawing().width}px`, height: `${drawing().height}px` }}
             >
@@ -105,6 +115,16 @@ function FlowchartDiagram(props: DiagramProps & { readonly chart: Flowchart }) {
                   <text
                     class="md-mermaid-label"
                     data-edge={label().edge === undefined ? undefined : "true"}
+                    onDblClick={event => {
+                      const selection = getDocumentSelection(event.currentTarget);
+                      if (!selection?.isCollapsed) return;
+                      const node = selection.focus.node;
+                      setDocumentSelection(
+                        selection.container,
+                        { node, offset: 0 },
+                        { node, offset: label().text.length },
+                      );
+                    }}
                     style={{
                       left: `${label().left}px`,
                       top: `${label().top}px`,

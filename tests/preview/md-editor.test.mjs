@@ -457,6 +457,21 @@ test(
   },
 );
 
+function runFlowchart(name, steps) {
+  return runScenario({
+    projectDir: temp.dir,
+    bundle,
+    profile: functionalProfile,
+    fixture: fixturePath,
+    name,
+    width: 1320,
+    height: 820,
+    scale: 2,
+    requiredCapabilities: CAPS,
+    steps: [advance(32), click("doc-flowchart"), advance(300), ...steps],
+  });
+}
+
 test("Mermaid fences redraw native geometry and labels when edited, without an image service", async () => {
   const replaceSource = source => [
     click("md-source-editor"),
@@ -464,34 +479,60 @@ test("Mermaid fences redraw native geometry and labels when edited, without an i
     commitText(source),
     advance(300),
   ];
-  const { out } = await runScenario({
-    projectDir: temp.dir,
-    bundle,
-    profile: functionalProfile,
-    fixture: fixturePath,
-    name: "mermaid-native",
-    width: 1320,
-    height: 820,
-    scale: 2,
-    requiredCapabilities: CAPS,
-    steps: [
-      advance(32),
-      click("doc-flowchart"),
-      advance(300),
-      check("mermaid-vector-1", "exists", true),
-      capture("flowchart"),
-      ...replaceSource("```mermaid\nflowchart LR\nA[输入] -->|保存| B[完成]\n```"),
-      check("mermaid-vector-0", "exists", true),
-      capture("edited"),
-      ...replaceSource("```mermaid\nsequenceDiagram\nAlice->>Bob: Hello\n```"),
-      check("mermaid-vector-0", "exists", false),
-      check("mermaid-fallback-0", "exists", true),
-    ],
-  });
+  const { out } = await runFlowchart("mermaid-native", [
+    check("mermaid-vector-1", "exists", true),
+    capture("flowchart"),
+    ...replaceSource("```mermaid\nflowchart LR\nA[输入] -->|保存| B[完成]\n```"),
+    check("mermaid-vector-0", "exists", true),
+    capture("edited"),
+    ...replaceSource("```mermaid\nsequenceDiagram\nAlice->>Bob: Hello\n```"),
+    check("mermaid-vector-0", "exists", false),
+    check("mermaid-fallback-0", "exists", true),
+  ]);
   const before = getNode(await readTree(out, "flowchart"), "mermaid-diagram-1");
   const after = getNode(await readTree(out, "edited"), "mermaid-diagram-0");
   assert.match(before.text, /收到请求/);
   assert.match(after.text, /保存/);
   assert.doesNotMatch(after.text, /收到请求/);
   assert.ok(after.boundsLogical.width > after.boundsLogical.height);
+});
+
+test("Mermaid labels support partial drag selection and whole-label double-click copy", async () => {
+  const probe = await runFlowchart("mermaid-label-bounds", [capture("diagram")]);
+  const { nodes } = await readTree(probe.out, "diagram");
+  for (const [name, label, fraction, expected] of [
+    ["drag-node", "收到请求", 0.5, "请求"],
+    ["drag-edge", "需要复查", 0, "需要复查"],
+    ["double-node", "收到请求", 0.5, "收到请求"],
+    ["double-edge", "需要复查", 0.5, "需要复查"],
+  ]) {
+    const { boundsLogical: b } = nodes.find(n => n.kind === "element" && n.text === label);
+    const y = b.y + b.height / 2;
+    const from = { x: b.x + b.width * fraction + 1, y };
+    const to = { x: b.x + b.width - 1, y };
+    const press = () => ({
+      id: id(),
+      op: "pointer.click",
+      surface: "main",
+      position: from,
+      button: "primary",
+    });
+    const gesture = name.startsWith("double")
+      ? [press(), advance(80), press()]
+      : [
+          { id: id(), op: "pointer.down", surface: "main", position: from, button: "primary" },
+          { id: id(), op: "pointer.move", surface: "main", position: to },
+          { id: id(), op: "pointer.up", surface: "main", position: to, button: "primary" },
+        ];
+    await runFlowchart(`mermaid-copy-${name}`, [
+      click("md-source-editor"),
+      ...gesture,
+      key({ character: "c" }, ["Control"]),
+      click("md-source-editor"),
+      key({ character: "a" }, ["Control"]),
+      key({ character: "v" }, ["Control"]),
+      advance(32),
+      check("md-source-editor", "value", expected),
+    ]);
+  }
 });
