@@ -87,11 +87,18 @@ export interface UniversalRendererBridge {
   ) => void;
 }
 
+/** Selected background blur protocol, or unknown when an older host only reports support. */
+export type BackgroundBlurMode = "none" | "region" | "shape" | "unknown";
+
 interface SessionPreferenceBridge {
   readonly getReducedMotion?: () => boolean;
   readonly subscribeReducedMotion?: (callback: (value: boolean) => void) => () => void;
   readonly getBackgroundBlurSupported?: () => boolean;
   readonly subscribeBackgroundBlurSupported?: (callback: (value: boolean) => void) => () => void;
+  readonly getBackgroundBlurMode?: () => BackgroundBlurMode;
+  readonly subscribeBackgroundBlurMode?: (
+    callback: (value: BackgroundBlurMode) => void,
+  ) => () => void;
 }
 
 interface RegionBridge extends SessionPreferenceBridge {
@@ -312,14 +319,50 @@ export function sessionScopeKey(bridge?: UiBridge): object | undefined {
   return globalThis.__zguiShell ?? bridge ?? tryBridgeFor();
 }
 
-const MOTION = ["getReducedMotion", "subscribeReducedMotion"] as const;
-const BACKGROUND_BLUR = ["getBackgroundBlurSupported", "subscribeBackgroundBlurSupported"] as const;
-type Preference = typeof MOTION | typeof BACKGROUND_BLUR;
+interface Preference<T> {
+  readonly available: (source: SessionPreferenceBridge) => boolean;
+  readonly read: (source: SessionPreferenceBridge) => T | undefined;
+  readonly subscribe: (
+    source: SessionPreferenceBridge,
+    callback: (value: T) => void,
+  ) => (() => void) | undefined;
+}
 
-interface HostPreference {
-  current: boolean;
-  readonly value: () => boolean;
-  readonly set: (value: boolean) => void;
+const MOTION: Preference<boolean> = {
+  available: source => !!(source.getReducedMotion || source.subscribeReducedMotion),
+  read: source => source.getReducedMotion?.(),
+  subscribe: (source, callback) => source.subscribeReducedMotion?.(callback),
+};
+
+const BACKGROUND_BLUR_MODE: Preference<BackgroundBlurMode> = {
+  available: source => !!(source.getBackgroundBlurMode && source.subscribeBackgroundBlurMode),
+  read: source => source.getBackgroundBlurMode?.(),
+  subscribe: (source, callback) => source.subscribeBackgroundBlurMode?.(callback),
+};
+
+const LEGACY_BACKGROUND_BLUR: Preference<BackgroundBlurMode> = {
+  available: source =>
+    !!(source.getBackgroundBlurSupported || source.subscribeBackgroundBlurSupported),
+  read: source => {
+    const supported = source.getBackgroundBlurSupported?.();
+    return supported === undefined ? undefined : supported ? "unknown" : "none";
+  },
+  subscribe: (source, callback) =>
+    source.subscribeBackgroundBlurSupported?.(supported =>
+      callback(supported ? "unknown" : "none"),
+    ),
+};
+
+function blurPreference(bridge?: UiBridge): Preference<BackgroundBlurMode> {
+  return preferenceSource(BACKGROUND_BLUR_MODE, bridge)
+    ? BACKGROUND_BLUR_MODE
+    : LEGACY_BACKGROUND_BLUR;
+}
+
+interface HostPreference<T> {
+  current: T;
+  readonly value: () => T;
+  readonly set: (value: T) => void;
   readonly sources: WeakMap<
     SessionPreferenceBridge,
     {
@@ -330,8 +373,9 @@ interface HostPreference {
 }
 
 interface SessionPreferences {
-  readonly motion: HostPreference;
-  readonly backgroundBlur: HostPreference;
+  readonly motion: HostPreference<boolean>;
+  readonly backgroundBlur: HostPreference<BackgroundBlurMode>;
+  readonly blurSupported: () => boolean;
   readonly override: () => boolean | null;
   readonly setOverride: (value: boolean | null) => void;
   currentOverride: boolean | null;
@@ -339,18 +383,29 @@ interface SessionPreferences {
 
 const preferencesBySession = new WeakMap<object, SessionPreferences>();
 
-function newHostPreference(): HostPreference {
-  const [value, set] = createSignal(false, { ownedWrite: true });
-  return { current: false, value, set, sources: new WeakMap() };
+function newHostPreference<T>(
+  current: T,
+  [value, set]: [() => T, (value: T) => void],
+): HostPreference<T> {
+  return { current, value, set, sources: new WeakMap() };
 }
 
 function preferencesFor(key: object): SessionPreferences {
   let state = preferencesBySession.get(key);
   if (!state) {
     const [override, setOverride] = createSignal<boolean | null>(null);
+    const [blurMode, setBlurMode] = createSignal<BackgroundBlurMode>("none", { ownedWrite: true });
+    const [blurSupported, setBlurSupported] = createSignal(false, { ownedWrite: true });
     state = {
-      motion: newHostPreference(),
-      backgroundBlur: newHostPreference(),
+      motion: newHostPreference<boolean>(false, createSignal(false, { ownedWrite: true })),
+      backgroundBlur: newHostPreference<BackgroundBlurMode>("none", [
+        blurMode,
+        mode => {
+          setBlurMode(mode);
+          setBlurSupported(mode !== "none");
+        },
+      ]),
+      blurSupported,
       override,
       setOverride,
       currentOverride: null,
@@ -360,28 +415,31 @@ function preferencesFor(key: object): SessionPreferences {
   return state;
 }
 
-function preferenceSource(
-  [read, subscribe]: Preference,
+function preferenceSource<T>(
+  preference: Preference<T>,
   bridge?: UiBridge,
 ): SessionPreferenceBridge | undefined {
   const shell = globalThis.__zguiShell;
-  if (shell?.[read] || shell?.[subscribe]) return shell;
-  return bridge?.[read] || bridge?.[subscribe] ? bridge : undefined;
+  if (shell && preference.available(shell)) return shell;
+  return bridge && preference.available(bridge) ? bridge : undefined;
 }
 
-function attachPreference(state: HostPreference, preference: Preference, bridge?: UiBridge): void {
+function attachPreference<T>(
+  state: HostPreference<T>,
+  preference: Preference<T>,
+  bridge?: UiBridge,
+): void {
   const source = preferenceSource(preference, bridge);
   if (!source) return;
-  const [read, subscribe] = preference;
   let lease = state.sources.get(source);
   if (!lease) {
-    const get = source[read]?.() ?? bridge?.[read]?.();
+    const get = preference.read(source) ?? (bridge && preference.read(bridge));
     if (get !== undefined && get !== state.current) {
       state.current = get;
       state.set(get);
     }
     let mounting = true;
-    const unsubscribe = source[subscribe]?.(next => {
+    const unsubscribe = preference.subscribe(source, next => {
       if (next === state.current) return;
       state.current = next;
       state.set(next);
@@ -413,31 +471,36 @@ export function attachSessionPreferences(bridge?: UiBridge): void {
   if (!key) return;
   const state = preferencesFor(key);
   attachPreference(state.motion, MOTION, bridge);
-  attachPreference(state.backgroundBlur, BACKGROUND_BLUR, bridge);
+  attachPreference(state.backgroundBlur, blurPreference(bridge), bridge);
 }
 
-function readHostPreference(
-  state: HostPreference,
-  preference: Preference,
+function readHostPreference<T>(
+  state: HostPreference<T>,
+  preference: Preference<T>,
   bridge?: UiBridge,
-): boolean {
-  state.value();
+): T {
   const source = preferenceSource(preference, bridge);
   if (source && !state.sources.get(source)?.unsubscribe) {
     // Getter-only or pre-mount access is a snapshot, not an ownerless subscription.
-    return source[preference[0]]?.() ?? state.current;
+    return preference.read(source) ?? state.current;
   }
   return state.current;
 }
 
-/** Reactive reduced-motion preference (runtime override when set, otherwise host/desktop preference). */
-export function getReducedMotion(): boolean {
+function sessionPreferences(): { bridge: UiBridge | undefined; state: SessionPreferences } {
   const bridge = tryBridgeFor();
   const key = sessionScopeKey(bridge);
   if (!key) throw new ReferenceError("Native UI requires a mount region or shell session");
-  const state = preferencesFor(key);
+  return { bridge, state: preferencesFor(key) };
+}
+
+/** Reactive reduced-motion preference (runtime override when set, otherwise host/desktop preference). */
+export function getReducedMotion(): boolean {
+  const { bridge, state } = sessionPreferences();
   state.override();
-  return state.currentOverride ?? readHostPreference(state.motion, MOTION, bridge);
+  if (state.currentOverride !== null) return state.currentOverride;
+  state.motion.value();
+  return readHostPreference(state.motion, MOTION, bridge);
 }
 
 /** Override reduced motion for the whole session, or pass `null` to follow the host. */
@@ -445,11 +508,16 @@ export function setReducedMotion(value: boolean | null): void {
   if (value !== null && typeof value !== "boolean") {
     throw new TypeError("setReducedMotion requires a boolean or null");
   }
-  const key = sessionScopeKey();
-  if (!key) throw new ReferenceError("Native UI requires a mount region or shell session");
-  const state = preferencesFor(key);
+  const { state } = sessionPreferences();
   state.currentOverride = value;
   state.setOverride(value);
+}
+
+/** Reactive selected blur mode. Older hosts report `"unknown"` when blur is supported. */
+export function getBackgroundBlurMode(): BackgroundBlurMode {
+  const { bridge, state } = sessionPreferences();
+  state.backgroundBlur.value();
+  return readHostPreference(state.backgroundBlur, blurPreference(bridge), bridge);
 }
 
 /**
@@ -457,10 +525,9 @@ export function setReducedMotion(value: boolean | null): void {
  * `ext_background_effect_v1` with `Capability::Blur`. Lock surfaces never request blur.
  */
 export function getBackgroundBlurSupported(): boolean {
-  const bridge = tryBridgeFor();
-  const key = sessionScopeKey(bridge);
-  if (!key) throw new ReferenceError("Native UI requires a mount region or shell session");
-  return readHostPreference(preferencesFor(key).backgroundBlur, BACKGROUND_BLUR, bridge);
+  const { bridge, state } = sessionPreferences();
+  state.blurSupported();
+  return readHostPreference(state.backgroundBlur, blurPreference(bridge), bridge) !== "none";
 }
 
 export function rememberBridge(node: NativeNode, bridge: UiBridge): NativeNode {

@@ -840,7 +840,7 @@ test("PopupSurface normalizes geometryInsets scalar, partial object, omitted, an
   assert.deepEqual(pop.placement.geometryInsets, { top: 0, right: 0, bottom: 0, left: 0 });
 });
 
-test("getBackgroundBlurSupported reacts in renderApp and zero-surface renderShell with clean disposal and no public setter", async t => {
+test("legacy hosts expose reactive unknown/none blur mode in renderApp and zero-surface renderShell", async t => {
   const source = `
     import * as zgui from "@hewel/zgui";
     import {
@@ -849,17 +849,18 @@ test("getBackgroundBlurSupported reacts in renderApp and zero-surface renderShel
       createEffect,
       createMemo,
       createSignal,
+      getBackgroundBlurMode,
       getBackgroundBlurSupported,
       renderApp,
       renderShell,
     } from "@hewel/zgui";
     import type { NativeNode } from "@hewel/zgui";
-    export const hasPublicSetter = "setBackgroundBlurSupported" in zgui;
+    export const hasPublicSetter = "setBackgroundBlurSupported" in zgui || "setBackgroundBlurMode" in zgui;
     export const [showBar, setShowBar] = createSignal(false);
     export const observed: boolean[] = [];
     export function mountShell() {
       return renderShell(() => {
-        const mode = createMemo(() => (getBackgroundBlurSupported() ? "glass" : "solid"));
+        const mode = createMemo(() => getBackgroundBlurMode());
         createEffect(
           () => getBackgroundBlurSupported(),
           value => {
@@ -877,13 +878,13 @@ test("getBackgroundBlurSupported reacts in renderApp and zero-surface renderShel
     }
     export function mountApp(root: NativeNode) {
       return renderApp(() => {
-        const mode = createMemo(() => (getBackgroundBlurSupported() ? "glass" : "solid"));
+        const mode = createMemo(() => getBackgroundBlurMode());
         return <text testId="app-mode">{mode()}</text>;
       }, root);
     }
   `;
   const mod = await moduleFor(t, source);
-  assert.equal(mod.hasPublicSetter, false, "getBackgroundBlurSupported must be read-only");
+  assert.equal(mod.hasPublicSetter, false, "background blur capability must be read-only");
 
   // 1. Rootless zero-surface renderShell: observes false -> true before any LayerSurface mounts,
   //    then mounts first LayerSurface, toggles true -> false -> true, and cleans up subscribers.
@@ -915,14 +916,14 @@ test("getBackgroundBlurSupported reacts in renderApp and zero-surface renderShel
 
     harness.runTurn(() => mod.setShowBar(true));
     harness.flush();
-    assert.equal(textOf(harness, "bar-mode"), "glass");
+    assert.equal(textOf(harness, "bar-mode"), "unknown");
 
     harness.emitBackgroundBlurSupported(false);
-    assert.equal(textOf(harness, "bar-mode"), "solid");
+    assert.equal(textOf(harness, "bar-mode"), "none");
     assert.deepEqual(mod.observed, [false, true, false]);
 
     harness.emitBackgroundBlurSupported(true);
-    assert.equal(textOf(harness, "bar-mode"), "glass");
+    assert.equal(textOf(harness, "bar-mode"), "unknown");
     assert.deepEqual(mod.observed, [false, true, false, true]);
 
     dispose();
@@ -955,13 +956,13 @@ test("getBackgroundBlurSupported reacts in renderApp and zero-surface renderShel
     });
     const root = harness.makeNode("root");
     dispose = harness.runTurn(() => mod.mountApp(root));
-    assert.equal(textOf(harness, "app-mode"), "glass");
+    assert.equal(textOf(harness, "app-mode"), "unknown");
 
     harness.emitBackgroundBlurSupported(false);
-    assert.equal(textOf(harness, "app-mode"), "solid");
+    assert.equal(textOf(harness, "app-mode"), "none");
 
     harness.emitBackgroundBlurSupported(true);
-    assert.equal(textOf(harness, "app-mode"), "glass");
+    assert.equal(textOf(harness, "app-mode"), "unknown");
 
     dispose();
     dispose = undefined;

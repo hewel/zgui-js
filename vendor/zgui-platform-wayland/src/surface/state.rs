@@ -237,7 +237,8 @@ pub(crate) struct Shared {
     pub(crate) blur_owed: bool,
     pub(crate) ext_blur_surface: Option<(u64, ExtBackgroundEffectSurfaceV1)>,
     pub(crate) niri_blur_surface: Option<(u64, NiriBlurShapeSurfaceV1)>,
-    pub(crate) niri_ever_bound: bool,
+    /// Whether this surface has claimed a blur mask, regardless of the selected protocol.
+    pub(crate) blur_ever_claimed: bool,
     pub(crate) niri_last_full_extent: Option<Size<CssPx, Css>>,
 }
 
@@ -300,7 +301,7 @@ impl Shared {
             blur_owed: false,
             ext_blur_surface: None,
             niri_blur_surface: None,
-            niri_ever_bound: false,
+            blur_ever_claimed: false,
             niri_last_full_extent: None,
         }
     }

@@ -1925,17 +1925,19 @@ fn background_blur_capability_seeds_and_syncs_across_zero_surface_shell_and_moun
     const BLUR_CAP_APP: &str = r#"
         export const hostApiVersion = 1;
         const events = [];
-        let unsubShell;
-        let unsubLayer;
+        const cleanups = [];
+        function observe(bridge, name) {
+            events.push(name + 'Init:' + bridge.getBackgroundBlurMode() + ':' + bridge.getBackgroundBlurSupported());
+            cleanups.push(
+                bridge.subscribeBackgroundBlurMode(v => events.push(name + ':' + v)),
+                bridge.subscribeBackgroundBlurSupported(v => events.push(name + ':' + v)),
+            );
+        }
         let layerId;
         export function mount() {
-            events.push('init:' + __zguiShell.getBackgroundBlurSupported());
-            unsubShell = __zguiShell.subscribeBackgroundBlurSupported(v => {
-                events.push('shell:' + v);
-            });
+            observe(__zguiShell, 'shell');
             return () => {
-                if (unsubLayer) unsubLayer();
-                if (unsubShell) unsubShell();
+                cleanups.splice(0).forEach(stop => stop());
                 if (layerId !== undefined) __zguiShell.closeLayer(layerId);
             };
         }
@@ -1945,13 +1947,9 @@ fn background_blur_capability_seeds_and_syncs_across_zero_surface_shell_and_moun
                 margin: { top: 0, right: 0, bottom: 0, left: 0 }, exclusiveZone: 0, keyboard: 'none',
             };
             layerId = __zguiShell.openLayer('bar', placement, (_root, bridge) => {
-                events.push('layerInit:' + bridge.getBackgroundBlurSupported());
-                unsubLayer = bridge.subscribeBackgroundBlurSupported(v => {
-                    events.push('layer:' + v);
-                });
-                return () => {
-                    if (unsubLayer) { unsubLayer(); unsubLayer = undefined; }
-                };
+                const start = cleanups.length;
+                observe(bridge, 'layer');
+                return () => cleanups.splice(start).forEach(stop => stop());
             });
         }
         function assertEvents(expected) {
@@ -1959,16 +1957,17 @@ fn background_blur_capability_seeds_and_syncs_across_zero_surface_shell_and_moun
             if (actual !== expected) throw Error('expected ' + expected + ', got ' + actual);
         }
         export function checkInit() {
-            assertEvents('init:false');
+            assertEvents('shellInit:none:false');
         }
         export function checkZeroSurfaceTrue() {
-            assertEvents('init:false,shell:true');
+            assertEvents('shellInit:none:false,shell:region,shell:true');
         }
         export function checkLayerSeededTrue() {
-            assertEvents('init:false,shell:true,layerInit:true');
+            assertEvents('shellInit:none:false,shell:region,shell:true,layerInit:region:true');
         }
-        export function checkBothFalse() {
-            assertEvents('init:false,shell:true,layerInit:true,shell:false,layer:false');
+        export function checkModeTransitions() {
+            assertEvents('shellInit:none:false,shell:region,shell:true,layerInit:region:true' +
+                ',shell:shape,layer:shape,shell:region,layer:region,shell:none,shell:false,layer:none,layer:false');
         }
     "#;
 
@@ -2015,11 +2014,14 @@ fn background_blur_capability_seeds_and_syncs_across_zero_surface_shell_and_moun
     host.shell_turn(&mut runtime, &cx, ImageChoice::PackageOnly, &[], &no_retry()).expect("mount bar layer");
     session.invoke("checkLayerSeededTrue").expect("layer seeded true");
 
-    // Toggle true -> false: both shell and mounted layer bridge receive false.
-    cx.set_background_blur_supported(false);
-    assert!(cx.drain_wakes().iter().any(|wake| matches!(wake, WakeReason::AppWork)));
-    host.shell_turn(&mut runtime, &cx, ImageChoice::PackageOnly, &[], &no_retry()).expect("sync false across shell and layer");
-    session.invoke("checkBothFalse").expect("shell and layer received false");
+    for (background_blur, shapes) in [(true, true), (true, false), (false, false)] {
+        cx.set_background_blur_supported(background_blur);
+        cx.set_blur_shapes_supported(shapes);
+        assert!(cx.drain_wakes().iter().any(|wake| matches!(wake, WakeReason::AppWork)));
+        host.shell_turn(&mut runtime, &cx, ImageChoice::PackageOnly, &[], &no_retry())
+            .expect("sync blur mode across shell and layer");
+    }
+    session.invoke("checkModeTransitions").expect("mode changes don't duplicate boolean notifications");
 
     host.stop_shell_surfaces(&mut runtime, &cx);
     let report = session.retire();

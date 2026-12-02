@@ -12,9 +12,10 @@ mod geometry;
 mod scroll;
 mod canvas;
 
-use std::{cell::{Cell, RefCell}, collections::{HashMap, VecDeque}, fmt, marker::PhantomData, rc::{Rc, Weak}, sync::Arc};
+use std::{cell::{Cell, RefCell}, collections::{BTreeMap, HashMap, VecDeque}, fmt, marker::PhantomData, rc::{Rc, Weak}, sync::Arc};
 use rquickjs::{class::Trace, function::{Func, Opt}, Class, Ctx, Exception, JsLifetime, Object, Persistent, Value};
 use registry::{BridgeError, Handle, LargeChildrenWarning, NodeRegistry, Snapshot};
+use zgui::platform::BackgroundBlurMode;
 
 #[derive(Trace, JsLifetime)]
 #[rquickjs::class]
@@ -33,8 +34,8 @@ pub struct BridgeOptions {
     pub strict_styles: bool,
     /// Suppresses shared SDK motion durations through ThemeProvider.
     pub reduced_motion: bool,
-    /// Live compositor background blur capability (`ext_background_effect_v1` `Capability::Blur`).
-    pub background_blur_supported: bool,
+    /// Selected compositor background blur mode for eligible surfaces.
+    pub background_blur_mode: BackgroundBlurMode,
     /// Holds mount-generated sheets until the session admits them.
     pub defer_stylesheet_install: bool,
 }
@@ -514,6 +515,13 @@ impl Drop for GroupActiveGuard<'_> {
 
 type EventDispatcher = Rc<events::Dispatcher>;
 type GeometryDispatcher = Rc<geometry::Dispatcher>;
+#[derive(Clone, Copy)]
+enum BlurSubscriptionKind {
+    Supported,
+    Mode,
+}
+
+type BlurSubscribers = RefCell<BTreeMap<u64, Persistent<rquickjs::Function<'static>>>>;
 
 /// Dispose and drop this before destroying its JS engine. For locals, declare
 /// the engine first; for struct fields, place this bridge before the engine.
@@ -528,8 +536,9 @@ pub struct UiBridge {
     reduced_motion: Cell<bool>,
     reduced_motion_subscribers: RefCell<HashMap<u64, Persistent<rquickjs::Function<'static>>>>,
     next_reduced_motion_id: Cell<u64>,
-    background_blur_supported: Cell<bool>,
-    background_blur_subscribers: RefCell<HashMap<u64, Persistent<rquickjs::Function<'static>>>>,
+    background_blur_mode: Cell<BackgroundBlurMode>,
+    blur_support_subscribers: BlurSubscribers,
+    blur_mode_subscribers: BlurSubscribers,
     next_background_blur_id: Cell<u64>,
     caps_lock: Cell<bool>,
     caps_lock_subscribers: RefCell<HashMap<u64, Persistent<rquickjs::Function<'static>>>>,
@@ -597,8 +606,9 @@ impl UiBridge {
                 reduced_motion: Cell::new(options.reduced_motion),
                 reduced_motion_subscribers: RefCell::new(HashMap::new()),
                 next_reduced_motion_id: Cell::new(1),
-                background_blur_supported: Cell::new(options.background_blur_supported),
-                background_blur_subscribers: RefCell::new(HashMap::new()),
+                background_blur_mode: Cell::new(options.background_blur_mode),
+                blur_support_subscribers: BlurSubscribers::default(),
+                blur_mode_subscribers: BlurSubscribers::default(),
                 next_background_blur_id: Cell::new(1),
                 caps_lock: Cell::new(false),
                 caps_lock_subscribers: RefCell::new(HashMap::new()),
@@ -1056,7 +1066,8 @@ impl UiBridge {
         if !self.disposed.replace(true) { self.registry.borrow_mut().dispose(); }
         self.canvas_scenes.borrow_mut().clear();
         self.reduced_motion_subscribers.borrow_mut().clear();
-        self.background_blur_subscribers.borrow_mut().clear();
+        self.blur_support_subscribers.borrow_mut().clear();
+        self.blur_mode_subscribers.borrow_mut().clear();
         self.caps_lock_subscribers.borrow_mut().clear();
         self.grant_stack.borrow_mut().clear();
         self.wrappers.borrow_mut().clear();
@@ -1068,9 +1079,9 @@ impl UiBridge {
         self.reduced_motion.set(value);
     }
 
-    /// Sets the initial background-blur capability before JS mounts (no subscriber dispatch).
-    pub fn seed_background_blur_supported(&self, value: bool) {
-        self.background_blur_supported.set(value);
+    /// Sets the background blur mode before any subscribers are notified.
+    pub fn seed_background_blur_mode(&self, mode: BackgroundBlurMode) {
+        self.background_blur_mode.set(mode);
     }
 
     /// Sets the initial Caps Lock state before JS mounts (no subscriber dispatch).
@@ -1104,31 +1115,48 @@ impl UiBridge {
         Ok(true)
     }
 
-    /// Updates the bridge's live background-blur capability and notifies JS subscribers.
+    /// Notifies JS subscribers of changes to the stored background blur mode.
     ///
     /// # Errors
     ///
     /// Propagates any JavaScript exception thrown by a subscriber callback.
-    pub fn set_background_blur_supported(&self, ctx: &Ctx<'_>, value: bool) -> rquickjs::Result<bool> {
-        if self.background_blur_supported.get() == value {
-            return Ok(false);
+    pub fn dispatch_background_blur_mode(&self, ctx: &Ctx<'_>, previous: BackgroundBlurMode) -> rquickjs::Result<()> {
+        let mode = self.background_blur_mode.get();
+        if mode != previous {
+            Self::notify_blur(ctx, &self.blur_mode_subscribers, mode.as_str())?;
+            if mode.is_supported() != previous.is_supported() {
+                Self::notify_blur(ctx, &self.blur_support_subscribers, mode.is_supported())?;
+            }
         }
-        self.background_blur_supported.set(value);
-        let mut ids: Vec<u64> = self.background_blur_subscribers.borrow().keys().copied().collect();
-        ids.sort_unstable();
+        Ok(())
+    }
+
+    fn notify_blur<'js>(
+        ctx: &Ctx<'js>,
+        subscribers: &BlurSubscribers,
+        value: impl rquickjs::IntoJs<'js> + Copy,
+    ) -> rquickjs::Result<()> {
+        let ids: Vec<_> = subscribers.borrow().keys().copied().collect();
         for id in ids {
-            let callback = self.background_blur_subscribers.borrow().get(&id).cloned();
+            let callback = subscribers.borrow().get(&id).cloned();
             if let Some(callback) = callback {
                 callback.restore(ctx)?.call::<_, ()>((value,))?;
             }
         }
-        Ok(true)
+        Ok(())
+    }
+
+    fn blur_subscribers(&self, kind: BlurSubscriptionKind) -> &BlurSubscribers {
+        match kind {
+            BlurSubscriptionKind::Supported => &self.blur_support_subscribers,
+            BlurSubscriptionKind::Mode => &self.blur_mode_subscribers,
+        }
     }
 
     /// Number of currently active background-blur capability subscribers on this bridge.
     #[must_use]
     pub fn background_blur_subscriber_count(&self) -> usize {
-        self.background_blur_subscribers.borrow().len()
+        self.blur_support_subscribers.borrow().len() + self.blur_mode_subscribers.borrow().len()
     }
 
     /// Updates the bridge's live Caps Lock state and notifies JS subscribers in registration order.
@@ -1361,27 +1389,35 @@ impl UiBridge {
         }))?;
         let weak = Rc::downgrade(self);
         api.set("getBackgroundBlurSupported", Func::from(move |ctx: Ctx<'js>| -> rquickjs::Result<bool> {
-            Ok(owner(&weak, &ctx)?.background_blur_supported.get())
+            Ok(owner(&weak, &ctx)?.background_blur_mode.get().is_supported())
         }))?;
         let weak = Rc::downgrade(self);
-        api.set("subscribeBackgroundBlurSupported", Func::from(move |ctx: Ctx<'js>, callback: rquickjs::Function<'js>| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_creation(&ctx)?;
-            let mut subs = bridge.background_blur_subscribers.borrow_mut();
-            if subs.len() >= 128 {
-                return Err(Exception::throw_range(&ctx, "background-blur subscription limit reached"));
-            }
-            let id = bridge.next_background_blur_id.get();
-            bridge.next_background_blur_id.set(id.checked_add(1).ok_or_else(|| Exception::throw_range(&ctx, "background-blur subscriber IDs exhausted"))?);
-            subs.insert(id, Persistent::save(&ctx, callback));
-            drop(subs);
-            let unsub_weak = weak.clone();
-            rquickjs::Function::new(ctx, move || {
-                if let Some(bridge) = unsub_weak.upgrade() {
-                    bridge.background_blur_subscribers.borrow_mut().remove(&id);
-                }
-            })
+        api.set("getBackgroundBlurMode", Func::from(move |ctx: Ctx<'js>| -> rquickjs::Result<&'static str> {
+            Ok(owner(&weak, &ctx)?.background_blur_mode.get().as_str())
         }))?;
+        for (name, kind) in [
+            ("subscribeBackgroundBlurSupported", BlurSubscriptionKind::Supported),
+            ("subscribeBackgroundBlurMode", BlurSubscriptionKind::Mode),
+        ] {
+            let weak = Rc::downgrade(self);
+            api.set(name, Func::from(move |ctx: Ctx<'js>, callback: rquickjs::Function<'js>| {
+                let bridge = owner(&weak, &ctx)?;
+                bridge.require_creation(&ctx)?;
+                let mut subs = bridge.blur_subscribers(kind).borrow_mut();
+                if subs.len() >= 128 {
+                    return Err(Exception::throw_range(&ctx, "background-blur subscription limit reached"));
+                }
+                let id = bridge.next_background_blur_id.get();
+                bridge.next_background_blur_id.set(id.checked_add(1).ok_or_else(|| Exception::throw_range(&ctx, "background-blur subscriber IDs exhausted"))?);
+                subs.insert(id, Persistent::save(&ctx, callback));
+                let unsub_weak = weak.clone();
+                rquickjs::Function::new(ctx, move || {
+                    if let Some(bridge) = unsub_weak.upgrade() {
+                        bridge.blur_subscribers(kind).borrow_mut().remove(&id);
+                    }
+                })
+            }))?;
+        }
         let weak = Rc::downgrade(self);
         api.set("getCapsLock", Func::from(move |ctx: Ctx<'js>| -> rquickjs::Result<bool> {
             Ok(owner(&weak, &ctx)?.caps_lock.get())
@@ -2356,9 +2392,9 @@ mod group_tests {
             NodeRegistry::new(dom, root, 1, 1, 32),
             HostHandle::from_rc(stub_host),
             HostPort::queued(),
-            BridgeOptions { background_blur_supported: false, ..BridgeOptions::default() },
+            BridgeOptions::default(),
         );
-        bridge.seed_background_blur_supported(true);
+        bridge.seed_background_blur_mode(BackgroundBlurMode::Region);
         engine
             .with_context(|ctx| {
                 ctx.globals().set("__zgui", bridge.api(&ctx)?)?;
@@ -2377,17 +2413,14 @@ mod group_tests {
         "#)).expect("subscribe blur");
         assert_eq!(bridge.background_blur_subscriber_count(), 2);
 
-        // Dedup: setting same value (true) does not dispatch.
-        let changed = bridge.run_turn(engine.turn(), |_, js| {
-            js.with_context(|ctx| bridge.set_background_blur_supported(&ctx, true))
-        }).expect("dedup set true");
-        assert!(!changed);
+        bridge.run_turn(engine.turn(), |_, js| {
+            js.with_context(|ctx| bridge.dispatch_background_blur_mode(&ctx, BackgroundBlurMode::Region))
+        }).expect("skip dispatch of unchanged mode");
 
-        // Transition true -> false dispatches to both subscribers.
-        let changed = bridge.run_turn(engine.turn(), |_, js| {
-            js.with_context(|ctx| bridge.set_background_blur_supported(&ctx, false))
-        }).expect("set false");
-        assert!(changed);
+        bridge.seed_background_blur_mode(BackgroundBlurMode::None);
+        bridge.run_turn(engine.turn(), |_, js| {
+            js.with_context(|ctx| bridge.dispatch_background_blur_mode(&ctx, BackgroundBlurMode::Region))
+        }).expect("notify both subscribers that support was lost");
 
         // Unsubscribe first subscriber, then transition false -> true.
         bridge.run_turn(engine.turn(), |_, js| js.evaluate_script(r#"
@@ -2396,10 +2429,10 @@ mod group_tests {
         "#)).expect("unsubscribe first");
         assert_eq!(bridge.background_blur_subscriber_count(), 1);
 
-        let changed = bridge.run_turn(engine.turn(), |_, js| {
-            js.with_context(|ctx| bridge.set_background_blur_supported(&ctx, true))
-        }).expect("set true");
-        assert!(changed);
+        bridge.seed_background_blur_mode(BackgroundBlurMode::Shape);
+        bridge.run_turn(engine.turn(), |_, js| {
+            js.with_context(|ctx| bridge.dispatch_background_blur_mode(&ctx, BackgroundBlurMode::None))
+        }).expect("notify remaining subscriber that support was restored");
 
         let summary = bridge.run_turn(engine.turn(), |_, js| js.evaluate_script(r#"
             if (__zgui.getBackgroundBlurSupported() !== true) throw Error('expected live true');

@@ -3,6 +3,35 @@
 use crate::clipboard::ClipboardFormat;
 use crate::surface::DecorationSource;
 
+/// The selected compositor background blur protocol for eligible surfaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BackgroundBlurMode {
+    /// No supported blur protocol is available.
+    #[default]
+    None,
+    /// Binary masks made of rectangles.
+    Region,
+    /// Rounded shapes with continuous opacity.
+    Shape,
+}
+
+impl BackgroundBlurMode {
+    /// The stable mode name reported to applications.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Region => "region",
+            Self::Shape => "shape",
+        }
+    }
+
+    /// Whether either blur protocol is available.
+    pub const fn is_supported(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 /// What the platform this program is running on can actually do.
 ///
 /// This is the escape valve that keeps per-platform knowledge out of everything above. A component
@@ -145,6 +174,17 @@ impl PlatformCapabilities {
             window_controls: false,
             supports_background_blur: false,
             supports_blur_shapes: false,
+        }
+    }
+
+    /// The live blur mode, preferring shapes when both kinds of mask are supported.
+    pub fn background_blur_mode(&self) -> BackgroundBlurMode {
+        if self.supports_blur_shapes {
+            BackgroundBlurMode::Shape
+        } else if self.supports_background_blur {
+            BackgroundBlurMode::Region
+        } else {
+            BackgroundBlurMode::None
         }
     }
 

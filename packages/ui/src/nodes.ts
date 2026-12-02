@@ -3,6 +3,7 @@ import { flush } from "./renderer/index.js";
 import {
   bridgeFor,
   bridgeForTarget,
+  getBackgroundBlurMode,
   getBackgroundBlurSupported,
   getReducedMotion,
   setReducedMotion,
@@ -31,7 +32,8 @@ import type {
   TextSelectionRange,
 } from "./types.js";
 
-export { getBackgroundBlurSupported, getReducedMotion, setReducedMotion };
+export { getBackgroundBlurMode, getBackgroundBlurSupported, getReducedMotion, setReducedMotion };
+export type { BackgroundBlurMode } from "./host.js";
 
 export function focus(node: NativeNode, options?: NativeFocusOptions): void {
   bridgeFor(node).focus(node, options?.reveal ?? false);

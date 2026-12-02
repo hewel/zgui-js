@@ -370,7 +370,7 @@ impl WaylandSurface {
 
     pub(crate) fn restage_blur_for_remap(&self) {
         let mut shared = self.shared();
-        shared.blur_owed |= !shared.blur_desired.is_none() || shared.niri_ever_bound;
+        shared.blur_owed |= !shared.blur_desired.is_none() || shared.blur_ever_claimed;
     }
 
     /// Destroy both auxiliaries before retiring the role or its `wl_surface`.
@@ -397,7 +397,7 @@ impl WaylandSurface {
         });
         shared.blur_pre_presented = Some(BlurBeforePresent {
             desired,
-            niri_ever_bound: shared.niri_ever_bound,
+            blur_ever_claimed: shared.blur_ever_claimed,
         });
     }
 
@@ -406,7 +406,7 @@ impl WaylandSurface {
         if self.is_blur_eligible() && self.active() {
             let mut shared = self.shared();
             shared.blur_owed |= shared.has_blur_object()
-                || shared.niri_ever_bound || !shared.blur_desired.is_none();
+                || shared.blur_ever_claimed || !shared.blur_desired.is_none();
             drop(shared);
             self.request_redraw();
         }
@@ -433,36 +433,35 @@ impl WaylandSurface {
                     OwnedBlurRegion::Shapes(_) => &OwnedBlurRegion::None,
                     region => region,
                 };
-                if desired.is_none() && shared.ext_blur_surface.is_none() {
+                if desired.is_none() && !shared.blur_ever_claimed {
                     CommittedBlurSnapshot::Unbound
                 } else {
                     let region = match desired {
                         OwnedBlurRegion::Full => {
                             let region = self.create_region();
                             region.add(0, 0, i32::MAX, i32::MAX);
-                            Some(region)
+                            region
                         }
-                        OwnedBlurRegion::Rects(rects) => Some(self.region_of(rects, region::outward)),
-                        _ => None,
+                        OwnedBlurRegion::Rects(rects) => self.region_of(rects, region::outward),
+                        _ => self.create_region(),
                     };
+                    let committed = desired.clone();
                     let (_, effect) = shared.ext_blur_surface.get_or_insert_with(|| {
                         (generation, manager.get_background_effect(self.wl_surface(), &self.qh, ()))
                     });
-                    if effect.is_alive() {
-                        effect.set_blur_region(region.as_ref());
-                    }
-                    if let Some(region) = region {
+                    if !effect.is_alive() {
                         region.destroy();
+                        return;
                     }
-                    let committed = match &shared.blur_desired {
-                        OwnedBlurRegion::Shapes(_) => OwnedBlurRegion::None,
-                        region => region.clone(),
-                    };
+                    // NULL relinquishes the mask; an empty region keeps the explicit override.
+                    effect.set_blur_region(Some(&region));
+                    region.destroy();
+                    shared.blur_ever_claimed = true;
                     CommittedBlurSnapshot::Ext(committed)
                 }
             }
             ActiveBlurProtocol::NiriBlurShape(generation, manager) if manager.is_alive()
-                && (!shared.blur_desired.is_none() || shared.niri_ever_bound) =>
+                && (!shared.blur_desired.is_none() || shared.blur_ever_claimed) =>
             {
                 let (_, effect) = shared.niri_blur_surface.get_or_insert_with(|| {
                     (generation, manager.get_surface(self.wl_surface(), &self.qh, ()))
@@ -471,7 +470,7 @@ impl WaylandSurface {
                 if !effect.is_alive() {
                     return;
                 }
-                shared.niri_ever_bound = true;
+                shared.blur_ever_claimed = true;
                 let mut count = 0;
                 effect.clear();
                 let mut add = |shape: BlurShape| {
@@ -535,7 +534,7 @@ impl WaylandSurface {
         shared.blur_desired = next;
         shared.niri_last_full_extent = None;
         let needs_commit = shared.has_blur_object() || (supported
-            && (shared.niri_ever_bound || !shared.blur_desired.is_none()));
+            && (shared.blur_ever_claimed || !shared.blur_desired.is_none()));
         shared.blur_owed |= needs_commit;
         let should_redraw = needs_commit && (!shared.drawing || shared.presented);
         drop(shared);
@@ -1397,7 +1396,7 @@ impl Surface for WaylandSurface {
             };
             shared.presented = false;
             let previous_desired = before.desired;
-            shared.niri_ever_bound = before.niri_ever_bound;
+            shared.blur_ever_claimed = before.blur_ever_claimed;
             let changed = shared.blur_pending_commit.take()
                 .is_some_and(|pending| pending != shared.blur_last_committed);
             if changed {

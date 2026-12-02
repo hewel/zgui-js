@@ -13,7 +13,7 @@ use std::{
 };
 
 use zgui::{
-    platform::{PlatformCx, SessionLockState, SurfaceId, Waker},
+    platform::{BackgroundBlurMode, PlatformCx, SessionLockState, SurfaceId, Waker},
     runtime::window::{ImageSourceCheckpoint, ImageSourceMountWrites},
     runtime::{HostBinding, ImagePolicy, WindowToken},
     view::{Anchor, BuildCx, DocumentId, DomHandle, ElementName, HostHandle, NodeId, View},
@@ -257,8 +257,8 @@ pub(crate) trait SessionSurface {
     fn portal_reduced_motion(&self) -> Option<bool> {
         None
     }
-    fn background_blur_supported(&self) -> bool {
-        false
+    fn background_blur_mode(&self) -> BackgroundBlurMode {
+        BackgroundBlurMode::None
     }
     /// Close an auxiliary window; layer surfaces must also disappear from the platform.
     fn close_shell_surface(
@@ -449,8 +449,8 @@ impl SessionSurface for RuntimeSurface<'_> {
     fn portal_reduced_motion(&self) -> Option<bool> {
         self.cx.reduced_motion()
     }
-    fn background_blur_supported(&self) -> bool {
-        self.cx.capabilities().supports_background_blur
+    fn background_blur_mode(&self) -> BackgroundBlurMode {
+        self.cx.capabilities().background_blur_mode()
     }
     fn close_shell_surface(&mut self, token: WindowToken, id: Option<SurfaceId>) -> bool {
         surfaces::close_native_surface(self.runtime, self.cx, token, id)
@@ -1389,8 +1389,7 @@ impl SessionHost {
 
     fn sync_preferences(session: &Session, cx: &dyn PlatformCx) -> SessionResult<bool> {
         let motion = session.update_reduced_motion(cx.reduced_motion())?;
-        let blur =
-            session.update_background_blur_supported(cx.capabilities().supports_background_blur)?;
+        let blur = session.update_background_blur_mode(cx.capabilities().background_blur_mode())?;
         Ok(motion || blur)
     }
 
@@ -1720,7 +1719,7 @@ impl SessionHost {
             return ReloadOutcome::Rejected(error);
         }
         let _ = candidate.update_reduced_motion(surface.portal_reduced_motion());
-        let _ = candidate.update_background_blur_supported(surface.background_blur_supported());
+        let _ = candidate.update_background_blur_mode(surface.background_blur_mode());
         surface.bind(document, &candidate);
         let image_checkpoint = surface.image_source_checkpoint(document);
         let mut staged = self.shell_windows.empty_successor();

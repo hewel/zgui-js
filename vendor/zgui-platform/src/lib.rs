@@ -82,7 +82,7 @@ mod api;
 mod backends;
 
 pub use crate::app::{AppEvent, AppHandler, IdlePolicy, Install, Park, Parked, WakeReason};
-pub use crate::capabilities::PlatformCapabilities;
+pub use crate::capabilities::{BackgroundBlurMode, PlatformCapabilities};
 pub use crate::clipboard::{
     Clipboard, ClipboardData, ClipboardError, ClipboardFormat, ClipboardKind, ClipboardSerial,
     ClipboardSerials, ClipboardWriteOptions,

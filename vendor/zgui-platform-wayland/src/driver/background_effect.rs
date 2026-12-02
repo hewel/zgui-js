@@ -192,14 +192,14 @@ impl WaylandState {
         let blur = new != Selection::None;
         let shapes = matches!(new, Selection::Niri(_));
         let capabilities = &mut self.live.capabilities;
-        let changed = blur != capabilities.supports_background_blur
-            || shapes != capabilities.supports_blur_shapes;
+        let previous_mode = capabilities.background_blur_mode();
         capabilities.supports_background_blur = blur;
         capabilities.supports_blur_shapes = shapes;
+        let mode_changed = previous_mode != capabilities.background_blur_mode();
         for surface in self.live.all() {
             surface.blur_protocol_changed();
         }
-        if changed {
+        if mode_changed {
             self.live.waker.wake(WakeReason::AppWork);
         }
     }

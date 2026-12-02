@@ -123,6 +123,7 @@ export const EXPORT_CATALOG: Readonly<
     cx: PURE,
     flush: PURE,
     focus: PURE,
+    getBackgroundBlurMode: PURE,
     getBackgroundBlurSupported: PURE,
     getCapsLock: PURE,
     getDocumentSelection: PURE,

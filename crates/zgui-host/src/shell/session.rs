@@ -5,6 +5,7 @@ use rquickjs::{Array, Class, Ctx, Exception, Function, Object, Persistent, Value
 use serde::{Deserialize, Serialize};
 use ui_bridge::{NativeNode, UiBridge};
 use zgui::{geom::{Css, CssPx, Edges, Point, Rect, Size}, platform::{ExclusiveZone, InputRect, InputRegion, KeyboardInteractivity, Layer, LayerPlacement, MonitorInfo, MonitorTarget, SessionLockState, WakeReason, Waker}, runtime::{BlurRegistration, BlurSlot}, view::DocumentId};
+use zgui::platform::BackgroundBlurMode;
 use zgui_dom::NodeKey;
 
 use crate::{assets::{ContractFailure, MAX_SAFE_ID}, session::Session, work::service_error};
@@ -185,6 +186,12 @@ pub(crate) struct ShellConfig {
     pub(crate) contract: ContractPolicy,
 }
 
+#[derive(Clone, Copy)]
+enum BlurSubscriptionKind {
+    Supported,
+    Mode,
+}
+
 /// Holds only generation-local requests, never a native surface or registry.
 pub(crate) struct Shell {
     generation: u64,
@@ -197,8 +204,9 @@ pub(crate) struct Shell {
     subscriptions: RefCell<BTreeMap<u32, Persistent<Function<'static>>>>,
     reduced_motion: Cell<bool>,
     motion_subscribers: RefCell<BTreeMap<u32, Persistent<Function<'static>>>>,
-    background_blur_supported: Cell<bool>,
+    background_blur_mode: Cell<BackgroundBlurMode>,
     blur_support_subscribers: RefCell<BTreeMap<u32, Persistent<Function<'static>>>>,
+    blur_mode_subscribers: RefCell<BTreeMap<u32, Persistent<Function<'static>>>>,
     layers: RefCell<BTreeMap<u32, WantedLayer>>,
     popups: RefCell<BTreeMap<u32, WantedPopup>>,
     windows: RefCell<BTreeMap<u32, WantedWindow>>,
@@ -217,10 +225,12 @@ pub(crate) struct Shell {
     waker: Arc<dyn Waker>,
 }
 
-fn notify_preference(
-    ctx: &Ctx<'_>,
-    subscribers: &RefCell<BTreeMap<u32, Persistent<Function<'static>>>>,
-    value: bool,
+type PreferenceSubscribers = RefCell<BTreeMap<u32, Persistent<Function<'static>>>>;
+
+fn notify_preference<'js>(
+    ctx: &Ctx<'js>,
+    subscribers: &PreferenceSubscribers,
+    value: impl rquickjs::IntoJs<'js> + Copy,
 ) -> rquickjs::Result<()> {
     let ids: Vec<_> = subscribers.borrow().keys().copied().collect();
     for id in ids {
@@ -239,7 +249,9 @@ impl Shell {
         Rc::new(Self { generation, authority, window_authority, contract, failure: RefCell::new(None), life: Cell::new(Lifecycle::Loading),
             monitors: RefCell::new(Vec::new()), subscriptions: RefCell::new(BTreeMap::new()),
             reduced_motion: Cell::new(false), motion_subscribers: RefCell::new(BTreeMap::new()),
-            background_blur_supported: Cell::new(false), blur_support_subscribers: RefCell::new(BTreeMap::new()),
+            background_blur_mode: Cell::new(BackgroundBlurMode::None),
+            blur_support_subscribers: RefCell::new(BTreeMap::new()),
+            blur_mode_subscribers: RefCell::new(BTreeMap::new()),
             layers: RefCell::new(BTreeMap::new()),
             popups: RefCell::new(BTreeMap::new()), windows: RefCell::new(BTreeMap::new()),
             blur_targets: RefCell::new(BTreeMap::new()),
@@ -260,6 +272,7 @@ impl Shell {
         self.subscriptions.borrow_mut().clear();
         self.motion_subscribers.borrow_mut().clear();
         self.blur_support_subscribers.borrow_mut().clear();
+        self.blur_mode_subscribers.borrow_mut().clear();
         self.lock_surfaces.borrow_mut().clear();
         self.lock_subscriptions.borrow_mut().clear();
         self.lock_command.take();
@@ -270,6 +283,7 @@ impl Shell {
         self.layers.borrow().len() + self.subscriptions.borrow().len()
             + self.motion_subscribers.borrow().len()
             + self.blur_support_subscribers.borrow().len()
+            + self.blur_mode_subscribers.borrow().len()
             + 2 * self.popups.borrow().len() + 2 * self.windows.borrow().len()
             + self.lock_surfaces.borrow().len() + self.lock_subscriptions.borrow().len()
     }
@@ -421,13 +435,26 @@ impl Shell {
         notify_preference(ctx, &self.motion_subscribers, reduced)
     }
 
-    pub(crate) fn seed_background_blur_supported(&self, supported: bool) {
-        self.background_blur_supported.set(supported);
+    pub(crate) fn seed_background_blur_mode(&self, mode: BackgroundBlurMode) {
+        self.background_blur_mode.set(mode);
     }
 
-    pub(crate) fn dispatch_background_blur_supported(&self, ctx: &Ctx<'_>, supported: bool) -> rquickjs::Result<()> {
-        self.background_blur_supported.set(supported);
-        notify_preference(ctx, &self.blur_support_subscribers, supported)
+    pub(crate) fn dispatch_background_blur_mode(&self, ctx: &Ctx<'_>, previous: BackgroundBlurMode) -> rquickjs::Result<()> {
+        let mode = self.background_blur_mode.get();
+        if mode != previous {
+            notify_preference(ctx, &self.blur_mode_subscribers, mode.as_str())?;
+            if mode.is_supported() != previous.is_supported() {
+                notify_preference(ctx, &self.blur_support_subscribers, mode.is_supported())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn blur_subscribers(&self, kind: BlurSubscriptionKind) -> &PreferenceSubscribers {
+        match kind {
+            BlurSubscriptionKind::Supported => &self.blur_support_subscribers,
+            BlurSubscriptionKind::Mode => &self.blur_mode_subscribers,
+        }
     }
 
     pub(crate) fn dispatch_monitors(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
@@ -537,24 +564,34 @@ impl Shell {
         }))?;
         let weak = Rc::downgrade(self);
         api.set("getBackgroundBlurSupported", Func::from(move |ctx: Ctx<'js>| -> rquickjs::Result<bool> {
-            Ok(owner(&weak, &ctx)?.background_blur_supported.get())
+            Ok(owner(&weak, &ctx)?.background_blur_mode.get().is_supported())
         }))?;
         let weak = Rc::downgrade(self);
-        api.set("subscribeBackgroundBlurSupported", Func::from(move |ctx: Ctx<'js>, callback: Function<'js>| {
-            let shell = owner(&weak, &ctx)?;
-            shell.require_creation(&ctx)?;
-            if shell.blur_support_subscribers.borrow().len() >= MAX_SUBSCRIPTIONS {
-                return Err(Exception::throw_range(&ctx, "background-blur subscription limit reached"));
-            }
-            let id = shell.id(&ctx)?;
-            shell.blur_support_subscribers.borrow_mut().insert(id, Persistent::save(&ctx, callback));
-            let weak = weak.clone();
-            Function::new(ctx, move || {
-                if let Some(shell) = weak.upgrade() {
-                    shell.blur_support_subscribers.borrow_mut().remove(&id);
-                }
-            })
+        api.set("getBackgroundBlurMode", Func::from(move |ctx: Ctx<'js>| -> rquickjs::Result<&'static str> {
+            Ok(owner(&weak, &ctx)?.background_blur_mode.get().as_str())
         }))?;
+        for (name, kind) in [
+            ("subscribeBackgroundBlurSupported", BlurSubscriptionKind::Supported),
+            ("subscribeBackgroundBlurMode", BlurSubscriptionKind::Mode),
+        ] {
+            let weak = Rc::downgrade(self);
+            api.set(name, Func::from(move |ctx: Ctx<'js>, callback: Function<'js>| {
+                let shell = owner(&weak, &ctx)?;
+                shell.require_creation(&ctx)?;
+                let mut subs = shell.blur_subscribers(kind).borrow_mut();
+                if subs.len() >= MAX_SUBSCRIPTIONS {
+                    return Err(Exception::throw_range(&ctx, "background-blur subscription limit reached"));
+                }
+                let id = shell.id(&ctx)?;
+                subs.insert(id, Persistent::save(&ctx, callback));
+                let weak = weak.clone();
+                Function::new(ctx, move || {
+                    if let Some(shell) = weak.upgrade() {
+                        shell.blur_subscribers(kind).borrow_mut().remove(&id);
+                    }
+                })
+            }))?;
+        }
         let weak = Rc::downgrade(self);
         api.set("openLayer", Func::from(move |ctx: Ctx<'js>, name: Value<'js>, data: Value<'js>, attach: Value<'js>| {
             let shell = owner(&weak, &ctx)?;

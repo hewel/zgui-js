@@ -1,6 +1,6 @@
 # niri blur shapes: client integration
 
-`WindowSurface`, `LayerSurface`, and `PopupSurface` use the existing `blurRegion` API. `getBackgroundBlurSupported()` is true for either blur protocol; it does not promise that the compositor's rules permit blur. `SessionLockSurface` never allocates blur objects.
+`WindowSurface`, `LayerSurface`, and `PopupSurface` use the existing `blurRegion` API. The reactive `getBackgroundBlurMode()` returns `"none" | "region" | "shape" | "unknown"`: no supported protocol, `ext_background_effect_v1` with `Capability::Blur`, `niri_blur_shape_v1`, or support reported by an older host that cannot identify the protocol. `getBackgroundBlurSupported()` is derived from the mode (`mode !== "none"`); neither getter promises that compositor settings allow blur. `SessionLockSurface` never allocates blur objects.
 
 ## Registry and wire contract
 
@@ -15,7 +15,9 @@ Bind `niri_blur_shape_manager_v1` at version 1 when available. Prefer it over `e
 | Surface |      2 | `add_rounded_rect`            | Append a shape to the pending list.                                                            |
 | Surface |      3 | `unset`                       | Remove the override on commit and allow fallback to ext blur or compositor rules.              |
 
-A surface request takes effect on `wl_surface.commit`. On first nonempty blur, bind lazily, send `clear`, then one `add_rounded_rect` per mask, then commit with the buffer. Thereafter an empty mask sends `clear`, not `unset`. An untouched surface never binds, leaving compositor rules in charge. For protocol changes, destroy the old surface object and stage its replacement in the same commit batch. Do not send either operation during registry dispatch or an unrelated shell input-region commit.
+A surface request takes effect on `wl_surface.commit`. To submit a nonempty shape mask, send `clear` followed by one `add_rounded_rect` per shape before committing the buffer. Before its first blur claim, an empty mask leaves the surface unbound on either protocol, so compositor rules remain in charge. After a claim (`blur_ever_claimed`), an empty mask sends `clear` on the shape protocol or a non-null, empty `wl_region` on the ext protocol. Destroy the temporary region immediately after `set_blur_region`; do not send `NULL` or `unset` for a clear. On Niri v26.04+, a previously claimed surface that commits an empty mask does not fall back to rule geometry while that mask is in force. This is not a cross-compositor guarantee.
+
+The claim survives protocol switches, manager withdrawal and reappearance, remaps, and failed presents. Retire the old object and stage its replacement in the same legitimate commit batch, not during registry dispatch or an unrelated shell input-region commit.
 
 ## Coordinates and opacity
 

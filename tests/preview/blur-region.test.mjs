@@ -537,11 +537,11 @@ test('input-pass-through gap remains non-clickable under blurRegion="full"', asy
   assert.equal(result.teardown?.clean, true, "failed hit-test run must still tear down cleanly");
 });
 
-test("getBackgroundBlurSupported defaults false, honors profile backgroundBlur, and reacts live to setBackgroundBlurSupported", async () => {
+test("blur mode reports live region/shape transitions and shape-only startup without duplicate support updates", async () => {
   const base = JSON.parse(await readFile(defaultProfile, "utf8"));
   const manifest = path.resolve(path.dirname(defaultProfile), base.fonts.manifest);
   const pureShellDefaultProfile = path.join(temp.dir, "pure-shell-blur-default.json");
-  const pureShellEnabledProfile = path.join(temp.dir, "pure-shell-blur-enabled.json");
+  const pureShellShapesProfile = path.join(temp.dir, "pure-shell-blur-shapes.json");
   const basePure = {
     ...base,
     pureShell: true,
@@ -556,7 +556,7 @@ test("getBackgroundBlurSupported defaults false, honors profile backgroundBlur, 
     },
   };
   await writeJson(pureShellDefaultProfile, basePure);
-  await writeJson(pureShellEnabledProfile, { ...basePure, backgroundBlur: true });
+  await writeJson(pureShellShapesProfile, { ...basePure, blurShapes: true });
 
   const shellBundle = await buildFixtureApp(
     path.join(temp.dir, "app-blur-cap"),
@@ -564,7 +564,9 @@ test("getBackgroundBlurSupported defaults false, honors profile backgroundBlur, 
     `
     import {
       LayerSurface,
-      createMemo,
+      createEffect,
+      createSignal,
+      getBackgroundBlurMode,
       getBackgroundBlurSupported,
       mountShellStylesheet,
       renderShell,
@@ -575,7 +577,10 @@ test("getBackgroundBlurSupported defaults false, honors profile backgroundBlur, 
     export function mount() {
       return renderShell(() => {
         mountShellStylesheet("reset", ":root { padding: 0; background-color: transparent; }");
-        const mode = createMemo(() => (getBackgroundBlurSupported() ? "glass" : "solid"));
+        const [supportObservations, setSupportObservations] = createSignal(0);
+        createEffect(getBackgroundBlurSupported, () => {
+          setSupportObservations(count => count + 1);
+        });
         return (
           <LayerSurface
             name="status-bar"
@@ -594,7 +599,8 @@ test("getBackgroundBlurSupported defaults false, honors profile backgroundBlur, 
                 backgroundColor: getBackgroundBlurSupported() ? "#38bdf880" : "#1e293b",
               }}
             >
-              <text testId="blur-mode">{mode()}</text>
+              <text testId="blur-mode">{getBackgroundBlurMode()}</text>
+              <text testId="blur-support-observations">{supportObservations()}</text>
             </box>
           </LayerSurface>
         );
@@ -604,7 +610,7 @@ test("getBackgroundBlurSupported defaults false, honors profile backgroundBlur, 
     { rawSource: true, capabilities: { shellSurfaces: true } },
   );
 
-  // 1. Default profile (backgroundBlur omitted -> false): live false -> true -> false.
+  // The same mounted shell sees none -> region -> shape -> region -> none.
   {
     const { out, result } = await runScenario({
       projectDir: temp.dir,
@@ -618,14 +624,27 @@ test("getBackgroundBlurSupported defaults false, honors profile backgroundBlur, 
         capture("initial-solid", "status-bar"),
         { id: "enable-blur", op: "setBackgroundBlurSupported", supported: true },
         capture("live-glass", "status-bar"),
+        { id: "enable-shapes", op: "setBlurShapesSupported", supported: true },
+        capture("live-shape", "status-bar"),
+        { id: "disable-shapes", op: "setBlurShapesSupported", supported: false },
+        capture("back-to-region", "status-bar"),
         { id: "disable-blur", op: "setBackgroundBlurSupported", supported: false },
         capture("fallback-solid", "status-bar"),
       ],
     });
     assert.equal(result.teardown?.clean, true, "default toggle run must tear down cleanly");
 
-    const solidTree = await readTree(out, "surfaces/status-bar/initial-solid");
-    assert.equal(getNode(solidTree, "blur-mode").text, "solid");
+    for (const [captureId, mode, observations] of [
+      ["initial-solid", "none", "1"],
+      ["live-glass", "region", "2"],
+      ["live-shape", "shape", "2"],
+      ["back-to-region", "region", "2"],
+      ["fallback-solid", "none", "3"],
+    ]) {
+      const tree = await readTree(out, `surfaces/status-bar/${captureId}`);
+      assert.equal(getNode(tree, "blur-mode").text, mode, captureId);
+      assert.equal(getNode(tree, "blur-support-observations").text, observations, captureId);
+    }
     const solidFrame = await readFrame(out, "surfaces/status-bar/initial-solid");
     assert.equal(solidFrame.blurRegion, "none");
     assert.equal(solidFrame.renderer.compositorTransparencyValidated, false);
@@ -634,8 +653,8 @@ test("getBackgroundBlurSupported defaults false, honors profile backgroundBlur, 
     );
     assert.equal(pixelAt(solidPng, 200, 30)[3], 255, "solid fallback must render opaque alpha");
 
-    const glassTree = await readTree(out, "surfaces/status-bar/live-glass");
-    assert.equal(getNode(glassTree, "blur-mode").text, "glass");
+    const shapeFrame = await readFrame(out, "surfaces/status-bar/live-shape");
+    assert.equal(shapeFrame.blurShapes, "full");
     const glassFrame = await readFrame(out, "surfaces/status-bar/live-glass");
     assert.equal(glassFrame.blurRegion, "full");
     assert.equal(glassFrame.renderer.compositorTransparencyValidated, false);
@@ -645,39 +664,37 @@ test("getBackgroundBlurSupported defaults false, honors profile backgroundBlur, 
       "glass mode must render translucent panel pixels",
     );
 
-    const fallbackTree = await readTree(out, "surfaces/status-bar/fallback-solid");
-    assert.equal(getNode(fallbackTree, "blur-mode").text, "solid");
     const fallbackFrame = await readFrame(out, "surfaces/status-bar/fallback-solid");
     assert.equal(fallbackFrame.blurRegion, "none");
     assert.equal(fallbackFrame.renderer.compositorTransparencyValidated, false);
   }
 
-  // 2. Profile with backgroundBlur: true starts directly in glass mode and falls back on toggle false.
+  // Shapes alone start in shape mode, and removing them switches directly to none.
   {
     const { out, result } = await runScenario({
       projectDir: temp.dir,
       bundle: shellBundle,
-      profile: pureShellEnabledProfile,
+      profile: pureShellShapesProfile,
       name: "blur-capability-profile-enabled",
       requiredCapabilities: ["pixels", "capture.transparent", "surface.multiple"],
       assertEmptyResources: true,
       steps: [
         { id: "outputs", op: "monitors.set", monitors: [monitor] },
         capture("initial-glass", "status-bar"),
-        { id: "withdraw-blur", op: "setBackgroundBlurSupported", supported: false },
+        { id: "withdraw-blur", op: "setBlurShapesSupported", supported: false },
         capture("withdrawn-solid", "status-bar"),
       ],
     });
-    assert.equal(result.teardown?.clean, true, "profile-enabled run must tear down cleanly");
+    assert.equal(result.teardown?.clean, true, "shape-only run must tear down cleanly");
 
     const initTree = await readTree(out, "surfaces/status-bar/initial-glass");
-    assert.equal(getNode(initTree, "blur-mode").text, "glass");
+    assert.equal(getNode(initTree, "blur-mode").text, "shape");
     const initFrame = await readFrame(out, "surfaces/status-bar/initial-glass");
-    assert.equal(initFrame.blurRegion, "full");
+    assert.equal(initFrame.blurShapes, "full");
     assert.equal(initFrame.renderer.compositorTransparencyValidated, false);
 
     const withdrawnTree = await readTree(out, "surfaces/status-bar/withdrawn-solid");
-    assert.equal(getNode(withdrawnTree, "blur-mode").text, "solid");
+    assert.equal(getNode(withdrawnTree, "blur-mode").text, "none");
     const withdrawnFrame = await readFrame(out, "surfaces/status-bar/withdrawn-solid");
     assert.equal(withdrawnFrame.blurRegion, "none");
   }

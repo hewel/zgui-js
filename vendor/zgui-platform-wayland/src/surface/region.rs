@@ -57,7 +57,7 @@ pub(crate) enum CommittedBlurSnapshot {
 #[derive(Debug)]
 pub(crate) struct BlurBeforePresent {
     pub(crate) desired: Option<OwnedBlurRegion>,
-    pub(crate) niri_ever_bound: bool,
+    pub(crate) blur_ever_claimed: bool,
 }
 
 /// Normalizes a [`BlurRegion`] into owned validated intent, dropping non-finite, non-positive,

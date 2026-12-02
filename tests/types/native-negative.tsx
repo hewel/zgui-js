@@ -1,4 +1,4 @@
-import { Image, LayerSurface, PopupSurface, SessionLockSurface, TextField, TextArea, WindowSurface, createCanvasScene, createProjection, createSpring, createStore, getBackgroundBlurSupported, getSessionGeneration, reconcile, renderApp, renderShell, requestSessionLock, useMonitors } from "@hewel/zgui";
+import { Image, LayerSurface, PopupSurface, SessionLockSurface, TextField, TextArea, WindowSurface, createCanvasScene, createProjection, createSpring, createStore, getBackgroundBlurMode, getBackgroundBlurSupported, getSessionGeneration, reconcile, renderApp, renderShell, requestSessionLock, useMonitors } from "@hewel/zgui";
 import type { BlurRegion, BlurRegionNodes, NativeElementProps, NativeNode } from "@hewel/zgui";
 import {
   headingToward,
@@ -219,6 +219,11 @@ void <LayerSurface name="panel" geometryInsets={28} />;
 void <PopupSurface name="menu" parent="panel" anchorNode={fabricated} width={10} geometryInsets={{ inlineStart: 12 }} />;
 // @ts-expect-error getBackgroundBlurSupported is read-only and accepts no arguments.
 getBackgroundBlurSupported(true);
+// @ts-expect-error getBackgroundBlurMode is read-only and accepts no arguments.
+getBackgroundBlurMode("region");
+// @ts-expect-error Callers must allow unknown when an older host reports support.
+const knownBlurMode: "none" | "region" | "shape" = getBackgroundBlurMode();
+void knownBlurMode;
 const negSpring = createSpring(() => 0);
 // @ts-expect-error initial is mount-only and rejected by configure().
 negSpring.configure({ initial: 0 });

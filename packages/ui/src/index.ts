@@ -78,6 +78,7 @@ export {
   clearDocumentSelection,
   createCanvasScene,
   focus,
+  getBackgroundBlurMode,
   getBackgroundBlurSupported,
   getDocumentSelection,
   getLayoutMetrics,
@@ -102,6 +103,7 @@ export {
   setTransformOverride,
   trapFocus,
 } from "./nodes.js";
+export type { BackgroundBlurMode } from "./nodes.js";
 export { Portal } from "./portal.js";
 export type { PortalProps } from "./portal.js";
 export { Button } from "./button.js";

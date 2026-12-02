@@ -71,10 +71,11 @@ enum Scenario {
     NiriDualHandover,
     NiriPopupRetirement,
     NiriZeroSurfaceWakes,
+    EmptyClaimLifecycle,
 }
 
 impl Scenario {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::ManagerWithBlur,
         Self::AbsentManager,
         Self::ZeroFlagsManager,
@@ -86,6 +87,7 @@ impl Scenario {
         Self::NiriDualHandover,
         Self::NiriPopupRetirement,
         Self::NiriZeroSurfaceWakes,
+        Self::EmptyClaimLifecycle,
     ];
 
     fn name(self) -> &'static str {
@@ -101,6 +103,7 @@ impl Scenario {
             Self::NiriDualHandover => "niri-dual-handover",
             Self::NiriPopupRetirement => "niri-popup-retirement",
             Self::NiriZeroSurfaceWakes => "niri-zero-surface-wakes",
+            Self::EmptyClaimLifecycle => "empty-claim-lifecycle",
         }
     }
 
@@ -122,7 +125,7 @@ fn background_effect_protocol_on_the_wire() {
             .expect("known scenario");
         let mut app =
             WaylandApp::new(Client::new(scenario)).expect("connect to the protocol fixture");
-        if matches!(scenario, Scenario::FrameSynchronousHandover | Scenario::NiriLifecycle | Scenario::NiriDualHandover) {
+        if matches!(scenario, Scenario::FrameSynchronousHandover | Scenario::NiriLifecycle | Scenario::NiriDualHandover | Scenario::EmptyClaimLifecycle) {
             let conn = app.connection().clone();
             let lookup = app.wl_surface_lookup();
             app.handler_mut().attach_shm_helper(conn, Box::new(lookup));
@@ -459,6 +462,38 @@ impl Client {
             _ => {}
         }
     }
+
+    fn empty_claim_redraw(&mut self, cx: &dyn PlatformCx, id: SurfaceId, event: SurfaceEvent) {
+        let surface = self.primary.as_ref().expect("primary").clone();
+        if surface.id() != id || !matches!(event, SurfaceEvent::RedrawRequested) {
+            return;
+        }
+        let caps = cx.capabilities();
+        match self.stage {
+            0 => {
+                // Shapes cannot claim the binary protocol before any mask has been presented.
+                surface.stage_blur_region_for_present(BlurRegion::Shapes(&[SHAPE]));
+                self.draw_shm(&surface, 200, 40);
+            }
+            1 | 5 if !caps.supports_blur_shapes => {
+                // Roll back a first claim, or a failed replacement of an already empty mask.
+                surface.stage_blur_region_for_present(BlurRegion::Full);
+                surface.pre_present_frame(Size::new(200, 40), 1.0);
+                surface.rollback_unpresented_blur();
+            }
+            2 => {
+                surface.stage_blur_region_for_present(BlurRegion::Full);
+                self.draw_shm(&surface, 200, 40);
+            }
+            3 => surface.apply_idle_blur_region(BlurRegion::None),
+            4 if caps.supports_blur_shapes => self.draw_shm(&surface, 200, 40),
+            6 if !caps.supports_background_blur => self.draw_shm(&surface, 200, 40),
+            7 if caps.supports_background_blur => self.draw_shm(&surface, 200, 40),
+            9 => self.draw_shm(&surface, 200, 40),
+            _ => return,
+        }
+        self.stage += 10;
+    }
 }
 
 impl AppHandler for Client {
@@ -522,6 +557,7 @@ impl AppHandler for Client {
                 assert!(layer.prefers_blur_shapes());
                 self.primary = Some(layer);
             }
+            Scenario::EmptyClaimLifecycle => self.primary = Some(open_layer(cx, 200.0, 40.0)),
         }
     }
 
@@ -536,7 +572,7 @@ impl AppHandler for Client {
                             // Compositor sent a resize while Full is active: Full must survive resize!
                             assert_eq!(size.width.0, 400.0);
                             self.stage = 3;
-                            // Clear blur on idle surface -> must send set_blur_region(None) + commit!
+                            // Clear blur on the idle surface with a non-null empty region.
                             primary.set_blur_region(BlurRegion::None);
                         }
                     } else if matches!(event, SurfaceEvent::RedrawRequested) {
@@ -637,6 +673,7 @@ impl AppHandler for Client {
                 self.niri_lifecycle(id, event);
             }
             Scenario::NiriDualHandover => self.niri_dual_handover(id, event),
+            Scenario::EmptyClaimLifecycle => self.empty_claim_redraw(cx, id, event),
             Scenario::FrameSynchronousHandover => {
                 let primary = self.primary.as_ref().expect("primary").clone();
                 if id == primary.id() && matches!(event, SurfaceEvent::RedrawRequested) {
@@ -728,6 +765,16 @@ impl AppHandler for Client {
             self.app_work_wakes
                 .push(cx.capabilities().supports_background_blur);
             self.shape_wakes.push(cx.capabilities().supports_blur_shapes);
+            if self.scenario == Scenario::EmptyClaimLifecycle {
+                self.stage = match (self.stage, cx.capabilities().supports_background_blur) {
+                    (13, true) => 4, // ext -> shape
+                    (14, true) => 5, // shape -> ext
+                    (15, false) => 6, // ext withdrawn
+                    (16, true) => 7, // ext restored
+                    _ => return,
+                };
+                self.primary.as_ref().expect("primary").request_redraw();
+            }
             if self.scenario.zero_surfaces() && self.app_work_wakes.len() == 4
             {
                 self.done = true;
@@ -858,6 +905,25 @@ impl AppHandler for Client {
                     _ => return,
                 };
                 self.primary.as_ref().expect("primary").request_redraw();
+            }
+            Scenario::EmptyClaimLifecycle => {
+                let surface = self.primary.as_ref().expect("primary");
+                match self.stage {
+                    10..=12 => {
+                        self.stage -= 9;
+                        surface.request_redraw();
+                    }
+                    17 => {
+                        surface.set_visible(false);
+                        self.stage = 9;
+                        surface.set_visible(true);
+                    }
+                    19 => {
+                        self.done = true;
+                        cx.request_exit();
+                    }
+                    _ => {}
+                }
             }
             Scenario::NiriDualHandover if self.stage == 5 => {
                 self.done = true;
@@ -1191,7 +1257,8 @@ impl Compositor {
                     Object::EffectManager(GLOBAL_EFFECT_1) => match self.scenario {
                         Scenario::ManagerWithBlur
                         | Scenario::EarlyPopupRetirement
-                        | Scenario::FrameSynchronousHandover | Scenario::NiriDualHandover => {
+                        | Scenario::FrameSynchronousHandover | Scenario::NiriDualHandover
+                        | Scenario::EmptyClaimLifecycle => {
                             self.event(bound, 0, &words(&[1])); // Capability::Blur
                         }
                         Scenario::ZeroFlagsManager => {
@@ -1362,13 +1429,14 @@ impl Compositor {
             (Object::EffectSurface(wl), 0) => {
                 self.destroy_log.push((id, "effect_surface", wl));
                 self.objects.remove(&id);
+                self.pending_blur.insert(wl, None);
             }
             (Object::EffectSurface(wl), 1) => {
                 let region_id = arg(0);
                 let blur = if region_id == 0 {
                     CommittedBlur::None
                 } else {
-                    let rects = self.regions.get(&region_id).cloned().unwrap_or_default();
+                    let rects = self.regions[&region_id].clone();
                     CommittedBlur::Rects(rects)
                 };
                 self.pending_blur.insert(wl, Some(blur));
@@ -1418,17 +1486,22 @@ impl Compositor {
             return;
         }
 
-        if let Some(blur) = self.pending_blur.remove(&wl).flatten() {
-            // Every temporary wl_region used for blur must already be destroyed before commit.
-            for &reg in self.regions.keys() {
-                assert!(
-                    self.destroyed_regions.contains(&reg),
-                    "{:?}: temporary wl_region {reg} was not destroyed before commit",
-                    self.scenario
-                );
+        match self.pending_blur.remove(&wl) {
+            Some(Some(blur)) => {
+                for &reg in self.regions.keys() {
+                    assert!(
+                        self.destroyed_regions.contains(&reg),
+                        "{:?}: temporary wl_region {reg} was not destroyed before commit",
+                        self.scenario
+                    );
+                }
+                self.effective_blur.insert(wl, blur.clone());
+                self.committed_blurs.entry(wl).or_default().push(blur);
             }
-            self.effective_blur.insert(wl, blur.clone());
-            self.committed_blurs.entry(wl).or_default().push(blur);
+            Some(None) => {
+                self.effective_blur.remove(&wl);
+            }
+            None => {}
         }
         if let Some(pending) = self.niri_pending.remove(&wl) {
             if let Some(shapes) = pending {
@@ -1625,6 +1698,9 @@ impl Compositor {
                         }
                         _ => {}
                     }
+                } else if Some(wl) == popup && popup_commits == 1 {
+                    assert!(!self.effect_for_surface.contains_key(&wl),
+                        "untouched popup must not bind or send a NULL or empty region");
                 } else if Some(wl) == popup && self.phase == 1 && popup_commits == 2 {
                     // Popup bootstrap + resized buffer both committed -> trigger idle primary update.
                     self.phase = 2;
@@ -1633,6 +1709,7 @@ impl Compositor {
             }
             Scenario::NiriLifecycle => self.advance_niri_lifecycle(wl),
             Scenario::NiriDualHandover => self.advance_niri_dual(wl),
+            Scenario::EmptyClaimLifecycle => self.advance_empty_claim(wl),
             Scenario::AbsentManager
             | Scenario::ZeroFlagsManager
             | Scenario::ZeroSurfaceCapabilityWakes | Scenario::NiriZeroSurfaceWakes => {}
@@ -1697,7 +1774,7 @@ impl Compositor {
                     Some(&vec![
                         CommittedBlur::Rects(vec![[-3, 3, 11, 9], [40, 5, 20, 12]]),
                         CommittedBlur::Rects(vec![[0, 0, i32::MAX, i32::MAX]]),
-                        CommittedBlur::None,
+                        CommittedBlur::Rects(vec![]),
                     ]),
                     "primary must commit outward-rounded rects, full (surviving resize), then clear"
                 );
@@ -1835,7 +1912,7 @@ impl Compositor {
                 );
                 assert!(!primary_commits[3].attached_this_commit);
                 assert_eq!(primary_commits[3].buffer_id, 0);
-                assert_eq!(primary_commits[3].effective_blur, CommittedBlur::None);
+                assert_eq!(primary_commits[3].effective_blur, CommittedBlur::Rects(vec![]));
 
                 // Popup: commit 1 is auto-height bootstrap buffer with NO blur, commit 2 is resized
                 // buffer with accurate mask + updated xdg_surface.set_window_geometry.
@@ -1873,6 +1950,7 @@ impl Compositor {
                 assert_eq!(self.niri_creations.iter().map(|&(global, _, _)| global).collect::<Vec<_>>(),
                     [GLOBAL_NIRI_1, GLOBAL_NIRI_2, GLOBAL_NIRI_3]);
             }
+            Scenario::EmptyClaimLifecycle => assert_eq!(self.phase, 11),
             Scenario::NiriPopupRetirement => {
                 let (_, first, first_wl) = self.niri_creations[0];
                 let (_, _, second_wl) = self.niri_creations[1];
@@ -1941,7 +2019,8 @@ impl Compositor {
             }
             2 if attached => {
                 assert_eq!(shapes, None);
-                assert!(self.effect_creations.is_empty(), "stale shapes must not project to ext");
+                assert_eq!(self.effective_blur[&wl], CommittedBlur::Rects(vec![]),
+                    "stale shapes must clear ext without projecting their bounds");
             }
             3 if attached => {
                 assert_eq!(self.effective_blur[&wl], CommittedBlur::Rects(vec![[6, 8, 30, 16]]));
@@ -1957,6 +2036,77 @@ impl Compositor {
                 self.nudge_client();
             }
             _ => return,
+        }
+        self.phase += 1;
+    }
+
+    fn advance_empty_claim(&mut self, wl: u32) {
+        let commit = self.commit_log.last().expect("recorded commit");
+        let ext = self.effective_blur.get(&wl);
+        let shape = self.niri_effective.get(&wl).map(Vec::as_slice);
+        let empty = Some(&CommittedBlur::Rects(vec![]));
+        let attached = commit.attached_this_commit;
+        match self.phase {
+            0 => {
+                assert!(attached);
+                assert_eq!(ext, None);
+                assert!(self.effect_creations.is_empty(), "untouched ext surface must not bind");
+                self.nudge_client();
+            }
+            1 => {
+                assert!(!attached);
+                assert_eq!(ext, None, "failed first claim must not leave an empty override");
+                self.nudge_client();
+            }
+            2 => {
+                assert!(attached);
+                assert_eq!(ext, Some(&CommittedBlur::Rects(vec![[0, 0, i32::MAX, i32::MAX]])));
+                self.nudge_client();
+            }
+            3 => {
+                assert!(!attached);
+                assert_eq!(ext, empty);
+                self.global(GLOBAL_NIRI_1, NIRI_INTERFACE, 1);
+            }
+            4 => {
+                assert!(attached, "registry dispatch must not commit before the shape frame");
+                assert_eq!(ext, None);
+                assert_eq!(shape, Some(&[][..]));
+                self.event(self.registry, 1, &words(&[GLOBAL_NIRI_1]));
+            }
+            5 => {
+                assert!(!attached);
+                assert_eq!(shape, None);
+                assert_eq!(ext, empty, "failed ext present must restore the cleared shape mask");
+                self.event(self.registry, 1, &words(&[GLOBAL_EFFECT_1]));
+            }
+            6 => {
+                assert!(attached, "registry withdrawal must not commit before the next frame");
+                assert_eq!(ext, None);
+                self.global(GLOBAL_EFFECT_2, "ext_background_effect_manager_v1", 1);
+            }
+            7 => {
+                assert!(attached, "registry reappearance must not commit before the next frame");
+                assert_eq!(ext, empty);
+                self.nudge_client();
+            }
+            8 => {
+                assert!(!attached);
+                assert_eq!(ext, empty);
+                // A remap must explicitly resubmit its mask, not rely on old compositor state.
+                self.effective_blur.remove(&wl);
+            }
+            9 => {
+                assert!(!attached);
+                assert_eq!(ext, empty, "remap must resubmit the empty region");
+                self.send_initial_configure(wl);
+            }
+            10 => {
+                assert!(attached);
+                assert_eq!(ext, empty);
+                self.nudge_client();
+            }
+            _ => panic!("unexpected commit after the remap frame"),
         }
         self.phase += 1;
     }

@@ -35,7 +35,7 @@ use ui_bridge::{
 use window_control::{WindowCommand, WindowControls, WindowState};
 use zgui::{
     app::Fonts,
-    platform::{SessionLockState, Surface, SurfaceId, WakeReason, Waker},
+    platform::{BackgroundBlurMode, SessionLockState, Surface, SurfaceId, WakeReason, Waker},
     runtime::{AppTimers, ImageBlobs},
     view::DocumentId,
 };
@@ -680,7 +680,7 @@ pub(crate) struct Session {
     retirement_reported: Cell<bool>,
     policy: SessionPolicy,
     reduced_motion: Cell<bool>,
-    background_blur_supported: Cell<bool>,
+    background_blur_mode: Cell<BackgroundBlurMode>,
     checkpoint_cursor: Cell<usize>,
     phase0_cursor: Cell<bool>,
     waker: Arc<dyn Waker>,
@@ -905,7 +905,7 @@ impl Session {
                     let options = ui_bridge::BridgeOptions {
                         strict_styles: policy.strict_rejections,
                         reduced_motion: initial_reduced_motion,
-                        background_blur_supported: false,
+                        background_blur_mode: BackgroundBlurMode::None,
                         defer_stylesheet_install: true,
                     };
                     let region = Rc::new(Self::build_region(
@@ -1039,7 +1039,7 @@ impl Session {
                 retired: RefCell::new(None),
                 policy,
                 reduced_motion: Cell::new(initial_reduced_motion),
-                background_blur_supported: Cell::new(false),
+                background_blur_mode: Cell::new(BackgroundBlurMode::None),
                 checkpoint_cursor: Cell::new(0),
                 phase0_cursor: Cell::new(false),
                 waker,
@@ -1377,16 +1377,17 @@ impl Session {
 
     /// Synchronize live compositor background-blur capability into the shell bridge and all live
     /// document bridges.
-    pub(crate) fn update_background_blur_supported(&self, supported: bool) -> Result<bool> {
-        if self.shutdown_started.get() || self.background_blur_supported.get() == supported {
+    pub(crate) fn update_background_blur_mode(&self, mode: BackgroundBlurMode) -> Result<bool> {
+        let previous = self.background_blur_mode.get();
+        if self.shutdown_started.get() || previous == mode {
             return Ok(false);
         }
-        self.background_blur_supported.set(supported);
-        self.shell.seed_background_blur_supported(supported);
+        self.background_blur_mode.set(mode);
+        self.shell.seed_background_blur_mode(mode);
+        for owned in self.primary.iter().chain(self.layers.borrow().values()) {
+            owned.bridge.seed_background_blur_mode(mode);
+        }
         if !self.mount_started.get() {
-            for owned in self.primary.iter().chain(self.layers.borrow().values()) {
-                owned.bridge.seed_background_blur_supported(supported);
-            }
             return Ok(false);
         }
         let mut engine = self.engine.borrow_mut();
@@ -1399,12 +1400,9 @@ impl Session {
             .collect();
         let result = self.bridges.run(engine.turn(), |js| {
             js.with_context(|ctx| {
-                self.shell
-                    .dispatch_background_blur_supported(&ctx, supported)?;
+                self.shell.dispatch_background_blur_mode(&ctx, previous)?;
                 for owned in &regions {
-                    owned
-                        .bridge
-                        .set_background_blur_supported(&ctx, supported)?;
+                    owned.bridge.dispatch_background_blur_mode(&ctx, previous)?;
                 }
                 Ok(())
             })
@@ -1532,7 +1530,7 @@ impl Session {
         let options = ui_bridge::BridgeOptions {
             strict_styles: self.policy.strict_rejections,
             reduced_motion: self.reduced_motion.get(),
-            background_blur_supported: self.background_blur_supported.get(),
+            background_blur_mode: self.background_blur_mode.get(),
             defer_stylesheet_install: true,
         };
         let is_lock = lock_claim.is_some();
@@ -2746,7 +2744,8 @@ impl Session {
             let bridge = &owned.bridge;
             counts.nodes += bridge.live_count();
             counts.wrappers += bridge.wrapper_count();
-            counts.callbacks += bridge.callback_count() + bridge.caps_lock_subscriber_count();
+            counts.callbacks += bridge.callback_count()
+                + bridge.caps_lock_subscriber_count() + bridge.background_blur_subscriber_count();
             counts.focus_traps += bridge.focus_trap_count();
             counts.scroll_locks += bridge.scroll_lock_count();
             counts.canvas_scenes += bridge.canvas_scene_count();

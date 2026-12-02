@@ -33,6 +33,7 @@ import {
   useContext,
   useMonitors,
   focus,
+  getBackgroundBlurMode,
   getBackgroundBlurSupported,
   getReducedMotion,
   getSelection,
@@ -73,6 +74,7 @@ import {
 } from "@hewel/zgui";
 import type {
   ActivationTokenOptions,
+  BackgroundBlurMode,
   BlurRegion,
   BlurRegionNodes,
   CanvasCommand,
@@ -1010,6 +1012,9 @@ const scalarInsets: SurfaceInsets = 28;
 const edgeInsets: SurfaceInsets = { top: 12, right: 24, bottom: 32 };
 const blurSupported: boolean = getBackgroundBlurSupported();
 void blurSupported;
+const blurMode: BackgroundBlurMode = getBackgroundBlurMode();
+const blurModeLiteral: "none" | "region" | "shape" | "unknown" = blurMode;
+void blurModeLiteral;
 void (
   <PopupSurface
     name="shadow-scalar"

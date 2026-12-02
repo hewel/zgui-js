@@ -480,6 +480,16 @@ mod tests {
         assert_eq!(serde_json::to_value(enabled).unwrap()["blurShapes"], true);
     }
 
+    #[test]
+    fn shipped_default_profile_keeps_its_digest() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/profiles/default.json");
+        let profile = load(&path, &Overrides::default()).expect("load shipped default profile");
+        assert_eq!(
+            profile.digest,
+            "646b427d222d120b2912c87a30036073ebfac84a77fcf25ae600d783ec7ef2a5",
+        );
+    }
+
     fn default_profile() -> Profile {
         serde_json::from_str(include_str!("../../../../preview/profiles/default.json")).unwrap()
     }
