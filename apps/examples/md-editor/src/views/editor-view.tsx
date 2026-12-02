@@ -1,4 +1,12 @@
-import { For, Show, createDelay, createMemo, createSignal, observeGeometry } from "@hewel/zgui";
+import {
+  For,
+  Show,
+  createDelay,
+  createMemo,
+  createSignal,
+  observeGeometry,
+  scrollTo,
+} from "@hewel/zgui";
 import type { NativeNode, NativeScrollPosition, NativeValueEvent } from "@hewel/zgui";
 import {
   Badge,
@@ -372,6 +380,7 @@ export function EditorView() {
                           tabIndex={0}
                           data-active={studio.activeDoc().id === doc.id ? "true" : "false"}
                           onClick={() => {
+                            if (studio.viewMode() !== "editor") scrollTo(scrollEl, { top: 0 });
                             studio.setActiveDocId(doc.id);
                             studio.setStatusMsg(`Switched to "${doc.title}"`);
                           }}
@@ -453,6 +462,7 @@ export function EditorView() {
                     <MarkdownPreview
                       blocks={studio.parsedResult().parsed.blocks}
                       fontSize={studio.fontSize}
+                      dark={() => studio.scheme() === "dark"}
                       pipelineImg={studio.pipelineImg}
                       pastedImg={studio.pastedImg}
                       highlightedLine={studio.highlightedLine}

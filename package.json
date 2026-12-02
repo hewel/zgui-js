@@ -39,6 +39,7 @@
     "build": "bun packages/cli/src/cli.ts build",
     "dev": "bun packages/cli/src/cli.ts dev",
     "preview": "bun packages/cli/src/cli.ts preview",
+    "dev:md-flowchart": "bun packages/cli/src/cli.ts dev --app md-editor -- --flowchart",
     "package": "bun packages/cli/src/cli.ts package",
     "doctor": "bun packages/cli/src/cli.ts doctor",
     "inspect": "bun packages/cli/src/cli.ts inspect",

@@ -1,7 +1,8 @@
-import { For, Image, Show } from "@hewel/zgui";
+import { For, Image, Show, untrack } from "@hewel/zgui";
 import type { NativeNode } from "@hewel/zgui";
 import { Badge, Button, Checkbox } from "@hewel/zgui/components";
 import type { BlockNode, CalloutKind, InlineNode } from "./markdown.js";
+import { MermaidPreview } from "./mermaid-preview.js";
 
 const CALLOUT_LABELS: Record<CalloutKind, string> = {
   NOTE: "Note",
@@ -47,9 +48,15 @@ function renderInlines(
   });
 }
 
+function previewBlockKey(block: BlockNode) {
+  // Keep unchanged diagrams alive when edits elsewhere rebuild the parsed document.
+  return block.kind === "code" && block.lang === "mermaid" && block.code ? block.code : block;
+}
+
 export function MarkdownPreview(props: {
   blocks: readonly BlockNode[];
   fontSize: () => number;
+  dark: () => boolean;
   pipelineImg: () => string | null;
   pastedImg: () => string | null;
   highlightedLine: () => number | null;
@@ -86,8 +93,9 @@ export function MarkdownPreview(props: {
         )}
       </Show>
 
-      <For each={props.blocks}>
-        {(block, blockIdx) => {
+      <For each={props.blocks} keyed={previewBlockKey}>
+        {(item, blockIdx) => {
+          const block = untrack(item);
           if (block.kind === "heading") {
             return (
               <box
@@ -127,8 +135,12 @@ export function MarkdownPreview(props: {
           }
 
           if (block.kind === "code") {
-            return (
-              <column class="md-code-block">
+            const isMermaid = block.lang === "mermaid";
+            const renderCode = () => (
+              <column
+                class="md-code-block"
+                testId={isMermaid ? `mermaid-fallback-${blockIdx()}` : undefined}
+              >
                 <row class="md-code-header">
                   <row style={{ gap: "8px", "align-items": "center" }}>
                     <Badge variant="secondary">{block.lang}</Badge>
@@ -156,6 +168,13 @@ export function MarkdownPreview(props: {
                   ))}
                 </column>
               </column>
+            );
+            return isMermaid ? (
+              <MermaidPreview source={block.code} dark={props.dark} index={blockIdx}>
+                {renderCode()}
+              </MermaidPreview>
+            ) : (
+              renderCode()
             );
           }
 

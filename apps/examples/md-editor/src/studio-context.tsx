@@ -19,6 +19,7 @@ import type { ColorScheme, ThemePreset, TreeNodeData } from "@hewel/zgui/compone
 import {
   createHostQuery,
   createKvState,
+  getInitialActivation,
   readClipboardImage,
   registerImageBytes,
   writeClipboardText,
@@ -26,7 +27,13 @@ import {
 import type { BookmarkInfo, ImageHandle, WatchEvent } from "@hewel/zgui-services";
 import { buildOutlineTree, parseMarkdown, toggleTaskAtLine } from "./markdown.js";
 import type { OutlineNodeMeta, ParsedDocument } from "./markdown.js";
-import { INITIAL_DOCS, buildPipelineSvg, buildStressMarkdown, encodeUtf8Bytes } from "./samples.js";
+import {
+  FLOWCHART_DOC_ID,
+  INITIAL_DOCS,
+  buildPipelineSvg,
+  buildStressMarkdown,
+  encodeUtf8Bytes,
+} from "./samples.js";
 import type { MarkdownDoc } from "./samples.js";
 import {
   DEFAULT_PREFS,
@@ -163,7 +170,9 @@ export function createStudioState(): StudioState {
   const [viewMode, setViewMode] = createSignal<ViewMode>("split");
 
   const [docs, setDocs] = createSignal<readonly MarkdownDoc[]>(INITIAL_DOCS);
-  const [activeDocId, setActiveDocId] = createSignal<string>(INITIAL_DOCS[0]!.id);
+  const [activeDocId, setActiveDocId] = createSignal<string>(
+    getInitialActivation().args.includes("--flowchart") ? FLOWCHART_DOC_ID : INITIAL_DOCS[0]!.id,
+  );
   const [workspaceName, setWorkspaceName] = createSignal<string | null>(null);
   const [workspaceTree, setWorkspaceTree] = createSignal<
     readonly TreeNodeData<WorkspaceNodeMeta>[]

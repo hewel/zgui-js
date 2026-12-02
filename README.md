@@ -108,6 +108,7 @@ Useful repository workflows:
 ```sh
 bun run doctor                     # check Bun, zgui-host ABI, Wayland, Vulkan, XDG portal, tsrs, oxlint
 bun run dev --app md-editor        # build & open Markdown Studio with async tsrs + CSS-only live reload
+bun run dev:md-flowchart           # open the editable Mermaid sample; text and vectors draw directly in the window
 bun run build --app counter --bytecode
 bun run package --app md-editor --bytecode --out target/md-editor-pkg
 bun run inspect --ui --socket /tmp/app.inspect.sock

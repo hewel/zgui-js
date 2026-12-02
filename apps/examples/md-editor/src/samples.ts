@@ -8,6 +8,8 @@ export interface MarkdownDoc {
   readonly dirty?: boolean | undefined;
 }
 
+export const FLOWCHART_DOC_ID = "flowchart";
+
 export const INITIAL_DOCS: readonly MarkdownDoc[] = [
   {
     id: "guide",
@@ -52,6 +54,26 @@ export function LiveCounter() {
 | 样式系统 | Stylo + Lightning CSS | CSS Modules + CSS 变量主题 |
 | 响应式层 | Solid 2.0.1 | 细粒度更新 + QuickJS-NG |
 | 渲染后端 | wgpu + Vello | GPU 加速 + 抗锯齿矢量 |
+`,
+  },
+  {
+    id: FLOWCHART_DOC_ID,
+    title: "Live Mermaid Flowchart",
+    badge: "Mermaid",
+    source: "builtin",
+    content: `# Live Mermaid Flowchart
+
+\`\`\`mermaid
+flowchart TD
+  Start[收到请求] --> Check{资料齐全?}
+  Check -->|齐全| Auto[自动审核]
+  Check -->|缺失| Manual[人工补录]
+  Auto --> Log[记录结果]
+  Manual --> Log
+  Log -->|需要复查| Check
+\`\`\`
+
+Edit a node or edge label in the source pane to redraw the flowchart. Unsupported Mermaid syntax stays visible as a code block.
 `,
   },
   {

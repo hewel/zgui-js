@@ -6,7 +6,6 @@
   overflow: hidden;
   background-color: var(--zui-color-background);
   color: var(--zui-color-foreground);
-  font-family: var(--zui-type-family-sans);
   font-size: var(--zui-type-size-sm);
 }
 
@@ -482,6 +481,65 @@
   display: block;
   width: 100%;
   aspect-ratio: 640 / 150;
+}
+
+.md-mermaid-viewport {
+  align-self: center;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.md-mermaid-scene {
+  position: relative;
+  background-color: #f8fafc;
+  color: #172437;
+}
+
+.md-mermaid-scene[data-dark="true"] {
+  background-color: #131d2b;
+  color: #eef5ff;
+}
+
+.md-mermaid-probe {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 224px;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+}
+
+.md-mermaid-vector {
+  display: block;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.md-mermaid-label {
+  display: block;
+  position: absolute;
+  top: 0;
+  left: 0;
+  /* Keep the intrinsic width: measured geometry can round fractional glyph advances down. */
+  width: max-content;
+  max-width: 224px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  text-align: center;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 20px;
+}
+
+.md-mermaid-label[data-edge="true"] {
+  max-width: 176px;
+  font-size: 12px;
+  line-height: 18px;
 }
 
 .md-image-fallback {

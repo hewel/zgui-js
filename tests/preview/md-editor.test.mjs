@@ -456,3 +456,42 @@ test(
     assert.equal(result.teardown?.clean, true);
   },
 );
+
+test("Mermaid fences redraw native geometry and labels when edited, without an image service", async () => {
+  const replaceSource = source => [
+    click("md-source-editor"),
+    key({ character: "a" }, ["Control"]),
+    commitText(source),
+    advance(300),
+  ];
+  const { out } = await runScenario({
+    projectDir: temp.dir,
+    bundle,
+    profile: functionalProfile,
+    fixture: fixturePath,
+    name: "mermaid-native",
+    width: 1320,
+    height: 820,
+    scale: 2,
+    requiredCapabilities: CAPS,
+    steps: [
+      advance(32),
+      click("doc-flowchart"),
+      advance(300),
+      check("mermaid-vector-1", "exists", true),
+      capture("flowchart"),
+      ...replaceSource("```mermaid\nflowchart LR\nA[输入] -->|保存| B[完成]\n```"),
+      check("mermaid-vector-0", "exists", true),
+      capture("edited"),
+      ...replaceSource("```mermaid\nsequenceDiagram\nAlice->>Bob: Hello\n```"),
+      check("mermaid-vector-0", "exists", false),
+      check("mermaid-fallback-0", "exists", true),
+    ],
+  });
+  const before = getNode(await readTree(out, "flowchart"), "mermaid-diagram-1");
+  const after = getNode(await readTree(out, "edited"), "mermaid-diagram-0");
+  assert.match(before.text, /收到请求/);
+  assert.match(after.text, /保存/);
+  assert.doesNotMatch(after.text, /收到请求/);
+  assert.ok(after.boundsLogical.width > after.boundsLogical.height);
+});
