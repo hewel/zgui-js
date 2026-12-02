@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
-use zgui_geom::{CssPx, DevicePx, Point, Size};
+use zgui_geom::{CssPx, DevicePx, Point, Rect, Size};
 use zgui_platform::{
-    MonitorInfo, PlatformCapabilities, PlatformCx, PlatformError, SessionLockState, Surface,
-    SurfaceAttributes, SurfaceRole, WakeReason,
+    MonitorInfo, PlatformCapabilities, PlatformCx, PlatformError, PopupPlacement, SessionLockState,
+    Surface, SurfaceAttributes, SurfaceRole, WakeReason,
 };
 use zgui_platform_headless::{Headless, OffscreenSurface, SessionLockDecision};
 
@@ -66,8 +66,11 @@ fn headless_lock_is_opt_in_and_consumes_one_refusal() {
 
     let platform = lock_platform().with_monitors(vec![monitor("A", 8.0, 1.0)]);
     assert!(
-        platform.create_surface(&lock_surface("A")).is_err(),
-        "content cannot claim an output before acquisition"
+        matches!(
+            platform.create_surface(&lock_surface("A")),
+            Err(PlatformError::Backend(_))
+        ),
+        "creating lock content without a pending or acquired lock is a phase error"
     );
     platform.set_session_lock_decision(SessionLockDecision::Refuse);
     platform
@@ -116,6 +119,39 @@ fn headless_lock_is_opt_in_and_consumes_one_refusal() {
         .expect("requesting again is harmless");
     assert_eq!(fallback_for(&platform, "A").id(), id, "repeated acquisition reuses the role");
     assert!(platform.drain_wakes().is_empty(), "idempotent acquisition does not wake the app");
+}
+
+#[test]
+fn headless_lock_distinguishes_missing_outputs_from_conflicting_claims() {
+    let platform = lock_platform().with_monitors(vec![monitor("A", 8.0, 1.0), monitor("B", 8.0, 1.0)]);
+    platform.lock_session().expect("start a pending lock");
+    assert_eq!(platform.session_lock_state(), SessionLockState::Pending);
+    let attrs = lock_surface("A");
+    let claim = platform.create_surface(&attrs).expect("claim an output while pending");
+    platform.confirm_lock();
+    assert_eq!(platform.session_lock_state(), SessionLockState::Locked);
+    platform.set_monitors(vec![monitor("A", 8.0, 1.0)]);
+    assert!(
+        matches!(
+            platform.create_surface(&lock_surface("B")),
+            Err(PlatformError::TargetUnavailable(_))
+        ),
+        "a disconnected output is unavailable even with a lock held"
+    );
+    assert!(
+        matches!(platform.create_surface(&attrs), Err(PlatformError::SurfaceCreation(_))),
+        "a duplicate claim on a live output is not a topology change"
+    );
+
+    let anchor = Rect::new(
+        Point::new(CssPx(0.0), CssPx(0.0)),
+        Size::new(CssPx(1.0), CssPx(1.0)),
+    );
+    let popup = SurfaceAttributes::popup(PopupPlacement::below(claim.id(), anchor));
+    assert!(
+        matches!(platform.create_surface(&popup), Err(PlatformError::SurfaceCreation(_))),
+        "lock content exists but cannot parent a pop-up"
+    );
 }
 
 #[test]

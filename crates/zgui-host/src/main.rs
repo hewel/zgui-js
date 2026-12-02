@@ -18,6 +18,7 @@ mod inspector;
 mod instance;
 mod integration;
 mod invocation;
+mod lock_recovery;
 mod native_snapshot;
 #[cfg(test)]
 mod native_tests;
@@ -83,6 +84,8 @@ struct Application {
     exit_after: Option<Duration>,
     exit_armed: bool,
     failure: Rc<RefCell<Option<String>>>,
+    external_teardown_fault: Rc<RefCell<Option<String>>>,
+    lock_recovery: lock_recovery::LockRecovery,
     watch_path: Option<PathBuf>,
     watcher: Option<watcher::PackageWatcher>,
     overlay_path: Option<PathBuf>,
@@ -103,7 +106,8 @@ impl Application {
         let (sender, inbox) = mpsc::sync_channel(8);
         let module = package.map_or_else(integration::baseline_module, SessionModule::package);
         let failure = Rc::new(RefCell::new(None));
-        let teardown_failure = Rc::clone(&failure);
+        let external_teardown_fault = Rc::new(RefCell::new(None));
+        let teardown_failure = Rc::clone(&external_teardown_fault);
         let policy = SessionPolicy::live(host_services::Executor::new(2, 64)?)
             .with_runtime_bindings(bindings)
             .with_teardown_reporter(Rc::new(move |counts| {
@@ -131,6 +135,8 @@ impl Application {
             exit_after: None,
             exit_armed: false,
             failure,
+            external_teardown_fault,
+            lock_recovery: lock_recovery::LockRecovery::default(),
             watch_path: None,
             watcher: None,
             overlay_path: None,
@@ -147,7 +153,7 @@ impl Application {
         let Some(inspector) = &self.dev_inspector else {
             return;
         };
-        if let Some(session) = self.host.sessions().next() {
+        if let Some(session) = self.host.live_sessions().next() {
             inspector.record_checkpoint(
                 session.generation,
                 session.checkpoint_queue_depth(),
@@ -158,7 +164,7 @@ impl Application {
             return;
         };
         while let Some(req) = server.try_recv() {
-            let session = self.host.sessions().next().map(AsRef::as_ref);
+            let session = self.host.live_sessions().next().map(AsRef::as_ref);
             let response = match &req.action {
                 inspector::InspectAction::Snapshot {
                     include_tree,
@@ -236,11 +242,175 @@ impl Application {
         self.harness.reconcile(&self.host, &external);
     }
 
+    fn sync_monitors(&mut self, cx: &dyn PlatformCx) {
+        let live = shell::Monitor::snapshot(&cx.monitors());
+        if self.monitors != live {
+            self.monitors = live;
+            self.host.set_monitor_snapshot(&self.monitors);
+        }
+    }
+
+    fn drain_external_teardown_fault(&mut self) -> Option<String> {
+        let fault = self.external_teardown_fault.borrow_mut().take()?;
+        self.host.note_teardown_fault(fault.clone());
+        Some(fault)
+    }
+
+    fn check_external_teardown_fault(&mut self, cx: &dyn PlatformCx) -> bool {
+        let Some(error) = self.drain_external_teardown_fault() else {
+            return false;
+        };
+        match self
+            .lock_recovery
+            .on_teardown_fault(cx.session_lock_state(), error)
+        {
+            lock_recovery::FaultAction::NormalFail(msg) => self.fail(cx, msg),
+            lock_recovery::FaultAction::IgnoreUnlocking => {
+                eprintln!("teardown fault observed while session unlock is in flight");
+            }
+            lock_recovery::FaultAction::TerminalPark(msg) => self.enter_lock_park(cx, &msg),
+            lock_recovery::FaultAction::TerminalExit(msg) => self.enter_lock_exit(cx, &msg),
+            lock_recovery::FaultAction::ScheduleRetry { .. } => {}
+        }
+        true
+    }
+
+    fn enter_lock_park(&mut self, cx: &dyn PlatformCx, reason: &str) {
+        eprintln!("session-lock UI fault (compositor lock retained, parked on lock cover): {reason}");
+        self.host.hide_lock_ui();
+        self.stop_sessions(cx);
+        if let Err(error) = self.control.stop() {
+            eprintln!("control socket stop error while parked under lock: {error}");
+        }
+        // Keep `park` absorbing: never let an earlier diagnostic trigger `request_exit()`.
+        self.failure.borrow_mut().take();
+    }
+
+    fn enter_lock_exit(&mut self, cx: &dyn PlatformCx, reason: &str) {
+        eprintln!(
+            "session-lock UI fault (fail-closed supervised exit, lock retained by compositor): {reason}"
+        );
+        self.host.hide_lock_ui();
+        self.stop_sessions(cx);
+        let _ = self.control.stop();
+        self.fail(cx, reason);
+    }
+
+    fn handle_owner_fault(
+        &mut self,
+        cx: &dyn PlatformCx,
+        document_hint: Option<DocumentId>,
+        error: session::SessionError,
+    ) {
+        let _ = self.drain_external_teardown_fault();
+        let (target, clean_teardown) =
+            self.host
+                .retire_faulted_owner(&mut self.native, cx, document_hint);
+        let extra_teardown = self.drain_external_teardown_fault();
+        let clean_teardown = clean_teardown && extra_teardown.is_none();
+        let reason = if clean_teardown {
+            error.to_string()
+        } else {
+            self.host
+                .teardown_fault_message()
+                .map(str::to_owned)
+                .or(extra_teardown)
+                .unwrap_or_else(|| error.to_string())
+        };
+        let state = cx.session_lock_state();
+        let now = cx.clock().now();
+        match self
+            .lock_recovery
+            .on_fault(state, now, clean_teardown, target, reason)
+        {
+            lock_recovery::FaultAction::NormalFail(msg) => self.fail(cx, msg),
+            lock_recovery::FaultAction::IgnoreUnlocking => {
+                eprintln!("session fault ignored while session unlock is in flight: {error}");
+            }
+            lock_recovery::FaultAction::ScheduleRetry { attempt, .. } => {
+                eprintln!(
+                    "session-lock UI fault (compositor lock retained; scheduling in-process recovery attempt {attempt}/{}): {error}",
+                    lock_recovery::MAX_ATTEMPTS
+                );
+                self.reconcile_harness(cx);
+            }
+            lock_recovery::FaultAction::TerminalPark(msg) => self.enter_lock_park(cx, &msg),
+            lock_recovery::FaultAction::TerminalExit(msg) => self.enter_lock_exit(cx, &msg),
+        }
+    }
+
+    fn drive_lock_recovery(&mut self, cx: &dyn PlatformCx) {
+        if self.check_external_teardown_fault(cx) {
+            return;
+        }
+        if self.lock_recovery.is_parked() || cx.is_exiting() || self.failure.borrow().is_some() {
+            return;
+        }
+        let state = cx.session_lock_state();
+        let now = cx.clock().now();
+        match self
+            .lock_recovery
+            .take_due(state, now, self.host.has_teardown_fault())
+        {
+            lock_recovery::DueAction::None => {}
+            lock_recovery::DueAction::TerminalPark(msg) => self.enter_lock_park(cx, &msg),
+            lock_recovery::DueAction::TerminalExit(msg) => self.enter_lock_exit(cx, &msg),
+            lock_recovery::DueAction::Rebuild { target, attempt } => {
+                let reason = self
+                    .lock_recovery
+                    .last_reason()
+                    .unwrap_or("session fault")
+                    .to_owned();
+                let retry = Self::retry_sender(&self.sender, cx);
+                let outcome = self.host.remount_lock_recovery(
+                    &mut self.native,
+                    cx,
+                    ImageChoice::Live,
+                    target,
+                    &reason,
+                    &retry,
+                );
+                let extra_teardown = self.drain_external_teardown_fault();
+                let document_hint = match target {
+                    lock_recovery::RecoveryTarget::Primary(doc) => Some(doc),
+                    lock_recovery::RecoveryTarget::PureShell => None,
+                };
+                match outcome {
+                    None => {}
+                    Some(ReloadOutcome::Mounted {
+                        generation,
+                        predecessor_leak: None,
+                        ..
+                    }) if !self.host.has_teardown_fault() && extra_teardown.is_none() => {
+                        eprintln!(
+                            "session-lock UI recovered in-process: generation={generation} attempt={attempt}"
+                        );
+                        self.lock_recovery.note_recovered_commit(cx.clock().now());
+                        self.reconcile_harness(cx);
+                    }
+                    Some(ReloadOutcome::Mounted { .. }) => {
+                        let msg = self
+                            .host
+                            .teardown_fault_message()
+                            .map(str::to_owned)
+                            .or(extra_teardown)
+                            .unwrap_or_else(|| "E_TEARDOWN during lock recovery".to_owned());
+                        self.handle_owner_fault(cx, document_hint, msg.into());
+                    }
+                    Some(ReloadOutcome::Rejected(err) | ReloadOutcome::Fallback(err)) => {
+                        self.handle_owner_fault(cx, document_hint, err);
+                    }
+                }
+            }
+        }
+    }
+
     fn replace_session(
         &mut self,
         cx: &dyn PlatformCx,
         module: SessionModule,
     ) -> Option<ReloadOutcome> {
+        self.sync_monitors(cx);
         let sender = &self.sender;
         let mut surface = RuntimeSurface::new(&mut self.native, cx, ImageChoice::Live);
         let replacement = match self
@@ -321,8 +491,20 @@ impl Application {
     }
 
     fn after_native(&mut self, cx: &dyn PlatformCx) {
+        self.sync_monitors(cx);
+        if self.lock_recovery.is_parked() {
+            return;
+        }
         if let Some(error) = self.native.failure().take() {
             self.fail(cx, error);
+            return;
+        }
+        self.drive_lock_recovery(cx);
+        if self.lock_recovery.is_parked()
+            || self.lock_recovery.is_waiting()
+            || cx.is_exiting()
+            || self.failure.borrow().is_some()
+        {
             return;
         }
         if let Err(error) = self.attach(cx) {
@@ -346,18 +528,24 @@ impl Application {
         ) {
             Ok(()) => {}
             Err(TurnError::Checkpoint(error)) => {
-                self.fail(cx, error);
+                self.handle_owner_fault(cx, None, error);
                 return;
             }
-            Err(TurnError::Shell(error)) => self.shell_fault(cx, error),
+            Err(TurnError::Shell(error)) => self.handle_owner_fault(cx, None, error),
         }
+        let _ = self.check_external_teardown_fault(cx);
         // Checkpoint faults can retire a generation; cancel its registrations
         // before the event loop continues.
         self.reconcile_harness(cx);
     }
 
     fn after_shell(&mut self, cx: &dyn PlatformCx) {
-        if cx.is_exiting() || self.failure.borrow().is_some() {
+        self.sync_monitors(cx);
+        if self.lock_recovery.is_parked()
+            || self.lock_recovery.is_waiting()
+            || cx.is_exiting()
+            || self.failure.borrow().is_some()
+        {
             return;
         }
         let retry = Self::retry_sender(&self.sender, cx);
@@ -368,16 +556,9 @@ impl Application {
             &self.monitors,
             &retry,
         ) {
-            self.shell_fault(cx, error);
+            self.handle_owner_fault(cx, None, error);
         }
-    }
-
-    fn shell_fault(&mut self, cx: &dyn PlatformCx, error: session::SessionError) {
-        if cx.session_lock_state().is_retained() {
-            eprintln!("session-lock UI fault (compositor lock retained): {error}");
-        } else {
-            self.fail(cx, error);
-        }
+        let _ = self.check_external_teardown_fault(cx);
     }
 
     fn poll_reload(&mut self, cx: &dyn PlatformCx) {
@@ -464,6 +645,10 @@ impl Application {
     }
 
     fn reconcile_control(&mut self, cx: &dyn PlatformCx) {
+        if self.lock_recovery.is_parked() {
+            let _ = self.control.stop();
+            return;
+        }
         if self.failure.borrow().is_some() {
             self.host.hide_lock_ui();
             self.stop_control(cx);
@@ -472,12 +657,12 @@ impl Application {
         }
         let app_id = self
             .host
-            .sessions()
+            .live_sessions()
             .find_map(|session| session.control_app_id());
         if let Some(app_id) = app_id {
             let host = &self.host;
             let sessions = || {
-                host.sessions()
+                host.live_sessions()
                     .filter(move |session| session.control_app_id() == Some(app_id))
             };
             let result = self.control.reconcile(
@@ -504,11 +689,14 @@ impl Application {
     }
 
     fn drain_control(&self, cx: &dyn PlatformCx) {
+        if self.lock_recovery.is_parked() {
+            return;
+        }
         for _ in 0..8 {
             let Some((app_id, generations, request)) = self.control.try_recv() else {
                 return;
             };
-            let mut handlers = self.host.sessions().filter(|session| {
+            let mut handlers = self.host.live_sessions().filter(|session| {
                 session.control_app_id() == Some(app_id)
                     && generations.contains(&session.generation)
                     && session.has_control_handler()
@@ -547,9 +735,10 @@ impl Application {
         cx: &dyn PlatformCx,
         headless: Option<&zgui_platform_headless::Headless>,
     ) -> bool {
-        if cx.is_exiting() || self.failure.borrow().is_some() {
+        if self.lock_recovery.is_parked() || cx.is_exiting() || self.failure.borrow().is_some() {
             return false;
         }
+        self.sync_monitors(cx);
         let produced = self
             .host
             .service_node_captures(&mut self.native, cx, headless);
@@ -567,7 +756,7 @@ impl AppHandler for Application {
         if let Some(primary) = &self.instance {
             primary.set_waker(cx.waker());
         }
-        self.monitors = shell::Monitor::snapshot(self.native.monitors());
+        self.monitors = shell::Monitor::snapshot(&cx.monitors());
         self.host.set_monitor_snapshot(&self.monitors);
         if self.dev_inspect_server.is_none()
             && let Some(path) = self.dev_inspect_path.clone()
@@ -590,8 +779,12 @@ impl AppHandler for Application {
         }
     }
     fn surface_event(&mut self, cx: &dyn PlatformCx, surface: SurfaceId, event: SurfaceEvent) {
+        self.sync_monitors(cx);
+        if self.lock_recovery.is_parked() {
+            return;
+        }
         if let Some(inspector) = &self.dev_inspector {
-            let session = self.host.sessions().next().map(AsRef::as_ref);
+            let session = self.host.live_sessions().next().map(AsRef::as_ref);
             let consumed = match &event {
                 SurfaceEvent::Key {
                     state,
@@ -616,7 +809,7 @@ impl AppHandler for Application {
             .host
             .surface_event(&mut self.native, cx, surface, event)
         {
-            self.shell_fault(cx, error);
+            self.handle_owner_fault(cx, None, error);
             self.reconcile_control(cx);
             return;
         }
@@ -624,23 +817,34 @@ impl AppHandler for Application {
         self.reconcile_control(cx);
     }
     fn wake(&mut self, cx: &dyn PlatformCx, reason: WakeReason) {
+        self.sync_monitors(cx);
         match reason {
             WakeReason::ClipboardRead { serial, result } => {
-                if let Err(result) = self.host.resolve_clipboard_read(serial, result) {
+                if !self.lock_recovery.is_parked()
+                    && let Err(result) = self.host.resolve_clipboard_read(serial, result)
+                {
                     self.native
                         .wake(cx, WakeReason::ClipboardRead { serial, result });
                 }
             }
             WakeReason::ActivationToken { serial, token } => {
-                self.host.resolve_activation_token(serial, token);
+                if !self.lock_recovery.is_parked() {
+                    self.host.resolve_activation_token(serial, token);
+                }
             }
             WakeReason::MonitorsChanged => {
                 self.native.wake(cx, WakeReason::MonitorsChanged);
-                self.monitors = shell::Monitor::snapshot(self.native.monitors());
             }
             other => self.native.wake(cx, other),
         }
+        if self.lock_recovery.is_parked() {
+            return;
+        }
         self.after_native(cx);
+        if self.lock_recovery.is_parked() || self.lock_recovery.is_waiting() {
+            self.reconcile_control(cx);
+            return;
+        }
         if self.failure.borrow().is_none() {
             self.poll_reload(cx);
         }
@@ -661,7 +865,7 @@ impl AppHandler for Application {
                     if let Some(session) = self
                         .host
                         .session(document)
-                        .filter(|session| session.generation == generation)
+                        .filter(|session| session.generation == generation && !session.is_retired())
                         .cloned()
                     {
                         match session.invoke("external") {
@@ -670,15 +874,16 @@ impl AppHandler for Application {
                             Err(error) => {
                                 session.record_fault(error);
                                 let retry = Self::retry_sender(&self.sender, cx);
-                                {
+                                let checkpoint_err = {
                                     let mut surface = RuntimeSurface::new(
                                         &mut self.native,
                                         cx,
                                         ImageChoice::Live,
                                     );
-                                    if let Err(error) = self.host.checkpoint(&mut surface, retry) {
-                                        self.fail(cx, error);
-                                    }
+                                    self.host.checkpoint(&mut surface, retry).err()
+                                };
+                                if let Some(error) = checkpoint_err {
+                                    self.handle_owner_fault(cx, Some(document), error);
                                 }
                                 self.reconcile_harness(cx);
                             }
@@ -711,18 +916,24 @@ impl AppHandler for Application {
     }
     fn idle(&mut self, cx: &dyn PlatformCx) -> IdlePolicy {
         let base = self.native.idle(cx);
-        let Some(obs_deadline) = self.host.next_overlay_deadline() else {
-            return base;
+        let with_overlay = match self.host.next_overlay_deadline() {
+            None => base,
+            Some(obs_deadline) => match base {
+                IdlePolicy::Spin => IdlePolicy::Spin,
+                IdlePolicy::Block => IdlePolicy::BlockUntil(obs_deadline),
+                IdlePolicy::BlockUntil(other) => IdlePolicy::BlockUntil(other.min(obs_deadline)),
+                _ => base,
+            },
         };
-        match base {
-            IdlePolicy::Spin => IdlePolicy::Spin,
-            IdlePolicy::Block => IdlePolicy::BlockUntil(obs_deadline),
-            IdlePolicy::BlockUntil(other) => IdlePolicy::BlockUntil(other.min(obs_deadline)),
-            _ => base,
-        }
+        self.lock_recovery
+            .merge_idle(with_overlay, cx.clock().now())
     }
     fn deadline_reached(&mut self, cx: &dyn PlatformCx) {
+        self.sync_monitors(cx);
         self.native.deadline_reached(cx);
+        if self.lock_recovery.is_parked() {
+            return;
+        }
         self.after_native(cx);
         self.reconcile_control(cx);
     }
@@ -763,6 +974,7 @@ Options:
   --watch                      Watch --bundle for new generations and hot-reload
   --dev-inspect <PATH>         Enable dev-only read-only inspector/profiler on Unix socket PATH
   --pure-shell                 Start without a primary window (requires shellSurfaces or sessionLock)
+  --lock-fault-policy <MODE>   Terminal retained-lock fault policy: park (default) or exit
   --headless                   Run offscreen without a Wayland display
   --scale <FACTOR>             Override initial headless surface scale factor (default 1.0, requires --headless)
   --extensions-overlay <PATH>  Load and watch a verified extensions overlay JSON manifest
@@ -940,6 +1152,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut title_override: Option<String> = None;
     let mut layer_config_path: Option<PathBuf> = None;
     let mut pure_shell = false;
+    let mut lock_fault_policy = lock_recovery::LockFaultPolicy::default();
+    let mut lock_fault_policy_set = false;
     let mut headless = false;
     let mut scale_override: Option<f64> = None;
     let mut extensions_overlay: Option<PathBuf> = None;
@@ -1003,6 +1217,17 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             "--pure-shell" => {
                 pure_shell = true;
+            }
+            "--lock-fault-policy" => {
+                if lock_fault_policy_set {
+                    return Err("--lock-fault-policy can only be specified once".into());
+                }
+                let raw = args
+                    .next()
+                    .transpose()?
+                    .ok_or("--lock-fault-policy requires \"park\" or \"exit\"")?;
+                lock_fault_policy = lock_recovery::LockFaultPolicy::parse(&raw)?;
+                lock_fault_policy_set = true;
             }
             "--headless" => {
                 headless = true;
@@ -1299,6 +1524,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     });
     let native_failure = native.failure();
     let mut application = Application::new(native, pending, package, bindings)?;
+    application.lock_recovery = lock_recovery::LockRecovery::new(lock_fault_policy);
     application.host.set_capture_registry(capture_registry);
     application
         .host
@@ -1391,5 +1617,439 @@ mod version_tests {
         assert_eq!(parsed["styleProfile"], "lightningcss-v1");
         assert_eq!(parsed["preflight"], true);
         assert!(parsed["platform"].as_str().is_some_and(|p| p.contains('-')));
+    }
+}
+
+#[cfg(test)]
+mod lock_recovery_tests {
+    use super::*;
+    use crate::{
+        lock_recovery::LockFaultPolicy,
+        package::Capabilities,
+        test_package::Fixture,
+    };
+    use zgui::{
+        geom::{DevicePx, Point, Size},
+        platform::{CloseReason, MonitorInfo, PlatformCapabilities},
+    };
+    use zgui_platform_headless::Headless;
+
+    fn monitor(name: &str, width: f32, height: f32) -> MonitorInfo {
+        MonitorInfo::new(
+            Point::new(DevicePx(0.0), DevicePx(0.0)),
+            Size::new(DevicePx(width), DevicePx(height)),
+            1.0,
+        )
+        .with_name(name)
+    }
+
+    fn pure_shell_app(
+        source: &str,
+        policy: LockFaultPolicy,
+        monitors: Vec<MonitorInfo>,
+    ) -> (Fixture, Application, Headless) {
+        let fixture = Fixture::new(source, "").with_capabilities(Capabilities {
+            session_lock: true,
+            shell_surfaces: true,
+            ..Default::default()
+        });
+        let pending = Rc::new(RefCell::new(Vec::new()));
+        let native = zgui::runtime::App::new()
+            .without_primary_window()
+            .with_exit_policy(zgui::runtime::ExitPolicy::Explicit)
+            .with_renderer(Box::new(|_, target| {
+                let mut renderer = zgui_testkit_scene::CaptureRenderer::new();
+                zgui::render::Renderer::configure(&mut renderer, target);
+                Ok(Box::new(renderer))
+            }))
+            .into_handler(|_| panic!("pure shell test has no primary document"))
+            .expect("create runtime");
+        let mut app = Application::new(
+            native,
+            pending,
+            Some(fixture.package()),
+            RuntimeBindings::default(),
+        )
+        .expect("create application");
+        app.host.set_pure_shell(zgui::app::Fonts::shipped_only());
+        app.lock_recovery = lock_recovery::LockRecovery::new(policy);
+
+        let mut caps = PlatformCapabilities::none();
+        caps.session_lock = true;
+        caps.layer_surfaces = true;
+        let cx = Headless::new()
+            .with_capabilities(caps)
+            .with_monitors(monitors);
+        (fixture, app, cx)
+    }
+
+    #[test]
+    fn deadline_before_monitors_changed_preserves_locked_session_and_reclaims_replugged_outputs() {
+        const APP_JS: &str = r#"
+            export const hostApiVersion = 1;
+            let lock;
+            export function mount() {
+                lock = __zguiShell.requestSessionLock(() => {});
+                __zguiShell.openLock('lock-dp1', 'DP-1', () => () => {});
+                __zguiShell.openLock('lock-dp2', 'DP-2', () => () => {});
+                __zguiShell.openLayer('bar-dp2', { monitor: 'DP-2', width: 200, height: 32 }, () => () => {});
+                return () => lock.unsubscribe();
+            }
+        "#;
+        let dp1 = monitor("DP-1", 1920.0, 1080.0);
+        let dp2 = monitor("DP-2", 2560.0, 1440.0);
+        let (_fixture, mut app, cx) = pure_shell_app(
+            APP_JS,
+            LockFaultPolicy::Park,
+            vec![dp1.clone(), dp2.clone()],
+        );
+
+        app.surfaces_available(&cx);
+        app.wake(&cx, WakeReason::SessionLocked);
+        let initial_gen = app
+            .host
+            .live_sessions()
+            .next()
+            .expect("live shell session")
+            .generation;
+        let claimed_names = |app: &Application, cx: &Headless| -> Vec<String> {
+            let mut names: Vec<_> = app
+                .host
+                .live_sessions()
+                .next()
+                .map(|session| {
+                    session
+                        .mount_regions()
+                        .into_iter()
+                        .filter(|(_, region)| {
+                            region.is_lock_surface() && cx.surface(region.surface).is_some()
+                        })
+                        .map(|(name, _)| name)
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.sort();
+            names
+        };
+
+        let initial_snap = cx.session_lock_snapshot();
+        assert_eq!(initial_snap.covered_outputs, ["DP-1", "DP-2"]);
+        assert_eq!(claimed_names(&app, &cx), ["lock-dp1", "lock-dp2"]);
+        assert!(
+            app.host
+                .live_sessions()
+                .next()
+                .unwrap()
+                .mount_regions()
+                .iter()
+                .any(|(name, _)| name == "bar-dp2"),
+            "initial layer on DP-2 should be mounted"
+        );
+
+        // Simulate DP-2 disconnecting followed by deadline_reached BEFORE WakeReason::MonitorsChanged.
+        cx.set_monitors(vec![dp1.clone()]);
+        app.deadline_reached(&cx);
+
+        let session = app
+            .host
+            .live_sessions()
+            .next()
+            .expect("session must stay alive across DP-2 disconnect before MonitorsChanged");
+        assert_eq!(session.generation, initial_gen);
+        assert!(!app.lock_recovery.is_parked());
+        assert!(!app.lock_recovery.is_waiting());
+        assert!(!cx.is_exiting());
+        assert!(app.failure.borrow().is_none());
+        let lock_snap = cx.session_lock_snapshot();
+        assert_eq!(lock_snap.unlock_count, 0);
+        assert_eq!(lock_snap.covered_outputs, ["DP-1"]);
+        assert_eq!(claimed_names(&app, &cx), ["lock-dp1"]);
+
+        // Simulate all outputs disappearing temporarily, then both replugging.
+        cx.set_monitors(vec![]);
+        app.deadline_reached(&cx);
+        assert_eq!(
+            app.host.live_sessions().next().expect("still alive with 0 outputs").generation,
+            initial_gen
+        );
+        assert!(claimed_names(&app, &cx).is_empty());
+
+        cx.set_monitors(vec![dp1, dp2]);
+        app.wake(&cx, WakeReason::MonitorsChanged);
+        let recovered_session = app
+            .host
+            .live_sessions()
+            .next()
+            .expect("session still live after replug");
+        assert_eq!(recovered_session.generation, initial_gen);
+        let replug_snap = cx.session_lock_snapshot();
+        assert_eq!(replug_snap.covered_outputs, ["DP-1", "DP-2"]);
+        assert_eq!(claimed_names(&app, &cx), ["lock-dp1", "lock-dp2"]);
+        assert_eq!(replug_snap.unlock_count, 0);
+        assert!(
+            recovered_session
+                .mount_regions()
+                .iter()
+                .any(|(name, _)| name == "bar-dp2"),
+            "static layer declaration with no monitor subscriber must auto-reopen on DP-2 return"
+        );
+    }
+
+    #[test]
+    fn output_gone_same_name_replug_reopens_layer_and_popup_while_desktop_dismiss_stays_dismissed() {
+        const APP_JS: &str = r#"
+            export const hostApiVersion = 1;
+            export function mount() {
+                __zguiShell.openLayer('bar', { monitor: 'DP-2', width: 200, height: 32 }, () => () => {});
+                __zguiShell.openPopup('menu', {
+                    parent: 'bar',
+                    width: 120,
+                    height: 60,
+                    anchorRect: { x: 0, y: 0, width: 40, height: 32 },
+                    offset: { x: 0, y: 4 },
+                    anchor: 'bottom-left',
+                    gravity: 'bottom-right',
+                    grab: false,
+                    slide: true,
+                    flip: true,
+                    resize: false,
+                    reactive: false,
+                }, () => () => {}, () => {});
+                return () => {};
+            }
+        "#;
+        let dp2 = monitor("DP-2", 1920.0, 1080.0);
+        let (_fixture, mut app, cx) =
+            pure_shell_app(APP_JS, LockFaultPolicy::Park, vec![dp2]);
+
+        app.surfaces_available(&cx);
+        let session = app.host.live_sessions().next().expect("live session").clone();
+        let initial_gen = session.generation;
+        let old_bar_surface = session
+            .mount_regions()
+            .into_iter()
+            .find(|(name, _)| name == "bar")
+            .expect("bar mounted")
+            .1
+            .surface;
+        assert!(
+            session.mount_regions().iter().any(|(name, _)| name == "menu"),
+            "child popup mounted"
+        );
+
+        // DP-2 is already present in live monitors (same-name replug) when Closed(OutputGone) arrives.
+        app.surface_event(
+            &cx,
+            old_bar_surface,
+            SurfaceEvent::Closed(CloseReason::OutputGone),
+        );
+        let session_after = app
+            .host
+            .live_sessions()
+            .next()
+            .expect("session stays alive on OutputGone")
+            .clone();
+        assert_eq!(session_after.generation, initial_gen);
+        let new_bar_surface = session_after
+            .mount_regions()
+            .into_iter()
+            .find(|(name, _)| name == "bar")
+            .expect("bar must reopen instead of being marked dismissed")
+            .1
+            .surface;
+        assert_ne!(new_bar_surface, old_bar_surface);
+        assert!(
+            session_after
+                .mount_regions()
+                .iter()
+                .any(|(name, _)| name == "menu"),
+            "child popup must reopen when parent layer returns after native OutputGone"
+        );
+
+        // Genuine desktop dismissal on a live output must stay dismissed.
+        app.surface_event(
+            &cx,
+            new_bar_surface,
+            SurfaceEvent::Closed(CloseReason::Desktop),
+        );
+        assert!(
+            !session_after
+                .mount_regions()
+                .iter()
+                .any(|(name, _)| name == "bar"),
+            "desktop dismissal must keep layer dismissed"
+        );
+    }
+
+    #[test]
+    fn retained_lock_recovery_respects_backoff_budget_park_exit_and_teardown_abort() {
+        const FAULTING_LOCK_JS: &str = r#"
+            export const hostApiVersion = 1;
+            let lock;
+            export function mount() {
+                lock = __zguiShell.requestSessionLock(() => {});
+                __zguiShell.openLock('locker', 'A', () => () => {});
+                return () => lock.unsubscribe();
+            }
+            export function triggerFault() {
+                throw Error('simulated runtime lock UI fault');
+            }
+        "#;
+
+        // 1. Continuous faults exhaust 3 bounded retries (250ms, 1s, 2s) and enter absorbing Park.
+        {
+            let (_fixture, mut app, cx) = pure_shell_app(
+                FAULTING_LOCK_JS,
+                LockFaultPolicy::Park,
+                vec![monitor("A", 800.0, 600.0)],
+            );
+            app.surfaces_available(&cx);
+            app.wake(&cx, WakeReason::SessionLocked);
+            let has_lock_claim = |app: &Application, cx: &Headless| {
+                app.host.live_sessions().next().is_some_and(|session| {
+                    session.mount_regions().iter().any(|(name, region)| {
+                        name == "locker"
+                            && region.is_lock_surface()
+                            && cx.surface(region.surface).is_some()
+                    })
+                })
+            };
+            let snap = cx.session_lock_snapshot();
+            assert_eq!(snap.covered_outputs, ["A"]);
+            assert!(has_lock_claim(&app, &cx));
+
+            for (attempt, delay) in [
+                (1u8, Duration::from_millis(250)),
+                (2u8, Duration::from_secs(1)),
+                (3u8, Duration::from_secs(2)),
+            ] {
+                let session = app.host.live_sessions().next().expect("active session").clone();
+                let err = session.invoke("triggerFault").unwrap_err();
+                session.record_fault(err);
+                app.after_native(&cx);
+                assert!(app.host.live_sessions().next().is_none(), "faulted generation retired");
+                assert!(app.lock_recovery.is_waiting());
+                assert_eq!(app.lock_recovery.attempts_in_burst(), attempt);
+                assert!(!app.lock_recovery.is_parked());
+                assert!(matches!(app.idle(&cx), IdlePolicy::BlockUntil(_)));
+                assert_eq!(cx.session_lock_snapshot().unlock_count, 0);
+
+                // Before backoff deadline, no rebuild happens.
+                cx.virtual_clock().advance(delay - Duration::from_millis(1));
+                app.deadline_reached(&cx);
+                assert!(app.host.live_sessions().next().is_none());
+
+                // At deadline, fresh generation mounts and reclaims lock UI.
+                cx.virtual_clock().advance(Duration::from_millis(1));
+                app.deadline_reached(&cx);
+                let recovered = app
+                    .host
+                    .live_sessions()
+                    .next()
+                    .expect("recovered generation must mount on due edge");
+                assert_eq!(recovered.generation, u64::from(attempt) + 1);
+                let rec_snap = cx.session_lock_snapshot();
+                assert_eq!(rec_snap.covered_outputs, ["A"]);
+                assert!(has_lock_claim(&app, &cx));
+                assert_eq!(rec_snap.unlock_count, 0);
+            }
+
+            // 4th fault exhausts budget -> absorbing Park (no exit, no unlock).
+            let session = app.host.live_sessions().next().expect("active session").clone();
+            let err = session.invoke("triggerFault").unwrap_err();
+            session.record_fault(err);
+            app.after_native(&cx);
+            assert!(app.lock_recovery.is_parked());
+            assert!(!cx.is_exiting());
+            assert!(app.failure.borrow().is_none());
+            assert!(app.host.live_sessions().next().is_none());
+            assert_eq!(cx.session_lock_snapshot().unlock_count, 0);
+            assert_eq!(cx.session_lock_snapshot().fallback_outputs, ["A"]);
+
+            // Subsequent ticks/wakes never escape Park.
+            cx.virtual_clock().advance(Duration::from_secs(60));
+            app.deadline_reached(&cx);
+            app.wake(&cx, WakeReason::AppWork);
+            assert!(app.lock_recovery.is_parked());
+            assert!(app.host.live_sessions().next().is_none());
+            assert!(!cx.is_exiting());
+        }
+
+        // 2. Under LockFaultPolicy::Exit, budget exhaustion requests clean exit without unlock.
+        {
+            let (_fixture, mut app, cx) = pure_shell_app(
+                FAULTING_LOCK_JS,
+                LockFaultPolicy::Exit,
+                vec![monitor("A", 800.0, 600.0)],
+            );
+            app.surfaces_available(&cx);
+            app.wake(&cx, WakeReason::SessionLocked);
+            for delay in [
+                Duration::from_millis(250),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+            ] {
+                let session = app.host.live_sessions().next().expect("active session").clone();
+                let err = session.invoke("triggerFault").unwrap_err();
+                session.record_fault(err);
+                app.after_native(&cx);
+                cx.virtual_clock().advance(delay);
+                app.deadline_reached(&cx);
+            }
+            let session = app.host.live_sessions().next().expect("active session").clone();
+            let err = session.invoke("triggerFault").unwrap_err();
+            session.record_fault(err);
+            app.after_native(&cx);
+            assert!(cx.is_exiting(), "exit policy must request clean exit");
+            assert!(app.failure.borrow().is_some(), "exit policy must record nonzero failure");
+            assert_eq!(cx.session_lock_snapshot().unlock_count, 0);
+        }
+
+        // 3. A teardown fault during retirement aborts in-process recovery immediately with 0 retries.
+        const DIRTY_TEARDOWN_LOCK_JS: &str = r#"
+            export const hostApiVersion = 1;
+            let lock;
+            export function mount() {
+                lock = __zguiShell.requestSessionLock(() => {});
+                __zguiShell.openLock('locker', 'A', () => () => {
+                    throw Error('child disposer teardown fault');
+                });
+                return () => {
+                    lock.unsubscribe();
+                    throw Error('root disposer teardown fault');
+                };
+            }
+            export function triggerFault() {
+                throw Error('runtime fault');
+            }
+        "#;
+        for (policy, expect_exit) in [
+            (LockFaultPolicy::Park, false),
+            (LockFaultPolicy::Exit, true),
+        ] {
+            let (_fixture, mut app, cx) = pure_shell_app(
+                DIRTY_TEARDOWN_LOCK_JS,
+                policy,
+                vec![monitor("A", 800.0, 600.0)],
+            );
+            app.surfaces_available(&cx);
+            app.wake(&cx, WakeReason::SessionLocked);
+            let session = app.host.live_sessions().next().expect("active session").clone();
+            let err = session.invoke("triggerFault").unwrap_err();
+            session.record_fault(err);
+            app.after_native(&cx);
+            assert_eq!(app.lock_recovery.attempts_in_burst(), 0);
+            assert!(!app.lock_recovery.is_waiting());
+            assert_eq!(cx.is_exiting(), expect_exit);
+            assert_eq!(app.lock_recovery.is_parked(), !expect_exit);
+            assert_eq!(cx.session_lock_snapshot().unlock_count, 0);
+        }
+    }
+
+    #[test]
+    fn lock_fault_policy_cli_parser_validates_values() {
+        assert_eq!(LockFaultPolicy::parse("park"), Ok(LockFaultPolicy::Park));
+        assert_eq!(LockFaultPolicy::parse("exit"), Ok(LockFaultPolicy::Exit));
+        assert!(LockFaultPolicy::parse("reboot").is_err());
     }
 }

@@ -20,9 +20,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
+use zgui_geom::{CssPx, Point, Rect, Size};
 use zgui_platform::{
     AppHandler, BlurRegion, InputRegion, MonitorTarget, PlatformCx, PlatformError,
-    SessionLockState, Surface, SurfaceAttributes, SurfaceEvent, SurfaceId, SurfaceRole, WakeReason,
+    PopupPlacement, SessionLockState, Surface, SurfaceAttributes, SurfaceEvent, SurfaceId,
+    SurfaceRole, WakeReason,
 };
 use zgui_platform_wayland::WaylandApp;
 
@@ -137,6 +139,11 @@ fn run_fixture(scenario: Scenario) {
         u32::from(scenario != Scenario::NoSubcompositor),
         "repeated requests must be idempotent"
     );
+    assert_eq!(
+        server.unlock_requests,
+        u32::from(scenario.explicitly_unlocks()),
+        "{scenario:?}: unlock_and_destroy must be sent only on explicit unlock"
+    );
     match scenario {
         Scenario::Unlock | Scenario::UnlockAndExit => {
             assert_eq!(
@@ -153,7 +160,7 @@ fn run_fixture(scenario: Scenario) {
                 "only hotplug removal and explicit unlock retire the two parent roles"
             );
             assert!(
-                server.unlock_sent && server.sync_answered,
+                server.sync_answered,
                 "explicit unlock waits for the compositor sync"
             );
         }
@@ -171,7 +178,6 @@ fn run_fixture(scenario: Scenario) {
                 server.role_destroys.is_empty(),
                 "disconnect leaves active roles to the compositor"
             );
-            assert!(!server.unlock_sent, "disconnect must not send an unlock request");
         }
         Scenario::Refuse => {
             assert!(server.coverage.is_empty(), "refused acquisition has no committed coverage");
@@ -179,7 +185,6 @@ fn run_fixture(scenario: Scenario) {
                 server.refusal_destroyed,
                 "a refused lock uses the ordinary destructor"
             );
-            assert!(!server.unlock_sent, "refusal cannot authorize an unlock request");
         }
         Scenario::Finish => {
             assert_eq!(
@@ -191,11 +196,9 @@ fn run_fixture(scenario: Scenario) {
                 server.finished,
                 "the fixture terminated the acquired lock object"
             );
-            assert!(!server.unlock_sent, "compositor finish is not authorization to unlock");
         }
         Scenario::NoSubcompositor => {
             assert!(server.outputs.is_empty(), "missing prerequisites prevent role creation");
-            assert!(!server.unlock_sent, "unsupported locking cannot trigger an unlock");
         }
     }
     assert_eq!(
@@ -271,6 +274,10 @@ impl AppHandler for Locker {
             "the initial lock state is unlocked"
         );
         assert!(cx.try_unlock_session().is_err(), "no lock exists to unlock");
+        assert!(
+            matches!(cx.create_surface(&lock_attributes(None)), Err(PlatformError::Backend(_))),
+            "creating lock content without a pending or acquired lock is a phase error"
+        );
         cx.request_session_lock().expect("request session lock");
         cx.request_session_lock()
             .expect("pending requests are idempotent");
@@ -290,22 +297,40 @@ impl AppHandler for Locker {
         if self.scenario.explicitly_unlocks() {
             let attrs = lock_attributes(None);
             let first = cx.create_surface(&attrs).expect("claim the platform-owned output");
+            let anchor = Rect::new(
+                Point::new(CssPx(0.0), CssPx(0.0)),
+                Size::new(CssPx(1.0), CssPx(1.0)),
+            );
+            let popup = SurfaceAttributes::popup(PopupPlacement::below(first.id(), anchor));
+            assert!(
+                matches!(cx.create_surface(&popup), Err(PlatformError::SurfaceCreation(_))),
+                "a live lock surface is ineligible to parent a popup"
+            );
             assert!(cx.capabilities().supports_blur_shapes);
             assert!(!first.prefers_blur_shapes());
             // Hard exclusion: blur requests on lock content surfaces must remain inert no-ops.
             first.set_blur_region(BlurRegion::Full);
-            assert!(cx.create_surface(&attrs).is_err(), "implicit replacement is forbidden");
+            assert!(
+                matches!(cx.create_surface(&attrs), Err(PlatformError::SurfaceCreation(_))),
+                "implicit replacement is forbidden"
+            );
             let replacement_attrs = lock_attributes(Some(first.id()));
             let rejected = cx
                 .create_surface(&replacement_attrs)
                 .expect("stage a candidate without releasing the predecessor");
             assert_ne!(first.id(), rejected.id(), "overlapping claims need independent handles");
             assert!(
-                cx.create_surface(&replacement_attrs).is_err(),
+                matches!(
+                    cx.create_surface(&replacement_attrs),
+                    Err(PlatformError::SurfaceCreation(_))
+                ),
                 "only one replacement can be staged at a time"
             );
             assert!(
-                cx.create_surface(&lock_attributes(Some(rejected.id()))).is_err(),
+                matches!(
+                    cx.create_surface(&lock_attributes(Some(rejected.id()))),
+                    Err(PlatformError::SurfaceCreation(_))
+                ),
                 "a staged candidate does not own the primary claim"
             );
             cx.destroy_surface(rejected.id());
@@ -347,7 +372,6 @@ impl AppHandler for Locker {
                         SessionLockState::Locked,
                         "hotplug before disconnect must leave the lock acquired"
                     );
-                    self.complete = true;
                     cx.request_exit();
                 } else if self.scenario.explicitly_unlocks() {
                     let first = self.first.as_ref().expect("predecessor is still claimed");
@@ -362,7 +386,10 @@ impl AppHandler for Locker {
                             "promotion keeps the candidate live without reacquiring a lock role"
                         );
                         assert!(
-                            cx.create_surface(&lock_attributes(Some(first.id()))).is_err(),
+                            matches!(
+                                cx.create_surface(&lock_attributes(Some(first.id()))),
+                                Err(PlatformError::SurfaceCreation(_))
+                            ),
                             "a retired predecessor cannot authorize another replacement"
                         );
                         self.first = self.replacement.take();
@@ -374,6 +401,22 @@ impl AppHandler for Locker {
                     cx.session_lock_state(),
                     SessionLockState::Locked,
                     "removing an output does not release the remaining lock"
+                );
+                let mut disconnected = lock_attributes(None);
+                disconnected.role = SurfaceRole::Lock("TEST-2".into());
+                assert!(
+                    matches!(
+                        cx.create_surface(&disconnected),
+                        Err(PlatformError::TargetUnavailable(_))
+                    ),
+                    "a removed output is unavailable while the lock remains active"
+                );
+                assert!(
+                    matches!(
+                        cx.create_surface(&lock_attributes(None)),
+                        Err(PlatformError::SurfaceCreation(_))
+                    ),
+                    "a duplicate claim on the remaining output is not a topology change"
                 );
                 cx.try_unlock_session().expect("explicit unlock");
                 assert_eq!(
@@ -449,6 +492,13 @@ impl AppHandler for Locker {
                 "unlock sync also retires the staged candidate"
             );
             self.complete = true;
+        } else if self.scenario == Scenario::Disconnect {
+            assert_eq!(
+                cx.session_lock_state(),
+                SessionLockState::Locked,
+                "request_exit reaches normal shutdown with the lock still acquired"
+            );
+            self.complete = true;
         }
     }
 
@@ -506,7 +556,7 @@ struct Compositor {
     locked: bool,
     finished: bool,
     refusal_destroyed: bool,
-    unlock_sent: bool,
+    unlock_requests: u32,
     sync_answered: bool,
     coverage: Vec<(u32, [u32; 2])>,
     role_destroys: Vec<u32>,
@@ -531,7 +581,7 @@ impl Compositor {
             locked: false,
             finished: false,
             refusal_destroyed: false,
-            unlock_sent: false,
+            unlock_requests: 0,
             sync_answered: false,
             coverage: Vec::new(),
             role_destroys: Vec::new(),
@@ -580,7 +630,7 @@ impl Compositor {
         if id == 1 {
             match opcode {
                 0 => {
-                    if self.unlock_sent {
+                    if self.unlock_requests != 0 {
                         // The client must wait for this callback, not only queue a sync followed by destruction.
                         self.stream
                             .set_read_timeout(Some(Duration::from_millis(50)))
@@ -724,7 +774,7 @@ impl Compositor {
                     self.locked && !self.finished,
                     "unlock is legal only after acquisition"
                 );
-                self.unlock_sent = true;
+                self.unlock_requests += 1;
                 self.locked = false;
             }
             (Object::LockSurface, 0) => {

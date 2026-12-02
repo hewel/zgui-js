@@ -7,13 +7,13 @@
 //! | Role | Refused when | Extent |
 //! |---|---|---|
 //! | toplevel | never | the requested size |
-//! | pop-up | the parent surface does not exist | the requested size |
+//! | pop-up | the parent is unavailable or has an ineligible role, or the geometry is invalid | the requested size plus geometry insets |
 //! | shell layer | the platform reports outputs and none matches the requested one | the requested size, stretched across the output between two opposite anchors |
-//! | lock | never | the output's size |
+//! | lock | no pending or acquired lock, no cover for the output, or a conflicting claim | the output's size |
 //!
-//! The output is the one the role names, else the first one the platform reports. A platform that
-//! reports no output gives a stretched axis and a lock window the default extent. The placement is
-//! not applied to a position: a test reads it back through
+//! The layer output is the one the role names, else the first one the platform reports. If the
+//! platform reports no output, a stretched axis uses the default extent. Placement is not applied
+//! to a position: a test reads it back through
 //! [`OffscreenSurface::layer_placement`](crate::surface::OffscreenSurface::layer_placement) and
 //! [`OffscreenSurface::popup_placement`](crate::surface::OffscreenSurface::popup_placement).
 
@@ -23,23 +23,40 @@ use zgui_platform::{
     SurfaceRole,
 };
 
+pub(crate) enum PopupParent {
+    Ready,
+    Unavailable,
+    IneligibleRole,
+}
+
 /// The extent `attributes` gives a surface on a platform reporting `monitors`, or why the
 /// platform refuses it.
 ///
-/// `exists` answers whether a surface with an identifier exists, for the parent of a pop-up.
+/// `popup_parent` resolves the availability and role eligibility of a pop-up's parent.
 pub(crate) fn extent(
     attributes: &SurfaceAttributes,
     monitors: &[MonitorInfo],
     default: Size<DevicePx, Device>,
-    exists: impl Fn(SurfaceId) -> bool,
+    popup_parent: impl Fn(SurfaceId) -> PopupParent,
 ) -> Result<Size<DevicePx, Device>, PlatformError> {
     let requested = attributes.size.map_or(default, |size| {
         Size::new(DevicePx(size.width.0), DevicePx(size.height.0))
     });
     match &attributes.role {
         SurfaceRole::Popup(placement) => {
-            if !exists(placement.parent) {
-                return Err(PlatformError::NoSuchSurface);
+            match popup_parent(placement.parent) {
+                PopupParent::Ready => {}
+                PopupParent::Unavailable => {
+                    return Err(PlatformError::TargetUnavailable(
+                        "the parent of the pop-up is no longer available".to_owned(),
+                    ));
+                }
+                PopupParent::IneligibleRole => {
+                    return Err(PlatformError::SurfaceCreation(
+                        "a pop-up can only be placed against a window, a pop-up or a shell layer"
+                            .to_owned(),
+                    ));
+                }
             }
             let visual = attributes
                 .size
@@ -78,7 +95,7 @@ fn output<'a>(
         .find(|monitor| target.matches(monitor))
         .map(Some)
         .ok_or_else(|| {
-            PlatformError::SurfaceCreation(format!("no connected output matches {target:?}"))
+            PlatformError::TargetUnavailable(format!("no connected output matches {target:?}"))
         })
 }
 
@@ -113,11 +130,12 @@ fn stretched(
 mod tests {
     use zgui_geom::{Css, CssPx, Device, DevicePx, Edges, Point, Rect, Size};
     use zgui_platform::{
-        Layer, LayerPlacement, MonitorId, MonitorInfo, MonitorTarget, PlatformError,
-        PopupPlacement, SurfaceAttributes, SurfaceId, SurfaceRole,
+        Layer, LayerPlacement, MonitorId, MonitorInfo, MonitorTarget, PlatformCx, PlatformError,
+        PopupPlacement, SurfaceAttributes, SurfaceRole,
     };
 
-    use super::extent;
+    use super::{PopupParent, extent};
+    use crate::Headless;
 
     const DEFAULT: Size<DevicePx, Device> = Size::new(DevicePx(640.0), DevicePx(480.0));
 
@@ -148,7 +166,7 @@ mod tests {
             output(1, 1920.0, 1080.0, 1.0),
             output(2, 2560.0, 1440.0, 2.0),
         ];
-        let size = extent(&attributes, &monitors, DEFAULT, |_| true).expect("accepted");
+        let size = extent(&attributes, &monitors, DEFAULT, |_| PopupParent::Ready).expect("accepted");
         assert_eq!(size, Size::new(DevicePx(1264.0), DevicePx(34.0)));
     }
 
@@ -160,36 +178,52 @@ mod tests {
             &attributes,
             &[output(1, 800.0, 600.0, 1.0)],
             DEFAULT,
-            |_| true,
+            |_| PopupParent::Ready,
         );
-        assert!(matches!(refused, Err(PlatformError::SurfaceCreation(_))));
+        assert!(matches!(refused, Err(PlatformError::TargetUnavailable(_))));
         // With no outputs reported there is nothing to refuse against.
-        assert!(extent(&attributes, &[], DEFAULT, |_| true).is_ok());
+        assert!(extent(&attributes, &[], DEFAULT, |_| PopupParent::Ready).is_ok());
     }
 
     #[test]
-    fn a_pop_up_needs_its_parent() {
+    fn a_pop_up_cannot_open_against_a_dismissed_or_destroyed_parent() {
+        let platform = Headless::new();
+        let window = platform
+            .create_surface(&SurfaceAttributes::new("window"))
+            .expect("open a window");
         let rect: Rect<CssPx, Css> = Rect::new(
             Point::new(CssPx(0.0), CssPx(0.0)),
             Size::new(CssPx(10.0), CssPx(10.0)),
         );
-        let popup = PopupPlacement::below(SurfaceId::new(4), rect);
+        let popup = PopupPlacement::below(window.id(), rect);
         let attributes = with_role(SurfaceRole::Popup(popup), Some((120.0, 80.0)));
-        assert_eq!(
-            extent(&attributes, &[], DEFAULT, |id| id == SurfaceId::new(4)),
-            Ok(Size::new(DevicePx(120.0), DevicePx(80.0)))
-        );
-        assert_eq!(
-            extent(&attributes, &[], DEFAULT, |_| false),
-            Err(PlatformError::NoSuchSurface)
-        );
+        let parent = platform.create_surface(&attributes).expect("open the parent pop-up");
+        assert_eq!(parent.size(), Size::new(DevicePx(120.0), DevicePx(80.0)));
 
-        let inset_popup = PopupPlacement::below(SurfaceId::new(4), rect)
+        let popup = PopupPlacement::below(parent.id(), rect)
             .with_geometry_insets(Edges::new(CssPx(16.0), CssPx(28.0), CssPx(32.0), CssPx(12.0)));
-        let inset_attrs = with_role(SurfaceRole::Popup(inset_popup), Some((120.0, 80.0)));
+        let child = with_role(SurfaceRole::Popup(popup.clone()), Some((120.0, 80.0)));
         assert_eq!(
-            extent(&inset_attrs, &[], DEFAULT, |id| id == SurfaceId::new(4)),
-            Ok(Size::new(DevicePx(160.0), DevicePx(128.0)))
+            platform.create_surface(&child).expect("open a nested pop-up").size(),
+            Size::new(DevicePx(160.0), DevicePx(128.0))
+        );
+        let invalid_insets = popup
+            .with_geometry_insets(Edges::new(CssPx(-1.0), CssPx(0.0), CssPx(0.0), CssPx(0.0)));
+        let invalid = with_role(SurfaceRole::Popup(invalid_insets), Some((120.0, 80.0)));
+        assert!(matches!(
+            platform.create_surface(&invalid),
+            Err(PlatformError::SurfaceCreation(_))
+        ));
+
+        platform.offscreen(parent.id()).expect("parent is live").mark_popup_done();
+        assert!(
+            matches!(platform.create_surface(&child), Err(PlatformError::TargetUnavailable(_))),
+            "a still-live but dismissed pop-up cannot parent a child"
+        );
+        platform.destroy_surface(parent.id());
+        assert!(
+            matches!(platform.create_surface(&child), Err(PlatformError::TargetUnavailable(_))),
+            "a destroyed pop-up cannot parent a child"
         );
     }
 
@@ -203,9 +237,9 @@ mod tests {
             &attributes,
             &[output(1, 1920.0, 1080.0, 1.0)],
             DEFAULT,
-            |_| true,
+            |_| PopupParent::Ready,
         );
         assert_eq!(size, Ok(Size::new(DevicePx(1920.0), DevicePx(1080.0))));
-        assert_eq!(extent(&attributes, &[], DEFAULT, |_| true), Ok(DEFAULT));
+        assert_eq!(extent(&attributes, &[], DEFAULT, |_| PopupParent::Ready), Ok(DEFAULT));
     }
 }

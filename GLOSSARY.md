@@ -46,12 +46,15 @@ _Avoid_: Smoke run, native acceptance
 **Style profile**: The versioned agreement between compiled application stylesheets and the native CSS behaviors a host accepts.
 _Avoid_: StyleX profile
 
-**Shell surface**: A desktop-managed layer, session-lock surface, or anchored popup backing its own mount region within the owning session.
-_Avoid_: Panel window, popup window
+**Shell surface**: A desktop-managed layer, session-lock surface, or anchored popup backing its own mount region within the owning session. A session-lock surface presents unlock UI over a platform lock cover and is disposable without releasing the lock.
+_Avoid_: Panel window, popup window, lock claim surface
 
 **Input region**: The subset of a surface's area that receives pointer events while letting events elsewhere pass through to surfaces beneath.
 
-**Session lock**: An exclusive compositor lock under which only lock surfaces are presented across outputs until explicitly unlocked.
+**Session lock**: An exclusive compositor lock held by the platform across outputs—covered fail-closed by a lock cover even when no session is alive—until explicitly unlocked.
+
+**Lock cover**: The platform-owned opaque surface covering an output for the duration of a session lock, remaining presented whenever no session-lock surface covers that output.
+_Avoid_: Fallback buffer, black surface, blanking window
 
 **Secure ink**: Pixels rendered by a secure control, its descendants, or any filter or backdrop read intersecting them, which must be rejected from offscreen captures.
 _Avoid_: Masked text, password redaction

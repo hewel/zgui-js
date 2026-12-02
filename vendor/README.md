@@ -714,3 +714,14 @@ Regression gates:
 Regression gates:
 
     bun run test:vendor zgui-runtime
+
+## Transient topology unavailability on shell surface creation
+
+`zgui-platform` adds `PlatformError::TargetUnavailable(String)` to distinguish transient compositor topology loss (a disconnected output, an unavailable lock output, or a vanished/dismissed popup parent) from permanent contract errors (`PlatformError::SurfaceCreation`, such as invalid popup geometry, an ineligible popup parent role, or an incompatible lock-claim replacement).
+
+`zgui-platform-wayland` returns `TargetUnavailable` from `claim_lock_output` when a lock output is absent, from `output_for` when a named layer output is disconnected, and from `make_popup` when the parent surface is gone or dismissed, while retaining `SurfaceCreation` for claim conflicts, invalid geometry, and wrong parent roles. `zgui-platform-headless` mirrors the same phase check (`Pending`/`Locked`) and `TargetUnavailable` vs `SurfaceCreation` separation across lock, layer, and popup creation while preserving the existing empty-monitor layer-creation contract.
+
+Regression gates:
+
+    bun run test:vendor zgui-platform zgui-platform-wayland zgui-platform-headless
+    cargo test -j 4 --manifest-path vendor/zgui-platform-wayland/Cargo.toml --test session_lock_protocol --test layer_protocol --test popup_protocol --offline

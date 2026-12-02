@@ -28,9 +28,11 @@ impl WaylandState {
     ///
     /// # Errors
     ///
-    /// Returns [`PlatformError::Unsupported`] for a role this compositor has no protocol for, and
-    /// [`PlatformError::SurfaceCreation`] when a pop-up's parent has already gone or its offset is
-    /// invalid.
+    /// Returns [`PlatformError::Unsupported`] for an unavailable role protocol,
+    /// [`PlatformError::TargetUnavailable`] for a missing output or a gone or dismissed pop-up
+    /// parent, and [`PlatformError::SurfaceCreation`] for invalid pop-up placement, an ineligible
+    /// parent role, or a conflicting lock claim. Creating lock content without a pending or acquired
+    /// lock returns [`PlatformError::Backend`].
     pub(crate) fn make_surface(
         &self,
         attributes: &SurfaceAttributes,
@@ -156,12 +158,12 @@ impl WaylandState {
         PlatformError,
     > {
         let Some(parent) = self.live.surface(placement.parent) else {
-            return Err(PlatformError::SurfaceCreation(
+            return Err(PlatformError::TargetUnavailable(
                 "the surface this pop-up belongs to has already gone".to_owned(),
             ));
         };
         if !parent.accepts_popups() {
-            return Err(PlatformError::SurfaceCreation(
+            return Err(PlatformError::TargetUnavailable(
                 "the parent pop-up has been dismissed".to_owned(),
             ));
         }
@@ -247,11 +249,11 @@ impl WaylandState {
         Ok(Role::Layer(Box::new(surface)))
     }
 
-    /// The output a shell layer or a lock surface asks to open on.
+    /// The output a shell layer asks to open on.
     ///
     /// # Errors
     ///
-    /// Returns [`PlatformError::SurfaceCreation`] when `target` names an output that is not
+    /// Returns [`PlatformError::TargetUnavailable`] when `target` names an output that is not
     /// connected. The desktop would otherwise choose an output, and a bar opened on the wrong
     /// screen is a second bar on that screen.
     fn output_for(&self, target: &zgui_platform::MonitorTarget) -> Result<WlOutput, PlatformError> {
@@ -263,7 +265,7 @@ impl WaylandState {
                     .is_some_and(|info| target.matches(&crate::output::describe(&info)))
             })
             .ok_or_else(|| {
-                PlatformError::SurfaceCreation(format!("no connected output matches {target:?}"))
+                PlatformError::TargetUnavailable(format!("no connected output matches {target:?}"))
             })
     }
 

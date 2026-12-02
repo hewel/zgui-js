@@ -5,7 +5,7 @@ use zgui::{app::Fonts, geom::{Css, CssPx, Size}, platform::{InputRegion, Monitor
 
 use super::{CurrentReplacement, ImageChoice, MountRegion, PredecessorLeak, ReloadOutcome, Root, RuntimeSurface, SessionHost, SessionSurface, SurfaceOpacity};
 use super::overlay::OverlayRecovery;
-use crate::{session::{ResourceCounts, Result, Session, SessionModule, SessionRetirement}, shell::{LayerSpec, LockCommand, LockSpec, Monitor}};
+use crate::{session::{ResourceCounts, Result, Session, SessionError, SessionModule, SessionRetirement}, shell::{LayerSpec, LockCommand, LockSpec, Monitor}};
 use std::{cell::RefCell, rc::Rc};
 
 mod popup;
@@ -27,6 +27,20 @@ struct RunningLock {
 
 enum ShellKind { Layer, Lock }
 
+pub(super) enum OpenRegionError {
+    TargetUnavailable(String),
+    Fatal(SessionError),
+}
+
+impl OpenRegionError {
+    pub(super) fn into_session_error(self) -> SessionError {
+        match self {
+            Self::TargetUnavailable(detail) => detail.into(),
+            Self::Fatal(error) => error,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum LockReconcile<'a> { Current, Stage(&'a ShellWindows), Release }
 
@@ -43,11 +57,53 @@ pub(crate) struct ShellWindows {
     popups_waiting_for_geometry: bool,
     locks: BTreeMap<u32, RunningLock>,
     lock_ui_suspended: bool,
+    deferred_layers: bool,
+    deferred_locks: bool,
+    deferred_popups: bool,
+    topology_retry_layers: bool,
+    topology_retry_locks: bool,
+    topology_retry_popups: bool,
+    teardown_fault: Option<String>,
 }
 
 impl ShellWindows {
     pub(super) fn has_active_lock(&self) -> bool {
         !self.locks.is_empty()
+    }
+
+    pub(super) fn is_lock_ui_suspended(&self) -> bool {
+        self.lock_ui_suspended
+    }
+
+    pub(super) fn has_teardown_fault(&self) -> bool {
+        self.teardown_fault.is_some()
+    }
+
+    pub(super) fn teardown_fault(&self) -> Option<&str> {
+        self.teardown_fault.as_deref()
+    }
+
+    pub(super) fn record_teardown_fault(&mut self, error: impl std::fmt::Display) {
+        self.teardown_fault
+            .get_or_insert_with(|| error.to_string());
+    }
+
+    pub(super) fn note_monitors_changed(&mut self) {
+        if self.deferred_layers {
+            self.topology_retry_layers = true;
+        }
+        if self.deferred_locks {
+            self.topology_retry_locks = true;
+        }
+        if self.deferred_popups {
+            self.topology_retry_popups = true;
+        }
+    }
+
+    pub(super) fn note_parent_surface_opened(&mut self) {
+        if self.deferred_popups {
+            self.topology_retry_popups = true;
+        }
     }
 }
 
@@ -55,10 +111,16 @@ impl SessionHost {
     /// Configure a generation that launches without a primary mount region.
     pub(crate) fn set_pure_shell(&mut self, fonts: Fonts) { self.pure_fonts = Some(fonts); }
 
-    pub(super) fn is_pure_shell(&self) -> bool { self.pure_fonts.is_some() }
+    pub(crate) fn is_pure_shell(&self) -> bool { self.pure_fonts.is_some() }
 
-    /// Supply the initial monitor inventory before candidate mounting.
-    pub(crate) fn set_monitor_snapshot(&mut self, monitors: &[Monitor]) { self.monitors.clear(); self.monitors.extend_from_slice(monitors); }
+    /// Supply the live monitor inventory before candidate mounting or event delivery.
+    pub(crate) fn set_monitor_snapshot(&mut self, monitors: &[Monitor]) {
+        if self.monitors != monitors {
+            self.monitors.clear();
+            self.monitors.extend_from_slice(monitors);
+            self.shell_windows.note_monitors_changed();
+        }
+    }
 
     /// Replace the configured shell or the current primary region.
     /// Return the unmounted module if the primary region has not attached.
@@ -139,8 +201,14 @@ impl SessionHost {
             .and_then(|_| candidate.mount())
             .and_then(|()| staged.mount(runtime, cx, images, &self.shell_windows, &self.monitors, &candidate));
         if let Err(error) = result {
-            staged.retire(&candidate, |token, id| close_native_surface(runtime, cx, token, id));
-            if self.pure_session.is_none() { self.pure_session = Some(candidate); }
+            let report = staged.retire(&candidate, |token, id| close_native_surface(runtime, cx, token, id));
+            self.note_retirement(&report);
+            if let Some(detail) = staged.teardown_fault() {
+                self.note_teardown_fault(detail.to_owned());
+            }
+            if self.pure_session.is_none() && matches!(self.recovery, super::RecoveryPolicy::Propagate) {
+                self.pure_session = Some(candidate);
+            }
             return ReloadOutcome::Rejected(error);
         }
         let capture_handoff = self.overlay.enabled && !self.overlay.safe_base_shell && !self.overlay.is_rollback_mount;
@@ -161,7 +229,8 @@ impl SessionHost {
         if self.overlay.enabled
             && let Err(error) = candidate.notify_session_committed(self.overlay.initial_notification_phase())
         {
-            self.shell_windows.retire(&candidate, |token, id| close_native_surface(runtime, cx, token, id));
+            let report = self.shell_windows.retire(&candidate, |token, id| close_native_surface(runtime, cx, token, id));
+            self.note_retirement(&report);
             return ReloadOutcome::Rejected(error);
         }
         if self.overlay.enabled && !self.overlay.safe_base_shell && let Some(overlay) = self.overlay.active_overlay.clone() {
@@ -201,20 +270,22 @@ impl SessionHost {
                 }
             }
         }
-        let session = self.sessions().find(|session| Some(session.generation) == self.shell_windows.generation).cloned();
+        let session = self.sessions().find(|session| Some(session.generation) == self.shell_windows.generation && !session.is_retired()).cloned();
         if let Some(session) = session {
-            let step = match self.step_shell(runtime, cx, images, &session) {
-                Ok(()) => {
-                    self.apply_window_commands(runtime, cx, images)?;
-                    // A window command can open or close a surface and make more requests ready.
-                    if session.shell.is_dirty() { self.step_shell(runtime, cx, images, &session) }
-                    else { Ok(()) }
+            let step = self.step_shell(runtime, cx, images, &session).and_then(|()| {
+                self.apply_window_commands(runtime, cx, images)?;
+                // A window command can open or close a surface and make more requests ready.
+                if session.shell.is_dirty() {
+                    self.step_shell(runtime, cx, images, &session)
+                } else {
+                    Ok(())
                 }
-                outcome @ Err(_) => outcome,
-            };
+            });
             if let Err(error) = step {
                 let locked = self.is_session_locked(platform_lock_state(cx));
-                self.shell_windows.retire(&session, |token, id| close_native_surface(runtime, cx, token, id));
+                let report = self.shell_windows.retire(&session, |token, id| close_native_surface(runtime, cx, token, id));
+                self.note_retirement(&report);
+                self.clear_retired_owner(&session);
                 if self.overlay.observation.as_ref().is_some_and(|obs| obs.generation == session.generation) {
                     self.overlay.observation = None;
                     if !locked {
@@ -406,6 +477,12 @@ impl ShellWindows {
                 if close(layer.token, Some(layer.surface)) { session.shell_surface_closed(); }
             }
             self.dismissed.clear();
+            self.deferred_layers = false;
+            self.deferred_locks = false;
+            self.deferred_popups = false;
+            self.topology_retry_layers = false;
+            self.topology_retry_locks = false;
+            self.topology_retry_popups = false;
             self.generation = None;
         }
         session.retire()
@@ -447,30 +524,44 @@ impl ShellWindows {
         }
     }
 
+    pub(super) fn close_lock(&mut self, runtime: &mut Runtime, cx: &dyn PlatformCx, session: &Session, id: u32) -> Result<()> {
+        let Some(lock) = self.locks.remove(&id) else { return Ok(()); };
+        if let Some(claim) = cx.surface(lock.surface) { claim.set_visible(false); }
+        let cleanup = session.detach_layer(id);
+        if !close_native_surface(runtime, cx, lock.token, None) {
+            let error: SessionError = "E_TEARDOWN: lock UI claim remained open".into();
+            self.record_teardown_fault(&error);
+            return Err(error);
+        }
+        session.shell_surface_closed();
+        if let Err(error) = cleanup {
+            self.record_teardown_fault(&error);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn reconcile_locks(&mut self, runtime: &mut Runtime, cx: &dyn PlatformCx, images: ImageChoice, monitors: &[Monitor], session: &Rc<Session>, mode: LockReconcile<'_>) -> Result<()> {
         let state = match mode {
             LockReconcile::Release => SessionLockState::Unlocking,
             _ => cx.session_lock_state(),
         };
-        let mut needs_sync = session.shell.take_lock_dirty();
+        let mut needs_sync = session.shell.take_lock_dirty() || std::mem::take(&mut self.topology_retry_locks);
         while let Some((&id, _)) = self.locks.iter().find(|(id, lock)| {
             state != SessionLockState::Locked || runtime.surface_id(lock.token) != Some(lock.surface) || cx.surface(lock.surface).is_none()
                 || !session.shell.owns_lock(**id) || !monitors.iter().any(|output| output.id == lock.spec.monitor)
         }) {
-            let lock = self.locks.remove(&id).expect("closing a tracked lock region");
             needs_sync = true;
-            if let Some(claim) = cx.surface(lock.surface) { claim.set_visible(false); }
-            let cleanup = session.detach_layer(id);
-            if !close_native_surface(runtime, cx, lock.token, None) {
-                return Err("E_TEARDOWN: lock UI claim remained open".into());
-            }
-            session.shell_surface_closed();
-            cleanup?;
+            self.close_lock(runtime, cx, session, id)?;
         }
         if state != SessionLockState::Locked || self.lock_ui_suspended || !needs_sync { return Ok(()); }
+        self.deferred_locks = false;
         for (id, spec) in session.shell.lock_specs() {
-            let Some(monitor) = monitors.iter().find(|monitor| monitor.id == spec.monitor) else { continue; };
             if self.locks.contains_key(&id) || !session.shell.owns_lock(id) { continue; }
+            let Some(monitor) = monitors.iter().find(|monitor| monitor.id == spec.monitor) else {
+                self.deferred_locks = true;
+                continue;
+            };
             let mut attrs = SurfaceAttributes::new(spec.name.as_str());
             attrs.role = SurfaceRole::Lock(MonitorTarget::Name(spec.monitor.clone()));
             if let LockReconcile::Stage(previous) = mode {
@@ -480,7 +571,14 @@ impl ShellWindows {
             }
             attrs.size = Some(lock_size(monitor));
             attrs.transparent = false;
-            let (token, surface, region) = open_region(runtime, cx, session, attrs, WindowContent::default())?;
+            let (token, surface, region) = match open_region(runtime, cx, session, attrs, WindowContent::default()) {
+                Ok(opened) => opened,
+                Err(OpenRegionError::TargetUnavailable(_)) => {
+                    self.deferred_locks = true;
+                    continue;
+                }
+                Err(OpenRegionError::Fatal(error)) => return Err(error),
+            };
             let document = region.document;
             let name = spec.name.clone();
             self.locks.insert(id, RunningLock { token, surface, spec });
@@ -492,7 +590,7 @@ impl ShellWindows {
     }
 
     fn reconcile(&mut self, runtime: &mut Runtime, cx: &dyn PlatformCx, images: ImageChoice, monitors: &[Monitor], session: &Rc<Session>) -> Result<()> {
-        let mut needs_sync = session.shell.take_dirty();
+        let mut needs_sync = session.shell.take_dirty() || std::mem::take(&mut self.topology_retry_layers);
         needs_sync |= self.reconcile_popup_removals(runtime, cx, session)?;
         needs_sync |= self.reconcile_window_removals(runtime, cx, session)?;
         while let Some((&id, _)) = self.running.iter().find(|(_, layer)| runtime.surface_id(layer.token) != Some(layer.surface)) {
@@ -502,24 +600,47 @@ impl ShellWindows {
             self.close(runtime, cx, session, id)?;
             needs_sync = true;
         }
+        let retry_popups = std::mem::take(&mut self.topology_retry_popups);
         if !needs_sync {
-            return if self.popups_waiting_for_geometry { self.reconcile_popups(runtime, cx, images, session) } else { Ok(()) };
+            return if self.popups_waiting_for_geometry || retry_popups {
+                self.reconcile_popups(runtime, cx, images, session)
+            } else {
+                Ok(())
+            };
         }
         let specs = session.shell.specs();
         self.dismissed.retain(|id| specs.get(id).is_some_and(|spec| present(spec, monitors)));
         while let Some((&id, _)) = self.running.iter().find(|(id, _)| !specs.get(id).is_some_and(|spec| present(spec, monitors))) {
             self.close(runtime, cx, session, id)?;
         }
+        self.deferred_layers = false;
         for (id, mut spec) in specs {
-            if self.dismissed.contains(&id) || !present(&spec, monitors) || !session.shell.owns(id) { continue; }
+            if self.dismissed.contains(&id) || !session.shell.owns(id) { continue; }
+            if !present(&spec, monitors) {
+                self.deferred_layers = true;
+                continue;
+            }
             spec.size = used_size(&spec, monitors, images)?;
+            let dead_running = self.running.get(&id).is_some_and(|running| {
+                runtime.surface_id(running.token) != Some(running.surface) || cx.surface(running.surface).is_none()
+            });
+            if dead_running {
+                self.close(runtime, cx, session, id)?;
+                self.open(runtime, cx, images, session, id, spec)?;
+                continue;
+            }
             if let Some(running) = self.running.get_mut(&id) {
                 if running.spec.placement != spec.placement || running.spec.size != spec.size {
                     runtime.reconfigure_layer(running.token, spec.placement.clone(), spec.size)
                         .map_err(|error| error.to_string())?;
                 }
                 if running.spec.input != spec.input {
-                    let surface = cx.surface(running.surface).ok_or("layer surface disappeared during update")?;
+                    let Some(surface) = cx.surface(running.surface) else {
+                        self.close(runtime, cx, session, id)?;
+                        self.deferred_layers = true;
+                        self.topology_retry_layers = true;
+                        continue;
+                    };
                     surface.set_shell_input_region(&spec.input).map_err(|error| error.to_string())?;
                 }
                 running.spec = spec;
@@ -537,10 +658,16 @@ impl ShellWindows {
         let running = self.running.remove(&id).expect("layer remains tracked until its popups close");
         let result = session.detach_layer(id);
         if !close_native_surface(runtime, cx, running.token, Some(running.surface)) {
-            return Err("E_TEARDOWN: native shell surface remained open".into());
+            let error: SessionError = "E_TEARDOWN: native shell surface remained open".into();
+            self.record_teardown_fault(&error);
+            return Err(error);
         }
         session.shell_surface_closed();
-        result
+        if let Err(error) = result {
+            self.record_teardown_fault(&error);
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn open(&mut self, runtime: &mut Runtime, cx: &dyn PlatformCx, images: ImageChoice, session: &Rc<Session>, id: u32, spec: LayerSpec) -> Result<()> {
@@ -553,9 +680,17 @@ impl ShellWindows {
         attrs.size = Some(spec.size);
         attrs.transparent = self.opacity == SurfaceOpacity::Transparent;
         let content = shell_window_content(attrs.transparent, images);
-        let (token, surface, region) = open_region(runtime, cx, session, attrs, content)?;
+        let (token, surface, region) = match open_region(runtime, cx, session, attrs, content) {
+            Ok(opened) => opened,
+            Err(OpenRegionError::TargetUnavailable(_)) => {
+                self.deferred_layers = true;
+                return Ok(());
+            }
+            Err(OpenRegionError::Fatal(error)) => return Err(error),
+        };
         let document = region.document;
         self.running.insert(id, RunningLayer { token, surface, spec });
+        self.note_parent_surface_opened();
         RuntimeSurface::new(runtime, cx, images).attach_shell(session, id, name, region, surface, ShellKind::Layer)?;
         let running = self.running.get_mut(&id).expect("new layer is tracked before its first frame");
         if let Some(input) = session.shell.updated_input(id, &running.spec.input) { running.spec.input = input; }
@@ -593,7 +728,7 @@ pub(super) fn shell_window_content(transparent: bool, images: ImageChoice) -> Wi
 
 fn open_region(
     runtime: &mut Runtime, cx: &dyn PlatformCx, session: &Session, attrs: SurfaceAttributes, content: WindowContent,
-) -> Result<(WindowToken, SurfaceId, MountRegion)> {
+) -> std::result::Result<(WindowToken, SurfaceId, MountRegion), OpenRegionError> {
     let is_lock = matches!(&attrs.role, SurfaceRole::Lock(_));
     let fonts = session.fonts.clone();
     let pending = Rc::new(RefCell::new(Vec::new()));
@@ -601,15 +736,20 @@ fn open_region(
     let token = runtime.open_surface(cx, WindowSpec::new(attrs, content, Box::new(move |cx| {
         zgui::reactive::provide_context(fonts.clone());
         Box::new(Root(roots.clone()).build(cx))
-    }))).map_err(|error| error.to_string())?;
+    }))).map_err(|error| match error {
+        zgui::runtime::AppError::Platform(zgui::platform::PlatformError::TargetUnavailable(detail)) => {
+            OpenRegionError::TargetUnavailable(detail)
+        }
+        other => OpenRegionError::Fatal(other.to_string().into()),
+    })?;
     let Some(surface) = runtime.surface_id(token) else {
         runtime.close_surface(cx, token);
-        return Err("opened shell window has no platform surface".into());
+        return Err(OpenRegionError::Fatal("opened shell window has no platform surface".into()));
     };
     session.shell_surface_opened();
     let Some(mut region) = pending.borrow_mut().pop() else {
         if close_native_surface(runtime, cx, token, (!is_lock).then_some(surface)) { session.shell_surface_closed(); }
-        return Err("opened shell window has no mount region".into());
+        return Err(OpenRegionError::Fatal("opened shell window has no mount region".into()));
     };
     region.root = region.root_anchor.get();
     Ok((token, surface, region))

@@ -12,6 +12,7 @@ use zgui_platform::{
 };
 
 use crate::clipboard::MemoryClipboard;
+use crate::role::PopupParent;
 use crate::surface::OffscreenSurface;
 use crate::waker::RecordingWaker;
 
@@ -176,6 +177,14 @@ struct Desktop {
     surfaces: Vec<Arc<OffscreenSurface>>,
     monitors: Vec<MonitorInfo>,
     session_lock: SessionLock,
+}
+
+impl Desktop {
+    fn surfaces(&self) -> impl Iterator<Item = &Arc<OffscreenSurface>> {
+        self.surfaces
+            .iter()
+            .chain(self.session_lock.outputs.values().flat_map(LockOutput::surfaces))
+    }
 }
 
 /// A platform with no windowing system behind it.
@@ -453,36 +462,15 @@ impl Headless {
 
     /// The offscreen surface with this identifier, as itself.
     pub fn offscreen(&self, id: SurfaceId) -> Option<Arc<OffscreenSurface>> {
-        let desktop = self.desktop();
-        desktop
-            .surfaces
-            .iter()
-            .chain(
-                desktop
-                    .session_lock
-                    .outputs
-                    .values()
-                    .flat_map(LockOutput::surfaces),
-            )
+        self.desktop()
+            .surfaces()
             .find(|surface| surface.id() == id)
-            .map(Arc::clone)
+            .cloned()
     }
 
     /// Every offscreen surface that exists, as itself.
     pub fn offscreens(&self) -> Vec<Arc<OffscreenSurface>> {
-        let desktop = self.desktop();
-        desktop
-            .surfaces
-            .iter()
-            .chain(
-                desktop
-                    .session_lock
-                    .outputs
-                    .values()
-                    .flat_map(LockOutput::surfaces),
-            )
-            .map(Arc::clone)
-            .collect()
+        self.desktop().surfaces().cloned().collect()
     }
 
     /// Takes every wake delivered since the last call.
@@ -514,13 +502,19 @@ impl PlatformCx for Headless {
                 return Err(Unsupported.into());
             }
             let mut desktop = self.desktop();
+            if !matches!(
+                desktop.session_lock.state,
+                PlatformLockState::Pending | PlatformLockState::Locked
+            ) {
+                return Err(PlatformError::Backend(
+                    "no pending or acquired session lock".to_owned(),
+                ));
+            }
             let output = desktop
                 .session_lock
                 .find_output_mut(target)
                 .ok_or_else(|| {
-                    PlatformError::SurfaceCreation(format!(
-                        "no session-lock surface on {target:?}"
-                    ))
+                    PlatformError::TargetUnavailable(format!("no session-lock surface on {target:?}"))
                 })?;
             let surface = if let Some(previous) = attributes.replacing_lock {
                 if output.current.id() != previous
@@ -553,9 +547,9 @@ impl PlatformCx for Headless {
         let mut desktop = self.desktop();
         let size = crate::role::extent(attributes, &desktop.monitors, DEFAULT_SIZE, |parent| {
             desktop
-                .surfaces
-                .iter()
-                .any(|surface| surface.id() == parent && surface.can_parent_popup())
+                .surfaces()
+                .find(|surface| surface.id() == parent)
+                .map_or(PopupParent::Unavailable, |surface| surface.popup_parent_status())
         })?;
         let surface = Arc::new(OffscreenSurface::with_blur_shapes(
             self.next_surface_id(), size, Arc::clone(&self.blur_shapes_supported),

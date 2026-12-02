@@ -560,3 +560,66 @@ fn overlay_anti_resurrection_degrades_to_safe_base_shell_on_mount_and_observatio
     assert!(h.host.active_overlay_id().is_none());
     assert!(h.host.last_good_overlay_id().is_none());
 }
+
+#[test]
+fn retained_lock_safe_base_drops_active_and_last_good_while_keeping_pending_overlay() {
+    let mut h = setup_harness(SHELL_BASE_JS);
+    h.host.set_observation_duration(Duration::from_millis(20));
+    let ovl_good = write_overlay_file(
+        &h.dir,
+        "good.json",
+        "ovl-good",
+        &["acme/good"],
+        serde_json::json!({"ok": true}),
+        &[("acme/good", "export const ok = 1;", None)],
+        serde_json::json!({}),
+    );
+    h.host.configure_initial_overlay(&ovl_good);
+    h.host
+        .attach(&mut h.surface, h.waker.clone(), no_retry())
+        .expect("attach base shell with overlay");
+    std::thread::sleep(Duration::from_millis(30));
+    h.host.tick_observation();
+    assert_eq!(h.host.active_overlay_id(), Some("ovl-good"));
+    assert_eq!(h.host.last_good_overlay_id(), Some("ovl-good"));
+
+    let pending_path = h.dir.join("pending.json");
+    h.host.queue_overlay_update(pending_path.clone());
+
+    h.host
+        .prepare_retained_lock_safe_base("runtime lock UI fault");
+    assert!(h.host.is_safe_base_shell());
+    assert!(h.host.active_overlay_id().is_none());
+    assert!(h.host.last_good_overlay_id().is_none());
+    assert_eq!(h.host.pending_overlay_path(), Some(pending_path.as_path()));
+}
+
+#[test]
+fn tick_observation_never_certifies_a_retired_session_overlay() {
+    let mut h = setup_harness(SHELL_BASE_JS);
+    h.host.set_observation_duration(Duration::from_millis(10));
+    let ovl = write_overlay_file(
+        &h.dir,
+        "retiring.json",
+        "ovl-retiring",
+        &["acme/retiring"],
+        serde_json::json!({"ok": true}),
+        &[("acme/retiring", "export const ok = 1;", None)],
+        serde_json::json!({}),
+    );
+    h.host.configure_initial_overlay(&ovl);
+    h.host
+        .attach(&mut h.surface, h.waker.clone(), no_retry())
+        .expect("attach base shell with overlay");
+    assert_eq!(h.host.active_overlay_id(), Some("ovl-retiring"));
+    assert!(h.host.last_good_overlay_id().is_none());
+
+    let session = h.host.session(h.document).expect("mounted session").clone();
+    let _ = session.retire();
+    std::thread::sleep(Duration::from_millis(20));
+    h.host.tick_observation();
+    assert!(
+        h.host.last_good_overlay_id().is_none(),
+        "a retired generation must never be promoted to last_good_overlay"
+    );
+}

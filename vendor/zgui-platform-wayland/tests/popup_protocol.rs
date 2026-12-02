@@ -150,6 +150,12 @@ impl AppHandler for Menus {
                     matches!(cx.create_surface(&attrs), Err(PlatformError::SurfaceCreation(_))),
                     "creating a popup with an out-of-range offset must fail"
                 );
+                let mut attrs = SurfaceAttributes::popup(placement(id, serial));
+                attrs.size = Some(size(0.0, 30.0));
+                assert!(
+                    matches!(cx.create_surface(&attrs), Err(PlatformError::SurfaceCreation(_))),
+                    "creating a popup with zero visual width must fail"
+                );
                 self.first = Some(open_popup(cx, placement(id, serial), size(60.0, 30.0)));
                 cx.surface(id).expect("configured layer parent").pre_present_notify();
             }
@@ -178,13 +184,23 @@ impl AppHandler for Menus {
                 let rect = Rect::new(Point::new(CssPx(1.0), CssPx(2.0)), size(6.0, 8.0));
                 self.nested = Some(open_popup(cx, PopupPlacement::below(id, rect).with_grab(serial), size(28.0, 16.0)));
             }
-            SurfaceEvent::Closed(CloseReason::Dismissed) | SurfaceEvent::Destroyed if Some(id) == self.nested => {
+            SurfaceEvent::Closed(CloseReason::Dismissed) if Some(id) == self.nested => {
                 assert!(!self.dismissed, "one dismissal for the nested popup");
+                let child = SurfaceAttributes::popup(placement(id, None));
+                assert!(cx.surface(id).is_some(), "popup_done leaves the parent live until teardown");
+                assert!(
+                    matches!(cx.create_surface(&child), Err(PlatformError::TargetUnavailable(_))),
+                    "a dismissed but still-live popup is an unavailable parent"
+                );
                 self.dismissed = true;
                 cx.destroy_surface(self.layer.expect("destroy the root of the popup chain"));
                 for id in [self.layer, self.first, self.nested].into_iter().flatten() {
                     assert!(cx.surface(id).is_none(), "destroying the layer removes descendant {id:?}");
                 }
+                assert!(
+                    matches!(cx.create_surface(&child), Err(PlatformError::TargetUnavailable(_))),
+                    "a destroyed popup is also an unavailable parent"
+                );
                 cx.request_exit();
             }
             _ => {}
@@ -387,7 +403,15 @@ impl Compositor {
                 }
             }
             (Object::Surface, 6) => self.commit(id),
-            (Object::Layer, 7) | (Object::Surface | Object::Popup(_) | Object::XdgSurface(_), 0) => {
+            (Object::Surface, 0) => {
+                // Only assigned roles participate in the parent-child destruction order.
+                if self.layer.is_some_and(|layer| id == layer.wl)
+                    || self.popups.iter().any(|popup| id == popup.wl)
+                {
+                    self.destroyed.push(id);
+                }
+            }
+            (Object::Layer, 7) | (Object::Popup(_) | Object::XdgSurface(_), 0) => {
                 self.destroyed.push(id);
             }
             (Object::Layer, 0..=4 | 8)

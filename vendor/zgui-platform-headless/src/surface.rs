@@ -12,6 +12,8 @@ use zgui_platform::{
     SurfaceId, SurfaceRole, TextInput, Unsupported,
 };
 
+use crate::role::PopupParent;
+
 /// How many accessibility nodes the surface keeps across the updates it retains.
 ///
 /// A bound on nodes rather than on updates, because the two kinds of driver differ in exactly
@@ -594,15 +596,17 @@ impl OffscreenSurface {
     }
 
     #[must_use]
-    pub(crate) fn can_parent_popup(&self) -> bool {
+    pub(crate) fn popup_parent_status(&self) -> PopupParent {
         if self.popup_dismissed() {
-            return false;
+            return PopupParent::Unavailable;
         }
         let attributes = self.requested_attributes.lock().expect("the attributes are not poisoned");
-        matches!(
-            attributes.role,
-            SurfaceRole::Toplevel | SurfaceRole::Layer(_) | SurfaceRole::Popup(_)
-        )
+        match attributes.role {
+            SurfaceRole::Toplevel | SurfaceRole::Layer(_) | SurfaceRole::Popup(_) => {
+                PopupParent::Ready
+            }
+            _ => PopupParent::IneligibleRole,
+        }
     }
 
     #[must_use]

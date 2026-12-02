@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use zgui_geom::{Css, CssPx, Edges, Size};
 use zgui_platform::{
     AppHandler, ExclusiveZone, InputRect, InputRegion, KeyboardInteractivity, Layer,
-    LayerPlacement, MonitorTarget, PlatformCx, Surface, SurfaceAttributes, SurfaceEvent,
-    SurfaceId, SurfaceRole, WakeReason,
+    LayerPlacement, MonitorTarget, PlatformCx, PlatformError, Surface, SurfaceAttributes,
+    SurfaceEvent, SurfaceId, SurfaceRole, WakeReason,
 };
 use zgui_platform_wayland::WaylandApp;
 
@@ -147,7 +147,11 @@ fn size(width: f32, height: f32) -> Size<CssPx, Css> {
     Size::new(CssPx(width), CssPx(height))
 }
 
-fn open(cx: &dyn PlatformCx, output: &str, namespace: Option<&str>) -> Arc<dyn Surface> {
+fn open(
+    cx: &dyn PlatformCx,
+    output: &str,
+    namespace: Option<&str>,
+) -> Result<Arc<dyn Surface>, PlatformError> {
     let mut placement = horizontal(output);
     if let Some(ns) = namespace {
         placement = placement.with_namespace(ns);
@@ -155,7 +159,7 @@ fn open(cx: &dyn PlatformCx, output: &str, namespace: Option<&str>) -> Arc<dyn S
     let mut attrs = SurfaceAttributes::default().with_application_id("dev.example.Shell");
     attrs.role = SurfaceRole::Layer(placement);
     attrs.size = Some(size(0.0, 32.0));
-    cx.create_surface(&attrs).expect("open a bar on a named output")
+    cx.create_surface(&attrs)
 }
 
 impl AppHandler for Bar {
@@ -166,7 +170,11 @@ impl AppHandler for Bar {
             Some("TEST-1"),
             "the initial output name must be available before opening the bar"
         );
-        self.primary = Some(open(cx, "TEST-1", None));
+        self.primary = Some(open(cx, "TEST-1", None).expect("open a bar on the initial output"));
+        assert!(
+            matches!(open(cx, "unknown", None), Err(PlatformError::TargetUnavailable(_))),
+            "an unknown output must not fall back to a connected one"
+        );
     }
 
     fn surface_event(&mut self, _cx: &dyn PlatformCx, id: SurfaceId, event: SurfaceEvent) {
@@ -222,7 +230,11 @@ impl AppHandler for Bar {
                     monitor.size.width.0, 1280.0,
                     "TEST-2 publishes its initial mode width"
                 );
-                self.second = Some(open(cx, "TEST-2", Some("z-shell-bar")).id());
+                self.second = Some(
+                    open(cx, "TEST-2", Some("z-shell-bar"))
+                        .expect("open a bar on the newly attached output")
+                        .id(),
+                );
             }
             (1, Some(monitor)) => {
                 assert_eq!(
@@ -240,6 +252,10 @@ impl AppHandler for Bar {
                 assert_eq!(
                     monitors.len(), 1,
                     "removing TEST-2 leaves only the initial output"
+                );
+                assert!(
+                    matches!(open(cx, "TEST-2", None), Err(PlatformError::TargetUnavailable(_))),
+                    "the previously usable target is unavailable after removal"
                 );
                 cx.request_exit();
             }

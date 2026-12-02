@@ -527,6 +527,7 @@ pub(crate) struct SessionHost {
     pure_attempted: bool,
     shell_windows: ShellWindows,
     overlay: OverlayHostState,
+    teardown_fault: Option<String>,
 }
 
 impl SessionHost {
@@ -556,6 +557,7 @@ impl SessionHost {
             pure_attempted: false,
             shell_windows: ShellWindows::new(shell_opacity),
             overlay: OverlayHostState::default(),
+            teardown_fault: None,
         }
     }
 
@@ -616,7 +618,7 @@ impl SessionHost {
         self.overlay.observation = None;
         let matched = self
             .sessions()
-            .find(|s| s.generation == target_gen)
+            .find(|s| s.generation == target_gen && !s.is_retired())
             .cloned();
         if let Some(session) = matched {
             session.promote_overlay_committed();
@@ -627,6 +629,155 @@ impl SessionHost {
     pub(crate) fn is_session_locked(&self, lock_state: Option<SessionLockState>) -> bool {
         lock_state.is_some_and(SessionLockState::is_retained)
             || self.shell_windows.has_active_lock()
+    }
+
+    pub(crate) fn note_teardown_fault(&mut self, reason: impl Into<String>) {
+        self.teardown_fault.get_or_insert_with(|| reason.into());
+    }
+
+    pub(super) fn note_retirement(&mut self, report: &crate::session::SessionRetirement) {
+        if let Some(failure) = &report.failure {
+            self.note_teardown_fault(format!(
+                "E_TEARDOWN: generation={} cleanup fault: {failure:?}",
+                report.generation
+            ));
+        } else if report.counts != ResourceCounts::default() {
+            self.note_teardown_fault(format!(
+                "E_TEARDOWN: generation={} leaked resources: {:?}",
+                report.generation, report.counts
+            ));
+        }
+    }
+
+    pub(super) fn clear_retired_owner(&mut self, session: &Session) {
+        if self.overlay.observation.as_ref().is_some_and(|obs| obs.generation == session.generation) {
+            self.overlay.observation = None;
+        }
+        if matches!(self.recovery, RecoveryPolicy::Fallback)
+            && self
+                .pure_session
+                .as_ref()
+                .is_some_and(|current| current.generation == session.generation)
+        {
+            self.pure_session = None;
+        }
+        self.sessions
+            .retain(|_, current| current.generation != session.generation);
+    }
+
+    #[must_use]
+    pub(crate) fn has_teardown_fault(&self) -> bool {
+        self.teardown_fault.is_some()
+            || self.shell_windows.has_teardown_fault()
+            || self.shell_windows.is_lock_ui_suspended()
+    }
+
+    #[must_use]
+    pub(crate) fn teardown_fault_message(&self) -> Option<&str> {
+        self.teardown_fault
+            .as_deref()
+            .or_else(|| self.shell_windows.teardown_fault())
+            .or_else(|| {
+                self.shell_windows
+                    .is_lock_ui_suspended()
+                    .then_some("lock UI authority fenced after predecessor teardown fault")
+            })
+    }
+
+    /// Retire the committed owner after a fault, returning its recovery target and whether
+    /// retirement finished without any latched teardown residue or failure.
+    pub(crate) fn retire_faulted_owner(
+        &mut self,
+        runtime: &mut zgui::runtime::Runtime,
+        cx: &dyn PlatformCx,
+        document_hint: Option<DocumentId>,
+    ) -> (crate::lock_recovery::RecoveryTarget, bool) {
+        use crate::lock_recovery::RecoveryTarget;
+
+        let target = if let Some(document) = document_hint {
+            if let Some(session) = self.sessions.remove(&document) {
+                let report = self.shell_windows.retire(&session, |token, id| {
+                    surfaces::close_native_surface(runtime, cx, token, id)
+                });
+                self.note_retirement(&report);
+                self.clear_retired_owner(&session);
+            }
+            RecoveryTarget::Primary(document)
+        } else if self.is_pure_shell() {
+            if let Some(session) = self.pure_session.take() {
+                let report = self.shell_windows.retire(&session, |token, id| {
+                    surfaces::close_native_surface(runtime, cx, token, id)
+                });
+                self.note_retirement(&report);
+                self.clear_retired_owner(&session);
+            }
+            RecoveryTarget::PureShell
+        } else if let Some(&document) = self.sessions.keys().next() {
+            if let Some(session) = self.sessions.remove(&document) {
+                let report = self.shell_windows.retire(&session, |token, id| {
+                    surfaces::close_native_surface(runtime, cx, token, id)
+                });
+                self.note_retirement(&report);
+                self.clear_retired_owner(&session);
+            }
+            RecoveryTarget::Primary(document)
+        } else if let Some(&document) = self.regions.keys().next() {
+            RecoveryTarget::Primary(document)
+        } else {
+            RecoveryTarget::PureShell
+        };
+        if self.live_sessions().next().is_none() {
+            self.overlay.observation = None;
+        }
+        (target, !self.has_teardown_fault())
+    }
+
+    /// Mount a fresh recovery generation under a retained lock, dropping any Display overlay
+    /// straight to Safe base shell while keeping any coalesced pending overlay until unlock.
+    pub(crate) fn remount_lock_recovery(
+        &mut self,
+        runtime: &mut zgui::runtime::Runtime,
+        cx: &dyn PlatformCx,
+        images: ImageChoice,
+        target: crate::lock_recovery::RecoveryTarget,
+        reason: &str,
+        retry: &Rc<dyn Fn(DocumentId, u64)>,
+    ) -> Option<ReloadOutcome> {
+        use crate::lock_recovery::RecoveryTarget;
+
+        self.prepare_retained_lock_safe_base(reason);
+        let module = self.last_good.clone().unwrap_or_else(|| self.module.clone());
+        let prev_rollback = self.overlay.is_rollback_mount;
+        self.overlay.is_rollback_mount = true;
+        let outcome = match target {
+            RecoveryTarget::PureShell => Some(self.replace_shell(runtime, cx, images, module)),
+            RecoveryTarget::Primary(document) => {
+                let has_window = self.regions.contains_key(&document)
+                    && runtime
+                        .windows()
+                        .iter()
+                        .any(|window| window.document_id() == document);
+                if !has_window {
+                    None
+                } else {
+                    let mut surface = RuntimeSurface::new(runtime, cx, images);
+                    let waker = cx.waker();
+                    Some(self.mount_module(&mut surface, waker, document, module, retry))
+                }
+            }
+        };
+        self.overlay.is_rollback_mount = prev_rollback;
+        if let Some(ReloadOutcome::Mounted {
+            predecessor_leak: Some(leak),
+            ..
+        }) = &outcome
+        {
+            self.note_teardown_fault(format!(
+                "{}: generation={} leaked resources: {:?}",
+                leak.code, leak.generation, leak.resources
+            ));
+        }
+        outcome
     }
 
     fn active_overlay_failed_meta(&self) -> FailedOverlayMeta {
@@ -783,6 +934,10 @@ impl SessionHost {
     }
     pub(crate) fn sessions(&self) -> impl Iterator<Item = &Rc<Session>> {
         self.sessions.values().chain(self.pure_session.iter())
+    }
+
+    pub(crate) fn live_sessions(&self) -> impl Iterator<Item = &Rc<Session>> {
+        self.sessions().filter(|session| !session.is_retired())
     }
 
     pub(crate) fn set_launch(
@@ -960,8 +1115,10 @@ impl SessionHost {
         match event {
             SurfaceEvent::CloseRequested
                 if self.shell_window_close_requested(runtime, cx, surface)? => {}
-            SurfaceEvent::Destroyed | SurfaceEvent::Closed(_)
-                if self.shell_surface_destroyed(runtime, cx, surface)? => {}
+            SurfaceEvent::Destroyed
+                if self.shell_surface_destroyed(runtime, cx, surface, None)? => {}
+            SurfaceEvent::Closed(reason)
+                if self.shell_surface_destroyed(runtime, cx, surface, Some(reason))? => {}
             SurfaceEvent::CloseRequested => {
                 let owner = self
                     .sessions
@@ -1274,19 +1431,21 @@ impl SessionHost {
         }
         for (document, generation, error) in faults {
             eprintln!("session-fault: generation={generation} {error}");
+            let locked = self.is_session_locked(surface.session_lock_support());
             let observing = self
                 .overlay
                 .observation
                 .as_ref()
                 .is_some_and(|obs| obs.generation == generation);
-            if observing && self.is_session_locked(surface.session_lock_support()) {
+            if observing && locked {
                 self.overlay.observation = None;
             } else if observing {
                 let failed_meta = self.active_overlay_failed_meta();
                 if let Some(session) = self.sessions.remove(&document) {
                     let waker = session.waker();
-                    self.shell_windows
+                    let report = self.shell_windows
                         .retire(&session, |token, id| surface.close_shell_surface(token, id));
+                    self.note_retirement(&report);
                     let _ = self.recover_primary_overlay(
                         surface,
                         waker,
@@ -1300,6 +1459,16 @@ impl SessionHost {
                     );
                 }
                 continue;
+            }
+            if locked && matches!(self.recovery, RecoveryPolicy::Fallback) {
+                if let Some(session) = self.sessions.remove(&document) {
+                    let report = self.shell_windows
+                        .retire(&session, |token, id| surface.close_shell_surface(token, id));
+                    self.note_retirement(&report);
+                }
+                self.clear_fallback(document);
+                self.remove_dev_banner(surface, document);
+                return Err(error);
             }
             match self.recovery {
                 RecoveryPolicy::Fallback => {
@@ -1540,6 +1709,7 @@ impl SessionHost {
                 }
                 if matches!(self.recovery, RecoveryPolicy::Fallback)
                     && !self.sessions.contains_key(&document)
+                    && !self.is_session_locked(lock_state)
                 {
                     self.show_fallback(surface, document, generation, &error.to_string(), retry);
                 }
@@ -1584,10 +1754,17 @@ impl SessionHost {
             }
             match self.recovery {
                 RecoveryPolicy::Fallback => {
-                    staged.retire(&candidate, |token, id| {
+                    let report = staged.retire(&candidate, |token, id| {
                         surface.close_shell_surface(token, id)
                     });
+                    self.note_retirement(&report);
+                    if let Some(detail) = staged.teardown_fault() {
+                        self.note_teardown_fault(detail.to_owned());
+                    }
                     surface.discard_image_source_writes(document, image_checkpoint);
+                    if self.is_session_locked(lock_state) {
+                        return ReloadOutcome::Rejected(error);
+                    }
                     self.show_fallback(surface, document, generation, &error.to_string(), retry);
                     return ReloadOutcome::Fallback(error);
                 }

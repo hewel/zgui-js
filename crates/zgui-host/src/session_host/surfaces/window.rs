@@ -2,7 +2,7 @@
 use std::rc::Rc;
 use zgui::{platform::{PlatformCx, SurfaceAttributes, SurfaceId, SurfaceRole}, runtime::{Runtime, WindowToken}};
 
-use super::{ImageChoice, RuntimeSurface, Session, SessionHost, SessionSurface, ShellKind, ShellWindows, close_native_surface, open_region, shell_window_content};
+use super::{ImageChoice, OpenRegionError, RuntimeSurface, Session, SessionHost, SessionSurface, ShellKind, ShellWindows, close_native_surface, open_region, shell_window_content};
 use crate::{session::Result, shell::ShellWindowSpec};
 
 pub(super) struct RunningWindow {
@@ -137,10 +137,16 @@ impl ShellWindows {
         let running = self.windows.remove(&id).expect("window remains tracked until its popups close");
         let result = session.detach_layer(id);
         if !close_native_surface(runtime, cx, running.token, Some(running.surface)) {
-            return Err("E_TEARDOWN: native shell window remained open".into());
+            let error: crate::session::SessionError = "E_TEARDOWN: native shell window remained open".into();
+            self.record_teardown_fault(&error);
+            return Err(error);
         }
         session.shell_surface_closed();
-        result
+        if let Err(error) = result {
+            self.record_teardown_fault(&error);
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(super) fn reconcile_window_removals(&mut self, runtime: &mut Runtime, cx: &dyn PlatformCx, session: &Session) -> Result<bool> {
@@ -198,9 +204,11 @@ impl ShellWindows {
             attrs.decorations = spec.decorations;
             attrs.transparent = spec.transparent;
             let content = shell_window_content(attrs.transparent, images);
-            let (token, surface, region) = open_region(runtime, cx, session, attrs, content)?;
+            let (token, surface, region) = open_region(runtime, cx, session, attrs, content)
+                .map_err(OpenRegionError::into_session_error)?;
             let document = region.document;
             self.windows.insert(id, RunningWindow { token, surface, spec });
+            self.note_parent_surface_opened();
             let mut binding = RuntimeSurface::new(runtime, cx, images);
             binding.attach_shell(session, id, name, region, surface, ShellKind::Layer)?;
             binding.request_frame(document);

@@ -210,6 +210,29 @@ impl SessionHost {
         self.overlay.pending_overlay = Some(path);
     }
 
+    /// Drop any active Display overlay directly to Safe base shell for retained-lock recovery,
+    /// keeping any coalesced `pending_overlay` deferred until unlock.
+    pub(crate) fn prepare_retained_lock_safe_base(&mut self, reason: &str) {
+        self.overlay.observation = None;
+        if !self.overlay.enabled {
+            return;
+        }
+        if self.overlay.safe_base_shell && self.overlay.active_overlay.is_none() {
+            return;
+        }
+        let failed_meta = self.active_overlay_failed_meta();
+        self.overlay.last_good_overlay = None;
+        self.overlay.active_overlay = None;
+        self.overlay.safe_base_shell = true;
+        self.overlay.last_failure = Some(OverlayFailureInfo {
+            overlay_id: failed_meta.overlay_id,
+            phase: "runtime",
+            reason: reason.to_owned(),
+            rollback_blocked_by_policy: false,
+            client_metadata: failed_meta.client_metadata,
+        });
+    }
+
     pub(super) fn drain_pending_overlay_if_unlocked(
         &mut self,
         runtime: &mut Runtime,

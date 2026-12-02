@@ -1,9 +1,9 @@
 //! Reconcile compositor-owned popup trees in parent-before-child open order.
 use std::{collections::BTreeSet, rc::Rc};
-use zgui::{platform::{InputRegion, InputSerial, PlatformCx, SurfaceId}, runtime::{Runtime, WindowToken}};
+use zgui::{platform::{CloseReason, InputRegion, InputSerial, PlatformCx, SurfaceId}, runtime::{Runtime, WindowToken}};
 
 use super::super::MountRootHeight;
-use super::{ImageChoice, Monitor, RuntimeSurface, Session, SessionHost, SessionSurface, ShellKind, ShellWindows, SurfaceOpacity, close_native_surface, open_region, present, shell_window_content};
+use super::{ImageChoice, Monitor, OpenRegionError, RuntimeSurface, Session, SessionHost, SessionSurface, ShellKind, ShellWindows, SurfaceOpacity, close_native_surface, open_region, present, shell_window_content};
 use crate::{session::Result, shell::PopupSpec};
 
 pub(super) struct RunningPopup {
@@ -20,12 +20,20 @@ enum Removal { Owner, Native, Dismissed(u32) }
 
 impl SessionHost {
     /// Close a managed surface before the runtime invalidates its mount-region handles.
-    pub(crate) fn shell_surface_destroyed(&mut self, runtime: &mut Runtime, cx: &dyn PlatformCx, surface: SurfaceId) -> Result<bool> {
+    pub(crate) fn shell_surface_destroyed(
+        &mut self,
+        runtime: &mut Runtime,
+        cx: &dyn PlatformCx,
+        surface: SurfaceId,
+        reason: Option<CloseReason>,
+    ) -> Result<bool> {
         let generation = self.shell_windows.generation;
         let Some(session) = self.sessions().find(|session| Some(session.generation) == generation).cloned() else { return Ok(false); };
-        let result = self.shell_windows.compositor_closed(runtime, cx, &session, &self.monitors, surface);
+        let result = self.shell_windows.compositor_closed(runtime, cx, &session, &self.monitors, surface, reason);
         if result.is_err() {
-            self.shell_windows.retire(&session, |token, id| close_native_surface(runtime, cx, token, id));
+            let report = self.shell_windows.retire(&session, |token, id| close_native_surface(runtime, cx, token, id));
+            self.note_retirement(&report);
+            self.clear_retired_owner(&session);
         }
         result
     }
@@ -38,9 +46,21 @@ impl SessionHost {
 }
 
 impl ShellWindows {
-    fn compositor_closed(&mut self, runtime: &mut Runtime, cx: &dyn PlatformCx, session: &Session, monitors: &[Monitor], surface: SurfaceId) -> Result<bool> {
+    fn compositor_closed(
+        &mut self,
+        runtime: &mut Runtime,
+        cx: &dyn PlatformCx,
+        session: &Session,
+        monitors: &[Monitor],
+        surface: SurfaceId,
+        reason: Option<CloseReason>,
+    ) -> Result<bool> {
         if let Some(id) = self.popups.iter().find(|popup| popup.surface == surface).map(|popup| popup.id) {
-            let removal = if cx.surface(surface).is_some() { Removal::Dismissed(id) } else { Removal::Native };
+            let removal = if reason == Some(CloseReason::OutputGone) || cx.surface(surface).is_none() {
+                Removal::Native
+            } else {
+                Removal::Dismissed(id)
+            };
             self.close_popup_tree(runtime, cx, session, surface, removal)?;
             return Ok(true);
         }
@@ -50,8 +70,21 @@ impl ShellWindows {
             return Ok(true);
         }
         if let Some((&id, layer)) = self.running.iter().find(|(_, layer)| layer.surface == surface) {
-            if present(&layer.spec, monitors) { self.dismissed.insert(id); }
+            let output_gone = reason == Some(CloseReason::OutputGone);
+            if !output_gone && present(&layer.spec, monitors) {
+                self.dismissed.insert(id);
+            }
             self.close(runtime, cx, session, id)?;
+            if output_gone {
+                self.deferred_layers = true;
+                self.topology_retry_layers = true;
+            }
+            return Ok(true);
+        }
+        if let Some(id) = self.locks.iter().find_map(|(&id, lock)| (lock.surface == surface).then_some(id)) {
+            self.close_lock(runtime, cx, session, id)?;
+            self.deferred_locks = true;
+            self.topology_retry_locks = true;
             return Ok(true);
         }
         Ok(false)
@@ -80,13 +113,15 @@ impl ShellWindows {
 
     pub(super) fn reconcile_popups(&mut self, runtime: &mut Runtime, cx: &dyn PlatformCx, images: ImageChoice, session: &Rc<Session>) -> Result<()> {
         self.popups_waiting_for_geometry = false;
+        self.deferred_popups = false;
         self.dismissed_popups.retain(|id| session.shell.owns_popup(*id));
         let mut pending = session.shell.popup_specs();
         let mut blocked = 0;
         while let Some((id, spec)) = pending.pop_front() {
             if self.dismissed_popups.contains(&id) || !session.shell.owns_popup(id) { continue; }
             let running = self.popups.iter().position(|popup| popup.id == id);
-            let parent = self.popup_parent(session, &spec.parent).filter(|&parent| {
+            let parent_id = self.popup_parent(session, &spec.parent);
+            let parent = parent_id.filter(|&parent| {
                 let ready = running.is_some() || cx.surface(parent).is_some_and(|surface| {
                     let size = surface.size();
                     size.width.0 > 0.0 && size.height.0 > 0.0
@@ -96,6 +131,9 @@ impl ShellWindows {
                 ready
             });
             let Some(parent) = parent else {
+                if parent_id.is_none() {
+                    self.deferred_popups = true;
+                }
                 pending.push_back((id, spec));
                 blocked += 1;
                 if blocked >= pending.len() { break; }
@@ -139,8 +177,13 @@ impl ShellWindows {
                     }
                 }
                 if popup.spec.input != spec.input {
-                    cx.surface(popup.surface).ok_or("running popup has no platform surface")?
-                        .set_shell_input_region(&spec.input).map_err(|error| error.to_string())?;
+                    let Some(native) = cx.surface(popup.surface) else {
+                        let surface = popup.surface;
+                        self.close_popup_tree(runtime, cx, session, surface, Removal::Native)?;
+                        self.deferred_popups = true;
+                        continue;
+                    };
+                    native.set_shell_input_region(&spec.input).map_err(|error| error.to_string())?;
                 }
                 popup.spec = spec;
                 continue;
@@ -157,11 +200,25 @@ impl ShellWindows {
             attrs.size = Some(spec.size());
             attrs.transparent = self.opacity == SurfaceOpacity::Transparent;
             let content = shell_window_content(attrs.transparent, images);
-            let (token, surface, region) = open_region(runtime, cx, session, attrs, content)?;
+            let (token, surface, region) = match open_region(runtime, cx, session, attrs, content) {
+                Ok(opened) => opened,
+                Err(OpenRegionError::TargetUnavailable(_)) => {
+                    self.deferred_popups = true;
+                    continue;
+                }
+                Err(OpenRegionError::Fatal(error)) => return Err(error),
+            };
             if auto.is_some() {
                 region.set_root_height(MountRootHeight::Auto);
             }
-            runtime.set_popup_auto_height(token, auto).map_err(|error| error.to_string())?;
+            if let Err(error) = runtime.set_popup_auto_height(token, auto) {
+                if close_native_surface(runtime, cx, token, Some(surface)) {
+                    session.shell_surface_closed();
+                } else {
+                    self.record_teardown_fault("E_TEARDOWN: native popup surface remained open after setup failure");
+                }
+                return Err(error.to_string().into());
+            }
             let document = region.document;
             self.popups.push(RunningPopup { id, token, surface, parent, spec, grab });
             let mut binding = RuntimeSurface::new(runtime, cx, images);
@@ -202,13 +259,26 @@ impl ShellWindows {
         let close = || {
             for index in indices.into_iter().rev() {
                 let popup = self.popups.remove(index);
-                if !matches!(removal, Removal::Owner) { self.dismissed_popups.insert(popup.id); }
+                match removal {
+                    Removal::Dismissed(_) => {
+                        self.dismissed_popups.insert(popup.id);
+                    }
+                    Removal::Native => {
+                        self.deferred_popups = true;
+                    }
+                    Removal::Owner => {}
+                }
                 let cleanup = session.detach_layer(popup.id);
                 if !close_native_surface(runtime, cx, popup.token, Some(popup.surface)) {
-                    return Err("E_TEARDOWN: native popup surface remained open".into());
+                    let error: crate::session::SessionError = "E_TEARDOWN: native popup surface remained open".into();
+                    self.record_teardown_fault(&error);
+                    return Err(error);
                 }
                 session.shell_surface_closed();
-                cleanup?;
+                if let Err(error) = cleanup {
+                    self.record_teardown_fault(&error);
+                    return Err(error);
+                }
             }
             Ok(())
         };

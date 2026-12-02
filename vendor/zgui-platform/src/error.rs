@@ -26,6 +26,9 @@ pub enum PlatformError {
     /// A surface could not be created.
     #[error("the surface could not be created: {0}")]
     SurfaceCreation(String),
+    /// The target output or parent surface for a new surface is currently unavailable.
+    #[error("the target for the surface is unavailable: {0}")]
+    TargetUnavailable(String),
     /// The operation names a surface that no longer exists.
     #[error("that surface no longer exists")]
     NoSuchSurface,
@@ -49,6 +52,7 @@ mod tests {
         for error in [
             PlatformError::from(Unsupported),
             PlatformError::SurfaceCreation("no display".to_owned()),
+            PlatformError::TargetUnavailable("output disconnected".to_owned()),
             PlatformError::NoSuchSurface,
             PlatformError::Backend("compositor refused".to_owned()),
         ] {

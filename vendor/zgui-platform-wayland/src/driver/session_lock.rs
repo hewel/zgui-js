@@ -309,7 +309,7 @@ impl WaylandState {
                     .then_some((output, info))
             })
             .ok_or_else(|| {
-                PlatformError::SurfaceCreation(format!("lock output {target:?} is not available"))
+                PlatformError::TargetUnavailable(format!("lock output {target:?} is not available"))
             })?;
         let replacing = match (output.claim, attributes.replacing_lock, output.replacement) {
             (None, None, None) => false,
