@@ -1,0 +1,62 @@
+:root {
+  background: #f8f7f3;
+  color: #222b2a;
+}
+
+.md-preview-shell {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.md-preview-scroll {
+  width: 100%;
+  height: 100%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  --zgui-scrollbar-mode: overlay;
+}
+
+.md-preview-page {
+  position: relative;
+  flex: none;
+  overflow: clip;
+  cursor: text;
+}
+
+.md-preview-strip,
+.md-preview-selection {
+  position: absolute;
+  pointer-events: none;
+}
+
+.md-preview-strip {
+  left: 0;
+  width: 100%;
+  object-fit: fill;
+}
+
+.md-preview-selection {
+  background: #3c83ba55;
+}
+
+.md-preview-status {
+  padding: 24px;
+  font-size: 15px;
+  color: #4b5a57;
+}
+
+.md-preview-error,
+.md-preview-copy-error {
+  color: #9a3030;
+}
+
+.md-preview-copy-error {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  padding: 8px 12px;
+  background: #f8f7f3;
+  border: 1px solid #9a3030;
+  pointer-events: none;
+}

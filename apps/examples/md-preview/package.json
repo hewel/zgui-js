@@ -1,0 +1,21 @@
+{
+  "name": "@hewel/zgui-js-example-md-preview",
+  "private": true,
+  "type": "module",
+  "zgui": {
+    "window": {
+      "title": "Markdown Preview",
+      "width": 900,
+      "height": 700
+    },
+    "capabilities": {
+      "namedSockets": [
+        "mdPreview"
+      ]
+    }
+  },
+  "dependencies": {
+    "@hewel/zgui": "workspace:*",
+    "@hewel/zgui-services": "workspace:*"
+  }
+}

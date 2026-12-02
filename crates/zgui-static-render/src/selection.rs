@@ -76,6 +76,28 @@ impl PreparedLayout {
         anchor: LogicalPoint,
         focus: LogicalPoint,
     ) -> Result<Option<TextSelection<'_>>, Fault> {
+        self.selection_at(container_key, anchor, Some(focus))
+    }
+
+    /// Selects the visible, selectable text of the paragraph hit at `point`. Inline styles
+    /// and soft wraps do not split a paragraph. A click outside text returns `Ok(None)`.
+    ///
+    /// # Errors
+    /// An unknown container or invalid coordinate has the same error as [`Self::select_text`].
+    pub fn select_paragraph(
+        &self,
+        container_key: &str,
+        point: LogicalPoint,
+    ) -> Result<Option<TextSelection<'_>>, Fault> {
+        self.selection_at(container_key, point, None)
+    }
+
+    fn selection_at(
+        &self,
+        container_key: &str,
+        anchor: LogicalPoint,
+        focus: Option<LogicalPoint>,
+    ) -> Result<Option<TextSelection<'_>>, Fault> {
         let frame = &self.baseline;
         let container = *frame.keys.get(container_key).ok_or_else(|| {
             Fault::invalid(format!("unknown selection container key {container_key:?}"))
@@ -86,8 +108,8 @@ impl PreparedLayout {
             })
         };
         let anchor = to_device(anchor)?;
-        let focus = to_device(focus)?;
-        if anchor == focus {
+        let focus = focus.map(to_device).transpose()?;
+        if focus == Some(anchor) {
             return Ok(None);
         }
         let index = frame.selection.get_or_init(|| SelectionIndex::build(frame));
@@ -97,19 +119,44 @@ impl PreparedLayout {
         let Some(anchor) = index.endpoint(frame, container, scope, anchor, Endpoint::Anchor) else {
             return Ok(None);
         };
-        let Some(focus) = index.endpoint(frame, container, scope, focus, Endpoint::Focus) else {
-            return Ok(None);
+        let span = if let Some(point) = focus {
+            let Some(end) = index.endpoint(frame, container, scope, point, Endpoint::Focus) else {
+                return Ok(None);
+            };
+            Span {
+                start: anchor.min(end),
+                end: anchor.max(end),
+            }
+        } else {
+            // `context` is also the block boundary used by TextSelection::text() when copying.
+            let context = index.runs[anchor.run].context;
+            let mut first = anchor.run;
+            let mut last = first;
+            while first > scope.start && index.runs[first - 1].context == context {
+                first -= 1;
+            }
+            while last + 1 < scope.end && index.runs[last + 1].context == context {
+                last += 1;
+            }
+            Span {
+                start: Position {
+                    run: first,
+                    byte: 0,
+                },
+                end: Position {
+                    run: last,
+                    byte: usize::MAX,
+                },
+            }
         };
         let selection = TextSelection {
             frame,
             index,
             scope: scope.clone(),
-            span: Span {
-                start: anchor.min(focus),
-                end: anchor.max(focus),
-            },
+            span,
         };
-        Ok((anchor != focus && selection.clusters().next().is_some()).then_some(selection))
+        let nonempty = selection.clusters().next().is_some();
+        Ok(nonempty.then_some(selection))
     }
 }
 

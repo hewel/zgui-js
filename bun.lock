@@ -115,6 +115,13 @@
         "@types/lodash": "4.17.27",
       },
     },
+    "apps/examples/md-preview": {
+      "name": "@hewel/zgui-js-example-md-preview",
+      "dependencies": {
+        "@hewel/zgui": "workspace:*",
+        "@hewel/zgui-services": "workspace:*",
+      },
+    },
     "apps/examples/motion-lab": {
       "name": "@hewel/zgui-js-example-motion-lab",
       "dependencies": {
@@ -277,6 +284,8 @@
     "@hewel/zgui-js-example-lists": ["@hewel/zgui-js-example-lists@workspace:apps/examples/lists"],
 
     "@hewel/zgui-js-example-md-editor": ["@hewel/zgui-js-example-md-editor@workspace:apps/examples/md-editor"],
+
+    "@hewel/zgui-js-example-md-preview": ["@hewel/zgui-js-example-md-preview@workspace:apps/examples/md-preview"],
 
     "@hewel/zgui-js-example-motion-lab": ["@hewel/zgui-js-example-motion-lab@workspace:apps/examples/motion-lab"],
 

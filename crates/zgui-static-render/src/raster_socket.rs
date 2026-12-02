@@ -27,7 +27,7 @@ use rustix::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::wire::{Fault, Result};
+use crate::wire::{Fault, MAX_RASTER_BYTES, MAX_RAW_DIMENSION, Result};
 
 const MAX_HEADER: usize = 4096;
 const TEXT_KIND: u8 = 0x00;
@@ -281,6 +281,15 @@ pub(crate) fn image_frame(
     if ticket.len() + raster_key.len() > MAX_HEADER {
         return Err(Fault::limit("raw image metadata exceeds 4096 bytes"));
     }
+    let max_axis = MAX_RAW_DIMENSION as u32;
+    if !(1..=max_axis).contains(&width)
+        || !(1..=max_axis).contains(&height)
+        || width as usize * height as usize * 4 > MAX_RASTER_BYTES
+    {
+        return Err(Fault::limit(
+            "raw image exceeds 8192 pixels per axis or 64 MiB",
+        ));
+    }
     let stride = width * 4;
     let header = RawImageHeader {
         version: 1,
@@ -308,7 +317,7 @@ pub(crate) fn no_peer() -> Fault {
     Fault::denied("no authenticated raster socket client connected")
 }
 
-fn sealed_pixels(pixels: &[u8]) -> io::Result<File> {
+pub(crate) fn sealed_pixels(pixels: &[u8]) -> io::Result<File> {
     let mut file = File::from(memfd_create(
         "zgui-raster",
         MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
@@ -321,7 +330,7 @@ fn sealed_pixels(pixels: &[u8]) -> io::Result<File> {
     Ok(file)
 }
 
-fn send_frame(mut peer: &UnixStream, frame: &[u8], file: &File) -> io::Result<()> {
+pub(crate) fn send_frame(mut peer: &UnixStream, frame: &[u8], file: &File) -> io::Result<()> {
     let mut storage = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut control = SendAncillaryBuffer::new(&mut storage);
     let rights = [file.as_fd()];

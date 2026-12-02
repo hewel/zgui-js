@@ -26,3 +26,11 @@ cargo run -p zgui-static-render --example select_text --locked --offline
 A range belongs to one prepared layout. Do not reuse pointer anchors after a reflow. Reverse drags return text in document order; visual wrapping alone does not add newlines. Secure or hidden content is not copied. A miss or empty selection is `Ok(None)`; unknown container keys and invalid coordinates are errors.
 
 Selection follows laid-out text, not OCR or final pixel colors. Image pixels, SVG labels and editable field values are not document text. For confidential content mark the subtree `secure`; do not use text color, an overlapping drawing or a custom shader as a privacy boundary.
+
+## Read-only Markdown window
+
+From the repository root, run `bun run dev:md-preview` for the bundled document, or `bun run dev:md-preview ./README.md` for a local UTF-8 Markdown file. Double-click text to select its paragraph, or drag across paragraphs to select a range. Press Ctrl+C to copy. Use the wheel or Page Up/Down to scroll. Changing the window width reflows the document and clears the old selection.
+
+The [Rust renderer](examples/md_preview/main.rs) parses Markdown into one prepared layout and rasterizes the complete page at the requested width and scale. The [zgui-js window](../../apps/examples/md-preview/) receives immutable raw images over a private Unix socket. Tall pages use adjacent image strips. The native scroll container moves these images without sending wheel events to Rust. Drag selection queries the same layout; its highlights are separate from the page pixels. No WebView, PNG, or network fetch is involved.
+
+The example keeps at most 128 MiB of RGBA pixels per page (up to 64 strips, each at most 8192 × 1024 physical pixels). Larger documents show a size-limit error rather than dropping content. Scroll does not allocate new page images.

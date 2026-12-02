@@ -1,10 +1,11 @@
-use std::fmt;
+use std::{fmt, io, os::unix::net::UnixStream};
 
 use crate::{
     ColorScheme, Extent, LayoutMetrics, LogicalPoint, MissingAsset, Rect, ResourceSet, StaticNode,
     TextAa,
     document::Frame,
     raster::{self, Graphics, RasterRegion},
+    raster_socket,
     resources::Images,
     wire::{Prepare, Result},
 };
@@ -234,6 +235,36 @@ pub struct RasterImage {
     pub scale: f64,
     /// Image bytes in the requested format.
     pub pixels: RasterPixels,
+}
+
+impl RasterImage {
+    /// Sends premultiplied pixels as a length-framed Unix socket image with a sealed descriptor.
+    ///
+    /// The stream must use the host's raw-image framing. Writes on that stream must
+    /// be serialized by the caller.
+    ///
+    /// # Errors
+    /// Returns an error for non-raw or invalid image data, invalid metadata, or an I/O failure.
+    /// On a failed write the stream may contain a partial frame and should be closed.
+    pub fn send_raw(&self, stream: &UnixStream, ticket: &str, raster_key: &str) -> io::Result<()> {
+        let RasterPixels::PremultipliedRgba(pixels) = &self.pixels else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected raw RGBA",
+            ));
+        };
+        let frame =
+            raster_socket::image_frame(ticket, raster_key, self.pixel_width, self.pixel_height)
+                .map_err(|fault| io::Error::new(io::ErrorKind::InvalidInput, fault))?;
+        if pixels.len() != self.pixel_width as usize * self.pixel_height as usize * 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid raw RGBA length",
+            ));
+        }
+        let file = raster_socket::sealed_pixels(pixels)?;
+        raster_socket::send_frame(stream, &frame, &file)
+    }
 }
 
 pub(crate) struct DocumentSource {

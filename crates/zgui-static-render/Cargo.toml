@@ -42,6 +42,7 @@ zgui-wgsl = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9e
 
 [dev-dependencies]
 host-services.workspace = true
+pulldown-cmark = { version = "0.13.6", default-features = false }
 
 [lints]
 workspace = true
