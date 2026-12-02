@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use zgui_atlas::AtlasLimits;
 use zgui_bits::DamageSet;
 use zgui_color::Color;
@@ -16,10 +15,10 @@ use zgui_static_core::capture::{
 };
 
 use crate::{
+    RasterBackground, RasterFormat, RasterImage, RasterOptions, RasterPixels,
     document::Frame,
-    raster_socket::{self, RasterSocket},
     resources::{ImageData, Images, Resources},
-    wire::{self, ColorScheme, Delivery, Fault, Raster, RasterResult, Result, TextAa},
+    wire::{self, ColorScheme, Fault, Result, TextAa},
 };
 
 const NO_BOX: &str = "ERR_NO_LAYOUT_BOX";
@@ -29,10 +28,20 @@ const DEVICE_LOST: &str = "ERR_DEVICE_LOST";
 type DeviceRect = Rect<DevicePx, Device>;
 type PixelRect = Rect<i32, Device>;
 
-pub(crate) fn logical_rect(frame: &Frame, request: &Raster) -> Result<wire::Rect> {
+pub(crate) struct RasterTarget {
+    logical: wire::Rect,
+    border_box: DeviceRect,
+    crop: Option<wire::Rect>,
+}
+
+pub(crate) fn raster_target(
+    frame: &Frame,
+    target_key: &str,
+    crop: Option<wire::Rect>,
+) -> Result<RasterTarget> {
     let node = *frame
         .keys
-        .get(&request.target_key)
+        .get(target_key)
         .ok_or_else(|| Fault::new(NO_BOX, "unknown target key"))?;
     if frame.secure_target(node) {
         return Err(secure_denied());
@@ -40,31 +49,38 @@ pub(crate) fn logical_rect(frame: &Frame, request: &Raster) -> Result<wire::Rect
     let metrics = frame
         .metrics(node)
         .ok_or_else(|| Fault::new(NO_BOX, "target has no layout box"))?;
-    let target = wire::Rect::from_device(metrics.border_box, f64::from(frame.scale));
+    let border_box = metrics.border_box;
+    let target = wire::Rect::from_device(border_box, f64::from(frame.scale));
     if target.width <= 0.0 || target.height <= 0.0 {
         return Err(Fault::new(NO_BOX, "target has no positive layout box"));
     }
-    let Some(crop) = request.crop else {
-        return Ok(target);
+    let logical = if let Some(crop) = crop {
+        if ![crop.x, crop.y, crop.width, crop.height]
+            .into_iter()
+            .all(f64::is_finite)
+            || crop.x < 0.0
+            || crop.y < 0.0
+            || crop.width <= 0.0
+            || crop.height <= 0.0
+            || crop.x + crop.width > target.width
+            || crop.y + crop.height > target.height
+        {
+            return Err(Fault::invalid(
+                "crop must be finite, positive, and within the target box",
+            ));
+        }
+        wire::Rect {
+            x: target.x + crop.x,
+            y: target.y + crop.y,
+            ..crop
+        }
+    } else {
+        target
     };
-    if ![crop.x, crop.y, crop.width, crop.height]
-        .into_iter()
-        .all(f64::is_finite)
-        || crop.x < 0.0
-        || crop.y < 0.0
-        || crop.width <= 0.0
-        || crop.height <= 0.0
-        || crop.x + crop.width > target.width
-        || crop.y + crop.height > target.height
-    {
-        return Err(Fault::invalid(
-            "crop must be finite, positive, and within the target box",
-        ));
-    }
-    Ok(wire::Rect {
-        x: target.x + crop.x,
-        y: target.y + crop.y,
-        ..crop
+    Ok(RasterTarget {
+        logical,
+        border_box,
+        crop,
     })
 }
 
@@ -79,46 +95,95 @@ pub(crate) fn validate_scale(scale: f64) -> Result<f32> {
     }
 }
 
+pub(crate) struct RasterRegion {
+    logical: wire::Rect,
+    scale: f64,
+    interior: PixelRect,
+    cleared: ClearedRegion,
+}
+
+impl RasterRegion {
+    pub(crate) fn verify_prepared(frame: &Frame, target: RasterTarget) -> Result<Self> {
+        let scale = f64::from(frame.scale);
+        let origin = target.border_box.origin;
+        let (x, y) = (f64::from(origin.x.0), f64::from(origin.y.0));
+        // Preserve the device-space edges of the prepared box: dividing by a fractional scale
+        // and multiplying back can move an integral pixel edge across a floor/ceil boundary.
+        let bounds = if let Some(crop) = target.crop {
+            [
+                x + crop.x * scale,
+                y + crop.y * scale,
+                x + (crop.x + crop.width) * scale,
+                y + (crop.y + crop.height) * scale,
+            ]
+        } else {
+            let size = target.border_box.size;
+            [
+                x,
+                y,
+                x + f64::from(size.width.0),
+                y + f64::from(size.height.0),
+            ]
+        };
+        Self::verify(frame, target.logical, scale, bounds)
+    }
+
+    pub(crate) fn verify_scaled(frame: &Frame, target: RasterTarget, scale: f64) -> Result<Self> {
+        let rect = target.logical;
+        Self::verify(
+            frame,
+            rect,
+            scale,
+            [
+                rect.x * scale,
+                rect.y * scale,
+                (rect.x + rect.width) * scale,
+                (rect.y + rect.height) * scale,
+            ],
+        )
+    }
+
+    fn verify(frame: &Frame, logical: wire::Rect, scale: f64, bounds: [f64; 4]) -> Result<Self> {
+        let interior = pixel_cover(bounds)?;
+        let cleared = clear_region(frame, interior)?;
+        Ok(Self {
+            logical,
+            scale,
+            interior,
+            cleared,
+        })
+    }
+
+    pub(crate) fn dimensions(&self) -> (u32, u32) {
+        (
+            self.interior.size.width as u32,
+            self.interior.size.height as u32,
+        )
+    }
+
+    pub(crate) fn raw_bytes(&self) -> usize {
+        raw_bytes(self.interior)
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Graphics {
     gpu: Option<SharedGraphics>,
-    socket: Option<RasterSocket>,
 }
 
 impl Graphics {
-    pub(crate) fn new(socket: Option<RasterSocket>) -> Self {
-        Self { gpu: None, socket }
-    }
-
-    pub fn raster<'a>(
+    pub(crate) fn raster(
         &mut self,
         frame: &mut Frame,
         resources: &Resources,
         images: &Images,
-        layout_id: &'a str,
-        logical: wire::Rect,
-        request: &'a Raster,
-    ) -> Result<RasterResult<'a>> {
-        let interior = pixel_cover(logical, request.scale)?;
-        let cleared = clear_region(frame, interior)?;
-        let working = cleared.working();
-        let pixel_width = interior.size.width as u32;
-        let pixel_height = interior.size.height as u32;
-        let socket_frame = match &request.delivery {
-            Delivery::RasterSocket { ticket, raster_key } => {
-                let frame =
-                    raster_socket::image_frame(ticket, raster_key, pixel_width, pixel_height)?;
-                let socket = self.socket.as_ref().ok_or_else(raster_socket::no_peer)?;
-                socket.require_peer()?;
-                Some((socket, frame))
-            }
-            _ => None,
-        };
-        if matches!(request.delivery, Delivery::RawRgbaBase64)
-            && raw_bytes(interior).div_ceil(3) * 4 > wire::FRAME_LIMIT - 4096
-        {
-            return Err(Fault::limit("base64 RGBA exceeds the control frame limit"));
-        }
+        region: RasterRegion,
+        options: RasterOptions,
+    ) -> Result<RasterImage> {
+        let (pixel_width, pixel_height) = region.dimensions();
+        let working = region.cleared.working();
         let size = working.size;
+        let opaque = matches!(options.background, RasterBackground::Opaque);
         let graphics = self.gpu.get_or_insert_with(SharedGraphics::new);
         let gpu = graphics
             .open_gpu()
@@ -132,14 +197,14 @@ impl Graphics {
         let target = RenderTarget {
             size,
             scale: Scale::new(frame.scale),
-            opaque: request.opaque,
+            opaque,
         };
         let mut renderer = graphics
             .renderer_offscreen(target, TextureFormat::Bgra8Unorm, false)
             .map_err(|error| Fault::new(GPU_UNAVAILABLE, error.to_string()))?;
         zgui_render_vector_vello::attach(&mut renderer, size);
         let mut capabilities = renderer.capabilities();
-        capabilities.subpixel_text &= matches!(frame.text_aa, TextAa::Subpixel) && request.opaque;
+        capabilities.subpixel_text &= matches!(frame.text_aa, TextAa::Subpixel) && opaque;
         if capabilities.subpixel_text {
             renderer.set_subpixel_order(zgui_render_wgpu::SubpixelOrder::RedToBlue);
         }
@@ -168,7 +233,7 @@ impl Graphics {
         let damage = DamageSet::full();
         let surface = PixelRect::new(Point::new(0, 0), size);
         frame.scene.begin_frame(size);
-        if request.opaque {
+        if opaque {
             let black = frame.scene.paints.add(Paint::Solid(Color::BLACK));
             frame
                 .scene
@@ -182,7 +247,7 @@ impl Graphics {
             scale: frame.scale,
             capabilities,
             surface: Some(surface),
-            opaque_surface: request.opaque,
+            opaque_surface: opaque,
             glyphs: &content_frame,
             glyph_placements: &content_frame,
             replaced: &content_frame,
@@ -238,47 +303,29 @@ impl Graphics {
             format,
         )
         .map_err(map_capture_error)?;
-        let mut output = RasterResult {
-            layout_id,
-            raster_key: None,
-            ticket: None,
+        let pixels = match options.format {
+            RasterFormat::Png => RasterPixels::Png(
+                region
+                    .cleared
+                    .crop_png(view, BufferOrigin::Working, AlphaPolicy::StraightAlpha)
+                    .map_err(map_capture_error)?,
+            ),
+            RasterFormat::PremultipliedRgba => RasterPixels::PremultipliedRgba(
+                region
+                    .cleared
+                    .crop_premultiplied_rgba(view, BufferOrigin::Working)
+                    .map_err(map_capture_error)?,
+            ),
+        };
+        Ok(RasterImage {
+            pixel_x: region.interior.origin.x,
+            pixel_y: region.interior.origin.y,
             pixel_width,
             pixel_height,
-            logical_rect: logical,
-            scale: request.scale,
-            premultiplied: true,
-            png_base64: None,
-            raw_rgba_base64: None,
-        };
-        match &request.delivery {
-            Delivery::PngBytes => {
-                let png = cleared
-                    .crop_png(view, BufferOrigin::Working, AlphaPolicy::StraightAlpha)
-                    .map_err(map_capture_error)?;
-                if png.len().div_ceil(3) * 4 > wire::FRAME_LIMIT - 4096 {
-                    return Err(Fault::limit("base64 PNG exceeds the control frame limit"));
-                }
-                output.png_base64 = Some(STANDARD.encode(png));
-                output.premultiplied = false;
-            }
-            Delivery::RawRgbaBase64 => {
-                let raw = cleared
-                    .crop_premultiplied_rgba(view, BufferOrigin::Working)
-                    .map_err(map_capture_error)?;
-                output.raw_rgba_base64 = Some(STANDARD.encode(raw));
-            }
-            Delivery::RasterSocket { ticket, raster_key } => {
-                let raw = cleared
-                    .crop_premultiplied_rgba(view, BufferOrigin::Working)
-                    .map_err(map_capture_error)?;
-                let (socket, frame) =
-                    socket_frame.expect("rasterSocket delivery was checked before rendering");
-                socket.send(&frame, &raw)?;
-                output.raster_key = Some(raster_key);
-                output.ticket = Some(ticket);
-            }
-        }
-        Ok(output)
+            logical_rect: region.logical,
+            scale: region.scale,
+            pixels,
+        })
     }
 }
 
@@ -403,13 +450,8 @@ fn map_capture_error(error: CaptureCoreError) -> Fault {
     }
 }
 
-fn pixel_cover(rect: wire::Rect, scale: f64) -> Result<PixelRect> {
-    let [left, top, right, bottom] = [
-        (rect.x * scale).floor(),
-        (rect.y * scale).floor(),
-        ((rect.x + rect.width) * scale).ceil(),
-        ((rect.y + rect.height) * scale).ceil(),
-    ];
+fn pixel_cover([left, top, right, bottom]: [f64; 4]) -> Result<PixelRect> {
+    let [left, top, right, bottom] = [left.floor(), top.floor(), right.ceil(), bottom.ceil()];
     // This also bounds signed differences when a write and a read extent are unioned.
     const MAX_COORD: f64 = (1 << 24) as f64;
     if ![left, top, right, bottom]

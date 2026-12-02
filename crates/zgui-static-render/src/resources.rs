@@ -1,7 +1,8 @@
 use std::{
     collections::{BTreeSet, HashMap},
-    fs, io,
+    fmt, fs, io,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
 };
 
@@ -24,13 +25,17 @@ const IMAGE_LIMITS: Limits = Limits {
 const LATIN: &[u8] = include_bytes!("../../../preview/fonts/NotoSans-Regular.ttf");
 const CJK: &[u8] = include_bytes!("../../../preview/fonts/NotoSansCJKsc-Regular.otf");
 
-#[derive(Debug)]
-pub(crate) struct Family {
-    name: String,
-    faces: Vec<Face>,
+/// One available font family and its observed faces.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct FontFamily {
+    /// Family name used in a CSS font stack.
+    pub name: String,
+    /// Available faces in this family.
+    pub faces: Vec<FontFace>,
 }
 
-impl Serialize for Family {
+impl Serialize for FontFamily {
     fn serialize<S: serde::Serializer>(
         &self,
         serializer: S,
@@ -44,18 +49,59 @@ impl Serialize for Family {
     }
 }
 
-#[derive(Debug, Serialize)]
-pub(crate) struct Face {
-    weight: f32,
-    style: &'static str,
-    stretch: f32,
+/// CSS matching properties of an available font face.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct FontFace {
+    /// CSS `font-weight` value.
+    pub weight: f32,
+    /// CSS `font-style` name.
+    pub style: &'static str,
+    /// Width multiplier, with `1.0` denoting normal width.
+    pub stretch: f32,
+}
+
+/// Reusable fonts and local image access policy for preparing static documents.
+#[derive(Clone)]
+pub struct ResourceSet(Rc<Resources>);
+
+impl ResourceSet {
+    /// Loads and registers the configured fonts without opening a graphics device.
+    ///
+    /// # Errors
+    /// Returns a fault if a configured font file or live font directory cannot be loaded.
+    pub fn load(config: ResourceConfig) -> Result<Self> {
+        Resources::load(config).map(|resources| Self(Rc::new(resources)))
+    }
+
+    /// The loaded font families in name order.
+    pub fn font_families(&self) -> &[FontFamily] {
+        &self.0.families
+    }
+
+    /// Fingerprint of the registered font inputs and, in live mode, the observed inventory.
+    pub fn font_fingerprint(&self) -> &str {
+        &self.0.fingerprint
+    }
+
+    pub(crate) fn inner(&self) -> &Resources {
+        &self.0
+    }
+}
+
+impl fmt::Debug for ResourceSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResourceSet")
+            .field("font_fingerprint", &self.font_fingerprint())
+            .finish_non_exhaustive()
+    }
 }
 
 pub(crate) struct Resources {
     pub fonts: Arc<FontSystem>,
     pub raster: Rasteriser,
-    pub families: Vec<Family>,
-    pub fingerprint: String,
+    families: Vec<FontFamily>,
+    fingerprint: String,
     svg_fonts: Arc<SvgFonts>,
     image_prefixes: FilePrefixes,
 }
@@ -99,12 +145,12 @@ impl Resources {
         let families: Vec<_> = fonts
             .list_families()
             .into_iter()
-            .map(|item| Family {
+            .map(|item| FontFamily {
                 name: item.family,
                 faces: item
                     .faces
                     .into_iter()
-                    .map(|face| Face {
+                    .map(|face| FontFace {
                         weight: face.weight,
                         style: face.style.as_css_str(),
                         stretch: face.stretch,

@@ -1,4 +1,5 @@
 use std::{
+    cell::OnceCell,
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
@@ -28,6 +29,7 @@ use zgui_vocab::{PropKey, PropValue, Role, Semantics, UiState, prop::drawing};
 
 use crate::{
     resources::{Images, Resources},
+    selection::SelectionIndex,
     wire::{
         ColorScheme, Extent, Fault, LayoutMetricsDto, MissingAsset, Nodes, Prepare, Result,
         StaticNode, Tag, TextAa,
@@ -48,7 +50,8 @@ pub(crate) struct Frame {
     pub root_key: String,
     pub keys: BTreeMap<String, NodeKey>,
     owners: HashMap<NodeKey, String>,
-    hit: HitIndex,
+    pub(super) hit: HitIndex,
+    pub(super) selection: OnceCell<SelectionIndex>,
     under_secure: HashSet<NodeKey>,
     related_secure: HashSet<NodeKey>,
     pub secure_keys: Vec<String>,
@@ -238,6 +241,7 @@ impl Frame {
             keys,
             owners,
             hit,
+            selection: OnceCell::new(),
             under_secure,
             related_secure,
             secure_keys,
@@ -320,18 +324,14 @@ impl Frame {
     }
 
     pub fn hit(&self, x: f64, y: f64) -> Result<Vec<&str>> {
-        let (x, y) = (x as f32, y as f32);
-        if !x.is_finite() || !y.is_finite() {
-            return Err(Fault::invalid(
-                "hit coordinates must be finite device-representable numbers",
-            ));
-        }
-        if x < 0.0 || y < 0.0 {
+        let point = self.device_point(x, y).ok_or_else(|| {
+            Fault::invalid("hit coordinates must be finite device-representable numbers")
+        })?;
+        if point.x.0 < 0.0 || point.y.0 < 0.0 {
             return Ok(Vec::new());
         }
         // Do not clip against `self.surface`: `fit-content` documents routinely grow past the
         // initial viewport extent, and `HitIndex` already tests exact laid-out fragment geometry.
-        let point = Point::new(DevicePx(x * self.scale), DevicePx(y * self.scale));
         let store = self.document.store();
         for fragment in self.hit.hit(point, &self.scene.clips, &self.scene.spatial) {
             let Some(node) = element_of(&self.layout, fragment) else {
@@ -361,7 +361,13 @@ impl Frame {
         Ok(Vec::new())
     }
 
-    fn ancestors(&self, node: NodeKey, mut visit: impl FnMut(NodeKey) -> bool) -> bool {
+    pub(super) fn device_point(&self, x: f64, y: f64) -> Option<Point<DevicePx, Device>> {
+        let scale = f64::from(self.scale);
+        let (x, y) = ((x * scale) as f32, (y * scale) as f32);
+        (x.is_finite() && y.is_finite()).then_some(Point::new(DevicePx(x), DevicePx(y)))
+    }
+
+    pub(super) fn ancestors(&self, node: NodeKey, mut visit: impl FnMut(NodeKey) -> bool) -> bool {
         let store = self.document.store();
         let mut cursor = store.index_of(node);
         while let Some(index) = cursor {
@@ -375,6 +381,10 @@ impl Frame {
 
     pub fn secure_target(&self, node: NodeKey) -> bool {
         self.related_secure.contains(&node)
+    }
+
+    pub(super) fn secure_branch(&self, node: NodeKey) -> bool {
+        self.under_secure.contains(&node)
     }
 
     pub fn secure_fragment(&self, fragment: &zgui_layout::Fragment) -> bool {
@@ -547,7 +557,11 @@ mod tests {
         let frame = Frame::build(&spec, &resources, &images, spec.viewport, &[], 1.0)
             .expect("build static frame");
         let root_key = frame.keys["root"];
-        let root_index = frame.document.store().index_of(root_key).expect("root live");
+        let root_index = frame
+            .document
+            .store()
+            .index_of(root_key)
+            .expect("root live");
         let parent_style = frame
             .document
             .node(root_index)

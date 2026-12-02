@@ -20,22 +20,22 @@ packages/ui (TSX / Solid 2.0 / styles.d.ts / primitives / components)
 
 ## Workspace Packages, Apps & Crates
 
-| Path                              | Role                                                                                                                                                                                 |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `packages/ui`                     | `@hewel/zgui` renderer, `styles.d.ts`, `shell.ts`, `@hewel/zgui/router`, `@hewel/zgui/primitives` (`*.ts`), `@hewel/zgui/components` (`*.ts`), `@hewel/zgui/oxlint`                  |
-| `packages/services`               | `@hewel/zgui-services` capability-gated host services (sockets, commands, control, clipboard, SQLite/KV, local files, HTTP/SSE/WS, compute workers)                                  |
-| `packages/build`                  | `@hewel/zgui-build` programmatic compiler (`@solidjs/compiler` Oxc + Lightning CSS Modules + Rolldown), `validate.ts`, `typecheck.ts`, `host.ts`, `package-app.ts`                   |
-| `packages/cli`                    | `@hewel/zgui-cli` npm CLI (`zgui-js`: `init`, `dev`, `build`, `preview`, `package`, `doctor`, `inspect`, `smoke`)                                                                    |
-| `packages/create-zgui-js`         | `create-zgui-js` scaffolding entrypoint (`bun create zgui-js`)                                                                                                                       |
-| `packages/host-linux-{x64,arm64}` | Prebuilt `zgui-host` platform packages; Linux x64 also ships `zgui-static-render`                                                                                                    |
-| `apps/devtools/inspector`         | Self-hosted `zgui-js` visual Inspector window (`zgui-js inspect --ui`)                                                                                                               |
-| `apps/examples/*`                 | Runnable example applications (`counter`, `css-modules`, `md-editor`, `gallery`, etc.)                                                                                               |
-| `crates/ui-bridge`                | QuickJS↔DOM bridge (`properties.rs`, `canvas.rs`, `events.rs`)                                                                                                                       |
-| `crates/js-runtime`               | QuickJS-NG engine, verified module/bytecode loader, bounded bridge turns, host globals                                                                                               |
-| `crates/host-services`            | Async network (`network/`), SQLite (`sqlite.rs`), unified files/grants (`fs/`), compute workers (`compute_worker.rs`), sockets, commands, clipboard                                  |
-| `crates/zgui-host`                | Wayland/headless runner, atomic/CSS-only reload (`session_host.rs`), dev banner (`dev_banner.rs`), visual inspector (`inspector.rs`), bytecode compiler, preview driver (`preview/`) |
-| `crates/zgui-static-core`         | Shared resource validation, confined image reads, and SVG decode                                                                                                                     |
-| `crates/zgui-static-render`       | Headless static layout, hit testing, and GPU rasterization over the [v1 control protocol](../../crates/zgui-static-render/PROTOCOL.md)                                               |
+| Path                              | Role                                                                                                                                                                                                               |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `packages/ui`                     | `@hewel/zgui` renderer, `styles.d.ts`, `shell.ts`, `@hewel/zgui/router`, `@hewel/zgui/primitives` (`*.ts`), `@hewel/zgui/components` (`*.ts`), `@hewel/zgui/oxlint`                                                |
+| `packages/services`               | `@hewel/zgui-services` capability-gated host services (sockets, commands, control, clipboard, SQLite/KV, local files, HTTP/SSE/WS, compute workers)                                                                |
+| `packages/build`                  | `@hewel/zgui-build` programmatic compiler (`@solidjs/compiler` Oxc + Lightning CSS Modules + Rolldown), `validate.ts`, `typecheck.ts`, `host.ts`, `package-app.ts`                                                 |
+| `packages/cli`                    | `@hewel/zgui-cli` npm CLI (`zgui-js`: `init`, `dev`, `build`, `preview`, `package`, `doctor`, `inspect`, `smoke`)                                                                                                  |
+| `packages/create-zgui-js`         | `create-zgui-js` scaffolding entrypoint (`bun create zgui-js`)                                                                                                                                                     |
+| `packages/host-linux-{x64,arm64}` | Prebuilt `zgui-host` platform packages; Linux x64 also ships `zgui-static-render`                                                                                                                                  |
+| `apps/devtools/inspector`         | Self-hosted `zgui-js` visual Inspector window (`zgui-js inspect --ui`)                                                                                                                                             |
+| `apps/examples/*`                 | Runnable example applications (`counter`, `css-modules`, `md-editor`, `gallery`, etc.)                                                                                                                             |
+| `crates/ui-bridge`                | QuickJS↔DOM bridge (`properties.rs`, `canvas.rs`, `events.rs`)                                                                                                                                                     |
+| `crates/js-runtime`               | QuickJS-NG engine, verified module/bytecode loader, bounded bridge turns, host globals                                                                                                                             |
+| `crates/host-services`            | Async network (`network/`), SQLite (`sqlite.rs`), unified files/grants (`fs/`), compute workers (`compute_worker.rs`), sockets, commands, clipboard                                                                |
+| `crates/zgui-host`                | Wayland/headless runner, atomic/CSS-only reload (`session_host.rs`), dev banner (`dev_banner.rs`), visual inspector (`inspector.rs`), bytecode compiler, preview driver (`preview/`)                               |
+| `crates/zgui-static-core`         | Shared resource validation, confined image reads, and SVG decode                                                                                                                                                   |
+| `crates/zgui-static-render`       | Headless layout, rasterization and [in-process Rust text selection](../../crates/zgui-static-render/README.md); the binary exposes the separate [v1 control protocol](../../crates/zgui-static-render/PROTOCOL.md) |
 
 ## Vendored Upstream Crates (`vendor/`)
 

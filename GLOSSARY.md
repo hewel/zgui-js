@@ -56,6 +56,10 @@ _Avoid_: Panel window, popup window
 **Secure ink**: Pixels rendered by a secure control, its descendants, or any filter or backdrop read intersecting them, which must be rejected from offscreen captures.
 _Avoid_: Masked text, password redaction
 
+**Prepared layout**: A snapshot of a static document laid out for a particular viewport and set of resources. Text positions and selection highlights refer to this snapshot, not to later layouts of the same content.
+
+**Static text selection**: A read-only range of selectable text within one container of a prepared layout. Drag direction changes the active end, not the reading order of the copied text.
+
 **Capability**: A package-declared ceiling on the categories of host authority a session may exercise or request.
 _Avoid_: Runtime permission, user grant
 

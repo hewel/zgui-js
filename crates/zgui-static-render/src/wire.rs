@@ -1,5 +1,4 @@
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::{collections::BTreeMap, fmt, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -8,42 +7,56 @@ pub(crate) const MAX_RAW_DIMENSION: i32 = 8192;
 pub(crate) const MAX_RASTER_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_DOCUMENTS: usize = 128;
 
-#[derive(Debug, Serialize)]
-pub(crate) struct Fault {
+/// An invalid request, denied resource, layout limit, or offscreen rendering error.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Fault {
+    /// Machine-readable error code; the diagnostic message may change.
     pub code: &'static str,
+    /// Human-readable detail about this failure.
     pub message: String,
 }
 
 impl Fault {
-    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
         }
     }
-    pub fn invalid(message: impl Into<String>) -> Self {
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
         Self::new("ERR_INVALID_REQUEST", message)
     }
-    pub fn denied(message: impl Into<String>) -> Self {
+    pub(crate) fn denied(message: impl Into<String>) -> Self {
         Self::new("ERR_RESOURCE_DENIED", message)
     }
-    pub fn limit(message: impl Into<String>) -> Self {
+    pub(crate) fn limit(message: impl Into<String>) -> Self {
         Self::new("ERR_LIMIT_EXCEEDED", message)
     }
 }
+
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for Fault {}
 
 pub(crate) type Result<T, E = Fault> = std::result::Result<T, E>;
 pub(crate) type Declarations = Vec<(String, String)>;
 pub(crate) type Nodes = BTreeMap<String, LayoutMetricsDto>;
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-pub(crate) struct Extent {
+/// Width and height, in logical CSS pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub struct Extent {
+    /// Horizontal size.
     pub width: f64,
+    /// Vertical size.
     pub height: f64,
 }
 
 impl Extent {
-    pub fn validate(self, scale: f32) -> Result<()> {
+    pub(crate) fn validate(self, scale: f32) -> Result<()> {
         for n in [self.width, self.height] {
             if !n.is_finite() || n <= 0.0 || n as f32 <= 0.0 {
                 return Err(Fault::invalid(
@@ -59,16 +72,21 @@ impl Extent {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-pub(crate) struct Rect {
+/// An axis-aligned rectangle in logical CSS pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+pub struct Rect {
+    /// Left edge.
     pub x: f64,
+    /// Top edge.
     pub y: f64,
+    /// Horizontal size.
     pub width: f64,
+    /// Vertical size.
     pub height: f64,
 }
 
 impl Rect {
-    pub fn from_device(
+    pub(crate) fn from_device(
         rect: zgui_geom::Rect<zgui_geom::DevicePx, zgui_geom::Device>,
         scale: f64,
     ) -> Self {
@@ -81,33 +99,52 @@ impl Rect {
     }
 }
 
-#[derive(Debug, Serialize)]
-pub(crate) struct Edges {
-    top: f64,
-    right: f64,
-    bottom: f64,
-    left: f64,
+/// Insets around a box, in logical CSS pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Edges {
+    /// Inset above the box.
+    pub top: f64,
+    /// Inset at the right.
+    pub right: f64,
+    /// Inset below the box.
+    pub bottom: f64,
+    /// Inset at the left.
+    pub left: f64,
 }
 
-#[derive(Debug, Serialize)]
+/// The prepared geometry and computed layout state for one addressable node.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct LayoutMetricsDto {
-    border_box: Rect,
-    content_box: Rect,
-    padding: Edges,
-    border: Edges,
-    margin: Edges,
-    content_size: Extent,
-    scroll_overflow_x: bool,
-    scroll_overflow_y: bool,
-    text_truncated: bool,
-    visible: bool,
-    display: &'static str,
-    position: &'static str,
+#[non_exhaustive]
+pub struct LayoutMetricsDto {
+    /// Border-box bounds in document coordinates.
+    pub border_box: Rect,
+    /// Content-box bounds in document coordinates.
+    pub content_box: Rect,
+    /// Padding on each side.
+    pub padding: Edges,
+    /// Border width on each side.
+    pub border: Edges,
+    /// Margin on each side.
+    pub margin: Edges,
+    /// Extent of content, including laid-out overflow.
+    pub content_size: Extent,
+    /// Whether scrollable content overflows horizontally.
+    pub scroll_overflow_x: bool,
+    /// Whether scrollable content overflows vertically.
+    pub scroll_overflow_y: bool,
+    /// Whether text is truncated.
+    pub text_truncated: bool,
+    /// Whether the node is visible.
+    pub visible: bool,
+    /// Computed CSS `display` value.
+    pub display: &'static str,
+    /// Computed CSS `position` value.
+    pub position: &'static str,
 }
 
 impl LayoutMetricsDto {
-    pub fn from_device(m: zgui_vocab::LayoutMetrics, scale: f64) -> Self {
+    pub(crate) fn from_device(m: zgui_vocab::LayoutMetrics, scale: f64) -> Self {
         let edges = |e: zgui_geom::Edges<zgui_geom::DevicePx>| Edges {
             top: f64::from(e.top.0) / scale,
             right: f64::from(e.right.0) / scale,
@@ -134,67 +171,95 @@ impl LayoutMetricsDto {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Default)]
+/// Color scheme used by the prepared document's style engine.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum ColorScheme {
+pub enum ColorScheme {
+    /// Light color scheme.
     #[default]
     Light,
+    /// Dark color scheme.
     Dark,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Default)]
+/// Text antialiasing requested when rasterizing the prepared document.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum TextAa {
+pub enum TextAa {
+    /// Grayscale antialiasing on any background.
     #[default]
     Grayscale,
+    /// RGB subpixel antialiasing when the target is opaque and the backend supports it.
     Subpixel,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Default)]
+/// Font discovery policy for a resource set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum FontMode {
+pub enum FontMode {
+    /// Include system fonts and configured font directories.
     Live,
+    /// Use only explicit files, or the bundled Noto Sans fonts if none were supplied.
     #[default]
     Hermetic,
 }
 
-#[derive(Debug, Deserialize)]
+/// One local font file to register in a resource set.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct FontFile {
+pub struct FontFile {
+    /// Path to a regular font file.
     pub path: PathBuf,
+    /// Additional family names for the faces in the file.
     #[serde(default)]
     pub aliases: Vec<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// Local font and image access policy for a prepared document.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ResourceConfig {
+pub struct ResourceConfig {
+    /// Selects system discovery or hermetic font loading.
     pub font_mode: FontMode,
+    /// Additional directories to search recursively in live mode.
     #[serde(default)]
     pub font_dirs: Vec<PathBuf>,
+    /// Explicit files to register in either font mode.
     #[serde(default)]
     pub font_files: Vec<FontFile>,
+    /// Canonical absolute directory paths that authorize local `file://` image reads.
     #[serde(default)]
     pub allowed_image_prefixes: Vec<String>,
 }
 
+/// A native element supported in a static document tree.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum Tag {
+pub enum Tag {
+    /// Generic container.
     Box,
+    /// Horizontal flex container.
     Row,
+    /// Vertical flex container.
     Column,
+    /// Scroll container.
     Scroll,
+    /// Stacking container.
     Stack,
+    /// Read-only text element.
     Text,
+    /// Replaced image element.
     Image,
+    /// Inline SVG or path element.
     Vector,
+    /// Static single-line field.
     Field,
+    /// Static multiline editor.
     Editor,
 }
 
 impl Tag {
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Box => "box",
             Self::Row => "row",
@@ -210,35 +275,81 @@ impl Tag {
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// One addressable element of a static document tree.
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct StaticNode {
+pub struct StaticNode {
+    /// Unique, case-sensitive key within the document.
     pub key: String,
+    /// Native element kind.
     pub tag: Tag,
+    /// Additional string attributes.
     #[serde(default)]
     pub attrs: BTreeMap<String, String>,
+    /// CSS classes.
     #[serde(default)]
     pub classes: Vec<String>,
+    /// Inline CSS declarations in cascade order.
     #[serde(default)]
-    pub style: Declarations,
+    pub style: Vec<(String, String)>,
+    /// Literal text content.
     pub text: Option<String>,
+    /// Image source, subject to the resource set's image prefixes.
     pub src: Option<String>,
+    /// Inline SVG XML for a vector element.
     pub svg: Option<String>,
+    /// SVG path data for a vector element.
     pub d: Option<String>,
+    /// SVG view box for a vector element.
     pub view_box: Option<String>,
+    /// Initial text for a field or editor.
     pub value: Option<String>,
+    /// Placeholder attribute for a field or editor.
     pub placeholder: Option<String>,
+    /// Whether a field or editor has read-only semantics.
     pub read_only: Option<bool>,
+    /// Whether this subtree contains secure content excluded from capture.
     pub secure: Option<bool>,
+    /// Child elements in document order.
     #[serde(default)]
     pub children: Vec<StaticNode>,
+}
+
+impl StaticNode {
+    /// Creates an element with no attributes, declarations, or children.
+    pub fn new(key: impl Into<String>, tag: Tag) -> Self {
+        Self {
+            key: key.into(),
+            tag,
+            attrs: BTreeMap::new(),
+            classes: Vec::new(),
+            style: Vec::new(),
+            text: None,
+            src: None,
+            svg: None,
+            d: None,
+            view_box: None,
+            value: None,
+            placeholder: None,
+            read_only: None,
+            secure: None,
+            children: Vec::new(),
+        }
+    }
+}
+
+impl fmt::Debug for StaticNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StaticNode")
+            .field("key", &self.key)
+            .field("tag", &self.tag)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Prepare {
-    pub logical_key: String,
-    pub resource_set_id: Option<String>,
     pub viewport: Extent,
     #[serde(default)]
     pub color_scheme: ColorScheme,
@@ -281,7 +392,12 @@ pub(crate) enum Op {
     ListFonts {
         resource_set_id: Option<String>,
     },
-    Prepare(Prepare),
+    Prepare {
+        logical_key: String,
+        resource_set_id: Option<String>,
+        #[serde(flatten)]
+        spec: Prepare,
+    },
     Hit {
         layout_id: String,
         x: f64,
@@ -310,11 +426,15 @@ pub(crate) enum Op {
     },
 }
 
-#[derive(Debug, Serialize)]
+/// A missing, denied, or undecodable image in a prepared layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct MissingAsset<'a> {
+pub struct MissingAsset<'a> {
+    /// Key of the affected image node.
     pub key: &'a str,
+    /// Requested source (empty if absent).
     pub src: &'a str,
+    /// Diagnostic detail about why the image could not be loaded.
     pub reason: &'a str,
 }
 

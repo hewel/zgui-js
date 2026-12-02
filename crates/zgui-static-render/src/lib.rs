@@ -1,10 +1,23 @@
-//! Headless static zgui documents over the length-framed v1 control connection.
+//! Headless static zgui layout and rasterization, in process or over the v1 control protocol.
 
+mod api;
 mod document;
 mod raster;
 mod raster_socket;
 mod resources;
+mod selection;
 mod wire;
+
+pub use api::{
+    PrepareOptions, PreparedLayout, RasterBackground, RasterFormat, RasterImage, RasterOptions,
+    RasterPixels, Rasterizer,
+};
+pub use resources::{FontFace, FontFamily, ResourceSet};
+pub use selection::{LogicalPoint, TextSelection};
+pub use wire::{
+    ColorScheme, Edges, Extent, Fault, FontFile, FontMode, LayoutMetricsDto as LayoutMetrics,
+    MissingAsset, Rect, ResourceConfig, StaticNode, Tag, TextAa,
+};
 
 use std::{
     collections::{HashMap, VecDeque, hash_map::RandomState},
@@ -12,16 +25,16 @@ use std::{
     io::{self, Read, Write},
     os::unix::net::UnixStream,
     path::Path,
-    rc::Rc,
 };
 
 use crate::{
+    api::DocumentSource,
     document::Frame,
-    raster::Graphics,
+    raster::{Graphics, RasterRegion},
     raster_socket::RasterSocket,
-    resources::{Images, Resources},
-    wire::{Extent, Fault, Nodes, Op, Prepare, Raster, RasterResult, ResourceConfig, Result},
+    wire::{Delivery, Nodes, Op, Prepare, Raster, RasterResult, Result},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -185,20 +198,15 @@ struct State {
     engine_fingerprint: String,
     next: u64,
     graphics: Graphics,
-    resources: VecDeque<(String, Rc<Resources>)>,
-    prepared: VecDeque<(String, Prepared)>,
+    raster_socket: Option<RasterSocket>,
+    resources: VecDeque<(String, ResourceSet)>,
+    prepared: VecDeque<(String, PreparedDocument)>,
     gestures: HashMap<String, (String, u64)>,
 }
 
-struct Prepared {
-    source: DocumentSource,
-    baseline: Frame,
-}
-
-struct DocumentSource {
+struct PreparedDocument {
     spec: Prepare,
-    resources: Rc<Resources>,
-    images: Images,
+    layout: PreparedLayout,
 }
 
 impl State {
@@ -222,7 +230,8 @@ impl State {
             incarnation,
             engine_fingerprint: format!("{:x}", engine.finalize()),
             next: 0,
-            graphics: Graphics::new(raster_socket),
+            graphics: Graphics::default(),
+            raster_socket,
             resources: VecDeque::new(),
             prepared: VecDeque::new(),
             gestures: HashMap::new(),
@@ -234,7 +243,7 @@ impl State {
         format!("{kind}-{}-{}", self.incarnation, self.next)
     }
 
-    fn resources(&mut self, id: Option<&str>) -> Result<&Rc<Resources>> {
+    fn resources(&mut self, id: Option<&str>) -> Result<&ResourceSet> {
         if let Some(id) = id {
             return self
                 .resources
@@ -244,7 +253,7 @@ impl State {
                 .ok_or_else(|| Fault::denied("unknown resource set"));
         }
         if self.resources.is_empty() {
-            let resources = Rc::new(Resources::load(ResourceConfig::default())?);
+            let resources = ResourceSet::load(ResourceConfig::default())?;
             let id = self.id("resources");
             self.resources.push_back((id, resources));
         }
@@ -262,43 +271,39 @@ impl State {
             })),
             Op::Hello { protocol_version } => Err(Fault::new("ERR_PROTOCOL_VERSION", format!("unsupported control protocol version {protocol_version}"))),
             Op::ConfigureResources(config) => {
-                let resources = Rc::new(Resources::load(config)?);
+                let resources = ResourceSet::load(config)?;
                 let id = self.id("resources");
-                response.finish(request, json!({ "resourceSetId": id, "fontFingerprint": resources.fingerprint }))?;
+                response.finish(request, json!({ "resourceSetId": id, "fontFingerprint": resources.font_fingerprint() }))?;
                 if self.resources.len() == wire::MAX_DOCUMENTS { self.resources.pop_front(); }
                 self.resources.push_back((id, resources));
                 Ok(())
             }
             Op::ListFonts { resource_set_id } => {
                 #[derive(Serialize)]
-                struct Fonts<'a> { families: &'a [resources::Family] }
+                struct Fonts<'a> { families: &'a [FontFamily] }
                 let resources = self.resources(resource_set_id.as_deref())?;
-                response.finish(request, Fonts { families: &resources.families })
+                response.finish(request, Fonts { families: resources.font_families() })
             }
-            Op::Prepare(spec) => {
+            Op::Prepare { logical_key, resource_set_id, spec } => {
                 #[derive(Serialize)]
                 #[serde(rename_all = "camelCase")]
                 struct PreparedResult<'a> {
                     layout_id: &'a str, logical_key: &'a str, logical_width: f64, logical_height: f64,
-                    has_secure_nodes: bool, secure_keys: &'a [String], missing_assets: Vec<wire::MissingAsset<'a>>, nodes: Nodes,
+                    has_secure_nodes: bool, secure_keys: &'a [String], missing_assets: Vec<MissingAsset<'a>>, nodes: Nodes,
                 }
-                spec.viewport.validate(1.0)?;
-                let resources = Rc::clone(self.resources(spec.resource_set_id.as_deref())?);
-                let images = resources.load_images(&spec.root);
-                let baseline = Frame::build(&spec, &resources, &images, spec.viewport, &[], 1.0)?;
-                let (logical_width, logical_height) = baseline.logical_size();
+                let prepared = PreparedLayout::prepare_spec(&spec, 1.0, || {
+                    self.resources(resource_set_id.as_deref()).cloned()
+                })?;
+                let Extent { width: logical_width, height: logical_height } = prepared.logical_size();
                 let id = self.id("layout");
-                response.finish(request, PreparedResult { layout_id: &id, logical_key: &spec.logical_key,
+                response.finish(request, PreparedResult { layout_id: &id, logical_key: &logical_key,
                     logical_width, logical_height,
-                    has_secure_nodes: !baseline.secure_keys.is_empty(), secure_keys: &baseline.secure_keys,
-                    missing_assets: baseline.missing_assets(&images), nodes: baseline.nodes() })?;
+                    has_secure_nodes: !prepared.secure_keys().is_empty(), secure_keys: prepared.secure_keys(),
+                    missing_assets: prepared.missing_assets(), nodes: prepared.baseline.nodes() })?;
                 if self.prepared.len() == wire::MAX_DOCUMENTS
                     && let Some((id, _)) = self.prepared.pop_front()
                 { self.gestures.retain(|_, (base, _)| *base != id); }
-                self.prepared.push_back((id, Prepared {
-                    source: DocumentSource { spec, resources, images },
-                    baseline,
-                }));
+                self.prepared.push_back((id, PreparedDocument { spec, layout: prepared }));
                 Ok(())
             }
             Op::Hit { layout_id, x, y, input_seq } => {
@@ -310,14 +315,17 @@ impl State {
                     input_seq: Option<u64>,
                     hit_key: Option<&'a str>, chain: Vec<&'a str>,
                 }
-                let baseline = &prepared_mut(&mut self.prepared, &layout_id)?.baseline;
-                let chain = baseline.hit(x, y)?;
+                let prepared = prepared_mut(&mut self.prepared, &layout_id)?;
+                let chain = prepared.layout.hit_test(LogicalPoint { x, y })?;
                 response.finish(request, Hit { layout_id: &layout_id, input_seq, hit_key: chain.last().copied(), chain })
             }
             Op::Raster { layout_id, raster } => {
                 let prepared = prepared_mut(&mut self.prepared, &layout_id)?;
-                let output = prepared.source.raster(
-                    &mut self.graphics, &mut prepared.baseline, &[], &layout_id, &raster,
+                let source = &prepared.layout.source;
+                let output = rasterize_wire(
+                    &mut self.graphics, self.raster_socket.as_ref(), source,
+                    &mut prepared.layout.baseline, &layout_id, &raster,
+                    |viewport, scale| source.compose(&prepared.spec, viewport, &[], scale),
                 )?;
                 response.finish(request, output)
             }
@@ -337,11 +345,13 @@ impl State {
                 } else if self.gestures.len() >= wire::MAX_DOCUMENTS {
                     return Err(Fault::limit("too many active preview gestures"));
                 }
-                let source = &prepared.source;
-                let mut baseline = source.compose(viewport, &root_style_patch, 1.0)?;
+                let source = &prepared.layout.source;
+                let mut baseline = source.compose(&prepared.spec, viewport, &root_style_patch, 1.0)?;
                 let (logical_width, logical_height) = baseline.logical_size();
-                let raster = raster.as_ref().map(|raster| source.raster(
-                    &mut self.graphics, &mut baseline, &root_style_patch, &base_layout_id, raster,
+                let raster = raster.as_ref().map(|raster| rasterize_wire(
+                    &mut self.graphics, self.raster_socket.as_ref(), source,
+                    &mut baseline, &base_layout_id, raster,
+                    |viewport, scale| source.compose(&prepared.spec, viewport, &root_style_patch, scale),
                 )).transpose()?;
                 response.finish(request, Preview { gesture_id: &gesture_id, seq, logical_width, logical_height,
                     nodes: baseline.nodes(), raster })?;
@@ -365,9 +375,9 @@ impl State {
 }
 
 fn prepared_mut<'a>(
-    documents: &'a mut VecDeque<(String, Prepared)>,
+    documents: &'a mut VecDeque<(String, PreparedDocument)>,
     id: &str,
-) -> Result<&'a mut Prepared> {
+) -> Result<&'a mut PreparedDocument> {
     documents
         .iter_mut()
         .find(|(key, _)| key == id)
@@ -375,42 +385,86 @@ fn prepared_mut<'a>(
         .ok_or_else(|| Fault::new("ERR_LAYOUT_EVICTED", "unknown, released or evicted layout"))
 }
 
-impl DocumentSource {
-    fn compose(&self, viewport: Extent, patch: &[(String, String)], scale: f32) -> Result<Frame> {
-        Frame::build(
-            &self.spec,
-            &self.resources,
-            &self.images,
-            viewport,
-            patch,
-            scale,
-        )
-    }
-
-    fn raster<'a>(
-        &self,
-        graphics: &mut Graphics,
-        baseline: &mut Frame,
-        patch: &[(String, String)],
-        layout_id: &'a str,
-        raster: &'a Raster,
-    ) -> Result<RasterResult<'a>> {
-        let scale = raster::validate_scale(raster.scale)?;
-        let logical = raster::logical_rect(baseline, raster)?;
-        let mut scaled;
-        let frame = if scale == 1.0 {
-            baseline
+fn rasterize_wire<'a>(
+    graphics: &mut Graphics,
+    socket: Option<&RasterSocket>,
+    source: &DocumentSource,
+    baseline: &mut Frame,
+    layout_id: &'a str,
+    request: &'a Raster,
+    compose: impl FnOnce(Extent, f32) -> Result<Frame>,
+) -> Result<RasterResult<'a>> {
+    let options = RasterOptions {
+        crop: request.crop,
+        background: if request.opaque {
+            RasterBackground::Opaque
         } else {
-            scaled = self.compose(baseline.viewport, patch, scale)?;
-            &mut scaled
-        };
-        graphics.raster(
-            frame,
-            &self.resources,
-            &self.images,
-            layout_id,
-            logical,
-            raster,
-        )
+            RasterBackground::Transparent
+        },
+        format: match request.delivery {
+            Delivery::PngBytes => RasterFormat::Png,
+            _ => RasterFormat::PremultipliedRgba,
+        },
+    };
+    let scale = raster::validate_scale(request.scale)?;
+    let target = raster::raster_target(baseline, &request.target_key, options.crop)?;
+    let mut scaled;
+    let frame = if scale == baseline.scale {
+        baseline
+    } else {
+        scaled = compose(baseline.viewport, scale)?;
+        &mut scaled
+    };
+    let region = RasterRegion::verify_scaled(frame, target, request.scale)?;
+    // Preserve wire delivery errors before opening the GPU, but only after geometry and
+    // secure-ink checks so the capture policy is shared with in-process callers.
+    let socket_frame = match &request.delivery {
+        Delivery::RasterSocket { ticket, raster_key } => {
+            let (width, height) = region.dimensions();
+            let frame = raster_socket::image_frame(ticket, raster_key, width, height)?;
+            let socket = socket.ok_or_else(raster_socket::no_peer)?;
+            socket.require_peer()?;
+            Some((socket, frame, ticket, raster_key))
+        }
+        Delivery::RawRgbaBase64 if base64_exceeds_limit(region.raw_bytes()) => {
+            return Err(Fault::limit("base64 RGBA exceeds the control frame limit"));
+        }
+        _ => None,
+    };
+    let image = source.raster(graphics, frame, region, options)?;
+    let mut output = RasterResult {
+        layout_id,
+        raster_key: None,
+        ticket: None,
+        pixel_width: image.pixel_width,
+        pixel_height: image.pixel_height,
+        logical_rect: image.logical_rect,
+        scale: image.scale,
+        premultiplied: true,
+        png_base64: None,
+        raw_rgba_base64: None,
+    };
+    match image.pixels {
+        RasterPixels::Png(png) => {
+            if base64_exceeds_limit(png.len()) {
+                return Err(Fault::limit("base64 PNG exceeds the control frame limit"));
+            }
+            output.png_base64 = Some(STANDARD.encode(png));
+            output.premultiplied = false;
+        }
+        RasterPixels::PremultipliedRgba(raw) => {
+            if let Some((socket, frame, ticket, raster_key)) = socket_frame {
+                socket.send(&frame, &raw)?;
+                output.raster_key = Some(raster_key);
+                output.ticket = Some(ticket);
+            } else {
+                output.raw_rgba_base64 = Some(STANDARD.encode(raw));
+            }
+        }
     }
+    Ok(output)
+}
+
+fn base64_exceeds_limit(bytes: usize) -> bool {
+    bytes.div_ceil(3) * 4 > wire::FRAME_LIMIT - 4096
 }
