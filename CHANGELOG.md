@@ -7,6 +7,22 @@ packages version in lockstep using [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-02
+
+### Added
+
+- Expose reactive `BackgroundBlurMode` (`"none" | "region" | "shape" | "unknown"`) across
+  `zgui-platform`, `ui-bridge`, `zgui-host`, and `@hewel/zgui`'s `getBackgroundBlurMode()`,
+  deriving `getBackgroundBlurSupported()` without duplicate notifications on `region <-> shape`
+  transitions while keeping `hostApiVersion = 1` (#108).
+
+### Fixed
+
+- Unify Wayland empty blur-region clearing behind protocol-agnostic `blur_ever_claimed` surface
+  state so previously claimed surfaces emit a non-null empty `wl_region` on
+  `ext_background_effect_v1` (or `clear` on `niri_blur_shape_v1`) across protocol switches, manager
+  replacement, remaps, and failed presents, while untouched surfaces stay lazily unbound (#108).
+
 ## [0.1.7] - 2026-12-02
 
 ### Added
