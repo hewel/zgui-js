@@ -664,3 +664,260 @@ test("measured VirtualList compresses past 4,000,000px with sub-row scroll, bott
     `expected compressed below-anchor remap ~${expectedBelowAnchoredTop}, got ${h.scrollCommands.at(-1).top}`,
   );
 });
+
+test("fixed VirtualList preserves keyed row nodes across metrics updates and toggles empty fallback cleanly", async t => {
+  const h = createHost({ strictStyles: true });
+  const mod = await moduleFor(
+    t,
+    `
+    import { VirtualList, createSignal, renderApp } from "@hewel/zgui";
+    import type { NativeNode } from "@hewel/zgui";
+
+    interface Artboard {
+      readonly id: string;
+      readonly width: number;
+      readonly height: number;
+    }
+
+    const initial: Artboard[] = Array.from({ length: 42 }, (_, i) => ({
+      id: "ab-" + i,
+      width: 390,
+      height: 844,
+    }));
+    const [items, setItems] = createSignal<readonly Artboard[]>(initial);
+    let renderCount = 0;
+
+    export { setItems };
+    export const getRenderCount = () => renderCount;
+    export function resizeOne(index: number, width: number, height: number) {
+      setItems(prev => prev.map((item, i) => (i === index ? { ...item, width, height } : item)));
+    }
+
+    export function mount(root: NativeNode) {
+      return renderApp(() => (
+        <VirtualList
+          testId="vlist"
+          each={items()}
+          itemHeight={28}
+          gap={0}
+          overscan={3}
+          initialHeight={784}
+          keyed={item => item.id}
+          fallback={<text testId="empty">Empty</text>}
+        >
+          {(item, index) => {
+            renderCount += 1;
+            return (
+              <box testId={"row-" + item().id}>
+                <text testId={"label-" + item().id}>
+                  {index() + ":" + item().width + "x" + item().height}
+                </text>
+              </box>
+            );
+          }}
+        </VirtualList>
+      ), root);
+    }
+  `,
+  );
+  globalThis.__zgui = h.host;
+  let dispose;
+  t.after(() => {
+    try {
+      dispose?.();
+    } finally {
+      delete globalThis.__zgui;
+    }
+  });
+
+  const root = h.makeNode("root");
+  dispose = h.runTurn(() => mod.mount(root));
+
+  const scroller = h.byTestId("vlist");
+  const pane = scroller.children[0];
+  assert.equal(pane.children.length, 32, "expected 32 mounted rows out of 42");
+  assert.equal(mod.getRenderCount(), 32);
+
+  const beforeNodes = new Map(pane.children.map(node => [node.props.get("testId"), node]));
+  const beforeTargetLabel = h.byTestId("label-ab-5");
+  assert.equal(h.host.getTextContent(beforeTargetLabel), "5:390x844");
+
+  // Updating one artboard's size must update its content in place without replacing any mounted row node.
+  h.runTurn(() => mod.resizeOne(5, 1440, 900));
+  assert.equal(mod.getRenderCount(), 32, "same-key data update must not remount any row");
+  assert.equal(pane.children.length, 32);
+  for (const [testId, prevNode] of beforeNodes) {
+    assert.equal(
+      h.byTestId(testId),
+      prevNode,
+      `row ${testId} native node must remain identical across data update`,
+    );
+  }
+  assert.equal(h.byTestId("label-ab-5"), beforeTargetLabel);
+  assert.equal(h.host.getTextContent(beforeTargetLabel), "5:1440x900");
+  assert.equal(h.host.getTextContent(h.byTestId("label-ab-0")), "0:390x844");
+
+  // Sub-row and window-shifting scroll must preserve overlapping keyed row nodes.
+  const observer = h.geometry.find(
+    record => record.active && record.node === scroller && record.kind === "scrollPosition",
+  );
+  assert.ok(observer);
+  h.runTurn(() =>
+    observer.callback({
+      offset: { x: 0, y: 10 },
+      contentSize: { width: 320, height: 42 * 28 },
+      scrollport: { width: 320, height: 784 },
+    }),
+  );
+  assert.equal(mod.getRenderCount(), 32, "sub-row scroll must not remount rows");
+  for (const [testId, prevNode] of beforeNodes) {
+    assert.equal(h.byTestId(testId), prevNode);
+  }
+
+  // Scroll to row 5 (anchor=5 -> start=2, end=37): rows 2..31 stay mounted with identical nodes.
+  h.runTurn(() =>
+    observer.callback({
+      offset: { x: 0, y: 5 * 28 },
+      contentSize: { width: 320, height: 42 * 28 },
+      scrollport: { width: 320, height: 784 },
+    }),
+  );
+  assert.equal(h.byTestId("row-ab-0"), undefined);
+  assert.equal(h.byTestId("row-ab-1"), undefined);
+  for (let i = 2; i < 32; i += 1) {
+    assert.equal(
+      h.byTestId(`row-ab-${i}`),
+      beforeNodes.get(`row-ab-${i}`),
+      `overlapping row ab-${i} must keep its native node across scroll`,
+    );
+  }
+  assert.ok(h.byTestId("row-ab-36"), "newly visible row ab-36 must mount");
+  assert.equal(mod.getRenderCount(), 37, "only the 5 newly entering rows should render");
+
+  // Empty -> non-empty -> data update -> empty transitions keep fallback and keyed reuse intact.
+  h.runTurn(() => mod.setItems([]));
+  assert.ok(h.byTestId("empty"), "emptying list renders fallback");
+  assert.equal(h.byTestId("row-ab-5"), undefined);
+
+  h.runTurn(() =>
+    mod.setItems([
+      { id: "ab-a", width: 100, height: 200 },
+      { id: "ab-b", width: 300, height: 400 },
+    ]),
+  );
+  assert.equal(h.byTestId("empty"), undefined);
+  const restoredA = h.byTestId("row-ab-a");
+  const restoredB = h.byTestId("row-ab-b");
+  assert.ok(restoredA && restoredB);
+  const rendersAfterRestore = mod.getRenderCount();
+
+  h.runTurn(() => mod.resizeOne(0, 1280, 720));
+  assert.equal(mod.getRenderCount(), rendersAfterRestore);
+  assert.equal(h.byTestId("row-ab-a"), restoredA);
+  assert.equal(h.byTestId("row-ab-b"), restoredB);
+  assert.equal(h.host.getTextContent(h.byTestId("label-ab-a")), "0:1280x720");
+
+  h.runTurn(() => mod.setItems([]));
+  assert.ok(h.byTestId("empty"), "returning to empty renders fallback again");
+  assert.equal(h.byTestId("row-ab-a"), undefined);
+});
+
+test("VirtualGrid preserves keyed row and cell nodes across metrics updates and toggles empty fallback", async t => {
+  const h = createHost({ strictStyles: true });
+  const mod = await moduleFor(
+    t,
+    `
+    import { VirtualGrid, createSignal, renderApp } from "@hewel/zgui";
+    import type { NativeNode } from "@hewel/zgui";
+
+    const [tiles, setTiles] = createSignal<readonly { readonly id: string; readonly size: string }[]>(
+      [],
+    );
+    let cellRenders = 0;
+
+    export { setTiles };
+    export const getCellRenders = () => cellRenders;
+    export function populate() {
+      setTiles(Array.from({ length: 30 }, (_, i) => ({ id: "t-" + i, size: "100x100" })));
+    }
+    export function updateTile(index: number, size: string) {
+      setTiles(prev => prev.map((tile, i) => (i === index ? { ...tile, size } : tile)));
+    }
+
+    export function mount(root: NativeNode) {
+      return renderApp(() => (
+        <VirtualGrid
+          testId="vgrid"
+          each={tiles()}
+          itemHeight={40}
+          columns={3}
+          gap={4}
+          overscan={1}
+          initialWidth={300}
+          initialHeight={120}
+          keyed={tile => tile.id}
+          fallback={<text testId="grid-empty">No tiles</text>}
+        >
+          {(tile, index) => {
+            cellRenders += 1;
+            return (
+              <box testId={"cell-" + tile().id}>
+                <text testId={"cell-label-" + tile().id}>{index() + ":" + tile().size}</text>
+              </box>
+            );
+          }}
+        </VirtualGrid>
+      ), root);
+    }
+  `,
+  );
+  globalThis.__zgui = h.host;
+  let dispose;
+  t.after(() => {
+    try {
+      dispose?.();
+    } finally {
+      delete globalThis.__zgui;
+    }
+  });
+
+  const root = h.makeNode("root");
+  dispose = h.runTurn(() => mod.mount(root));
+
+  assert.ok(h.byTestId("grid-empty"), "initially empty grid renders fallback");
+  assert.equal(mod.getCellRenders(), 0);
+
+  h.runTurn(() => mod.populate());
+  assert.equal(h.byTestId("grid-empty"), undefined);
+
+  const scroller = h.byTestId("vgrid");
+  const pane = scroller.children[0];
+  const rowNodesBefore = [...pane.children];
+  assert.ok(rowNodesBefore.length > 0);
+  const cellNodesBefore = new Map();
+  for (const rowNode of rowNodesBefore) {
+    for (const cell of rowNode.children) {
+      cellNodesBefore.set(cell.props.get("testId"), cell);
+    }
+  }
+  const initialRenders = mod.getCellRenders();
+  assert.equal(initialRenders, cellNodesBefore.size);
+
+  h.runTurn(() => mod.updateTile(2, "640x480"));
+  assert.equal(mod.getCellRenders(), initialRenders, "tile update must not remount cells");
+  assert.deepEqual(pane.children, rowNodesBefore, "row containers must stay identical");
+  for (const [testId, prevCell] of cellNodesBefore) {
+    assert.equal(h.byTestId(testId), prevCell, `cell ${testId} native node must not be replaced`);
+  }
+  assert.equal(h.host.getTextContent(h.byTestId("cell-label-t-2")), "2:640x480");
+
+  h.runTurn(() => mod.setTiles([]));
+  assert.ok(h.byTestId("grid-empty"));
+  assert.equal(h.byTestId("cell-t-0"), undefined);
+
+  h.runTurn(() => mod.setTiles([{ id: "t-new", size: "320x240" }]));
+  assert.equal(h.byTestId("grid-empty"), undefined);
+  const newCell = h.byTestId("cell-t-new");
+  assert.ok(newCell);
+  assert.equal(h.host.getTextContent(h.byTestId("cell-label-t-new")), "0:320x240");
+});

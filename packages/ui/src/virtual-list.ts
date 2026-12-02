@@ -718,27 +718,30 @@ export function VirtualList<T>(props: VirtualListProps<T>): NativeNode {
     },
   });
 
-  const visibleItems = createMemo<readonly T[]>(() => {
-    const { items, start, end } = metrics();
-    return items.slice(start, end);
-  });
+  const items = createMemo(() => metrics().items);
+  const start = createMemo(() => metrics().start);
+  const end = createMemo(() => metrics().end);
+  const lead = createMemo(() => metrics().lead);
+  const trail = createMemo(() => metrics().trail);
+  const gap = createMemo(() => metrics().gap);
+  const hasItems = createMemo(() => items().length > 0);
+  const visibleItems = createMemo<readonly T[]>(() => items().slice(start(), end()));
 
   const body = createElement("column");
   spread(
     body,
     {
       get style() {
-        const { lead, trail, gap } = metrics();
-        return paneStyle(lead, trail, gap);
+        return paneStyle(lead(), trail(), gap());
       },
     },
     true,
   );
 
   slot(body, () =>
-    metrics().items.length === 0
-      ? (props.fallback ?? null)
-      : renderMappedItems(visibleItems, () => metrics().start, props.keyed, props.children),
+    hasItems()
+      ? renderMappedItems(visibleItems, start, props.keyed, props.children)
+      : (props.fallback ?? null),
   );
   append(scroller, body);
   return scroller;
@@ -845,13 +848,25 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): NativeNode {
     },
   });
 
+  const items = createMemo(() => metrics().items);
+  const cols = createMemo(() => metrics().cols);
+  const start = createMemo(() => metrics().start);
+  const end = createMemo(() => metrics().end);
+  const lead = createMemo(() => metrics().lead);
+  const trail = createMemo(() => metrics().trail);
+  const gap = createMemo(() => metrics().gap);
+  const itemHeight = createMemo(() => metrics().itemHeight);
+  const hasItems = createMemo(() => items().length > 0);
   const visibleRows = createMemo<readonly GridRow<T>[]>(() => {
-    const { items, cols, start, end } = metrics();
+    const list = items();
+    const columns = cols();
+    const first = start();
+    const last = end();
     const rows: GridRow<T>[] = [];
-    for (let rowIndex = start; rowIndex < end; rowIndex += 1) {
-      const rowStart = rowIndex * cols;
-      const rowEnd = Math.min(items.length, rowStart + cols);
-      rows.push({ rowIndex, rowStart, items: items.slice(rowStart, rowEnd) });
+    for (let rowIndex = first; rowIndex < last; rowIndex += 1) {
+      const rowStart = rowIndex * columns;
+      const rowEnd = Math.min(list.length, rowStart + columns);
+      rows.push({ rowIndex, rowStart, items: list.slice(rowStart, rowEnd) });
     }
     return rows;
   });
@@ -861,49 +876,44 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): NativeNode {
     body,
     {
       get style() {
-        const { lead, trail, gap } = metrics();
-        return paneStyle(lead, trail, gap);
+        return paneStyle(lead(), trail(), gap());
       },
     },
     true,
   );
 
   slot(body, () =>
-    metrics().items.length === 0
-      ? (props.fallback ?? null)
-      : For<GridRow<T>>({
+    hasItems()
+      ? For<GridRow<T>>({
           get each() {
             return visibleRows();
           },
           keyed: row => row.rowIndex,
           children: row => {
             const rowNode = createElement("row");
+            const rowStart = createMemo(() => row().rowStart);
             spread(
               rowNode,
               {
                 get style() {
-                  const { gap, itemHeight } = metrics();
+                  const currentGap = gap();
                   return {
                     width: "100%",
-                    height: `${itemHeight}px`,
+                    height: `${itemHeight()}px`,
                     flexShrink: 0,
-                    ...(gap > 0 ? { gap: `${gap}px` } : {}),
+                    ...(currentGap > 0 ? { gap: `${currentGap}px` } : {}),
                   };
                 },
               },
               true,
             );
             slot(rowNode, () =>
-              renderMappedItems(
-                () => row().items,
-                () => row().rowStart,
-                props.keyed,
-                props.children,
-              ),
+              renderMappedItems(() => row().items, rowStart, props.keyed, props.children),
             );
             return rowNode;
           },
-        }),
+        })
+      : (props.fallback ?? null),
   );
   append(scroller, body);
   return scroller;
