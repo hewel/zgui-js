@@ -7,6 +7,28 @@ packages version in lockstep using [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-02
+
+### Added
+
+- Expose native `onDblClick` (`EventKind::DoubleClick`) pointer events through `ui-bridge` and
+  `@hewel/zgui`.
+- Expose prepared text layouts and drag/selection hit-testing in `zgui-static-render` (shared across
+  native and socket rasterization without exposing secure text or pixels), alongside Mermaid
+  flowchart rendering in `md-editor` and the `md-preview` example app.
+- Add phase-aware bounded in-process retained-lock recovery (`LockRecovery`) and
+  `--lock-fault-policy <park|exit>` in `zgui-host` (ADR-0014).
+
+### Fixed
+
+- Preserve keyed `VirtualList` (fixed-row-height) and `VirtualGrid` native row/cell nodes across
+  `metrics` updates and scroll events by isolating the empty-list fallback gate behind a `hasItems`
+  memo and memoizing scalar window/layout metrics, avoiding full-window remounts on data updates.
+- Handle transient output and popup-parent disappearance without retiring active shell sessions:
+  sync live `cx.monitors()` snapshots at outer host callbacks, emit typed
+  `PlatformError::TargetUnavailable` and `CloseReason::OutputGone` across `zgui-platform*`, and
+  defer unavailable lock/layer/popup realizations cleanly.
+
 ## [0.1.6] - 2026-12-01
 
 > Note: `0.1.5` was skipped prior to npm publication (`v0.1.6` includes all changes since `0.1.4`).
