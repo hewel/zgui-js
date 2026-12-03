@@ -215,3 +215,49 @@ fn viewport_samples_share_window_lease_across_sessions_and_preserve_density_chan
     b.bridge.dispose();
     assert_eq!(backend.observation_count(), 0);
 }
+
+#[test]
+fn attachment_watch_subtree_counts_ignore_unrelated_churn_and_track_nested_moves_and_cancels() {
+    let mut fx = BridgeFixture::new(76, 5_000);
+    fx.script(r#"
+        const watchedBranch = __zgui.createElement('box');
+        const inner = __zgui.createElement('box');
+        const target = __zgui.createElement('box');
+        const siblingContainer = __zgui.createElement('box');
+        __zgui.insertNode(inner, target, null);
+        __zgui.insertNode(watchedBranch, inner, null);
+        __zgui.insertNode(root, watchedBranch, null);
+        __zgui.insertNode(root, siblingContainer, null);
+
+        globalThis.events = [];
+        globalThis.cancel = __zgui.observeGeometry(
+            target,
+            'borderBox',
+            () => {},
+            attached => events.push(attached),
+        );
+        // Bulk unrelated structural mutations under siblingContainer must not trigger spurious notifications.
+        for (let i = 0; i < 400; i++) {
+            const row = __zgui.createElement('row');
+            __zgui.insertNode(siblingContainer, row, null);
+            if (i % 2 === 0) __zgui.removeNode(siblingContainer, row);
+        }
+        if (events.join(',') !== 'true') throw Error('unexpected churn events: ' + events);
+
+        // Moving watched subtree between two attached parents does not emit false/true churn.
+        __zgui.insertNode(siblingContainer, inner, null);
+        if (events.join(',') !== 'true') throw Error('attached reparent emitted transition: ' + events);
+
+        // Detaching ancestor fires false; rescuing back under root fires true.
+        __zgui.removeNode(root, siblingContainer);
+        if (events.join(',') !== 'true,false') throw Error('detach missed: ' + events);
+        __zgui.insertNode(root, siblingContainer, null);
+        if (events.join(',') !== 'true,false,true') throw Error('reattach missed: ' + events);
+
+        // Cancelling decrements ancestor counts so subsequent detach emits nothing.
+        cancel();
+        __zgui.removeNode(root, siblingContainer);
+        if (events.join(',') !== 'true,false,true') throw Error('cancelled watch fired: ' + events);
+        'ok'
+    "#);
+}

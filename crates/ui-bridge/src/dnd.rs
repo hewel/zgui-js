@@ -17,6 +17,17 @@ pub enum DndEventKind {
 }
 
 impl DndEventKind {
+    const ALL: [Self; 4] = [Self::DragEnter, Self::DragOver, Self::DragLeave, Self::Drop];
+
+    const fn bit(self) -> u8 {
+        match self {
+            Self::DragEnter => 1 << 0,
+            Self::DragOver => 1 << 1,
+            Self::DragLeave => 1 << 2,
+            Self::Drop => 1 << 3,
+        }
+    }
+
     /// Parses a JSX event prop name into a [`DndEventKind`].
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
@@ -30,17 +41,12 @@ impl DndEventKind {
     }
 }
 
-struct ListenerEntry {
-    owner_token: u64,
-    callback: Persistent<Function<'static>>,
-}
-
 /// Persistent DnD callbacks keyed by `(NodeId, DndEventKind)` and indexed by owner token.
 /// Drop before dropping the owning QuickJS runtime.
 #[derive(Default)]
 pub(crate) struct DndListeners {
-    by_node: HashMap<(NodeId, DndEventKind), ListenerEntry>,
-    by_owner: HashMap<(u64, DndEventKind), NodeId>,
+    by_node: HashMap<(NodeId, DndEventKind), Persistent<Function<'static>>>,
+    by_owner: HashMap<u64, (NodeId, u8)>,
 }
 
 impl DndListeners {
@@ -62,30 +68,50 @@ impl DndListeners {
                 )
             })?)
         };
-        let owner_key = (owner.token(), kind);
-        if let Some(prev_native) = self.by_owner.remove(&owner_key) {
-            self.by_node.remove(&(prev_native, kind));
-        }
-        if let Some(cb) = callback {
-            self.by_owner.insert(owner_key, native);
-            self.by_node.insert(
-                (native, kind),
-                ListenerEntry {
-                    owner_token: owner.token(),
-                    callback: Persistent::save(ctx, cb),
-                },
-            );
+        let token = owner.token();
+        let bit = kind.bit();
+        match self.by_owner.entry(token) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let (prev_native, mask) = *entry.get();
+                if mask & bit != 0 {
+                    self.by_node.remove(&(prev_native, kind));
+                }
+                if let Some(cb) = callback {
+                    debug_assert_eq!(prev_native, native);
+                    *entry.get_mut() = (native, mask | bit);
+                    self.by_node.insert((native, kind), Persistent::save(ctx, cb));
+                } else {
+                    let next_mask = mask & !bit;
+                    if next_mask == 0 {
+                        entry.remove();
+                    } else {
+                        entry.get_mut().1 = next_mask;
+                    }
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                if let Some(cb) = callback {
+                    entry.insert((native, bit));
+                    self.by_node.insert((native, kind), Persistent::save(ctx, cb));
+                }
+            }
         }
         Ok(())
     }
 
     pub(crate) fn callback(&self, native: NodeId, kind: DndEventKind) -> Option<Persistent<Function<'static>>> {
-        self.by_node.get(&(native, kind)).map(|entry| entry.callback.clone())
+        self.by_node.get(&(native, kind)).cloned()
     }
 
     pub(crate) fn remove_owner(&mut self, token: u64) {
-        self.by_owner.retain(|(owner_token, _), _| *owner_token != token);
-        self.by_node.retain(|_, entry| entry.owner_token != token);
+        let Some((native, mask)) = self.by_owner.remove(&token) else {
+            return;
+        };
+        for kind in DndEventKind::ALL {
+            if mask & kind.bit() != 0 {
+                self.by_node.remove(&(native, kind));
+            }
+        }
     }
 
     pub(crate) fn clear(&mut self) {

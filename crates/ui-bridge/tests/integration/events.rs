@@ -498,3 +498,47 @@ fn batched_create_element_with_props_and_event_invoker_preserve_semantics() {
         "clearing event invoker with null must restore direct listener calls"
     );
 }
+
+#[test]
+fn bulk_owner_teardown_cleans_event_and_dnd_listeners_while_preserving_survivors() {
+    let sync = SyncFixture::synchronous(19, 10_000);
+    sync.script(r#"
+        globalThis.survivorHits = 0;
+        globalThis.rows = [];
+        for (let i = 0; i < 1500; i++) {
+            const row = __zgui.createElement('control');
+            __zgui.setProperty(row, 'onClick', () => { survivorHits += 1; });
+            __zgui.setProperty(row, 'onPointerDown', () => {});
+            __zgui.setProperty(row, 'onClickCapture', () => {});
+            __zgui.setProperty(row, 'onDragOver', () => {});
+            __zgui.setProperty(row, 'onDrop', () => {});
+            __zgui.insertNode(root, row, null);
+            rows.push(row);
+        }
+        'mounted'
+    "#);
+    assert_eq!(sync.bridge.callback_count(), 1500 * 5);
+
+    // Replace/remove 1,000 rows in one turn, leaving 500 intact, and verify DnD + event cleanup.
+    sync.script(r#"
+        for (let i = 0; i < 1000; i++) {
+            __zgui.removeNode(root, rows[i]);
+        }
+        'trimmed'
+    "#);
+    assert_eq!(sync.bridge.callback_count(), 500 * 5);
+    assert_eq!(sync.backend.children(sync.mount).len(), 500);
+
+    // Surviving listener still fires and DnD callback stays registered.
+    let survivor = sync.backend.children(sync.mount)[0];
+    assert!(sync.bridge.dnd_callback(survivor, ui_bridge::dnd::DndEventKind::DragOver).is_some());
+    assert!(sync.bridge.dnd_callback(survivor, ui_bridge::dnd::DndEventKind::Drop).is_some());
+    let payload = Payload::Pointer(PointerEvent::mouse(Point::new(CssPx(1.0), CssPx(1.0))));
+    let _ = fire_event(&sync, survivor, survivor, EventKind::Click, Phase::Target, &payload);
+    assert_eq!(sync.eval("String(survivorHits)"), "1");
+
+    // Clear all remaining rows and confirm zero retained callbacks or native listeners.
+    sync.script("__zgui.clearRoot(root); 'cleared'");
+    assert_eq!(sync.bridge.callback_count(), 0);
+    assert_eq!(sync.backend.handler_count(), 0);
+}

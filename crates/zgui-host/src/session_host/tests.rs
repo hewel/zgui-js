@@ -682,6 +682,34 @@ fn live_portal_reduced_motion_and_font_validation_behave_as_specified() {
     app.session.validate_font_families(&app.runtime.windows()[0]).unwrap();
     assert_eq!(app.session.reported_unregistered_fonts(), vec!["TrulyMissingFont".to_owned()]);
     assert!(app.session.retire().failure.is_none());
+
+    // Calling validate_font_families while inline font edits are still pending restyle must NOT
+    // prematurely stamp dom.revision() and hide the unregistered font after the next frame redraws.
+    let deferred_font_pkg = Fixture::new(r#"export const hostApiVersion = 1; let target;
+        export function mount(root) {
+            target = __zgui.createElement('text');
+            __zgui.insertNode(target, __zgui.createTextNode('ok'), null);
+            __zgui.insertNode(root, target, null);
+            return () => __zgui.clearRoot(root);
+        }
+        export function applyMissingFont() {
+            __zgui.setProperty(target, 'style', { 'font-family': 'LateMissingFont' });
+        }
+    "#, "");
+    let mut deferred = PrimaryApp::new(&deferred_font_pkg, SessionPolicy::live(host_services::Executor::new(2, 64).unwrap()));
+    let dsid = deferred.runtime.windows()[0].surface().id();
+    deferred.runtime.surface_event(&deferred.cx, dsid, SurfaceEvent::RedrawRequested);
+    deferred.session.validate_font_families(&deferred.runtime.windows()[0]).unwrap();
+    assert!(deferred.session.reported_unregistered_fonts().is_empty());
+    deferred.session.invoke("applyMissingFont").unwrap();
+    // Pre-redraw checkpoint call sees pending style work and must defer stamping.
+    deferred.session.validate_font_families(&deferred.runtime.windows()[0]).unwrap();
+    assert!(deferred.session.reported_unregistered_fonts().is_empty());
+    // Post-redraw validation catches the newly restyled missing font.
+    deferred.runtime.surface_event(&deferred.cx, dsid, SurfaceEvent::RedrawRequested);
+    deferred.session.validate_font_families(&deferred.runtime.windows()[0]).unwrap();
+    assert_eq!(deferred.session.reported_unregistered_fonts(), vec!["LateMissingFont".to_owned()]);
+    assert!(deferred.session.retire().failure.is_none());
 }
 
 #[test]

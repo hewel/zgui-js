@@ -542,3 +542,53 @@ fn canvas_budgets_enforce_scene_shape_and_segment_limits() {
     assert_eq!(fx.backend.property(v, PropKey::new(drawing::CANVAS_VIEW)).as_integer(), Some(0));
     fx.script("s1.update([]); target.update(segBatch); s3.dispose(); s1.update(segBatch); 'reclaimed'");
 }
+
+#[test]
+fn class_state_transitions_dedup_flip_flop_and_dual_channel_clear_preserve_native_classes() {
+    let mut fx = BridgeFixture::new(59, 100);
+    fx.script(r#"
+        globalThis.el = __zgui.createElement('box');
+        __zgui.setProperty(el, 'class', '  card  ');
+        __zgui.insertNode(root, el, null);
+        't1'
+    "#);
+    let node = fx.child(0);
+    assert_eq!(fx.backend.classes(node), vec!["card"]);
+
+    // Same-turn flip-flop back to the synced single-channel value skips native writes.
+    let rev_before = fx.backend.revision();
+    fx.script(r#"
+        __zgui.setProperty(el, 'class', 'other');
+        __zgui.setProperty(el, 'class', 'card');
+        't2'
+    "#);
+    assert_eq!(fx.backend.revision(), rev_before, "same-turn flip-flop back to committed class must skip native write");
+    assert_eq!(fx.backend.classes(node), vec!["card"]);
+
+    // Adding internal SDK channel orders internal before canonical with dedup, then independent clear restores single channel.
+    fx.script(r#"
+        __zgui.setProperty(el, 'class', 'card extra');
+        __zgui.setProperty(el, '__zguiClass', 'sdk-base card sdk-base');
+        't3'
+    "#);
+    assert_eq!(fx.backend.classes(node), vec!["sdk-base", "card", "extra"]);
+
+    fx.script(r#"
+        __zgui.setProperty(el, 'class', null);
+        't4'
+    "#);
+    assert_eq!(fx.backend.classes(node), vec!["sdk-base", "card"]);
+
+    // Clearing the remaining channel clears native classes completely and subsequent re-add works cleanly.
+    fx.script(r#"
+        __zgui.setProperty(el, '__zguiClass', '   ');
+        't5'
+    "#);
+    assert!(fx.backend.classes(node).is_empty());
+
+    fx.script(r#"
+        __zgui.setProperty(el, 'class', 'alpha beta alpha');
+        't6'
+    "#);
+    assert_eq!(fx.backend.classes(node), vec!["alpha", "beta"]);
+}

@@ -153,9 +153,9 @@ impl Geometry {
         Ok(Some((record.callback.clone(), measurement)))
     }
 
-    pub(crate) fn cancel(&mut self, id: u64) {
+    pub(crate) fn cancel(&mut self, id: u64) -> Option<u64> {
         self.observations.remove(&id);
-        self.attachments.remove(&id);
+        self.attachments.remove(&id).map(|record| record.owner)
     }
 
     pub(crate) fn remove_nodes(&mut self, invalid: &[Handle]) {

@@ -263,3 +263,113 @@ fn aborted_construction_reclaims_attached_preexisting_and_never_linked_nodes_acr
         assert_eq!(native.count(), baseline, "orphan growth after generation {generation}");
     }
 }
+
+#[test]
+fn leaf_self_cycle_is_rejected_while_leaf_inserts_skip_ancestor_walks() {
+    let native = NativeDoc::new();
+    let mut reg = native.registry(91, 1, 100);
+    reg.begin_turn();
+    let empty_box = reg.create_element("box").unwrap();
+    assert_eq!(reg.insert(empty_box, empty_box, None), Err(BridgeError::Cycle));
+    let child = reg.create_element("box").unwrap();
+    reg.insert(empty_box, child, None).unwrap();
+    assert_eq!(reg.insert(child, empty_box, None), Err(BridgeError::Cycle));
+    reg.finish_turn();
+    reg.dispose();
+}
+
+#[test]
+fn static_text_leaf_and_compiled_templates_defer_internal_wrappers_and_preserve_identity() {
+    let mut fx = super::common::BridgeFixture::new(92, 64);
+    fx.script(r#"
+        // 1. Static text leaf fusion keeps the raw text node unwrapped until queried.
+        globalThis.leaf = __zgui.createElementWithText(4, { class: 'title', testId: 'hero' }, 'Hello');
+        __zgui.insertNode(root, leaf, null);
+        'leaf-mounted'
+    "#);
+    assert_eq!(fx.bridge.live_count(), 2);
+    // Wrappers: root + leaf (the fused text child is NOT wrapped yet!).
+    assert_eq!(fx.bridge.wrapper_count(), 2);
+    assert_eq!(fx.backend.text_content(fx.root), "Hello");
+    assert_eq!(fx.backend.classes(fx.child(0)), vec!["title"]);
+
+    fx.script(r#"
+        const t1 = __zgui.getFirstChild(leaf);
+        const t2 = __zgui.getFirstChild(leaf);
+        if (t1 !== t2 || !__zgui.isTextNode(t1) || __zgui.getParentNode(t1) !== leaf) {
+            throw Error('fused text child identity or parent mismatch');
+        }
+        __zgui.replaceText(t1, 'World');
+        'leaf-updated'
+    "#);
+    assert_eq!(fx.bridge.wrapper_count(), 3);
+    assert_eq!(fx.backend.text_content(fx.root), "World");
+
+    // 2. Compiled static subtree template: 4 nodes created, only 2 exposed initially.
+    fx.script(r#"
+        globalThis.tplId = __zgui.compileTemplate({
+            n: [
+                { t: 1, p: -1, a: ['class', 'row', 'data-kind', 'item'] },
+                { t: 4, p: 0, a: ['class', 'id'] },
+                { t: 4, p: 0, a: ['class', 'badge', 'testId', 'badge-el'] },
+                { t: -1, p: 2, x: 'static-badge' },
+            ],
+            e: [0, 1],
+        });
+        const [row, idEl] = __zgui.instantiateTemplate(tplId);
+        __zgui.insertNode(idEl, __zgui.createTextNode('42'), null);
+        __zgui.insertNode(root, row, null);
+        globalThis.row = row;
+        globalThis.idEl = idEl;
+        'tpl-mounted'
+    "#);
+    // Live nodes: 2 (leaf+text) + 4 (template) + 1 ('42') = 7.
+    assert_eq!(fx.bridge.live_count(), 7);
+    // Wrappers: 3 (root+leaf+text) + 2 (row+idEl) + 1 ('42') = 6 (badge & 'static-badge' still unwrapped!).
+    assert_eq!(fx.bridge.wrapper_count(), 6);
+    assert_eq!(fx.backend.text_content(fx.root), "World42static-badge");
+
+    // Lazily traversing to internal template nodes wraps them on demand with stable === identity.
+    fx.script(r#"
+        const badge1 = __zgui.getNextSibling(idEl);
+        const badge2 = __zgui.getNextSibling(__zgui.getFirstChild(row));
+        if (badge1 !== badge2 || __zgui.getParentNode(badge1) !== row) {
+            throw Error('lazy internal element wrapper identity mismatch');
+        }
+        const badgeText = __zgui.getFirstChild(badge1);
+        if (!__zgui.isTextNode(badgeText) || __zgui.getParentNode(badgeText) !== badge1) {
+            throw Error('lazy internal text wrapper mismatch');
+        }
+        'lazy-checked'
+    "#);
+    assert_eq!(fx.bridge.wrapper_count(), 8);
+
+    // Validation boundaries: childless parent, wrong-kind prop, and atomic NodeLimit check.
+    fx.script(r#"
+        for (const bad of [
+            () => __zgui.compileTemplate({ n: [{ t: 10, p: -1 }, { t: -1, p: 0, x: 'no' }], e: [0] }),
+            () => __zgui.compileTemplate({ n: [{ t: 0, p: -1, a: ['src', 'x.png'] }], e: [0] }),
+            () => __zgui.compileTemplate({ n: [{ t: 0, p: 0 }], e: [0] }),
+            () => __zgui.createElementWithText(10, null, 'no'),
+        ]) {
+            let threw = false;
+            try { bad(); } catch (e) { threw = e instanceof TypeError || e instanceof RangeError; }
+            if (!threw) throw Error('invalid template or text-leaf spec accepted');
+        }
+        'bounds-ok'
+    "#);
+
+    // Atomic NodeLimit enforcement: a 3-node template must fail cleanly when only 2 slots remain.
+    let mut bounded = super::common::BridgeFixture::new(93, 2);
+    bounded.script(r#"
+        const id = __zgui.compileTemplate({
+            n: [{ t: 0, p: -1 }, { t: 4, p: 0 }, { t: -1, p: 1, x: 'x' }],
+            e: [0],
+        });
+        let limited = false;
+        try { __zgui.instantiateTemplate(id); } catch (e) { limited = e instanceof TypeError && String(e.message).includes('limit'); }
+        if (!limited) throw Error('expected NodeLimit TypeError on template instantiation');
+        'atomic-limit'
+    "#);
+    assert_eq!(bounded.bridge.live_count(), 0);
+}

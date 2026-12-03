@@ -667,6 +667,18 @@ impl RuntimeTelemetry {
     }
 }
 
+#[derive(Default)]
+struct FontValidationCache {
+    /// Last validated `(optional_dom_rev, style_rev, configures, color_scheme, bridge_font_rev)`.
+    /// `optional_dom_rev` is `None` when no dynamic stylesheet or inline font sources exist.
+    revision: Option<(Option<u64>, u64, u64, zgui_style::ColorScheme, u64)>,
+    /// Strong refs to one `ComputedStyle` per validated `Font` pointer from the previous scan.
+    /// Holding strong refs prevents pointer-reuse ABA while allowing O(1) skips; replaced on
+    /// every scan so retired styles are never retained.
+    validated_fonts: std::collections::HashMap<usize, zgui_css::ComputedStyle>,
+    style_epoch: Option<(u64, u64, zgui_style::ColorScheme)>,
+}
+
 /// The bridge and native root owned together, until the surface is closed.
 pub(crate) struct SessionRegion {
     pub(crate) region: MountRegion,
@@ -675,7 +687,7 @@ pub(crate) struct SessionRegion {
     pub(crate) name: String,
     disposer: RefCell<Option<Persistent<Function<'static>>>>,
     lock_claim: Option<std::sync::Weak<dyn Surface>>,
-    font_validation_revision: Cell<Option<(u64, u64, u64, zgui_style::ColorScheme)>>,
+    font_validation: RefCell<FontValidationCache>,
 }
 
 impl SessionRegion {
@@ -715,6 +727,8 @@ pub(crate) struct Session {
     primary: Option<Rc<SessionRegion>>,
     layers: RefCell<BTreeMap<u32, Rc<SessionRegion>>>,
     shell_stylesheets: RefCell<Vec<(String, String)>>,
+    active_styles_vary_fonts: Cell<bool>,
+    shell_stylesheets_vary_fonts: Cell<bool>,
     shell_surfaces: Cell<usize>,
     pub(crate) bridges: Rc<BridgeGroup>,
     pub(crate) shell: Rc<Shell>,
@@ -910,6 +924,9 @@ impl Session {
         }
         let mut extension_module_provider: Option<Rc<dyn js_runtime::VerifiedModuleProvider>> =
             None;
+        let active_styles_vary_fonts = combined_styles
+            .iter()
+            .any(|sheet| stylesheet_may_vary_fonts_on_dom(&sheet.css, &fonts));
         let session = Rc::new_cyclic(|weak: &Weak<Self>| {
             let bridges = Rc::new(if policy.dev_state_enabled() {
                 BridgeGroup::with_large_children_warnings()
@@ -1090,6 +1107,8 @@ impl Session {
                 shell_surfaces: Cell::new(0),
                 retirement_reported: Cell::new(false),
                 shell_stylesheets: RefCell::new(Vec::new()),
+                active_styles_vary_fonts: Cell::new(active_styles_vary_fonts),
+                shell_stylesheets_vary_fonts: Cell::new(false),
                 telemetry: Cell::new(None),
                 dev_heap_watermark: Cell::default(),
                 dev_warning: RefCell::new(None),
@@ -1281,7 +1300,7 @@ impl Session {
             name,
             disposer: RefCell::new(None),
             lock_claim: None,
-            font_validation_revision: Cell::new(None),
+            font_validation: RefCell::new(FontValidationCache::default()),
         }
     }
 
@@ -1991,7 +2010,6 @@ impl Session {
             }));
         }
         self.record_dev_warnings(engine);
-        self.snapshot();
         self.work.mounted();
         self.check_contract()?;
         Ok(())
@@ -2610,7 +2628,6 @@ impl Session {
             }
         }
         self.check_contract()?;
-        self.snapshot();
         Ok(())
     }
 
@@ -2749,6 +2766,11 @@ impl Session {
                     .remove_stylesheet(&format!("application:{index}"));
             }
         }
+        self.active_styles_vary_fonts.set(
+            next_styles
+                .iter()
+                .any(|sheet| stylesheet_may_vary_fonts_on_dom(&sheet.css, &self.fonts)),
+        );
         *self.active_styles.borrow_mut() = next_styles;
         *self.active_package.borrow_mut() = Some(Rc::clone(candidate));
         Ok(())
@@ -2801,6 +2823,11 @@ impl Session {
             Some((_, installed)) => *installed = css,
             None => sheets.push((name, css)),
         }
+        self.shell_stylesheets_vary_fonts.set(
+            sheets
+                .iter()
+                .any(|(_, sheet_css)| stylesheet_may_vary_fonts_on_dom(sheet_css, &self.fonts)),
+        );
         Ok(())
     }
 
@@ -2811,6 +2838,11 @@ impl Session {
             return;
         };
         sheets.remove(index);
+        self.shell_stylesheets_vary_fonts.set(
+            sheets
+                .iter()
+                .any(|(_, sheet_css)| stylesheet_may_vary_fonts_on_dom(sheet_css, &self.fonts)),
+        );
         for owned in self.primary.iter().chain(self.layers.borrow().values()) {
             owned.region.host.remove_stylesheet(name);
         }
@@ -2818,6 +2850,7 @@ impl Session {
 
     fn clear_shell_stylesheets(&self) {
         let sheets = std::mem::take(&mut *self.shell_stylesheets.borrow_mut());
+        self.shell_stylesheets_vary_fonts.set(false);
         if sheets.is_empty() {
             return;
         }
@@ -2846,29 +2879,68 @@ impl Session {
             .surface
     }
 
+    fn stylesheets_may_vary_fonts(&self, bridge: &UiBridge) -> bool {
+        self.active_styles_vary_fonts.get()
+            || self.shell_stylesheets_vary_fonts.get()
+            || bridge.has_runtime_stylesheets()
+    }
+
     pub(crate) fn validate_font_families(&self, window: &zgui::runtime::Window) -> Result<()> {
         let Some(owned) = self.mount_region(window.document_id()) else {
             return Ok(());
         };
+        let style_rev = window.style_revision();
+        let configures = window.surface_configures();
+        let color_scheme = window.color_scheme();
+        let bridge_font_rev = owned.bridge.font_style_revision();
+        let needs_dom_gate = owned.bridge.inline_font_style_count() > 0
+            || self.stylesheets_may_vary_fonts(&owned.bridge);
         let revision = (
-            window.dom().revision(),
-            window.style_revision(),
-            window.surface_configures(),
-            window.color_scheme(),
+            needs_dom_gate.then(|| window.dom().revision()),
+            style_rev,
+            configures,
+            color_scheme,
+            bridge_font_rev,
         );
-        if owned.font_validation_revision.get() == Some(revision) {
+        {
+            let cache = owned.font_validation.borrow();
+            if cache.revision == Some(revision) {
+                return Ok(());
+            }
+        }
+        let has_pending_style = {
+            let document = window.dom().document();
+            document.root().is_some_and(|root| root.has_style_work_below())
+        };
+        let layout = window.layout().borrow();
+        if layout.interned_styles() == 0 {
             return Ok(());
         }
-        let layout = window.layout().borrow();
+        // Pending DOM style mutations have not been restyled into `layout.live_styles()` yet;
+        // avoid re-scanning stale styles and avoid prematurely stamping `dom.revision()`.
+        if has_pending_style && owned.font_validation.borrow().revision.is_some() {
+            return Ok(());
+        }
+        let epoch = (style_rev, configures, color_scheme);
+        let mut cache = owned.font_validation.borrow_mut();
+        if cache.style_epoch != Some(epoch) {
+            cache.validated_fonts.clear();
+            cache.style_epoch = Some(epoch);
+        }
         let mut missing = std::collections::BTreeSet::new();
-        let mut seen_fonts: Vec<usize> = Vec::new();
+        let mut seen_fonts: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut next_validated: std::collections::HashMap<usize, zgui_css::ComputedStyle> =
+            std::collections::HashMap::with_capacity(cache.validated_fonts.len());
         for style in layout.live_styles() {
             let font = style.get_font();
             let font_ptr = std::ptr::from_ref(font) as usize;
-            if seen_fonts.contains(&font_ptr) {
+            if !seen_fonts.insert(font_ptr) {
                 continue;
             }
-            seen_fonts.push(font_ptr);
+            if let Some(prev) = cache.validated_fonts.get(&font_ptr) {
+                next_validated.insert(font_ptr, prev.clone());
+                continue;
+            }
             let entries = zgui_text_style::lower::font::family(font);
             if self.policy.strict_rejections {
                 for family in entries.entries() {
@@ -2903,6 +2975,7 @@ impl Session {
                     }
                 }
             }
+            next_validated.insert(font_ptr, style.clone());
         }
         for family in missing {
             let message = format!("FONT_FAMILY_UNREGISTERED: {family:?} is not registered");
@@ -2917,7 +2990,10 @@ impl Session {
                 eprintln!("style-diagnostic: {message}");
             }
         }
-        owned.font_validation_revision.set(Some(revision));
+        cache.validated_fonts = next_validated;
+        if !has_pending_style {
+            cache.revision = Some(revision);
+        }
         Ok(())
     }
 
@@ -2928,13 +3004,6 @@ impl Session {
             .iter()
             .cloned()
             .collect()
-    }
-
-    fn snapshot(&self) {
-        if let Some(primary) = self.primary() {
-            let region = &primary.region;
-            eprintln!("native-text: {}", region.dom.text_content(region.root));
-        }
     }
 
     pub(crate) fn counts(&self) -> ResourceCounts {
@@ -3445,6 +3514,30 @@ fn is_css_generic_font_family(name: &str) -> bool {
             | "math"
             | "fangsong"
     )
+}
+
+fn css_contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn stylesheet_may_vary_fonts_on_dom(css: &str, fonts: &Fonts) -> bool {
+    if css.contains('\\') || css_contains_ascii_ci(css, "--zui-type-family-sans") {
+        return true;
+    }
+    if css_contains_ascii_ci(css, "var(") && css_contains_ascii_ci(css, "font") {
+        return true;
+    }
+    match zgui_style::preflight_stylesheet(css) {
+        Ok(summary) => summary
+            .font_families
+            .iter()
+            .any(|family| !is_css_generic_font_family(family) && !fonts.contains_family(family)),
+        Err(_) => true,
+    }
 }
 
 fn remap(module: &SessionModule, error: js_runtime::Diagnostic) -> SessionError {

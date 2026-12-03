@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use zgui::view::{DocumentId, DomHandle, ElementName, NodeId, OverlayLayer};
 
@@ -102,7 +103,7 @@ impl fmt::Display for BridgeError {
 impl std::error::Error for BridgeError {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Root,
     Box,
     Row,
@@ -121,6 +122,34 @@ enum Kind {
 }
 
 impl Kind {
+    pub(crate) fn from_tag_id(tag_id: u8) -> Result<(Self, &'static str), BridgeError> {
+        match tag_id {
+            0 => Ok((Self::Box, "box")),
+            1 => Ok((Self::Row, "row")),
+            2 => Ok((Self::Column, "column")),
+            3 => Ok((Self::Stack, "stack")),
+            4 => Ok((Self::TextElement, "text")),
+            5 => Ok((Self::Label, "label")),
+            6 => Ok((Self::Scroll, "scroll")),
+            7 => Ok((Self::Control, "control")),
+            8 => Ok((Self::Field, "field")),
+            9 => Ok((Self::Editor, "editor")),
+            10 => Ok((Self::Image, "image")),
+            11 => Ok((Self::Vector, "vector")),
+            _ => Err(BridgeError::UnsupportedTag(format!("#{tag_id}"))),
+        }
+    }
+
+    pub(crate) fn check_can_contain_children(self) -> Result<(), BridgeError> {
+        match self {
+            Self::Text => Err(BridgeError::TextParent),
+            Self::Field | Self::Editor => Err(BridgeError::EditableParent),
+            Self::Image => Err(BridgeError::ImageParent),
+            Self::Vector => Err(BridgeError::VectorParent),
+            _ => Ok(()),
+        }
+    }
+
     fn tag(self) -> &'static str {
         match self {
             Self::Root => "mount root",
@@ -168,6 +197,16 @@ struct LargeChildrenWatch {
     topology_changed: bool,
 }
 
+pub(crate) enum TemplateNodeKind {
+    Element { kind: Kind, tag: &'static str },
+    Text(Arc<str>),
+}
+
+pub(crate) struct TemplateNodeSpec {
+    pub(crate) kind: TemplateNodeKind,
+    pub(crate) parent: Option<usize>,
+}
+
 struct PortalRecord {
     marker: NodeId,
     layer: OverlayLayer,
@@ -180,6 +219,8 @@ struct Record {
     first: Option<u64>,
     last: Option<u64>,
     child_count: usize,
+    portal_count: u32,
+    attachment_count: u32,
     previous: Option<u64>,
     next: Option<u64>,
     pending_detach: bool,
@@ -195,6 +236,8 @@ impl Record {
             first: None,
             last: None,
             child_count: 0,
+            portal_count: 0,
+            attachment_count: 0,
             previous: None,
             next: None,
             pending_detach: false,
@@ -432,23 +475,85 @@ impl NodeRegistry {
     /// Integer tag-ID fast path avoiding per-call JS-to-Rust tag string allocation.
     pub fn create_element_by_id(&mut self, tag_id: u8) -> Result<Handle, BridgeError> {
         self.check_allocation()?;
-        let (kind, tag) = match tag_id {
-            0 => (Kind::Box, "box"),
-            1 => (Kind::Row, "row"),
-            2 => (Kind::Column, "column"),
-            3 => (Kind::Stack, "stack"),
-            4 => (Kind::TextElement, "text"),
-            5 => (Kind::Label, "label"),
-            6 => (Kind::Scroll, "scroll"),
-            7 => (Kind::Control, "control"),
-            8 => (Kind::Field, "field"),
-            9 => (Kind::Editor, "editor"),
-            10 => (Kind::Image, "image"),
-            11 => (Kind::Vector, "vector"),
-            _ => return Err(BridgeError::UnsupportedTag(format!("#{tag_id}"))),
-        };
+        let (kind, tag) = Kind::from_tag_id(tag_id)?;
         let native = self.dom.create_element(ElementName::new(tag));
         Ok(self.register(native, kind))
+    }
+
+    /// Creates an element and attaches one real raw text child in a single registry operation.
+    pub(crate) fn create_element_with_text_by_id(
+        &mut self,
+        tag_id: u8,
+        text: &str,
+    ) -> Result<(Handle, NodeId), BridgeError> {
+        self.check_turn()?;
+        let (kind, tag) = Kind::from_tag_id(tag_id)?;
+        kind.check_can_contain_children()?;
+        if self.live_count().saturating_add(2) > self.max_nodes
+            || self.next_token.checked_add(2).is_none()
+        {
+            return Err(BridgeError::NodeLimit);
+        }
+        let el_native = self.dom.create_element(ElementName::new(tag));
+        let el_handle = self.register(el_native, kind);
+        let text_native = self.dom.create_text(text);
+        let text_handle = self.register(text_native, Kind::Text);
+        self.dom.insert(el_native, text_native, None);
+        self.link_fresh_child(el_handle.token, text_handle.token);
+        Ok((el_handle, el_native))
+    }
+
+    /// Instantiates a validated pre-order static node tree in a single registry pass.
+    pub(crate) fn instantiate_template(
+        &mut self,
+        nodes: &[TemplateNodeSpec],
+        out: &mut Vec<(Handle, NodeId)>,
+    ) -> Result<(), BridgeError> {
+        self.check_turn()?;
+        if self.live_count().saturating_add(nodes.len()) > self.max_nodes
+            || self.next_token.checked_add(nodes.len() as u64).is_none()
+        {
+            return Err(BridgeError::NodeLimit);
+        }
+        out.clear();
+        out.reserve(nodes.len());
+        for node in nodes {
+            let (native, kind) = match &node.kind {
+                TemplateNodeKind::Element { kind, tag } => {
+                    (self.dom.create_element(ElementName::new(tag)), *kind)
+                }
+                TemplateNodeKind::Text(text) => (self.dom.create_text(text), Kind::Text),
+            };
+            let handle = self.register(native, kind);
+            if let Some(parent_idx) = node.parent {
+                let (parent_handle, parent_native) = out[parent_idx];
+                self.dom.insert(parent_native, native, None);
+                self.link_fresh_child(parent_handle.token, handle.token);
+            }
+            out.push((handle, native));
+        }
+        Ok(())
+    }
+
+    fn link_fresh_child(&mut self, parent_token: u64, child_token: u64) {
+        let previous = self.records[&parent_token].last;
+        if let Some(previous) = previous {
+            self.records.get_mut(&previous).unwrap().next = Some(child_token);
+        } else {
+            self.records.get_mut(&parent_token).unwrap().first = Some(child_token);
+        }
+        let parent_rec = self.records.get_mut(&parent_token).unwrap();
+        parent_rec.last = Some(child_token);
+        if let Some(watch) = &mut self.large_children {
+            parent_rec.child_count += 1;
+            if parent_rec.child_count == LARGE_CHILD_COUNT {
+                watch.parents.insert(parent_token);
+            }
+            watch.topology_changed = true;
+        }
+        let child_rec = self.records.get_mut(&child_token).unwrap();
+        child_rec.parent = Some(parent_token);
+        child_rec.previous = previous;
     }
 
     pub fn create_portal(&mut self, layer: OverlayLayer) -> Result<Handle, BridgeError> {
@@ -466,6 +571,7 @@ impl NodeRegistry {
         self.dom.insert(parking, native, None);
         let marker = self.dom.create_marker();
         let handle = self.register(native, Kind::Portal);
+        self.records.get_mut(&handle.token).unwrap().portal_count = 1;
         self.portals.insert(handle.token, PortalRecord { marker, layer });
         Ok(handle)
     }
@@ -521,6 +627,15 @@ impl NodeRegistry {
         node: Handle,
         anchor: Option<Handle>,
     ) -> Result<(), BridgeError> {
+        self.insert_tracking_attachments(parent, node, anchor).map(|_| ())
+    }
+
+    pub(crate) fn insert_tracking_attachments(
+        &mut self,
+        parent: Handle,
+        node: Handle,
+        anchor: Option<Handle>,
+    ) -> Result<bool, BridgeError> {
         self.check_turn()?;
         let parent_native = self.validate(parent)?.native;
         self.validate(node)?;
@@ -549,20 +664,47 @@ impl NodeRegistry {
         } else {
             None
         };
-        let mut ancestor = Some(parent.token);
-        while let Some(token) = ancestor {
-            if token == node.token {
+        if self.records[&node.token].first.is_none() {
+            if parent.token == node.token {
                 return Err(BridgeError::Cycle);
             }
-            ancestor = self.records[&token].parent;
+        } else {
+            let mut ancestor = Some(parent.token);
+            while let Some(token) = ancestor {
+                if token == node.token {
+                    return Err(BridgeError::Cycle);
+                }
+                ancestor = self.records[&token].parent;
+            }
         }
         let record = &self.records[&node.token];
         if record.parent == Some(parent.token)
             && (anchor == Some(node) || record.next == anchor.map(|handle| handle.token))
         {
-            return Ok(());
+            return Ok(false);
         }
+        let old_parent = record.parent;
+        let node_portals = record.portal_count;
+        let node_watches = record.attachment_count;
+        let is_portal = record.kind == Kind::Portal;
+        let same_parent = old_parent == Some(parent.token);
+        let tracked = node_portals > 0 || node_watches > 0;
+        let was_attached = tracked && old_parent.is_some_and(|p| self.attached(p));
+        let now_attached = if !tracked {
+            false
+        } else if same_parent {
+            was_attached
+        } else {
+            self.attached(parent.token)
+        };
         self.dom.insert(parent_native, node_native, anchor_native);
+        if tracked && !same_parent {
+            self.adjust_ancestor_counts(
+                old_parent,
+                -i64::from(node_portals),
+                -i64::from(node_watches),
+            );
+        }
         self.unlink(node.token);
         let previous = anchor
             .and_then(|handle| self.records[&handle.token].previous)
@@ -590,12 +732,31 @@ impl NodeRegistry {
         record.previous = previous;
         record.next = anchor.map(|handle| handle.token);
         record.pending_detach = false;
+        if tracked && !same_parent {
+            self.adjust_ancestor_counts(
+                Some(parent.token),
+                i64::from(node_portals),
+                i64::from(node_watches),
+            );
+        }
         debug_assert_eq!(self.dom.parent(node_native), Some(parent_native));
-        self.sync_portals(Some(node.token));
-        Ok(())
+        if node_portals == 1 && is_portal {
+            self.sync_single_portal(node.token, now_attached, true);
+        } else if node_portals > 0 && (was_attached != now_attached || is_portal) {
+            self.sync_portals(Some(node.token));
+        }
+        Ok(node_watches > 0 && was_attached != now_attached)
     }
 
     pub fn remove(&mut self, parent: Handle, node: Handle) -> Result<(), BridgeError> {
+        self.remove_tracking_attachments(parent, node).map(|_| ())
+    }
+
+    pub(crate) fn remove_tracking_attachments(
+        &mut self,
+        parent: Handle,
+        node: Handle,
+    ) -> Result<bool, BridgeError> {
         self.check_turn()?;
         self.validate(parent)?;
         let record = self.validate(node)?;
@@ -605,15 +766,68 @@ impl NodeRegistry {
         if record.parent != Some(parent.token) {
             return Err(BridgeError::WrongParent);
         }
+        let node_portals = record.portal_count;
+        let node_watches = record.attachment_count;
+        let is_portal = record.kind == Kind::Portal;
+        let tracked = node_portals > 0 || node_watches > 0;
+        let was_attached = tracked && self.attached(parent.token);
         let native = self.placement_native(node.token);
         self.dom.detach(native);
+        if tracked {
+            self.adjust_ancestor_counts(
+                Some(parent.token),
+                -i64::from(node_portals),
+                -i64::from(node_watches),
+            );
+        }
         self.unlink(node.token);
         let record = self.records.get_mut(&node.token).unwrap();
         record.pending_detach = true;
         self.pending.push(node.token);
         debug_assert_eq!(self.dom.parent(native), None);
-        self.sync_portals(None);
-        Ok(())
+        if node_portals == 1 && is_portal && was_attached {
+            self.sync_single_portal(node.token, false, false);
+        } else if node_portals > 0 && was_attached {
+            self.sync_portals(None);
+        }
+        Ok(node_watches > 0 && was_attached)
+    }
+
+    pub(crate) fn add_attachment_watch(&mut self, token: u64) {
+        self.adjust_ancestor_counts(Some(token), 0, 1);
+    }
+
+    pub(crate) fn remove_attachment_watch(&mut self, token: u64) {
+        if self.records.contains_key(&token) {
+            self.adjust_ancestor_counts(Some(token), 0, -1);
+        }
+    }
+
+    fn adjust_ancestor_counts(
+        &mut self,
+        mut cursor: Option<u64>,
+        portal_delta: i64,
+        attachment_delta: i64,
+    ) {
+        if portal_delta == 0 && attachment_delta == 0 {
+            return;
+        }
+        while let Some(token) = cursor {
+            let Some(record) = self.records.get_mut(&token) else {
+                break;
+            };
+            if portal_delta != 0 {
+                let next = i64::from(record.portal_count) + portal_delta;
+                debug_assert!(next >= 0, "portal subtree count underflow");
+                record.portal_count = next as u32;
+            }
+            if attachment_delta != 0 {
+                let next = i64::from(record.attachment_count) + attachment_delta;
+                debug_assert!(next >= 0, "attachment watch subtree count underflow");
+                record.attachment_count = next as u32;
+            }
+            cursor = record.parent;
+        }
     }
 
     pub fn parent(&self, node: Handle) -> Result<Option<Handle>, BridgeError> {
@@ -866,6 +1080,18 @@ impl NodeRegistry {
             current = self.records[&token].parent;
         }
         false
+    }
+
+    fn sync_single_portal(&self, token: u64, attached: bool, moved: bool) {
+        let Some(portal) = self.portals.get(&token) else { return; };
+        let native = self.records[&token].native;
+        if !self.dom.is_live(native) { return; }
+        let parking = self.portal_parking.expect("portals have a parking root");
+        let root = self.records[&0].native;
+        let parent = if attached { self.dom.overlay_root(root, portal.layer) } else { parking };
+        if self.dom.parent(native) != Some(parent) || (attached && moved) {
+            self.dom.insert(parent, native, None);
+        }
     }
 
     fn sync_portals(&self, moved: Option<u64>) {

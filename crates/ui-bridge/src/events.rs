@@ -25,11 +25,22 @@ struct Listener {
     callback: u64,
 }
 
+struct BoundListener {
+    kind: EventKind,
+    capture: bool,
+    listener: Listener,
+}
+
+enum OwnerListeners {
+    One(BoundListener),
+    Many(Vec<BoundListener>),
+}
+
 /// Persistent roots are held here, never in closures owned by the native tree.
 /// Drop this registry before dropping the owning JavaScript runtime.
 pub(crate) struct Events {
     dom: DomHandle,
-    listeners: HashMap<(u64, EventKind, bool), Listener>,
+    listeners: HashMap<u64, OwnerListeners>,
     callbacks: HashMap<u64, Persistent<Function<'static>>>,
     dismiss_callbacks: HashSet<u64>,
     next_callback: u64,
@@ -66,8 +77,8 @@ impl Events {
         };
         // Validate everything before replacing a working listener.
         let id = if callback.is_some() { Some(self.reserve(ctx)?) } else { None };
-        let key = (owner.token(), kind, capture);
-        if let Some(old) = self.listeners.remove(&key) {
+        let token = owner.token();
+        if let Some(old) = self.take_listener(token, kind, capture) {
             self.dom.remove_listener(old.native, old.registration);
             self.callbacks.remove(&old.callback);
         }
@@ -77,9 +88,56 @@ impl Events {
                 native, kind, ListenerOptions { capture, ..ListenerOptions::DEFAULT },
                 Rc::new(move |event| dispatcher(id, event)),
             );
-            self.listeners.insert(key, Listener { native, registration, callback: id });
+            let bound = BoundListener { kind, capture, listener: Listener { native, registration, callback: id } };
+            match self.listeners.get_mut(&token) {
+                None => {
+                    self.listeners.insert(token, OwnerListeners::One(bound));
+                }
+                Some(entry) => match entry {
+                    OwnerListeners::Many(list) => list.push(bound),
+                    OwnerListeners::One(_) => {
+                        let OwnerListeners::One(first) = std::mem::replace(entry, OwnerListeners::Many(Vec::with_capacity(2))) else {
+                            unreachable!();
+                        };
+                        if let OwnerListeners::Many(list) = entry {
+                            list.push(first);
+                            list.push(bound);
+                        }
+                    }
+                },
+            }
         }
         Ok(())
+    }
+
+    fn take_listener(&mut self, token: u64, kind: EventKind, capture: bool) -> Option<Listener> {
+        use std::collections::hash_map::Entry;
+        let Entry::Occupied(mut occupied) = self.listeners.entry(token) else {
+            return None;
+        };
+        match occupied.get_mut() {
+            OwnerListeners::One(bound) => {
+                if bound.kind == kind && bound.capture == capture {
+                    let OwnerListeners::One(removed) = occupied.remove() else {
+                        unreachable!();
+                    };
+                    Some(removed.listener)
+                } else {
+                    None
+                }
+            }
+            OwnerListeners::Many(list) => {
+                let pos = list.iter().position(|entry| entry.kind == kind && entry.capture == capture)?;
+                let removed = list.swap_remove(pos).listener;
+                if list.len() == 1 {
+                    let only = list.pop().expect("single remaining listener");
+                    *occupied.get_mut() = OwnerListeners::One(only);
+                } else if list.is_empty() {
+                    occupied.remove();
+                }
+                Some(removed)
+            }
+        }
     }
 
     pub(crate) fn callback(&self, id: u64) -> Option<Persistent<Function<'static>>> {
@@ -102,18 +160,34 @@ impl Events {
 
     /// Removes every listener belonging to one reclaimed bridge node token.
     pub(crate) fn remove(&mut self, token: u64) {
-        self.listeners.retain(|(owner, _, _), listener| {
-            if *owner != token { return true; }
-            self.dom.remove_listener(listener.native, listener.registration);
-            self.callbacks.remove(&listener.callback);
-            self.dismiss_callbacks.remove(&listener.callback);
-            false
-        });
+        let Some(owned) = self.listeners.remove(&token) else { return; };
+        let mut retire = |bound: BoundListener| {
+            self.dom.remove_listener(bound.listener.native, bound.listener.registration);
+            self.callbacks.remove(&bound.listener.callback);
+            self.dismiss_callbacks.remove(&bound.listener.callback);
+        };
+        match owned {
+            OwnerListeners::One(bound) => retire(bound),
+            OwnerListeners::Many(list) => {
+                for bound in list {
+                    retire(bound);
+                }
+            }
+        }
     }
 
     pub(crate) fn clear(&mut self) {
-        for (_, listener) in self.listeners.drain() {
-            self.dom.remove_listener(listener.native, listener.registration);
+        for (_, owned) in self.listeners.drain() {
+            match owned {
+                OwnerListeners::One(bound) => {
+                    self.dom.remove_listener(bound.listener.native, bound.listener.registration);
+                }
+                OwnerListeners::Many(list) => {
+                    for bound in list {
+                        self.dom.remove_listener(bound.listener.native, bound.listener.registration);
+                    }
+                }
+            }
         }
         self.callbacks.clear();
         self.dismiss_callbacks.clear();

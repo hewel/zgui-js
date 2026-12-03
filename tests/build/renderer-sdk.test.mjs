@@ -261,3 +261,83 @@ test("scoreCommandMatch ranks exact > prefix > substring > fuzzy and rejects non
   assert.equal(scoreCommandMatch({ id: "5", label: "open terminal" }, "save"), null);
   assert.ok(multi !== null && multi > 0);
 });
+
+test("compiled template lazy internal nodes register node->bridge ownership on first event and navigation", async t => {
+  const mod = await moduleFor(
+    t,
+    `
+    import { mountStylesheet, renderApp } from "@hewel/zgui";
+    import type { NativeNode } from "@hewel/zgui";
+    export let targetBound = false;
+    export const mount = (root: NativeNode) =>
+      renderApp(
+        () => (
+          <control
+            testId="btn"
+            onClick={e => {
+              // mountStylesheet with explicit target uses bridgeForTarget(e.target), which requires nodeBridges registration.
+              const remove = mountStylesheet("lazy-target-check", ".x { color: red; }", e.target);
+              remove();
+              targetBound = true;
+            }}
+          >
+            <text class="lbl">Delete</text>
+          </control>
+        ),
+        root,
+      );
+  `,
+  );
+  const h = createHost();
+  const templates = [];
+  let eventInvoker = null;
+  h.host.setEventInvoker = fn => {
+    eventInvoker = fn;
+  };
+  h.host.compileTemplate = spec => templates.push(spec) - 1;
+  h.host.instantiateTemplate = id => {
+    const spec = templates[id];
+    const tags = [
+      "box",
+      "row",
+      "column",
+      "stack",
+      "text",
+      "label",
+      "scroll",
+      "control",
+      "field",
+      "editor",
+      "image",
+      "vector",
+    ];
+    const nodes = spec.n.map(item => {
+      const node =
+        item.t === -1 ? h.host.createTextNode(item.x ?? "") : h.host.createElement(tags[item.t]);
+      if (item.a) {
+        for (let i = 0; i < item.a.length; i += 2)
+          h.host.setProperty(node, item.a[i], item.a[i + 1]);
+      }
+      return node;
+    });
+    for (let i = 0; i < spec.n.length; i++) {
+      if (spec.n[i].p >= 0) h.host.insertNode(nodes[spec.n[i].p], nodes[i], null);
+    }
+    return spec.e.length === 1 ? nodes[spec.e[0]] : spec.e.map(i => nodes[i]);
+  };
+  bindHost(t, h, () => mod.mount(h.makeNode("root")));
+  assert.ok(templates.length >= 1, "compiled bundle must use compileTemplate/instantiateTemplate");
+  const btn = h.byTestId("btn");
+  // Internal <text class="lbl"> child was NEVER passed through rememberBridge on instantiation.
+  const internalTextEl = btn.children[0];
+  assert.ok(internalTextEl && internalTextEl.tag === "text");
+  const handler = btn.callbacks.onClick;
+  assert.equal(typeof handler, "function");
+  assert.equal(typeof eventInvoker, "function");
+  eventInvoker(handler, { type: "click", target: internalTextEl, currentTarget: btn });
+  assert.equal(
+    mod.targetBound,
+    true,
+    "event invoker must bind bridge for lazily-exposed internal template targets",
+  );
+});

@@ -1362,3 +1362,69 @@ test("dev builds inject checkout-root-independent data-zgui-source while release
   assert.equal(devCodeA, devCodeB);
   assert.equal(relCodeA.includes("data-zgui-source"), false);
 });
+
+test("static template lowering fuses static subtrees, preserves authored source maps, and lowers function bodies", async t => {
+  const dir = await fixture(t);
+  await writeFile(
+    path.join(dir, "src/main.tsx"),
+    `import { renderApp } from "@hewel/zgui";
+import type { NativeNode } from "@hewel/zgui";
+export const hostApiVersion = 1;
+export const Header = () => (
+  <row class="header">
+    <box class="brand">
+      <text class="title">App</text>
+      <text class="badge">v1</text>
+    </box>
+    <text class="status">Ready</text>
+  </row>
+);
+export function Row(p: { id: number; dynClass: string; onRemove: () => void }) {
+  const onClick = () => p.onRemove();
+  return (
+    <row class="r">
+      <text class="id">{p.id}</text>
+      <control class="rm" onClick={onClick}>
+        <text class="icon">x</text>
+      </control>
+      <text class={p.dynClass}>static-leaf</text>
+    </row>
+  );
+}
+export function failHere(): never {
+  throw new Error("post-template-remap-check");
+}
+export function mount(root: NativeNode) {
+  return renderApp(
+    () => (
+      <box>
+        <Header />
+        <Row id={7} dynClass="dynamic-cls" onRemove={() => {}} />
+      </box>
+    ),
+    root,
+  );
+}
+`,
+  );
+  const { dist, manifest } = await buildApplication("fixture", { appDirectory: dir });
+  const code = await readFile(path.join(dist, manifest.entry), "utf8");
+  assert.match(code, /instantiateTemplate\(/);
+  assert.match(code, /"Ready"/);
+  assert.match(code, /"static-leaf"/);
+  // Row fuses the whole row skeleton (including control.rm + text.icon + "x" + text + "static-leaf")
+  // into a single template descriptor and emits in-place setProp calls for onClick and reactive class.
+  const rowStart = code.indexOf("function Row(");
+  const rowEnd = code.indexOf("function failHere(");
+  const rowBody = code.slice(rowStart, rowEnd);
+  assert.equal((rowBody.match(/instantiateTemplate\(/g) ?? []).length, 1);
+  assert.equal((rowBody.match(/createElement\(/g) ?? []).length, 0);
+  assert.match(rowBody, /setProp\([^,]+,\s*"onClick",\s*onClick\)/);
+  assert.match(rowBody, /setProp\([^,]+,\s*"class",\s*_v\$/);
+  const original = originalPositionFor(
+    new TraceMap(await readJson(path.join(dist, "app.mjs.map"))),
+    positionOf(code, 'throw new Error("post-template-remap-check")'),
+  );
+  assert.ok(original.source.endsWith("src/main.tsx"));
+  assert.deepEqual([original.line, original.column], [26, 2]);
+});

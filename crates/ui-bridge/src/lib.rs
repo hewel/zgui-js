@@ -341,6 +341,9 @@ fn take_grant_from_stack(
 #[derive(Default)]
 pub struct BridgeGroup {
     bridges: RefCell<Vec<Rc<UiBridge>>>,
+    cached_doms: RefCell<Vec<zgui::view::DomHandle>>,
+    cached_live_bridges: Cell<usize>,
+    doms_dirty: Cell<bool>,
     active: Cell<bool>,
     user_gesture_depth: Cell<u32>,
     grant_stack: RefCell<Vec<GrantStackEntry>>,
@@ -417,6 +420,7 @@ impl BridgeGroup {
         }
         bridges.push(bridge.clone());
         *bridge.group.borrow_mut() = Rc::downgrade(self);
+        self.doms_dirty.set(true);
     }
 
     /// Removes a member without disposing it. Only call between turns.
@@ -430,6 +434,7 @@ impl BridgeGroup {
             *bridge.group.borrow_mut() = Weak::new();
             bridge.registry.borrow_mut().disable_large_children_warnings();
             bridges.remove(index);
+            self.doms_dirty.set(true);
         }
     }
 
@@ -455,6 +460,11 @@ impl BridgeGroup {
     /// Revokes all current regions and releases their persistent JavaScript roots.
     pub fn dispose(&self) {
         self.grant_stack.borrow_mut().clear();
+        self.doms_dirty.set(true);
+        if let Ok(mut doms) = self.cached_doms.try_borrow_mut() {
+            doms.clear();
+            self.cached_live_bridges.set(0);
+        }
         for bridge in &*self.bridges.borrow() { bridge.dispose(); }
     }
 
@@ -462,30 +472,46 @@ impl BridgeGroup {
         let bridges = self.bridges.borrow();
         assert!(!self.active.replace(true), "nested bridge group entry");
         let mut guard = GroupActiveGuard { active: &self.active, entered: &[] };
-        let mut doms: Vec<zgui::view::DomHandle> = Vec::with_capacity(bridges.len());
+        let mut live_bridges = 0usize;
         for (index, bridge) in bridges.iter().enumerate() {
             assert!(!bridge.active.replace(true), "nested bridge entry");
             guard.entered = &bridges[..=index];
             if !bridge.disposed.get() {
-                let mut registry = bridge.registry.borrow_mut();
-                registry.begin_turn();
-                let dom = registry.dom_handle();
+                bridge.registry.borrow_mut().begin_turn();
+                live_bridges += 1;
+            }
+        }
+        if self.doms_dirty.get() || live_bridges != self.cached_live_bridges.get() {
+            let mut doms = self.cached_doms.borrow_mut();
+            doms.clear();
+            for bridge in bridges.iter().filter(|bridge| !bridge.disposed.get()) {
+                let dom = bridge.registry.borrow().dom_handle();
                 if !doms.iter().any(|seen| seen.ptr_eq(&dom)) {
                     doms.push(dom);
                 }
             }
+            self.cached_live_bridges.set(live_bridges);
+            self.doms_dirty.set(false);
         }
-        batch_doms(&doms, || {
-            let result = action();
-            if result.is_err() || bridges.iter().any(|bridge| bridge.overflowed.get()) {
-                self.dispose();
-            } else {
-                for bridge in bridges.iter().filter(|bridge| !bridge.disposed.get()) {
-                    bridge.finish_turn();
+        let result = {
+            let doms = self.cached_doms.borrow();
+            batch_doms(&doms, || {
+                let result = action();
+                if result.is_err() || bridges.iter().any(|bridge| bridge.overflowed.get()) {
+                    self.dispose();
+                } else {
+                    for bridge in bridges.iter().filter(|bridge| !bridge.disposed.get()) {
+                        bridge.finish_turn();
+                    }
                 }
-            }
-            result
-        })
+                result
+            })
+        };
+        if self.doms_dirty.get() {
+            self.cached_doms.borrow_mut().clear();
+            self.cached_live_bridges.set(0);
+        }
+        result
     }
 }
 
@@ -521,6 +547,21 @@ enum BlurSubscriptionKind {
     Mode,
 }
 
+const MAX_COMPILED_TEMPLATES: usize = 4096;
+const MAX_TEMPLATE_NODES: usize = 1024;
+const MAX_TEMPLATE_PROPS_PER_NODE: usize = 64;
+
+enum CompiledProp {
+    Mutation(properties::Mutation),
+    InvalidStyle(StyleDiagnostic),
+}
+
+struct CompiledTemplate {
+    nodes: Vec<registry::TemplateNodeSpec>,
+    props: Vec<(usize, CompiledProp)>,
+    exposed: Vec<usize>,
+}
+
 type BlurSubscribers = RefCell<BTreeMap<u64, Persistent<rquickjs::Function<'static>>>>;
 
 /// Dispose and drop this before destroying its JS engine. For locals, declare
@@ -532,6 +573,7 @@ pub struct UiBridge {
     port: HostPort,
     wrappers: RefCell<HashMap<u64, Persistent<Object<'static>>>>,
     properties: RefCell<properties::Properties>,
+    templates: RefCell<Vec<Rc<CompiledTemplate>>>,
     options: BridgeOptions,
     reduced_motion: Cell<bool>,
     reduced_motion_subscribers: RefCell<HashMap<u64, Persistent<rquickjs::Function<'static>>>>,
@@ -603,6 +645,7 @@ impl UiBridge {
                 port,
                 wrappers: RefCell::new(HashMap::new()),
                 properties: RefCell::new(properties::Properties::default()),
+                templates: RefCell::new(Vec::new()),
                 options,
                 reduced_motion: Cell::new(options.reduced_motion),
                 reduced_motion_subscribers: RefCell::new(HashMap::new()),
@@ -746,28 +789,34 @@ impl UiBridge {
 
     fn finish_turn(&self) {
         let invalid = self.registry.borrow_mut().finish_turn();
-        let (dom, targets) = {
-            let registry = self.registry.borrow();
-            let targets = self.properties.borrow().dirty_tokens().into_iter()
-                .filter_map(|token| registry.native_token(token).ok().map(|native| (token, native))).collect::<Vec<_>>();
-            (registry.dom_handle(), targets)
-        };
-        let diagnostics = self.properties.borrow_mut().finish_turn(&dom, targets);
-        self.style_diagnostics.borrow_mut().extend(diagnostics);
-        for callback in self.dismissals.borrow_mut().remove_nodes(&invalid) {
-            self.events.borrow_mut().remove_callback(callback);
+        {
+            let mut properties = self.properties.borrow_mut();
+            if properties.has_dirty_classes() {
+                let registry = self.registry.borrow();
+                let dom = registry.dom_handle();
+                properties.finish_turn(&dom, |token| registry.native_token(token).ok());
+            }
         }
-        self.geometry.borrow_mut().remove_nodes(&invalid);
-        self.scroll_locks.borrow_mut().remove_nodes(&invalid);
-        self.canvas_scenes.borrow_mut().remove_nodes(&invalid);
-        let traps = self.focus_traps.borrow_mut().remove_nodes(&invalid);
-        for trap in traps { drop(trap); }
-        let mut wrappers = self.wrappers.borrow_mut();
-        for handle in invalid {
-            wrappers.remove(&handle.token());
-            self.properties.borrow_mut().remove(handle.token());
-            self.events.borrow_mut().remove(handle.token());
-            self.dnd.borrow_mut().remove_owner(handle.token());
+        if !invalid.is_empty() {
+            for callback in self.dismissals.borrow_mut().remove_nodes(&invalid) {
+                self.events.borrow_mut().remove_callback(callback);
+            }
+            self.geometry.borrow_mut().remove_nodes(&invalid);
+            self.scroll_locks.borrow_mut().remove_nodes(&invalid);
+            self.canvas_scenes.borrow_mut().remove_nodes(&invalid);
+            let traps = self.focus_traps.borrow_mut().remove_nodes(&invalid);
+            for trap in traps { drop(trap); }
+            let mut wrappers = self.wrappers.borrow_mut();
+            let mut properties = self.properties.borrow_mut();
+            let mut events = self.events.borrow_mut();
+            let mut dnd = self.dnd.borrow_mut();
+            for handle in invalid {
+                let token = handle.token();
+                wrappers.remove(&token);
+                properties.remove(token);
+                events.remove(token);
+                dnd.remove_owner(token);
+            }
         }
     }
 
@@ -872,6 +921,24 @@ impl UiBridge {
 
     /// Diagnostic changes need a fresh validation frame even without native DOM changes.
     pub fn metadata_revision(&self) -> u64 { self.registry.borrow().metadata_revision() }
+
+    /// Monotonic counter bumped whenever inline font, custom-property, or raw CSS style text changes.
+    #[must_use]
+    pub fn font_style_revision(&self) -> u64 {
+        self.properties.borrow().font_style_revision()
+    }
+
+    /// Number of live bridge nodes holding inline font, custom-property, or raw CSS style text.
+    #[must_use]
+    pub fn inline_font_style_count(&self) -> usize {
+        self.properties.borrow().inline_font_style_count()
+    }
+
+    /// Whether any runtime bridge stylesheet is currently installed on this region.
+    #[must_use]
+    pub fn has_runtime_stylesheets(&self) -> bool {
+        !self.stylesheets.borrow().is_empty()
+    }
 
     fn wake(&self) {
         self.wakes.set(self.wakes.get().saturating_add(1));
@@ -1098,6 +1165,7 @@ impl UiBridge {
         self.grant_stack.borrow_mut().clear();
         self.wrappers.borrow_mut().clear();
         self.properties.borrow_mut().clear();
+        self.templates.borrow_mut().clear();
     }
 
     /// Sets the initial reduced-motion preference before JS mounts (no subscriber dispatch).
@@ -1396,6 +1464,291 @@ impl UiBridge {
         attach.call((self.root(ctx)?, api))
     }
 
+    fn apply_static_props_object<'js>(
+        self: &Rc<Self>,
+        ctx: &Ctx<'js>,
+        handle: Handle,
+        dom: &zgui::view::DomHandle,
+        native: zgui::view::NodeId,
+        props: Object<'js>,
+    ) -> rquickjs::Result<()> {
+        for entry in props.props::<String, Value<'js>>() {
+            let (key, value) = entry?;
+            match key.as_str() {
+                "children" => continue,
+                "class" | "__zguiClass" => {
+                    let class_value = Option::<String>::from_js(ctx, value)?.map(Arc::<str>::from);
+                    let attr = if key == "class" { "class" } else { "__zguiClass" };
+                    let result = self.properties.borrow_mut().apply(
+                        dom,
+                        native,
+                        handle.token(),
+                        properties::Mutation::Class(attr, class_value),
+                    );
+                    let _ = self.style_result(ctx, result)?;
+                }
+                "onClick" | "onPointerDown" | "onPointerMove" | "onPointerUp" | "onPointerEnter"
+                | "onPointerLeave" | "onKeyDown" | "onKeyUp" | "onFocus" | "onBlur" | "onInput"
+                | "onChange" => {
+                    if !value.is_null() && !value.is_undefined() {
+                        self.require_creation(ctx)?;
+                    }
+                    self.events.borrow_mut().set(
+                        ctx,
+                        handle,
+                        native,
+                        &key,
+                        value,
+                        self.event_dispatcher.clone(),
+                    )?;
+                }
+                _ => {
+                    self.apply_named_property(ctx, handle, &key, value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_template<'js>(self: &Rc<Self>, ctx: &Ctx<'js>, spec: Object<'js>) -> rquickjs::Result<u32> {
+        self.require_turn(ctx)?;
+        if self.templates.borrow().len() >= MAX_COMPILED_TEMPLATES {
+            return Err(Exception::throw_range(ctx, "native template limit reached"));
+        }
+        let raw_nodes: rquickjs::Array<'js> = spec.get("n")
+            .map_err(|_| Exception::throw_type(ctx, "template spec requires node array n"))?;
+        let node_len = u32::try_from(raw_nodes.len())
+            .map_err(|_| Exception::throw_range(ctx, "template node count out of bounds"))? as usize;
+        if node_len == 0 || node_len > MAX_TEMPLATE_NODES {
+            return Err(Exception::throw_range(ctx, "template node count out of bounds"));
+        }
+        let raw_exposed: rquickjs::Array<'js> = spec.get("e")
+            .map_err(|_| Exception::throw_type(ctx, "template spec requires exposed array e"))?;
+        let exposed_len = u32::try_from(raw_exposed.len())
+            .map_err(|_| Exception::throw_range(ctx, "template exposed count out of bounds"))? as usize;
+        if exposed_len == 0 || exposed_len > node_len {
+            return Err(Exception::throw_range(ctx, "template exposed count out of bounds"));
+        }
+
+        let mut nodes: Vec<registry::TemplateNodeSpec> = Vec::with_capacity(node_len);
+        let mut props: Vec<(usize, CompiledProp)> = Vec::new();
+        for index in 0..node_len {
+            let entry: Object<'js> = raw_nodes.get(index)
+                .map_err(|_| Exception::throw_type(ctx, "template node must be an object"))?;
+            let tag_id: i32 = entry.get("t")
+                .map_err(|_| Exception::throw_type(ctx, "template node requires integer tag t"))?;
+            let parent_raw: i32 = entry.get("p")
+                .map_err(|_| Exception::throw_type(ctx, "template node requires integer parent p"))?;
+            let parent = if index == 0 {
+                if parent_raw != -1 {
+                    return Err(Exception::throw_range(ctx, "template root parent must be -1"));
+                }
+                None
+            } else {
+                if parent_raw < 0 || (parent_raw as usize) >= index {
+                    return Err(Exception::throw_range(ctx, "template parent must precede child"));
+                }
+                let parent_idx = parent_raw as usize;
+                match nodes[parent_idx].kind {
+                    registry::TemplateNodeKind::Text(_) => {
+                        return Err(host_error(ctx, BridgeError::TextParent));
+                    }
+                    registry::TemplateNodeKind::Element { kind, .. } => {
+                        kind.check_can_contain_children().map_err(|e| host_error(ctx, e))?;
+                    }
+                }
+                Some(parent_idx)
+            };
+
+            if tag_id == -1 {
+                let text: String = entry.get("x")
+                    .map_err(|_| Exception::throw_type(ctx, "template text node requires string x"))?;
+                nodes.push(registry::TemplateNodeSpec {
+                    kind: registry::TemplateNodeKind::Text(Arc::<str>::from(text)),
+                    parent,
+                });
+            } else {
+                let tag_u8 = u8::try_from(tag_id)
+                    .map_err(|_| host_error(ctx, BridgeError::UnsupportedTag(format!("#{tag_id}"))))?;
+                let (kind, tag) = registry::Kind::from_tag_id(tag_u8).map_err(|e| host_error(ctx, e))?;
+                nodes.push(registry::TemplateNodeSpec {
+                    kind: registry::TemplateNodeKind::Element { kind, tag },
+                    parent,
+                });
+                let raw_attrs: Value<'js> = entry.get("a")?;
+                if !raw_attrs.is_undefined() && !raw_attrs.is_null() {
+                    let attrs = raw_attrs.into_array()
+                        .ok_or_else(|| Exception::throw_type(ctx, "template props a must be an array"))?;
+                    let attr_len = u32::try_from(attrs.len())
+                        .map_err(|_| Exception::throw_range(ctx, "template prop count out of bounds"))? as usize;
+                    if !attr_len.is_multiple_of(2) || attr_len > MAX_TEMPLATE_PROPS_PER_NODE * 2 {
+                        return Err(Exception::throw_range(ctx, "template prop count out of bounds"));
+                    }
+                    let mut pos = 0;
+                    while pos < attr_len {
+                        let key: String = attrs.get(pos)
+                            .map_err(|_| Exception::throw_type(ctx, "template prop name must be a string"))?;
+                        let val: Value<'js> = attrs.get(pos + 1)?;
+                        pos += 2;
+                        if key == "children" {
+                            continue;
+                        }
+                        if key == zgui::vocab::prop::drawing::CANVAS
+                            || key.starts_with("on")
+                            || properties::ScalarRelation::parse(&key).is_some()
+                            || properties::Relation::parse(&key).is_some()
+                        {
+                            return Err(Exception::throw_type(
+                                ctx,
+                                &format!("unsupported static template property: {key}"),
+                            ));
+                        }
+                        match properties::Mutation::parse(ctx, &key, val) {
+                            Ok(mutation) => {
+                                if mutation.requires_editable()
+                                    && !matches!(kind, registry::Kind::Field | registry::Kind::Editor)
+                                {
+                                    return Err(host_error(ctx, BridgeError::NotEditable));
+                                }
+                                if matches!(mutation, properties::Mutation::Attribute("src", _))
+                                    && kind != registry::Kind::Image
+                                {
+                                    return Err(host_error(ctx, BridgeError::NotImage));
+                                }
+                                if matches!(mutation, properties::Mutation::Attribute("secure", _))
+                                    && kind != registry::Kind::Field
+                                {
+                                    return Err(host_error(ctx, BridgeError::NotField));
+                                }
+                                if matches!(mutation, properties::Mutation::Drawing(_, _))
+                                    && kind != registry::Kind::Vector
+                                {
+                                    return Err(host_error(ctx, BridgeError::NotVector));
+                                }
+                                props.push((index, CompiledProp::Mutation(mutation)));
+                            }
+                            Err(error)
+                                if key == "style"
+                                    || key == "__zguiStyle"
+                                    || key == "__zguiInvariantStyle"
+                                    || key.starts_with("--") =>
+                            {
+                                if !error.is_exception() {
+                                    return Err(error);
+                                }
+                                let exception = ctx.catch();
+                                let message = exception
+                                    .as_object()
+                                    .and_then(|object| object.get::<_, String>("message").ok())
+                                    .unwrap_or_else(|| "invalid style value".into());
+                                if !message.starts_with("STYLE_") {
+                                    return Err(ctx.throw(exception));
+                                }
+                                props.push((
+                                    index,
+                                    CompiledProp::InvalidStyle(StyleDiagnostic {
+                                        code: "STYLE_VALUE_INVALID",
+                                        message,
+                                    }),
+                                ));
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut exposed = Vec::with_capacity(exposed_len);
+        for i in 0..exposed_len {
+            let idx: u32 = raw_exposed.get(i)
+                .map_err(|_| Exception::throw_type(ctx, "template exposed index must be an integer"))?;
+            let idx = idx as usize;
+            if idx >= node_len {
+                return Err(Exception::throw_range(ctx, "template exposed index out of bounds"));
+            }
+            exposed.push(idx);
+        }
+
+        let mut templates = self.templates.borrow_mut();
+        let id = u32::try_from(templates.len())
+            .map_err(|_| Exception::throw_range(ctx, "native template limit reached"))?;
+        templates.push(Rc::new(CompiledTemplate { nodes, props, exposed }));
+        Ok(id)
+    }
+
+    fn instantiate_template<'js>(self: &Rc<Self>, ctx: &Ctx<'js>, template_id: u32) -> rquickjs::Result<Value<'js>> {
+        self.require_creation(ctx)?;
+        let template = self
+            .templates
+            .borrow()
+            .get(template_id as usize)
+            .cloned()
+            .ok_or_else(|| Exception::throw_range(ctx, "unknown native template ID"))?;
+
+        let mut created = Vec::with_capacity(template.nodes.len());
+        let dom = {
+            let mut registry = self.registry.borrow_mut();
+            registry
+                .instantiate_template(&template.nodes, &mut created)
+                .map_err(|e| host_error(ctx, e))?;
+            registry.dom_handle()
+        };
+
+        let mut pending_values: Vec<(zgui::view::NodeId, String)> = Vec::new();
+        if !template.props.is_empty() {
+            for (node_idx, prop) in &template.props {
+                let (handle, native) = created[*node_idx];
+                match prop {
+                    CompiledProp::InvalidStyle(diagnostic) => {
+                        self.style_result::<()>(ctx, Err(diagnostic.clone()))?;
+                    }
+                    CompiledProp::Mutation(properties::Mutation::TestId(value)) => {
+                        self.registry
+                            .borrow_mut()
+                            .set_test_id(handle, value.clone())
+                            .map_err(|e| host_error(ctx, e))?;
+                    }
+                    CompiledProp::Mutation(properties::Mutation::Attribute("data-zgui-source", value)) => {
+                        dom.set_attribute(
+                            native,
+                            zgui::view::AttrName::new("data-zgui-source"),
+                            value.as_deref(),
+                        );
+                        self.registry
+                            .borrow_mut()
+                            .record_dev_source(handle.token(), value.clone());
+                    }
+                    CompiledProp::Mutation(mutation) => {
+                        let result = self.properties.borrow_mut().apply(
+                            &dom,
+                            native,
+                            handle.token(),
+                            mutation.clone(),
+                        );
+                        if let Some(value) = self.style_result(ctx, result)?.flatten() {
+                            pending_values.push((native, value));
+                        }
+                    }
+                }
+            }
+        }
+        for (native, value) in pending_values {
+            self.host.set_value(native, &value);
+        }
+
+        if template.exposed.len() == 1 {
+            let handle = created[template.exposed[0]].0;
+            return self.wrap_fresh(ctx, handle).map(Object::into_value);
+        }
+        let out = rquickjs::Array::new(ctx.clone())?;
+        for (slot, &node_idx) in template.exposed.iter().enumerate() {
+            let handle = created[node_idx].0;
+            out.set(slot, self.wrap_fresh(ctx, handle)?)?;
+        }
+        Ok(out.into_value())
+    }
+
     /// Builds the region's private host contract without changing any global binding.
     /// Node objects are branded and can only be used with their owning document.
     pub fn api<'js>(self: &Rc<Self>, ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
@@ -1414,7 +1767,7 @@ impl UiBridge {
             match prop_id {
                 0 | 1 => {
                     bridge.require_turn(&ctx)?;
-                    let class_value = Option::<String>::from_js(&ctx, value)?;
+                    let class_value = Option::<String>::from_js(&ctx, value)?.map(Arc::<str>::from);
                     let (dom, native) = {
                         let registry = bridge.registry.borrow();
                         (registry.dom_handle(), registry.native(handle).map_err(|e| host_error(&ctx, e))?)
@@ -1563,42 +1916,32 @@ impl UiBridge {
                 let registry = bridge.registry.borrow();
                 (registry.dom_handle(), registry.native(handle).map_err(|e| host_error(&ctx, e))?)
             };
-            for entry in props.props::<String, Value<'js>>() {
-                let (key, value) = entry?;
-                match key.as_str() {
-                    "children" => continue,
-                    "class" | "__zguiClass" => {
-                        let class_value = Option::<String>::from_js(&ctx, value)?;
-                        let attr = if key == "class" { "class" } else { "__zguiClass" };
-                        let result = bridge.properties.borrow_mut().apply(
-                            &dom,
-                            native,
-                            handle.token(),
-                            properties::Mutation::Class(attr, class_value),
-                        );
-                        let _ = bridge.style_result(&ctx, result)?;
-                    }
-                    "onClick" | "onPointerDown" | "onPointerMove" | "onPointerUp" | "onPointerEnter"
-                    | "onPointerLeave" | "onKeyDown" | "onKeyUp" | "onFocus" | "onBlur" | "onInput"
-                    | "onChange" => {
-                        if !value.is_null() && !value.is_undefined() {
-                            bridge.require_creation(&ctx)?;
-                        }
-                        bridge.events.borrow_mut().set(
-                            &ctx,
-                            handle,
-                            native,
-                            &key,
-                            value,
-                            bridge.event_dispatcher.clone(),
-                        )?;
-                    }
-                    _ => {
-                        bridge.apply_named_property(&ctx, handle, &key, value)?;
-                    }
-                }
+            bridge.apply_static_props_object(&ctx, handle, &dom, native, props)?;
+            bridge.wrap_fresh(&ctx, handle)
+        }))?;
+        let weak = Rc::downgrade(self);
+        api.set("createElementWithText", Func::from(move |ctx: Ctx<'js>, tag_id: u8, props: Option<Object<'js>>, text: String| {
+            let bridge = owner(&weak, &ctx)?;
+            bridge.require_creation(&ctx)?;
+            let (dom, handle, native) = {
+                let mut registry = bridge.registry.borrow_mut();
+                let (handle, native) = registry.create_element_with_text_by_id(tag_id, &text).map_err(|e| host_error(&ctx, e))?;
+                (registry.dom_handle(), handle, native)
+            };
+            if let Some(props) = props {
+                bridge.apply_static_props_object(&ctx, handle, &dom, native, props)?;
             }
             bridge.wrap_fresh(&ctx, handle)
+        }))?;
+        let weak = Rc::downgrade(self);
+        api.set("compileTemplate", Func::from(move |ctx: Ctx<'js>, spec: Object<'js>| {
+            let bridge = owner(&weak, &ctx)?;
+            bridge.compile_template(&ctx, spec)
+        }))?;
+        let weak = Rc::downgrade(self);
+        api.set("instantiateTemplate", Func::from(move |ctx: Ctx<'js>, template_id: u32| {
+            let bridge = owner(&weak, &ctx)?;
+            bridge.instantiate_template(&ctx, template_id)
         }))?;
         let weak = Rc::downgrade(self);
         api.set("createPortal", Func::from(move |ctx: Ctx<'js>, layer: String| {
@@ -1637,9 +1980,13 @@ impl UiBridge {
             let parent = parent.borrow().handle;
             let node = node.borrow().handle;
             let anchor = anchor.map(|node| node.borrow().handle);
-            let result = bridge.registry.borrow_mut().insert(parent, node, anchor);
-            result.map_err(|e| host_error(&ctx, e))?;
-            bridge.sync_geometry_attachment(&ctx)
+            let attachment_changed = bridge.registry.borrow_mut()
+                .insert_tracking_attachments(parent, node, anchor)
+                .map_err(|e| host_error(&ctx, e))?;
+            if attachment_changed {
+                bridge.sync_geometry_attachment(&ctx)?;
+            }
+            Ok::<(), rquickjs::Error>(())
         }))?;
         let weak = Rc::downgrade(self);
         api.set("removeNode", Func::from(move |ctx: Ctx<'js>, parent: Class<'js, NativeNode>, node: Class<'js, NativeNode>| {
@@ -1647,9 +1994,13 @@ impl UiBridge {
             bridge.require_turn(&ctx)?;
             let parent = parent.borrow().handle;
             let node = node.borrow().handle;
-            let result = bridge.registry.borrow_mut().remove(parent, node);
-            result.map_err(|e| host_error(&ctx, e))?;
-            bridge.sync_geometry_attachment(&ctx)
+            let attachment_changed = bridge.registry.borrow_mut()
+                .remove_tracking_attachments(parent, node)
+                .map_err(|e| host_error(&ctx, e))?;
+            if attachment_changed {
+                bridge.sync_geometry_attachment(&ctx)?;
+            }
+            Ok::<(), rquickjs::Error>(())
         }))?;
         let weak = Rc::downgrade(self);
         api.set("installStylesheet", Func::from(move |ctx: Ctx<'js>, name: String, css: String, target: Opt<Value<'js>>| {
@@ -2168,11 +2519,15 @@ impl UiBridge {
             let root = root.borrow().handle;
             let mut registry = bridge.registry.borrow_mut();
             if root != registry.root() { return Err(Exception::throw_type(&ctx, "clearRoot requires the mount root")); }
+            let mut attachment_changed = false;
             while let Some(child) = registry.first_child(root).map_err(|e| host_error(&ctx, e))? {
-                registry.remove(root, child).map_err(|e| host_error(&ctx, e))?;
+                attachment_changed |= registry.remove_tracking_attachments(root, child).map_err(|e| host_error(&ctx, e))?;
             }
             drop(registry);
-            bridge.sync_geometry_attachment(&ctx)
+            if attachment_changed {
+                bridge.sync_geometry_attachment(&ctx)?;
+            }
+            Ok::<(), rquickjs::Error>(())
         }))?;
         let weak = Rc::downgrade(self);
         api.set("observeGeometry", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>, name: String, callback: rquickjs::Function<'js>, on_attachment: Opt<rquickjs::Function<'js>>| {
@@ -2185,15 +2540,26 @@ impl UiBridge {
             let cancel = {
                 let weak = Rc::downgrade(&bridge);
                 rquickjs::Function::new(ctx.clone(), move || {
-                    if let Some(bridge) = weak.upgrade() { bridge.geometry.borrow_mut().cancel(id); }
+                    if let Some(bridge) = weak.upgrade()
+                        && let Some(owner_token) = bridge.geometry.borrow_mut().cancel(id)
+                    {
+                        bridge.registry.borrow_mut().remove_attachment_watch(owner_token);
+                    }
                 })?
             };
             bridge.geometry.borrow_mut().add(&ctx, id, handle, native, what, callback, bridge.geometry_dispatcher.clone());
             if let Some(on_attachment) = on_attachment.0 {
-                let attached = bridge.registry.borrow().attached(handle.token());
+                let attached = {
+                    let mut registry = bridge.registry.borrow_mut();
+                    let attached = registry.attached(handle.token());
+                    registry.add_attachment_watch(handle.token());
+                    attached
+                };
                 bridge.geometry.borrow_mut().track_attachment(&ctx, id, handle, attached, on_attachment.clone());
                 if let Err(error) = on_attachment.call::<_, Value>((attached,)) {
-                    bridge.geometry.borrow_mut().cancel(id);
+                    if let Some(owner_token) = bridge.geometry.borrow_mut().cancel(id) {
+                        bridge.registry.borrow_mut().remove_attachment_watch(owner_token);
+                    }
                     return Err(error);
                 }
             }

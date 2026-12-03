@@ -6,6 +6,7 @@ import {
   getBackgroundBlurMode,
   getBackgroundBlurSupported,
   getReducedMotion,
+  rememberBridge,
   setReducedMotion,
   withCallbackBridge,
 } from "./host.js";
@@ -242,12 +243,21 @@ export function selectAll(target: NativeNodeTarget): void {
 
 /** Read the active opt-in read-only cross-block document selection (UTF-16 offsets), or `null`. */
 export function getDocumentSelection(regionNode?: NativeNodeTarget): DocumentSelection | null {
+  let bridge: ReturnType<typeof bridgeFor>;
   if (regionNode !== undefined) {
     const node = resolveNode(regionNode);
     if (!node) return null;
-    return bridgeFor(node).getDocumentSelection();
+    bridge = bridgeFor(node);
+  } else {
+    bridge = bridgeFor();
   }
-  return bridgeFor().getDocumentSelection();
+  const selection = bridge.getDocumentSelection();
+  if (selection) {
+    rememberBridge(selection.container, bridge);
+    rememberBridge(selection.anchor.node, bridge);
+    rememberBridge(selection.focus.node, bridge);
+  }
+  return selection;
 }
 
 /** Programmatically set read-only cross-block document selection inside an opt-in container (UTF-16 offsets). */

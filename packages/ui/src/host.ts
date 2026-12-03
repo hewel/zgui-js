@@ -73,6 +73,13 @@ export interface UniversalRendererBridge {
   readonly createElement: (tag: string) => NativeNode;
   readonly createElementId?: (tagId: number) => NativeNode;
   readonly createElementWithProps?: (tagId: number, props: Record<string, unknown>) => NativeNode;
+  readonly createElementWithText?: (
+    tagId: number,
+    props: Record<string, unknown> | null | undefined,
+    text: string,
+  ) => NativeNode;
+  readonly compileTemplate?: (spec: unknown) => number;
+  readonly instantiateTemplate?: (templateId: number) => NativeNode | NativeNode[];
   readonly setEventInvoker?: (
     invoker: ((callback: (event: unknown) => unknown, event: unknown) => unknown) | null,
   ) => void;

@@ -91,6 +91,21 @@ const createNativeRenderer = createRenderer as (
   },
 ) => NativeRenderer;
 
+const TAG_NAMES: readonly NativeTag[] = [
+  "box",
+  "row",
+  "column",
+  "stack",
+  "text",
+  "label",
+  "scroll",
+  "control",
+  "field",
+  "editor",
+  "image",
+  "vector",
+];
+
 const TAG_IDS: Record<string, number | undefined> = Object.assign(Object.create(null), {
   box: 0,
   row: 1,
@@ -162,13 +177,29 @@ const PROP_IDS: Record<string, number | undefined> = Object.assign(Object.create
 });
 
 const wiredEventInvokers = new WeakSet<UiBridge>();
+const compiledTemplates = new WeakMap<UiBridge, WeakMap<object, number>>();
+
+function rememberEventNodes(bridge: UiBridge, event: unknown): void {
+  if (event !== null && typeof event === "object") {
+    const record = event as { target?: unknown; currentTarget?: unknown };
+    if (record.target !== null && typeof record.target === "object") {
+      rememberBridge(record.target as NativeNode, bridge);
+    }
+    if (record.currentTarget !== null && typeof record.currentTarget === "object") {
+      rememberBridge(record.currentTarget as NativeNode, bridge);
+    }
+  }
+}
 
 function ensureEventInvoker(bridge: UiBridge): boolean {
   if (bridge.setEventInvoker === undefined) {
     return false;
   }
   if (!wiredEventInvokers.has(bridge)) {
-    bridge.setEventInvoker((callback, event) => withCallbackBridge(bridge, () => callback(event)));
+    bridge.setEventInvoker((callback, event) => {
+      rememberEventNodes(bridge, event);
+      return withCallbackBridge(bridge, () => callback(event));
+    });
     wiredEventInvokers.add(bridge);
   }
   return true;
@@ -186,6 +217,7 @@ function setNativePropertyOn(
     if (propId >= 40 && typeof value === "function" && !ensureEventInvoker(bridge)) {
       const callback = value as (this: unknown, event: unknown) => unknown;
       value = function (this: unknown, event: unknown) {
+        rememberEventNodes(bridge, event);
         return withCallbackBridge(bridge, () => callback.call(this, event));
       };
     }
@@ -196,6 +228,7 @@ function setNativePropertyOn(
   } else if (name.startsWith("on") && typeof value === "function" && !ensureEventInvoker(bridge)) {
     const callback = value as (this: unknown, event: unknown) => unknown;
     value = function (this: unknown, event: unknown) {
+      rememberEventNodes(bridge, event);
       return withCallbackBridge(bridge, () => callback.call(this, event));
     };
   }
@@ -254,11 +287,131 @@ const renderer = createNativeRenderer({
     bridgeFor(parent).removeNode(parent, node);
     invalidateTreeOrder();
   },
-  getParentNode: node => bridgeFor(node).getParentNode(node),
-  getFirstChild: node => bridgeFor(node).getFirstChild(node),
-  getNextSibling: node => bridgeFor(node).getNextSibling(node),
+  getParentNode: node => {
+    const bridge = bridgeFor(node);
+    const parent = bridge.getParentNode(node);
+    return parent ? rememberBridge(parent, bridge) : parent;
+  },
+  getFirstChild: node => {
+    const bridge = bridgeFor(node);
+    const child = bridge.getFirstChild(node);
+    return child ? rememberBridge(child, bridge) : child;
+  },
+  getNextSibling: node => {
+    const bridge = bridgeFor(node);
+    const sibling = bridge.getNextSibling(node);
+    return sibling ? rememberBridge(sibling, bridge) : sibling;
+  },
   setProperty: setNativeProperty,
 });
+
+export interface StaticTemplateNode {
+  readonly t: number;
+  readonly p: number;
+  readonly x?: string;
+  readonly a?: readonly unknown[];
+}
+
+export interface StaticTemplateSpec {
+  readonly n: readonly StaticTemplateNode[];
+  readonly e: readonly number[];
+}
+
+/** Compiler-private helper fusing one intrinsic element and a static raw text child. */
+export function createElementWithText(
+  tag: NativeTag,
+  staticProps: Record<string, unknown> | undefined,
+  text: string | number,
+): NativeNode {
+  const bridge = bridgeFor();
+  const str = typeof text === "number" ? `${text}` : text;
+  const tagId = TAG_IDS[tag];
+  if (
+    tagId !== undefined &&
+    bridge.createElementWithText !== undefined &&
+    (staticProps === undefined || ensureEventInvoker(bridge))
+  ) {
+    const node = rememberBridge(
+      bridge.createElementWithText(tagId, staticProps ?? null, str),
+      bridge,
+    );
+    invalidateTreeOrder();
+    return node;
+  }
+  const raw =
+    tagId !== undefined && bridge.createElementId !== undefined
+      ? bridge.createElementId(tagId)
+      : bridge.createElement(tag);
+  const node = rememberBridge(raw, bridge);
+  if (staticProps) {
+    for (const key of Object.keys(staticProps)) {
+      if (key !== "children") setNativePropertyOn(bridge, node, key, staticProps[key]);
+    }
+  }
+  const textNode = rememberBridge(bridge.createTextNode(str), bridge);
+  bridge.insertNode(node, textNode, null);
+  invalidateTreeOrder();
+  return node;
+}
+
+/** Compiler-private helper instantiating an immutable static subtree descriptor on the active bridge. */
+export function instantiateTemplate(spec: StaticTemplateSpec): NativeNode | NativeNode[] {
+  const bridge = bridgeFor();
+  if (bridge.compileTemplate !== undefined && bridge.instantiateTemplate !== undefined) {
+    let bySpec = compiledTemplates.get(bridge);
+    if (bySpec === undefined) {
+      bySpec = new WeakMap();
+      compiledTemplates.set(bridge, bySpec);
+    }
+    let templateId = bySpec.get(spec);
+    if (templateId === undefined) {
+      templateId = bridge.compileTemplate(spec);
+      bySpec.set(spec, templateId);
+    }
+    const result = bridge.instantiateTemplate(templateId);
+    if (Array.isArray(result)) {
+      for (let i = 0; i < result.length; i++) {
+        rememberBridge(result[i]!, bridge);
+      }
+    } else {
+      rememberBridge(result, bridge);
+    }
+    invalidateTreeOrder();
+    return result;
+  }
+  const created: NativeNode[] = new Array(spec.n.length);
+  for (let i = 0; i < spec.n.length; i++) {
+    const item = spec.n[i]!;
+    let node: NativeNode;
+    if (item.t === -1) {
+      node = rememberBridge(bridge.createTextNode(item.x ?? ""), bridge);
+    } else {
+      const raw =
+        bridge.createElementId !== undefined
+          ? bridge.createElementId(item.t)
+          : bridge.createElement(TAG_NAMES[item.t]!);
+      node = rememberBridge(raw, bridge);
+      if (item.a !== undefined) {
+        for (let k = 0; k < item.a.length; k += 2) {
+          setNativePropertyOn(bridge, node, item.a[k] as string, item.a[k + 1]);
+        }
+      }
+    }
+    if (item.p >= 0) {
+      bridge.insertNode(created[item.p]!, node, null);
+    }
+    created[i] = node;
+  }
+  invalidateTreeOrder();
+  if (spec.e.length === 1) {
+    return created[spec.e[0]!]!;
+  }
+  const exposed: NativeNode[] = new Array(spec.e.length);
+  for (let i = 0; i < spec.e.length; i++) {
+    exposed[i] = created[spec.e[i]!]!;
+  }
+  return exposed;
+}
 
 export const {
   effect,
@@ -313,6 +466,7 @@ export function spread(
       }
     }
     if (!hasGetter) {
+      let bridge: UiBridge | undefined;
       for (const key of keys) {
         if (key === "children") {
           if (!skipChildren) {
@@ -332,7 +486,8 @@ export function spread(
             );
           }
         } else if (value !== undefined) {
-          setNativeProperty(node, key, value);
+          bridge ??= bridgeFor(node);
+          setNativePropertyOn(bridge, node, key, value);
         }
       }
       return;

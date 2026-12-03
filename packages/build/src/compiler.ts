@@ -20,6 +20,7 @@ import {
 import { parseSync } from "rolldown/utils";
 import { styleSystem, transformStylesheet, validateStylesheet, type StyleSystem } from "./css.ts";
 import { moduleIdentity } from "./identity.ts";
+import { lowerStaticTemplates } from "./static-templates.ts";
 import {
   validateImport,
   validateWorkerImport,
@@ -450,6 +451,20 @@ function compilerOptions(
             result,
           });
           return result;
+        },
+      } satisfies Plugin,
+      {
+        name: "zgui-static-templates",
+        transform(source, filename) {
+          if (filename.startsWith("\0") || !JSX_SOURCE_FILE.test(filename)) return null;
+          const isTypeScript = /\.[cm]?tsx$/i.test(filename);
+          const lowered = lowerStaticTemplates(source, filename, isTypeScript ? "ts" : "js");
+          if (!lowered) return null;
+          return {
+            code: lowered.code,
+            map: lowered.map,
+            moduleType: isTypeScript ? "ts" : "js",
+          };
         },
       } satisfies Plugin,
       ...plugins,

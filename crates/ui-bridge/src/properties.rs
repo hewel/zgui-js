@@ -6,7 +6,7 @@
 //! Application classes and inline declarations are separate from SDK ownership.
 //! All inline updates parse before committing through the native DOM transaction.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::{collections::{HashMap, HashSet}, sync::Arc};
 use rquickjs::{Ctx, Exception, FromJs, Value};
 use zgui::{
     view::{AttrName, ClassName, CustomPropertyName, DomHandle, NodeId, PropKey, PropValue, Semantics, UiState},
@@ -17,11 +17,28 @@ use zgui::vocab::prop::drawing;
 #[derive(Clone, Default, PartialEq)]
 pub(crate) enum Style { #[default] Empty, Text(String), Object(Vec<(String, Option<String>)>) }
 
+impl Style {
+    fn affects_font(&self) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Text(_) => true,
+            Self::Object(properties) => properties.iter().any(|(key, value)| {
+                value.is_some()
+                    && (key == "font-family"
+                        || key == "font"
+                        || key == "all"
+                        || key.starts_with("--"))
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum StyleOwner { Application, Defaults, Invariants }
 
+#[derive(Clone)]
 pub(crate) enum Mutation {
-    Class(&'static str, Option<String>),
+    Class(&'static str, Option<Arc<str>>),
     TestId(Option<String>),
     Style(StyleOwner, Style),
     Attribute(&'static str, Option<String>),
@@ -109,8 +126,8 @@ impl Mutation {
         let empty = value.is_null() || value.is_undefined();
         let string = |value| Option::<String>::from_js(ctx, value);
         match name {
-            "class" => Ok(Self::Class("class", string(value)?)),
-            "__zguiClass" => Ok(Self::Class("__zguiClass", string(value)?)),
+            "class" => Ok(Self::Class("class", string(value)?.map(Arc::<str>::from))),
+            "__zguiClass" => Ok(Self::Class("__zguiClass", string(value)?.map(Arc::<str>::from))),
             "testId" => {
                 let value = string(value)?;
                 if value.as_ref().is_some_and(|value| value.len() > 512) {
@@ -340,11 +357,20 @@ impl Mutation {
     }
 }
 
-#[derive(Default)]
-struct ClassState {
-    canonical: Option<String>,
-    internal: Option<String>,
-    native: Option<String>,
+struct ComplexClassState {
+    canonical: Option<Arc<str>>,
+    internal: Option<Arc<str>>,
+    native: Option<Arc<str>>,
+    queued: bool,
+}
+
+enum ClassState {
+    /// Single channel committed to native DOM (`queued == false`).
+    SyncedSingle { is_internal: bool, value: Arc<str> },
+    /// Brand-new single channel not yet committed to native DOM (`native == None`, `queued == true`).
+    FreshSingle { is_internal: bool, value: Arc<str> },
+    /// Dual-channel or mutated from a previously committed value.
+    Complex(Box<ComplexClassState>),
 }
 
 #[derive(Default)]
@@ -355,18 +381,61 @@ struct StyleState {
     direct: Vec<(String, Option<String>)>,
 }
 
+impl StyleState {
+    fn affects_font(&self) -> bool {
+        self.application.affects_font()
+            || self.defaults.affects_font()
+            || self.invariants.affects_font()
+            || !self.direct.is_empty()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Properties {
     styles: HashMap<u64, StyleState>,
     classes: HashMap<u64, ClassState>,
-    class_dirty: BTreeSet<u64>,
+    class_dirty: Vec<u64>,
     semantics: HashMap<u64, Semantics>,
     initialized_values: HashSet<u64>,
     secure_tokens: HashSet<u64>,
+    inline_font_tokens: HashSet<u64>,
+    font_style_revision: u64,
 }
 impl Properties {
-    pub(crate) fn remove(&mut self, token: u64) { self.styles.remove(&token); self.classes.remove(&token); self.class_dirty.remove(&token); self.semantics.remove(&token); self.initialized_values.remove(&token); self.secure_tokens.remove(&token); }
-    pub(crate) fn clear(&mut self) { self.styles.clear(); self.classes.clear(); self.class_dirty.clear(); self.semantics.clear(); self.initialized_values.clear(); self.secure_tokens.clear(); }
+    pub(crate) fn remove(&mut self, token: u64) {
+        self.styles.remove(&token);
+        self.classes.remove(&token);
+        self.semantics.remove(&token);
+        self.initialized_values.remove(&token);
+        self.secure_tokens.remove(&token);
+        if self.inline_font_tokens.remove(&token) {
+            self.font_style_revision = self.font_style_revision.wrapping_add(1);
+        }
+    }
+    pub(crate) fn clear(&mut self) {
+        self.styles.clear();
+        self.classes.clear();
+        self.class_dirty.clear();
+        self.semantics.clear();
+        self.initialized_values.clear();
+        self.secure_tokens.clear();
+        if !self.inline_font_tokens.is_empty() {
+            self.inline_font_tokens.clear();
+            self.font_style_revision = self.font_style_revision.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn has_dirty_classes(&self) -> bool {
+        !self.class_dirty.is_empty()
+    }
+
+    pub(crate) fn font_style_revision(&self) -> u64 {
+        self.font_style_revision
+    }
+
+    pub(crate) fn inline_font_style_count(&self) -> usize {
+        self.inline_font_tokens.len()
+    }
 
     pub(crate) fn is_secure_token(&self, token: u64) -> bool {
         self.secure_tokens.contains(&token)
@@ -374,6 +443,95 @@ impl Properties {
                 .semantics
                 .get(&token)
                 .is_some_and(|sem| sem.role == Role::PasswordInput)
+    }
+
+    fn set_class(&mut self, token: u64, is_internal: bool, raw: Option<Arc<str>>) {
+        use std::collections::hash_map::Entry;
+        let value = raw.filter(|v| !v.trim().is_empty());
+        match self.classes.entry(token) {
+            Entry::Vacant(slot) => {
+                if let Some(value) = value {
+                    slot.insert(ClassState::FreshSingle { is_internal, value });
+                    self.class_dirty.push(token);
+                }
+            }
+            Entry::Occupied(mut slot) => match slot.get_mut() {
+                ClassState::SyncedSingle { is_internal: cur_internal, value: cur_value } => {
+                    if *cur_internal == is_internal {
+                        if value.as_deref() == Some(cur_value.as_ref()) {
+                            return;
+                        }
+                        let prev = Arc::clone(cur_value);
+                        let (canonical, internal) = if is_internal { (None, value) } else { (value, None) };
+                        *slot.get_mut() = ClassState::Complex(Box::new(ComplexClassState {
+                            canonical,
+                            internal,
+                            native: Some(prev),
+                            queued: true,
+                        }));
+                        self.class_dirty.push(token);
+                    } else if let Some(other) = value {
+                        let prev = Arc::clone(cur_value);
+                        let (canonical, internal) = if is_internal {
+                            (Some(Arc::clone(&prev)), Some(other))
+                        } else {
+                            (Some(other), Some(Arc::clone(&prev)))
+                        };
+                        *slot.get_mut() = ClassState::Complex(Box::new(ComplexClassState {
+                            canonical,
+                            internal,
+                            native: Some(prev),
+                            queued: true,
+                        }));
+                        self.class_dirty.push(token);
+                    }
+                }
+                ClassState::FreshSingle { is_internal: cur_internal, value: cur_value } => {
+                    if *cur_internal == is_internal {
+                        if let Some(next) = value {
+                            *cur_value = next;
+                        } else {
+                            slot.remove();
+                        }
+                    } else if let Some(other) = value {
+                        let existing = Arc::clone(cur_value);
+                        let (canonical, internal) = if is_internal {
+                            (Some(existing), Some(other))
+                        } else {
+                            (Some(other), Some(existing))
+                        };
+                        *slot.get_mut() = ClassState::Complex(Box::new(ComplexClassState {
+                            canonical,
+                            internal,
+                            native: None,
+                            queued: true,
+                        }));
+                    }
+                }
+                ClassState::Complex(complex) => {
+                    if is_internal {
+                        complex.internal = value;
+                    } else {
+                        complex.canonical = value;
+                    }
+                    if !complex.queued {
+                        complex.queued = true;
+                        self.class_dirty.push(token);
+                    }
+                }
+            },
+        }
+    }
+
+    fn record_font_style_change(&mut self, token: u64, now_affects: bool) {
+        let was_affecting = self.inline_font_tokens.contains(&token);
+        if now_affects {
+            self.inline_font_tokens.insert(token);
+            self.font_style_revision = self.font_style_revision.wrapping_add(1);
+        } else if was_affecting {
+            self.inline_font_tokens.remove(&token);
+            self.font_style_revision = self.font_style_revision.wrapping_add(1);
+        }
     }
 
     /// Returns an owned native value command, to execute after releasing this borrow.
@@ -388,13 +546,7 @@ impl Properties {
                 return Ok(self.initialized_values.insert(token).then_some(value));
             }
             Mutation::Class(name, value) => {
-                let state = self.classes.entry(token).or_default();
-                let value = value.filter(|value| !value.trim().is_empty());
-                match name {
-                    "class" => state.canonical = value,
-                    _ => state.internal = value,
-                }
-                self.class_dirty.insert(token);
+                self.set_class(token, name != "class", value);
             }
             Mutation::Attribute(name, value) => {
                 if name == "secure" {
@@ -418,6 +570,8 @@ impl Properties {
                 commit_style(dom, node, &state.defaults, &state.application, direct, &state.invariants)?;
                 state.direct.retain(|(key, _)| key != &name);
                 if value.is_some() { state.direct.push((name, value)); }
+                let affects = state.affects_font();
+                self.record_font_style_change(token, affects);
             }
             Mutation::Style(owner, next) => {
                 let state = self.styles.entry(token).or_default();
@@ -437,6 +591,10 @@ impl Properties {
                     StyleOwner::Application => { state.application = next; state.direct.clear(); }
                     StyleOwner::Defaults => state.defaults = next,
                     StyleOwner::Invariants => state.invariants = next,
+                }
+                if !unchanged {
+                    let affects = state.affects_font();
+                    self.record_font_style_change(token, affects);
                 }
             }
             semantic => {
@@ -516,60 +674,105 @@ impl Properties {
         }
         Ok(None)
     }
-    pub(crate) fn dirty_tokens(&self) -> Vec<u64> { self.class_dirty.iter().copied().collect() }
-
-    pub(crate) fn finish_turn(&mut self, dom: &DomHandle, targets: Vec<(u64, NodeId)>) -> Vec<crate::StyleDiagnostic> {
-        let diagnostics = Vec::new();
+    pub(crate) fn finish_turn(&mut self, dom: &DomHandle, resolve: impl Fn(u64) -> Option<NodeId>) {
+        use std::collections::hash_map::Entry;
+        if self.class_dirty.is_empty() {
+            return;
+        }
+        let mut dirty = std::mem::take(&mut self.class_dirty);
         let mut classes = Vec::new();
         let mut fingerprint = String::new();
-        for (token, native) in targets {
-            self.class_dirty.remove(&token);
-            let Some(state) = self.classes.get_mut(&token) else { continue; };
-            classes.clear();
-            fingerprint.clear();
-            // Fast path: single class string with no internal SDK class and no duplicate tokens.
-            if state.internal.is_none()
-                && let Some(canonical) = state.canonical.as_deref()
-            {
-                let trimmed = canonical.trim_ascii();
-                if !trimmed.is_empty() && !trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
-                    if state.native.as_deref() != Some(trimmed) {
+        for token in dirty.drain(..) {
+            let Some(native) = resolve(token) else {
+                if let Some(ClassState::Complex(complex)) = self.classes.get_mut(&token) {
+                    complex.queued = false;
+                }
+                continue;
+            };
+            let Entry::Occupied(mut entry) = self.classes.entry(token) else {
+                continue;
+            };
+            match entry.get_mut() {
+                ClassState::SyncedSingle { .. } => {}
+                ClassState::FreshSingle { is_internal, value } => {
+                    let is_internal = *is_internal;
+                    // Fast path: single class token with no internal SDK class and no duplicate tokens.
+                    let trimmed = value.trim_ascii();
+                    if !trimmed.is_empty() && !trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
                         let single = [ClassName::new(trimmed)];
                         dom.set_classes(native, &single);
-                        match state.native.as_mut() {
-                            Some(existing) => {
-                                existing.clear();
-                                existing.push_str(trimmed);
+                        let stored = if trimmed.len() == value.len() {
+                            Arc::clone(value)
+                        } else {
+                            Arc::<str>::from(trimmed)
+                        };
+                        *entry.get_mut() = ClassState::SyncedSingle { is_internal, value: stored };
+                        continue;
+                    }
+                    classes.clear();
+                    fingerprint.clear();
+                    for class in value.split_ascii_whitespace().map(ClassName::new) {
+                        if !classes.contains(&class) {
+                            if !fingerprint.is_empty() {
+                                fingerprint.push(' ');
                             }
-                            None => state.native = Some(trimmed.to_owned()),
+                            fingerprint.push_str(class.as_str());
+                            classes.push(class);
                         }
                     }
-                    continue;
+                    if classes.is_empty() {
+                        entry.remove();
+                    } else {
+                        dom.set_classes(native, &classes);
+                        let stored = if fingerprint.as_str() == value.as_ref() {
+                            Arc::clone(value)
+                        } else {
+                            Arc::<str>::from(fingerprint.as_str())
+                        };
+                        *entry.get_mut() = ClassState::SyncedSingle { is_internal, value: stored };
+                    }
                 }
-            }
-            for value in [state.internal.as_deref(), state.canonical.as_deref()].into_iter().flatten() {
-                for class in value.split_ascii_whitespace().map(ClassName::new) {
-                    if !classes.contains(&class) {
-                        if !fingerprint.is_empty() {
-                            fingerprint.push(' ');
+                ClassState::Complex(complex) => {
+                    complex.queued = false;
+                    classes.clear();
+                    fingerprint.clear();
+                    for value in [complex.internal.as_deref(), complex.canonical.as_deref()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        for class in value.split_ascii_whitespace().map(ClassName::new) {
+                            if !classes.contains(&class) {
+                                if !fingerprint.is_empty() {
+                                    fingerprint.push(' ');
+                                }
+                                fingerprint.push_str(class.as_str());
+                                classes.push(class);
+                            }
                         }
-                        fingerprint.push_str(class.as_str());
-                        classes.push(class);
                     }
-                }
-            }
-            if state.native.as_deref() != Some(fingerprint.as_str()) {
-                dom.set_classes(native, &classes);
-                match state.native.as_mut() {
-                    Some(existing) => {
-                        existing.clear();
-                        existing.push_str(&fingerprint);
+                    let next_native = (!fingerprint.is_empty()).then_some(fingerprint.as_str());
+                    if complex.native.as_deref() != next_native {
+                        dom.set_classes(native, &classes);
+                        complex.native = next_native.map(Arc::<str>::from);
                     }
-                    None => state.native = Some(fingerprint.clone()),
+                    match (&complex.internal, &complex.canonical) {
+                        (None, None) => {
+                            entry.remove();
+                        }
+                        (None, Some(canonical)) => {
+                            let synced = complex.native.clone().unwrap_or_else(|| Arc::clone(canonical));
+                            *entry.get_mut() = ClassState::SyncedSingle { is_internal: false, value: synced };
+                        }
+                        (Some(internal), None) => {
+                            let synced = complex.native.clone().unwrap_or_else(|| Arc::clone(internal));
+                            *entry.get_mut() = ClassState::SyncedSingle { is_internal: true, value: synced };
+                        }
+                        (Some(_), Some(_)) => {}
+                    }
                 }
             }
         }
-        diagnostics
+        self.class_dirty = dirty;
     }
 }
 fn commit_style<'a>(dom: &DomHandle, node: NodeId, defaults: &Style, application: &Style, direct: impl Iterator<Item = (&'a str, Option<&'a str>)>, invariants: &Style) -> Result<(), crate::StyleDiagnostic> {
