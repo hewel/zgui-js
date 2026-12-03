@@ -1,51 +1,30 @@
-# Issue tracker: GitHub
+# Issue tracker conventions
 
-Issues and specs for this repo live as GitHub issues in `hewel/zgui-js`, tracked on GitHub Project #1 (`zgui-js`, `https://github.com/users/hewel/projects/1`). Use the `gh` CLI for all operations.
+Issues and tickets live in GitHub repository `hewel/zgui-js` on GitHub Project #1 (`zgui-js`, `https://github.com/users/hewel/projects/1`). Run all tracker actions with the `gh` CLI.
 
-## Conventions
+Before creating the first issue of a session, confirm the target repository with `gh repo view --json nameWithOwner`. Never file issues into an external upstream repository unless the user owns it.
 
-- **Create an issue**: `gh issue create --project "zgui-js" --title "..." --body "..."`. Use a heredoc for multi-line bodies.
-- **Read an issue**: `gh issue view <number> --json number,title,body,labels,comments`.
-- **List issues**: `gh issue list --state open --json number,title,body,labels,comments --jq '[.[] | {number, title, body, labels: [.labels[].name], comments: [.comments[].body]}]'` with appropriate `--label` and `--state` filters.
-- **Project board status**: `gh project item-edit 1 --owner hewel --url <issue-url> --field "Status" --value "Todo|In Progress|Done"`. Set `"In Progress"` when claiming work and `"Done"` when closing. List items with `gh project item-list 1 --owner hewel --format json`.
-- **Make an issue a sub-issue of a parent**: `gh issue create --parent <parent> ...`, or `gh issue edit <parent> --add-sub-issue <child>` afterwards (`gh` 2.94+). Older `gh`: `gh api --method POST repos/<owner>/<repo>/issues/<parent>/sub_issues -F sub_issue_id=<child-db-id>` (database id, as in **Blocking** below). Without sub-issues, put `Part of #<parent>` at the top of the child body.
-- **Blocking**: GitHub's **native issue dependencies**, the canonical, UI-visible representation. Add an edge with `gh issue create --blocked-by <n>,<n> ...` or `gh issue edit <child> --add-blocked-by <blocker>` (`gh` 2.94+). Older `gh`: `gh api --method POST repos/<owner>/<repo>/issues/<child>/dependencies/blocked_by -F issue_id=<blocker-db-id>`, where `<blocker-db-id>` is the blocker's numeric **database id** (`gh api repos/<owner>/<repo>/issues/<n> --jq .id`, _not_ the `#number` or `node_id`). Where dependencies aren't available, fall back to a `Blocked by: #<n>, #<n>` line at the top of the child body. A ticket is unblocked when every blocker is closed.
-- **Count open blockers**: `gh api repos/<owner>/<repo>/issues/<n> --jq .issue_dependencies_summary.blocked_by` (open blockers only; 0 means startable). `gh issue view <n> --json blockedBy` also lists closed blockers, so filter it: `--jq '[.blockedBy.nodes[] | select(.state == "OPEN")] | length'`.
-- **Comment on an issue**: `gh issue comment <number> --body "..."`
-- **Apply / remove labels**: `gh issue edit <number> --add-label "..."` / `--remove-label "..."`
-- **Close**: post the explanation with `gh issue comment <number> --body "..."`, update Project #1 `"Status"` to `"Done"`, then `gh issue close <number>`. On an already-closed issue, `gh issue close --comment` drops the comment and still exits 0.
+## Commands
 
-Infer the repo from `git remote -v`; `gh` does this automatically when run inside a clone.
+- **Create an issue.** Run `gh issue create --project "zgui-js" --title "..." --body "..."`. Use a heredoc for multi-line bodies.
+- **Read an issue.** Run `gh issue view <number> --json number,title,body,labels,comments`.
+- **List open issues.** Run `gh issue list --state open --json number,title,body,labels,comments --jq '[.[] | {number, title, body, labels: [.labels[].name], comments: [.comments[].body]}]'`.
+- **Update Project #1 status.** Run `gh project item-edit 1 --owner hewel --url <issue-url> --field "Status" --value "Todo|In Progress|Done"`. Set `"In Progress"` when claiming work and `"Done"` when closing.
+- **Link a sub-issue.** Run `gh issue create --parent <parent> ...` or `gh issue edit <parent> --add-sub-issue <child>`. If sub-issues are unavailable, place `Part of #<parent>` at the top of the child body.
+- **Add a blocking dependency.** Run `gh issue create --blocked-by <n>,<n> ...` or `gh issue edit <child> --add-blocked-by <blocker>`. Check open blocker count with `gh api repos/hewel/zgui-js/issues/<n> --jq .issue_dependencies_summary.blocked_by` (`0` means unblocked).
+- **Comment and label.** Run `gh issue comment <number> --body "..."` and `gh issue edit <number> --add-label "..."`.
+- **Close an issue.** Post the closing summary with `gh issue comment`, set Project #1 `"Status"` to `"Done"`, and run `gh issue close <number>`.
 
-File issues only into `hewel/zgui-js` (or the user's own repo). Never file into an upstream template repo unless the user owns it; before the first `gh issue create` of a session, confirm the target with `gh repo view --json nameWithOwner`.
+## Pull request triage setting
 
-## Pull requests as a triage surface
+**PRs as a request surface: no.**
 
-**PRs as a request surface: no.** _(Set to `yes` if this repo treats external PRs as feature requests; `/triage` reads this flag.)_
+GitHub shares one number space across issues and pull requests. Resolve an ambiguous `#<n>` with `gh pr view <n>` and fall back to `gh issue view <n>`.
 
-When set to `yes`, PRs run through the same labels and states as issues, using the `gh pr` equivalents:
+## Wayfinder tickets
 
-- **Read a PR**: `gh pr view <number>`, then `gh pr view <number> --comments` (off a TTY, `--comments` prints only the comments, not the body), and `gh pr diff <number>` for the diff.
-- **List external PRs for triage**: `gh api --paginate 'repos/{owner}/{repo}/pulls?state=open' --jq '.[] | select(.author_association | IN("OWNER","MEMBER","COLLABORATOR") | not) | {number, title, author: .user.login, author_association, labels: [.labels[].name]}'`.
-- **Comment / label / close**: `gh pr comment`, `gh pr edit --add-label`/`--remove-label`, `gh pr close`.
+When using `/wayfinder`:
 
-GitHub shares one number space across issues and PRs, so a bare `#42` may be either: resolve with `gh pr view 42` and fall back to `gh issue view 42`.
-
-## When a skill says "publish to the issue tracker"
-
-Create a GitHub issue (`--project "zgui-js"`).
-
-## When a skill says "fetch the relevant ticket"
-
-Read it as in **Read an issue** above.
-
-## Wayfinding operations
-
-Used by `/wayfinder`. The **map** is a single issue with **child** issues as tickets, tracked on Project #1 (`zgui-js`).
-
-- **Map**: a single issue labelled `wayfinder:map` (or `spec`), holding the Notes / Decisions-so-far / Fog body. `gh issue create --project "zgui-js" --label wayfinder:map`.
-- **Child ticket**: an issue created with `--project "zgui-js"` and linked to the map as a GitHub sub-issue (see **Make an issue a sub-issue of a parent**). Where sub-issues aren't enabled, add the child to a task list in the map body and put `Part of #<map>` at the top of the child body. Labels: `wayfinder:<type>` (`research`/`prototype`/`grilling`/`task`). Once claimed, the ticket is assigned to the driving dev.
-- **Blocking**: see **Blocking** under Conventions.
-- **Frontier query**: list the map's open children (`gh issue list --state open`, scoped to the map's sub-issues / task list), drop any with an open blocker (see **Count open blockers**, or an open issue in the `Blocked by` line) or an assignee; first in map order wins.
-- **Claim**: `gh issue edit <n> --add-assignee @me` and set Project #1 `"Status"` to `"In Progress"`, the session's first write.
-- **Resolve**: `gh issue comment <n> --body "<answer>"`, set Project #1 `"Status"` to `"Done"`, then `gh issue close <n>`, then append a context pointer (gist + link) to the map's Decisions-so-far.
+- **Map issue.** Create one issue labeled `wayfinder:map` on Project #1 holding Notes, Decisions-so-far, and Fog.
+- **Child tickets.** Create sub-issues labeled `wayfinder:research`, `wayfinder:prototype`, `wayfinder:grilling`, or `wayfinder:task` and link dependencies with `--blocked-by`.
+- **Claim and resolve.** Assign `@me`, set Project #1 `"Status"` to `"In Progress"`, post the result on resolution, set `"Status"` to `"Done"`, close the child issue, and append a pointer to the map's Decisions-so-far.

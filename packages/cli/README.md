@@ -1,6 +1,6 @@
 # `@hewel/zgui-cli`
 
-Official Bun CLI (`zgui-js`) for creating, developing, building, previewing, inspecting, and packaging `zgui-js` native desktop applications and Wayland shells.
+Bun CLI (`zgui-js`) for creating, developing, building, typechecking, previewing, inspecting, and packaging `zgui-js` applications and Wayland shells.
 
 ## Install
 
@@ -8,19 +8,19 @@ Official Bun CLI (`zgui-js`) for creating, developing, building, previewing, ins
 bun add -d @hewel/zgui-cli
 ```
 
-On Linux x64 glibc (`ubuntu-24.04` / glibc >= 2.39 baseline), Bun installs `@hewel/zgui-host-linux-x64` automatically via `optionalDependencies`.
+On Linux `x86_64` with GNU `glibc >= 2.39`, Bun installs `@hewel/zgui-host-linux-x64` automatically through `optionalDependencies`.
 
 ## Commands
 
-- `zgui-js init [DIR] [--template desktop-app|wayland-shell]` — scaffold a new application.
-- `zgui-js dev` — watch, type-check with `tsrs`, and live-reload inside `zgui-host`.
-- `zgui-js build [--watch] [--bytecode]` — build an immutable SHA-256-sealed bundle.
-- `zgui-js typecheck [DIR] [--project FILE] [--include GLOB] [--types-only]` — sync `*.module.css.d.ts` declarations and run `tsrs --noEmit`.
-- `zgui-js preview` — run headless GPU preview capture scenarios.
-- `zgui-js package --out DIR [--bytecode] [--desktop-entry] [--pure-shell]` — assemble a self-contained runnable Linux directory including `licenses/`.
-- `zgui-js doctor [--json]` — verify Bun, `zgui-host` ABI, Wayland, Vulkan, portal, `tsrs`, and `oxlint`.
-- `zgui-js inspect [--ui] --socket PATH` — inspect a live `--dev-inspect` session or open the bundled Inspector UI.
-- `zgui-js smoke` — run the compiler/runtime smoke build check.
+- `zgui-js init [DIR] [--template desktop-app|wayland-shell] [--name NAME] [--force]` scaffolds a new project.
+- `zgui-js dev [DIR]` watches sources, runs async `tsrs`, and live-reloads inside `zgui-host`.
+- `zgui-js build [DIR] [--watch] [--bytecode] [--preflight]` builds a SHA-256 sealed package.
+- `zgui-js typecheck [DIR] [--project FILE] [--include GLOB] [--types-only]` syncs `*.module.css.d.ts` files and runs `tsrs --noEmit`.
+- `zgui-js preview [DIR]` runs headless Vulkan preview captures and scenario assertions.
+- `zgui-js package [DIR] --out DIR [--bytecode] [--desktop-entry] [--pure-shell]` builds a runnable Linux app directory including `licenses/`.
+- `zgui-js doctor [--json]` checks Bun, `zgui-host` ABI, Wayland, Vulkan, XDG portal, `tsrs`, and `oxlint`.
+- `zgui-js inspect [--ui] --socket PATH` queries a `--dev-inspect` socket, toggles the element picker, or opens the Inspector window.
+- `zgui-js smoke` runs the compiler and runtime smoke build check.
 
 ## License
 

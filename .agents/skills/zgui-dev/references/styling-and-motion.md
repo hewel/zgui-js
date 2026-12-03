@@ -1,6 +1,6 @@
 # Styling, components, vectors & spring motion
 
-Use when styling native nodes, composing UI primitives, rendering custom vectors/canvas scenes, or adding physics/wheel interactions in `@hewel/zgui`. For the full styling contract, Stylo 0.19 fast paths, and `@hewel/zgui/oxlint/strict` (`zgui/prefer-stylesheet` + `zgui/no-static-component-stylesheet`) reference, read [`docs/development/styling.md`](../../../../docs/development/styling.md).
+Use when styling native nodes, composing UI primitives, rendering custom vectors/canvas scenes, or adding physics/wheel interactions in `@hewel/zgui`. For the full styling contract, Stylo 0.19 fast paths, and `@hewel/zgui/oxlint/strict` (`zgui/prefer-stylesheet` + `zgui/no-static-component-stylesheet`) reference, read [`docs/specs/ui-and-styling.md`](../../../../docs/specs/ui-and-styling.md).
 
 ## Styling (Lightning CSS Modules & `NativeStyle`)
 
@@ -32,7 +32,7 @@ Without a ref, capture `const regionOwner = getOwner()` inside the mounted regio
 - Core low-level primitives from `@hewel/zgui`:
   - `<Button>`, `<TextField>`, `<TextArea>`, `<Image>`, `<Portal>`
   - `focus`, `trapFocus`, `registerDismissLayer`, `lockScroll`, `observeGeometry`, `getWindowRect`, `getTextContent`, `precedes`, `isAnimating`
-- When modifying exports in `@hewel/zgui/components`, gallery `testId`s, or wrapped `generated/*Style.ts` sheets inside `zgui-js`, update `docs/development/component-map.md` to satisfy `tests/build/component-map.test.mjs`.
+- When modifying exports in `@hewel/zgui/components`, update `llms.txt` and `docs/specs/ui-and-styling.md`.
 
 ## Vector graphics (`<vector>` & `createCanvasScene`)
 

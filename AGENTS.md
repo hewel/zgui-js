@@ -1,18 +1,16 @@
-# zgui-js Agent Guide
+# zgui-js agent guide
 
-## Environment Gotchas
+## Environment rules
 
-- **Nix Linux devShell**: On Nix-only hosts (e.g. `forge`), run Rust builds, `test:vendor`, and headless preview tests inside [`shell.nix`](shell.nix) (prefer entering `shell.nix` once per session—e.g. via `hc` template `forge-zgui`—rather than wrapping every command in `nix-shell --run`) so `pkg-config`, native libraries, and Mesa Vulkan ICDs (`VK_DRIVER_FILES`) match. Run pure JS/TS checks (`fmt:check`, `lint`, `typecheck`, `test:build`) directly with `bun`.
-- **Single full gate**: `bun run check` runs `fmt:check`, `lint`, `typecheck`, `test:build`, `test:rust`, and `test:vendor`. Run a single vendored crate with `bun run test:vendor <crate>` or a single app typecheck with `bun run typecheck --app <name>`.
-- **No concurrent preview suites**: Never overlap multiple `tests/preview/*.test.mjs` runs on `llvmpipe`; CPU contention causes `E_WATCHDOG` false negatives.
-- **New workspace packages or apps**: When adding a package under `packages/` or an app under `apps/`, check `package.json` `workspaces`, `.gitignore` build-artifact patterns, `.oxlintrc.json` overrides, and [`docs/development/crate-map.md`](docs/development/crate-map.md) (`typecheck.ts` discovers `packages/` and `apps/` tsconfigs automatically).
+- **Nix Linux shell.** On Nix-only hosts, enter [`shell.nix`](shell.nix) once per session before running Rust builds, `test:vendor`, or headless preview tests so `pkg-config`, native libraries, and `VK_DRIVER_FILES` match. Run pure JS checks (`fmt:check`, `lint`, `typecheck`, `test:build`) directly with `bun`.
+- **Full repository check.** Run `bun run check` to execute `fmt:check`, `lint`, `typecheck`, `test:build`, `test:rust`, and `test:vendor`. Scope vendor tests with `bun run test:vendor <crate>` or typechecks with `bun run typecheck --app <name>`.
+- **Serial preview runs.** Never overlap multiple `tests/preview/*.test.mjs` processes on software `llvmpipe`. CPU contention triggers `E_WATCHDOG` failures. Use `preview/profiles/functional.json` for heavy debug-binary functional checks and keep `preview/profiles/default.json` for timing gates.
+- **New workspace packages or apps.** When you add a package under `packages/` or an app under `apps/`, update `package.json` `workspaces`, `.gitignore`, `.oxlintrc.json`, and [`docs/specs/architecture.md`](docs/specs/architecture.md). `packages/build/src/typecheck.ts` discovers tsconfigs automatically.
 
-## Navigation Pointers
+## Where to read first
 
-- **SDK & CLI API quick reference** (when writing app code, CLI commands, or adding public exports): read [`llms.txt`](llms.txt) (`tests/build/llms-txt.test.mjs` enforces export and CLI parity).
-- **Crate & package layout** (when locating Rust/JS code or checking whether a `zgui-*` crate is vendored vs upstream): read [`docs/development/crate-map.md`](docs/development/crate-map.md) and [`vendor/README.md`](vendor/README.md).
-- **Coding standards** (when reviewing or authoring components, overlays, `ui-bridge`, or `vendor/*` patches): read [`CODING_STANDARDS.md`](CODING_STANDARDS.md).
-- **Component & primitive map** (when adding or renaming exports in `@hewel/zgui/components`, `@hewel/zgui/primitives`, `apps/examples/gallery` `testId`s, or `generated/*Style.ts`): update [`docs/development/component-map.md`](docs/development/component-map.md) (`tests/build/component-map.test.mjs` enforces parity).
-- **Preview verification** (when writing or debugging headless visual tests): read [`docs/development/preview-verification.md`](docs/development/preview-verification.md) and use `preview/profiles/functional.json` for heavy debug apps while keeping `preview/profiles/default.json` for timing gates.
-- **Domain vocabulary & ADRs** (when naming public APIs, shell surfaces, or preview concepts): read [`GLOSSARY.md`](GLOSSARY.md) and [`docs/adr/`](docs/adr/) (see [`docs/agents/domain.md`](docs/agents/domain.md)).
-- **Issue tracker & triage** (when triaging, opening, or referencing GitHub issues): read [`docs/agents/issue-tracker.md`](docs/agents/issue-tracker.md) and [`docs/agents/triage-labels.md`](docs/agents/triage-labels.md).
+- **SDK and CLI quick reference:** read [`llms.txt`](llms.txt) when writing app code, CLI commands, or public exports.
+- **Architecture and crate layout:** read [`docs/specs/architecture.md`](docs/specs/architecture.md) and [`vendor/README.md`](vendor/README.md) before searching for Rust or JS code.
+- **End-state specifications:** read [`docs/specs/runtime-and-build.md`](docs/specs/runtime-and-build.md), [`docs/specs/ui-and-styling.md`](docs/specs/ui-and-styling.md), [`docs/specs/shell-and-services.md`](docs/specs/shell-and-services.md), [`docs/specs/preview.md`](docs/specs/preview.md), and [`docs/specs/release.md`](docs/specs/release.md).
+- **Coding standards and vocabulary:** read [`CODING_STANDARDS.md`](CODING_STANDARDS.md) and [`GLOSSARY.md`](GLOSSARY.md).
+- **Issue tracker conventions:** read [`docs/agents/issue-tracker.md`](docs/agents/issue-tracker.md), [`docs/agents/triage-labels.md`](docs/agents/triage-labels.md), and [`docs/agents/domain.md`](docs/agents/domain.md).

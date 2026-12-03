@@ -1,36 +1,38 @@
 # Static rendering from Rust
 
-Use the library to lay out a static node tree in your process. No socket, window, JS engine, or clipboard is required. Layout and text selection do not require a GPU. Create a `Rasterizer` when you need output pixels. The standalone executable still exposes the [v1 socket protocol](PROTOCOL.md); that protocol does not expose text selection.
+`zgui-static-render` lays out static native node trees and computes read-only text selections inside your Rust process without a socket, window, JavaScript engine, clipboard, or GPU. Create a `Rasterizer` only when you need output pixels. The standalone executable exposes the [v1 socket protocol](PROTOCOL.md), which does not expose text selection.
 
 ## Local Cargo dependency
+
+Add a path dependency pointing at the repository checkout:
 
 ```toml
 [dependencies]
 zgui-static-render = { path = "../zgui-js/crates/zgui-static-render" }
 ```
 
-Use the repository checkout, not just a copy of this crate: it uses shared crates and bundled fonts. In a **separate Cargo workspace**, also carry over `[patch.crates-io]` and `[patch."https://github.com/zortax/zgui"]` from the checkout's [workspace manifest](../../Cargo.toml), adjusting `vendor/` paths to that checkout. Cargo only applies patches from the consumer's workspace root. The zgui-js workspace already supplies these patches. This crate is not published on crates.io.
+Use a full `zgui-js` checkout because the crate depends on sibling crates and bundled fonts. In a separate Cargo workspace, copy `[patch.crates-io]` and `[patch."https://github.com/zortax/zgui"]` from [`Cargo.toml`](../../Cargo.toml) and adjust the `vendor/` paths. Cargo reads `[patch]` sections only from the consumer's workspace root. This crate is not published on crates.io.
 
-## Display, select, copy
+## Display, select, and copy
 
-The [runnable example](examples/select_text.rs) selects `请求` from `收到请求` using the bundled fonts:
+Run the bundled [text selection example](examples/select_text.rs):
 
 ```sh
 cargo run -p zgui-static-render --example select_text --locked --offline
 ```
 
-1. Load a `ResourceSet`. Pass your `StaticNode` tree, viewport and stylesheets to `PreparedLayout::prepare`. Set `PrepareOptions.scale` to the intended display scale before preparing: selection and rasterization then use the same shaped text. `Rasterizer::rasterize` returns owned pixels for a target node without Base64 or a subprocess.
-2. On pointer down, keep the selectable container key and anchor in **document logical pixels**. During a drag, pass that same key, anchor and current pointer to `layout.select_text`. Undo the viewer's pan/zoom first. For a cropped image displayed at native pixel size, `document_x = (local_pixel_x + image.pixel_x) / image.scale`, and likewise for Y.
-3. Draw `selection.rectangles()` over the existing image in the same coordinate system. On Copy, send `selection.text()` to the viewer's clipboard. Neither operation modifies the image. An exported PNG alone is still just pixels.
+To drive layout, selection, and rasterization from your viewer:
 
-A range belongs to one prepared layout. Do not reuse pointer anchors after a reflow. Reverse drags return text in document order; visual wrapping alone does not add newlines. Secure or hidden content is not copied. A miss or empty selection is `Ok(None)`; unknown container keys and invalid coordinates are errors.
+1. Load a `ResourceSet`. Pass your `StaticNode` tree, viewport, and stylesheets to `PreparedLayout::prepare`. Set `PrepareOptions.scale` to the display scale before preparing so selection and rasterization share the same shaped text. Call `Rasterizer::rasterize` to get owned RGBA pixels without Base64 or a subprocess.
+2. On pointer down, save the selectable container key and anchor in document logical pixels. During a drag, pass that key, anchor, and current pointer to `layout.select_text`. Undo viewer pan and zoom first. For a cropped image at native pixels, compute `document_x = (local_pixel_x + image.pixel_x) / image.scale` and the same for Y.
+3. Draw `selection.rectangles()` over the image in the same coordinate space. On Copy, send `selection.text()` to your clipboard.
 
-Selection follows laid-out text, not OCR or final pixel colors. Image pixels, SVG labels and editable field values are not document text. For confidential content mark the subtree `secure`; do not use text color, an overlapping drawing or a custom shader as a privacy boundary.
+A range belongs to one prepared layout. Discard saved pointer anchors after a reflow. Reverse drags return text in document order, and soft line wraps do not add newlines. Secure or hidden content is never copied. Empty selections return `Ok(None)`, while unknown keys and invalid coordinates return errors.
+
+Selection reads shaped layout text, not pixels or OCR. Images, SVG labels, and editable fields are excluded. Mark confidential subtrees `secure` rather than relying on text color, overlapping drawings, or shaders.
 
 ## Read-only Markdown window
 
-From the repository root, run `bun run dev:md-preview` for the bundled document, or `bun run dev:md-preview ./README.md` for a local UTF-8 Markdown file. Double-click text to select its paragraph, or drag across paragraphs to select a range. Press Ctrl+C to copy. Use the wheel or Page Up/Down to scroll. Changing the window width reflows the document and clears the old selection.
+Run `bun run dev:md-preview` from the repository root to view the bundled sample, or pass a local UTF-8 Markdown path such as `bun run dev:md-preview ./README.md`. Double-click selects a paragraph, dragging selects a range, `Ctrl+C` copies, and resizing reflows the page and clears the selection.
 
-The [Rust renderer](examples/md_preview/main.rs) parses Markdown into one prepared layout and rasterizes the complete page at the requested width and scale. The [zgui-js window](../../apps/examples/md-preview/) receives immutable raw images over a private Unix socket. Tall pages use adjacent image strips. The native scroll container moves these images without sending wheel events to Rust. Drag selection queries the same layout; its highlights are separate from the page pixels. No WebView, PNG, or network fetch is involved.
-
-The example keeps at most 128 MiB of RGBA pixels per page (up to 64 strips, each at most 8192 × 1024 physical pixels). Larger documents show a size-limit error rather than dropping content. Scroll does not allocate new page images.
+The [Rust example](examples/md_preview/main.rs) builds one `PreparedLayout`, rasterizes adjacent RGBA strips (at most 64 strips of 8192 by 1024 physical pixels, 128 MiB total), and streams immutable raw images to [`apps/examples/md-preview`](../../apps/examples/md-preview) over a private Unix socket. Oversized documents report a limit error rather than dropping content.

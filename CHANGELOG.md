@@ -259,7 +259,10 @@ All 6 public packages publish in lockstep at `0.1.0`:
   Rust/vendor verification, `ldd`/glibc audit, isolated clean-runner installation verification,
   idempotent fail-closed SRI publishing, and npm Trusted Publishing (OIDC `--provenance`).
 
-[Unreleased]: https://github.com/hewel/zgui-js/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/hewel/zgui-js/compare/v0.1.8...HEAD
+[0.1.8]: https://github.com/hewel/zgui-js/compare/v0.1.7...v0.1.8
+[0.1.7]: https://github.com/hewel/zgui-js/compare/v0.1.6...v0.1.7
+[0.1.6]: https://github.com/hewel/zgui-js/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/hewel/zgui-js/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/hewel/zgui-js/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/hewel/zgui-js/compare/v0.1.2...v0.1.3
