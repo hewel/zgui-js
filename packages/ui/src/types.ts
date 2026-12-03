@@ -573,8 +573,11 @@ declare const canvasScene: unique symbol;
 export interface CanvasScene {
   readonly [canvasScene]: true;
   readonly token: number;
-  /** Commands replace geometry in paint order; null retains it, and [] clears it. Omit transform to retain the matrix. */
-  update(commands: readonly CanvasCommand[] | null, transform?: CanvasTransform): void;
+  /** Commands replace geometry in paint order (`CanvasCommand[]` or packed `ZCV1` `Uint8Array`); null retains it, and [] clears it. Omit transform to retain the matrix. */
+  update(
+    commands: readonly CanvasCommand[] | Uint8Array | null,
+    transform?: CanvasTransform | Float32Array,
+  ): void;
   /** Unbinds all vectors and invalidates further updates. Safe to call more than once. */
   dispose(): void;
 }

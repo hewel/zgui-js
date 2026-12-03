@@ -66,7 +66,19 @@ impl PingWaker {
 
 impl Waker for PingWaker {
     fn wake(&self, reason: WakeReason) {
-        self.lock().push_back(reason);
+        let mut queued = self.lock();
+        let duplicate = match &reason {
+            WakeReason::AppWork => queued.iter().any(|existing| matches!(existing, WakeReason::AppWork)),
+            WakeReason::ReactiveWork { surfaces } => queued.iter().any(|existing| {
+                matches!(existing, WakeReason::ReactiveWork { surfaces: other } if other == surfaces)
+            }),
+            _ => false,
+        };
+        if duplicate {
+            return;
+        }
+        queued.push_back(reason);
+        drop(queued);
         self.ping.ping();
     }
 }
@@ -122,5 +134,29 @@ mod tests {
             .join()
             .expect("the sending thread finished");
         assert_eq!(waker.drain().len(), 1);
+    }
+
+    #[test]
+    fn repeated_owner_continuation_wakes_coalesce_without_reordering_distinct_reasons() {
+        let (waker, _source) = waker();
+        waker.wake(WakeReason::AppWork);
+        waker.wake(WakeReason::AppWork);
+        waker.wake(WakeReason::ReactiveWork {
+            surfaces: Box::from([SurfaceId::new(1)]),
+        });
+        waker.wake(WakeReason::ReactiveWork {
+            surfaces: Box::from([SurfaceId::new(1)]),
+        });
+        waker.wake(WakeReason::ReactiveWork {
+            surfaces: Box::from([SurfaceId::new(2)]),
+        });
+        waker.wake(WakeReason::DeviceLost);
+
+        let drained: Vec<WakeReason> = waker.drain().into();
+        assert_eq!(drained.len(), 4);
+        assert!(matches!(drained[0], WakeReason::AppWork));
+        assert_eq!(drained[1].surfaces(), [SurfaceId::new(1)]);
+        assert_eq!(drained[2].surfaces(), [SurfaceId::new(2)]);
+        assert!(matches!(drained[3], WakeReason::DeviceLost));
     }
 }

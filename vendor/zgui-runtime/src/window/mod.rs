@@ -637,6 +637,8 @@ pub struct Window {
     probed_layout_revision: Option<u64>,
     probed_style_passes: u64,
     probed_relayouts: u64,
+    /// Per-frame subphase timing & counter accumulator, reset each frame when probed.
+    probed_phases: crate::probe::FramePhaseTimings,
     /// What the last frame did, or `None` before the first frame.
     last_report: Option<crate::window::frame::FrameReport>,
     /// What the accessibility tree was last told, and what it is owed.
@@ -960,6 +962,7 @@ impl Window {
             probed_layout_revision: None,
             probed_style_passes: 0,
             probed_relayouts: 0,
+            probed_phases: crate::probe::FramePhaseTimings::default(),
             last_report: None,
             a11y: zgui_a11y::A11yBuilder::new(),
             a11y_moves: Vec::new(),

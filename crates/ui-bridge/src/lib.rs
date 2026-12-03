@@ -13,7 +13,7 @@ mod scroll;
 mod canvas;
 
 use std::{cell::{Cell, RefCell}, collections::{BTreeMap, HashMap, VecDeque}, fmt, marker::PhantomData, rc::{Rc, Weak}, sync::Arc};
-use rquickjs::{class::Trace, function::{Func, Opt}, Class, Ctx, Exception, JsLifetime, Object, Persistent, Value};
+use rquickjs::{class::Trace, function::{Func, Opt}, Class, Ctx, Exception, FromJs, JsLifetime, Object, Persistent, Value};
 use registry::{BridgeError, Handle, LargeChildrenWarning, NodeRegistry, Snapshot};
 use zgui::platform::BackgroundBlurMode;
 
@@ -549,6 +549,7 @@ pub struct UiBridge {
     events: RefCell<events::Events>,
     dnd: RefCell<dnd::DndListeners>,
     event_dispatcher: EventDispatcher,
+    event_invoker: RefCell<Option<Persistent<rquickjs::Function<'static>>>>,
     geometry: RefCell<geometry::Geometry>,
     geometry_dispatcher: GeometryDispatcher,
     focus_traps: RefCell<focus::FocusTraps>,
@@ -619,6 +620,7 @@ impl UiBridge {
                 events,
                 dnd: RefCell::new(dnd::DndListeners::default()),
                 event_dispatcher,
+                event_invoker: RefCell::new(None),
                 geometry,
                 geometry_dispatcher,
                 focus_traps,
@@ -963,6 +965,9 @@ impl UiBridge {
     }
 
     fn sync_geometry_attachment<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+        if !self.geometry.borrow().has_attachments() {
+            return Ok(());
+        }
         let changes = self.geometry.borrow().attachment_changes(&self.registry.borrow());
         for id in changes {
             // Earlier callbacks may cancel a lease or mutate the tree before this one runs.
@@ -973,6 +978,27 @@ impl UiBridge {
             }
         }
         Ok(())
+    }
+
+    /// Invokes a registered JS event callback, routing through the bridge's single
+    /// SDK event invoker adapter when installed (avoiding per-listener wrapper closures).
+    ///
+    /// # Errors
+    ///
+    /// Propagates any JavaScript exception thrown by the adapter or callback.
+    pub fn invoke_event_callback<'js>(
+        &self,
+        ctx: &Ctx<'js>,
+        callback: Persistent<rquickjs::Function<'static>>,
+        event: Object<'js>,
+    ) -> rquickjs::Result<()> {
+        let invoker = self.event_invoker.borrow().clone();
+        let callback = callback.restore(ctx)?;
+        if let Some(invoker) = invoker {
+            invoker.restore(ctx)?.call::<_, Value>((callback, event)).map(|_| ())
+        } else {
+            callback.call::<_, Value>((event,)).map(|_| ())
+        }
     }
 
     fn invoke_snapshot<'js>(
@@ -1008,16 +1034,15 @@ impl UiBridge {
         let target = self.wrap(ctx, target)?;
         let current = self.wrap(ctx, current)?;
         let (object, control) = snapshot.to_js(ctx, &target, &current)?;
-        let callback = callback.restore(ctx)?;
         let _gesture = snapshot.is_user_gesture().then(|| self.enter_user_gesture());
         let _grant_scope = GrantScopeGuard::enter(self, grant.map(|cell| (document, cell)));
         if let Some(apply) = apply {
-            let result = callback.call::<_, Value>((object,));
+            let result = self.invoke_event_callback(ctx, callback, object);
             apply(control);
-            result.map(|_| ())
+            result
         } else {
             drop(control);
-            callback.call::<_, Value>((object,)).map(|_| ())
+            self.invoke_event_callback(ctx, callback, object)
         }
     }
 
@@ -1058,6 +1083,7 @@ impl UiBridge {
         }
         self.events.borrow_mut().clear();
         self.dnd.borrow_mut().clear();
+        *self.event_invoker.borrow_mut() = None;
         self.geometry.borrow_mut().clear();
         self.scroll_locks.borrow_mut().clear();
         self.pending.borrow_mut().clear();
@@ -1207,6 +1233,130 @@ impl UiBridge {
         Ok(object)
     }
 
+    /// Fast wrapper path for freshly allocated handles that cannot have an existing JS wrapper.
+    fn wrap_fresh<'js>(&self, ctx: &Ctx<'js>, handle: Handle) -> rquickjs::Result<Object<'js>> {
+        let object = Class::instance(ctx.clone(), NativeNode { handle })?.into_inner();
+        self.wrappers.borrow_mut().insert(handle.token(), Persistent::save(ctx, object.clone()));
+        Ok(object)
+    }
+
+    fn apply_named_property<'js>(
+        self: &Rc<Self>,
+        ctx: &Ctx<'js>,
+        handle: Handle,
+        name: &str,
+        value: Value<'js>,
+    ) -> rquickjs::Result<()> {
+        self.require_turn(ctx)?;
+        if name == zgui::vocab::prop::drawing::CANVAS {
+            return canvas::bind(self, ctx, handle, value);
+        }
+        if name.starts_with("on") {
+            if !value.is_null() && !value.is_undefined() { self.require_creation(ctx)?; }
+            let native = self.registry.borrow().native(handle).map_err(|e| host_error(ctx, e))?;
+            if let Some(dnd_kind) = dnd::DndEventKind::parse(name) {
+                return self.dnd.borrow_mut().set(ctx, handle, native, dnd_kind, value);
+            }
+            return self.events.borrow_mut().set(ctx, handle, native, name, value, self.event_dispatcher.clone());
+        }
+        if let Some(relation) = properties::ScalarRelation::parse(name) {
+            let target_handle = scalar_relation_handle(ctx, name, value)?;
+            let (dom, native, target_native) = {
+                let registry = self.registry.borrow();
+                let source_native = registry.native(handle).map_err(|e| host_error(ctx, e))?;
+                if registry.is_text(handle).map_err(|e| host_error(ctx, e))? {
+                    return Err(Exception::throw_type(ctx, &format!("{name} cannot be set on a raw text node")));
+                }
+                let target_native = match target_handle {
+                    Some(target) => {
+                        let native = registry.native(target).map_err(|e| host_error(ctx, e))?;
+                        if registry.is_text(target).map_err(|e| host_error(ctx, e))? {
+                            return Err(Exception::throw_type(ctx, &format!("{name} target cannot be a raw text node")));
+                        }
+                        Some(zgui::vocab::NodeId(native.as_u64()))
+                    }
+                    None => None,
+                };
+                (registry.dom_handle(), source_native, target_native)
+            };
+            let mutation = properties::Mutation::ScalarRelation(relation, target_native);
+            let result = self.properties.borrow_mut().apply(&dom, native, handle.token(), mutation);
+            self.style_result(ctx, result)?;
+            return Ok(());
+        }
+        if let Some(relation) = properties::Relation::parse(name) {
+            if matches!(relation, properties::Relation::PopupFor) && value.is_array() {
+                return Err(Exception::throw_type(ctx, "ariaPopupFor requires a native node, null, or undefined"));
+            }
+            let limit = self.registry.borrow().node_limit();
+            let handles = relation_handles(ctx, value, limit)?;
+            let (dom, native, mutation) = {
+                let registry = self.registry.borrow();
+                let mut targets = Vec::with_capacity(handles.len());
+                for target in handles {
+                    let native = registry.native(target).map_err(|e| host_error(ctx, e))?;
+                    targets.push(zgui::vocab::NodeId(native.as_u64()));
+                }
+                (registry.dom_handle(), registry.native(handle).map_err(|e| host_error(ctx, e))?,
+                    properties::Mutation::Relation(relation, targets))
+            };
+            let result = self.properties.borrow_mut().apply(&dom, native, handle.token(), mutation);
+            self.style_result(ctx, result)?;
+            return Ok(());
+        }
+        let mutation = match properties::Mutation::parse(ctx, name, value) {
+            Ok(mutation) => mutation,
+            Err(error) if name == "style" || name == "__zguiStyle" || name == "__zguiInvariantStyle" || name.starts_with("--") => {
+                if !error.is_exception() { return Err(error); }
+                let exception = ctx.catch();
+                let message = exception.as_object().and_then(|object| object.get::<_, String>("message").ok()).unwrap_or_else(|| "invalid style value".into());
+                if !message.starts_with("STYLE_") {
+                    return Err(ctx.throw(exception));
+                }
+                self.style_result::<()>(ctx, Err(StyleDiagnostic { code: "STYLE_VALUE_INVALID", message }))?;
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        if matches!(&mutation, properties::Mutation::Attribute("src", Some(_))) {
+            self.require_creation(ctx)?;
+        }
+        if let properties::Mutation::TestId(value) = mutation {
+            return self.registry.borrow_mut().set_test_id(handle, value).map_err(|error| host_error(ctx, error));
+        }
+        if let properties::Mutation::Attribute("data-zgui-source", value) = mutation {
+            let (dom, native) = {
+                let registry = self.registry.borrow();
+                (registry.dom_handle(), registry.native(handle).map_err(|error| host_error(ctx, error))?)
+            };
+            dom.set_attribute(native, zgui::view::AttrName::new("data-zgui-source"), value.as_deref());
+            self.registry.borrow_mut().record_dev_source(handle.token(), value);
+            return Ok(());
+        }
+        let (dom, native) = {
+            let registry = self.registry.borrow();
+            if mutation.requires_editable() {
+                registry.require_editable(handle).map_err(|e| host_error(ctx, e))?;
+            }
+            if matches!(mutation, properties::Mutation::Attribute("src", _)) {
+                registry.require_image(handle).map_err(|e| host_error(ctx, e))?;
+            }
+            if matches!(mutation, properties::Mutation::Attribute("secure", _)) {
+                registry.require_field(handle).map_err(|e| host_error(ctx, e))?;
+            }
+            if matches!(mutation, properties::Mutation::Drawing(_, _)) {
+                registry.require_vector(handle).map_err(|e| host_error(ctx, e))?;
+            }
+            (registry.dom_handle(), registry.native(handle).map_err(|e| host_error(ctx, e))?)
+        };
+        let result = self.properties.borrow_mut().apply(&dom, native, handle.token(), mutation);
+        let value = self.style_result(ctx, result)?.flatten();
+        // Native editing can notify listeners; release all registry/property
+        // borrows before entering the host.
+        if let Some(value) = value { self.host.set_value(native, &value); }
+        Ok(())
+    }
+
     pub fn root<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
         let handle = self.registry.borrow().root();
         self.wrap(ctx, handle)
@@ -1254,115 +1404,50 @@ impl UiBridge {
         let weak = Rc::downgrade(self);
         api.set("setProperty", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>, name: String, value: Value<'js>, _previous: Opt<Value<'js>>| {
             let bridge = owner(&weak, &ctx)?;
-            bridge.require_turn(&ctx)?;
             let handle = node.borrow().handle;
-            if name == zgui::vocab::prop::drawing::CANVAS {
-                return canvas::bind(&bridge, &ctx, handle, value);
-            }
-            if name.starts_with("on") {
-                if !value.is_null() && !value.is_undefined() { bridge.require_creation(&ctx)?; }
-                let native = bridge.registry.borrow().native(handle).map_err(|e| host_error(&ctx, e))?;
-                if let Some(dnd_kind) = dnd::DndEventKind::parse(&name) {
-                    return bridge.dnd.borrow_mut().set(&ctx, handle, native, dnd_kind, value);
-                }
-                return bridge.events.borrow_mut().set(&ctx, handle, native, &name, value, bridge.event_dispatcher.clone());
-            }
-            if let Some(relation) = properties::ScalarRelation::parse(&name) {
-                let target_handle = scalar_relation_handle(&ctx, &name, value)?;
-                let (dom, native, target_native) = {
-                    let registry = bridge.registry.borrow();
-                    let source_native = registry.native(handle).map_err(|e| host_error(&ctx, e))?;
-                    if registry.is_text(handle).map_err(|e| host_error(&ctx, e))? {
-                        return Err(Exception::throw_type(&ctx, &format!("{name} cannot be set on a raw text node")));
-                    }
-                    let target_native = match target_handle {
-                        Some(target) => {
-                            let native = registry.native(target).map_err(|e| host_error(&ctx, e))?;
-                            if registry.is_text(target).map_err(|e| host_error(&ctx, e))? {
-                                return Err(Exception::throw_type(&ctx, &format!("{name} target cannot be a raw text node")));
-                            }
-                            Some(zgui::vocab::NodeId(native.as_u64()))
-                        }
-                        None => None,
+            bridge.apply_named_property(&ctx, handle, &name, value)
+        }))?;
+        let weak = Rc::downgrade(self);
+        api.set("setPropertyId", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>, prop_id: u32, value: Value<'js>| {
+            let bridge = owner(&weak, &ctx)?;
+            let handle = node.borrow().handle;
+            match prop_id {
+                0 | 1 => {
+                    bridge.require_turn(&ctx)?;
+                    let class_value = Option::<String>::from_js(&ctx, value)?;
+                    let (dom, native) = {
+                        let registry = bridge.registry.borrow();
+                        (registry.dom_handle(), registry.native(handle).map_err(|e| host_error(&ctx, e))?)
                     };
-                    (registry.dom_handle(), source_native, target_native)
-                };
-                let mutation = properties::Mutation::ScalarRelation(relation, target_native);
-                let result = bridge.properties.borrow_mut().apply(&dom, native, handle.token(), mutation);
-                bridge.style_result(&ctx, result)?;
-                return Ok(());
-            }
-            if let Some(relation) = properties::Relation::parse(&name) {
-                if matches!(relation, properties::Relation::PopupFor) && value.is_array() {
-                    return Err(Exception::throw_type(&ctx, "ariaPopupFor requires a native node, null, or undefined"));
+                    let key = if prop_id == 0 { "class" } else { "__zguiClass" };
+                    let result = bridge.properties.borrow_mut().apply(
+                        &dom,
+                        native,
+                        handle.token(),
+                        properties::Mutation::Class(key, class_value),
+                    );
+                    let _ = bridge.style_result(&ctx, result)?;
+                    Ok(())
                 }
-                let limit = bridge.registry.borrow().node_limit();
-                let handles = relation_handles(&ctx, value, limit)?;
-                let (dom, native, mutation) = {
-                    let registry = bridge.registry.borrow();
-                    let mut targets = Vec::with_capacity(handles.len());
-                    for target in handles {
-                        let native = registry.native(target).map_err(|e| host_error(&ctx, e))?;
-                        targets.push(zgui::vocab::NodeId(native.as_u64()));
+                39 => {
+                    bridge.require_turn(&ctx)?;
+                    canvas::bind(&bridge, &ctx, handle, value)
+                }
+                40..=51 => {
+                    bridge.require_turn(&ctx)?;
+                    if !value.is_null() && !value.is_undefined() {
+                        bridge.require_creation(&ctx)?;
                     }
-                    (registry.dom_handle(), registry.native(handle).map_err(|e| host_error(&ctx, e))?,
-                        properties::Mutation::Relation(relation, targets))
-                };
-                let result = bridge.properties.borrow_mut().apply(&dom, native, handle.token(), mutation);
-                bridge.style_result(&ctx, result)?;
-                return Ok(());
+                    let native = bridge.registry.borrow().native(handle).map_err(|e| host_error(&ctx, e))?;
+                    let name = prop_name_from_id(prop_id).expect("event prop id in 40..=51");
+                    bridge.events.borrow_mut().set(&ctx, handle, native, name, value, bridge.event_dispatcher.clone())
+                }
+                _ => {
+                    let name = prop_name_from_id(prop_id)
+                        .ok_or_else(|| Exception::throw_range(&ctx, "unsupported native property ID"))?;
+                    bridge.apply_named_property(&ctx, handle, name, value)
+                }
             }
-            let mutation = match properties::Mutation::parse(&ctx, &name, value) {
-                Ok(mutation) => mutation,
-                Err(error) if name == "style" || name == "__zguiStyle" || name == "__zguiInvariantStyle" || name.starts_with("--") => {
-                    if !error.is_exception() { return Err(error); }
-                    let exception = ctx.catch();
-                    let message = exception.as_object().and_then(|object| object.get::<_, String>("message").ok()).unwrap_or_else(|| "invalid style value".into());
-                    if !message.starts_with("STYLE_") {
-                        return Err(ctx.throw(exception));
-                    }
-                    bridge.style_result::<()>(&ctx, Err(StyleDiagnostic { code: "STYLE_VALUE_INVALID", message }))?;
-                    return Ok(());
-                }
-                Err(error) => return Err(error),
-            };
-            if matches!(&mutation, properties::Mutation::Attribute("src", Some(_))) {
-                bridge.require_creation(&ctx)?;
-            }
-            if let properties::Mutation::TestId(value) = mutation {
-                return bridge.registry.borrow_mut().set_test_id(handle, value).map_err(|error| host_error(&ctx, error));
-            }
-            if let properties::Mutation::Attribute("data-zgui-source", value) = mutation {
-                let (dom, native) = {
-                    let registry = bridge.registry.borrow();
-                    (registry.dom_handle(), registry.native(handle).map_err(|error| host_error(&ctx, error))?)
-                };
-                dom.set_attribute(native, zgui::view::AttrName::new("data-zgui-source"), value.as_deref());
-                bridge.registry.borrow_mut().record_dev_source(handle.token(), value);
-                return Ok(());
-            }
-            let (dom, native) = {
-                let registry = bridge.registry.borrow();
-                if mutation.requires_editable() {
-                    registry.require_editable(handle).map_err(|e| host_error(&ctx, e))?;
-                }
-                if matches!(mutation, properties::Mutation::Attribute("src", _)) {
-                    registry.require_image(handle).map_err(|e| host_error(&ctx, e))?;
-                }
-                if matches!(mutation, properties::Mutation::Attribute("secure", _)) {
-                    registry.require_field(handle).map_err(|e| host_error(&ctx, e))?;
-                }
-                if matches!(mutation, properties::Mutation::Drawing(_, _)) {
-                    registry.require_vector(handle).map_err(|e| host_error(&ctx, e))?;
-                }
-                (registry.dom_handle(), registry.native(handle).map_err(|e| host_error(&ctx, e))?)
-            };
-            let result = bridge.properties.borrow_mut().apply(&dom, native, handle.token(), mutation);
-            let value = bridge.style_result(&ctx, result)?.flatten();
-            // Native editing can notify listeners; release all registry/property
-            // borrows before entering the host.
-            if let Some(value) = value { bridge.host.set_value(native, &value); }
-            Ok::<(), rquickjs::Error>(())
         }))?;
         let weak = Rc::downgrade(self);
         api.set("getReducedMotion", Func::from(move |ctx: Ctx<'js>| -> rquickjs::Result<bool> {
@@ -1442,11 +1527,78 @@ impl UiBridge {
             })
         }))?;
         let weak = Rc::downgrade(self);
+        api.set("setEventInvoker", Func::from(move |ctx: Ctx<'js>, invoker: Value<'js>| -> rquickjs::Result<()> {
+            let bridge = owner(&weak, &ctx)?;
+            bridge.require_turn(&ctx)?;
+            if invoker.is_null() || invoker.is_undefined() {
+                *bridge.event_invoker.borrow_mut() = None;
+                return Ok(());
+            }
+            let func = invoker.into_function().ok_or_else(|| {
+                Exception::throw_type(&ctx, "setEventInvoker requires a Function, null, or undefined")
+            })?;
+            *bridge.event_invoker.borrow_mut() = Some(Persistent::save(&ctx, func));
+            Ok(())
+        }))?;
+        let weak = Rc::downgrade(self);
         api.set("createElement", Func::from(move |ctx: Ctx<'js>, tag: String| {
             let bridge = owner(&weak, &ctx)?;
             bridge.require_creation(&ctx)?;
             let handle = bridge.registry.borrow_mut().create_element(&tag).map_err(|e| host_error(&ctx, e))?;
-            bridge.wrap(&ctx, handle)
+            bridge.wrap_fresh(&ctx, handle)
+        }))?;
+        let weak = Rc::downgrade(self);
+        api.set("createElementId", Func::from(move |ctx: Ctx<'js>, tag_id: u8| {
+            let bridge = owner(&weak, &ctx)?;
+            bridge.require_creation(&ctx)?;
+            let handle = bridge.registry.borrow_mut().create_element_by_id(tag_id).map_err(|e| host_error(&ctx, e))?;
+            bridge.wrap_fresh(&ctx, handle)
+        }))?;
+        let weak = Rc::downgrade(self);
+        api.set("createElementWithProps", Func::from(move |ctx: Ctx<'js>, tag_id: u8, props: Object<'js>| {
+            let bridge = owner(&weak, &ctx)?;
+            bridge.require_creation(&ctx)?;
+            let handle = bridge.registry.borrow_mut().create_element_by_id(tag_id).map_err(|e| host_error(&ctx, e))?;
+            let (dom, native) = {
+                let registry = bridge.registry.borrow();
+                (registry.dom_handle(), registry.native(handle).map_err(|e| host_error(&ctx, e))?)
+            };
+            for entry in props.props::<String, Value<'js>>() {
+                let (key, value) = entry?;
+                match key.as_str() {
+                    "children" => continue,
+                    "class" | "__zguiClass" => {
+                        let class_value = Option::<String>::from_js(&ctx, value)?;
+                        let attr = if key == "class" { "class" } else { "__zguiClass" };
+                        let result = bridge.properties.borrow_mut().apply(
+                            &dom,
+                            native,
+                            handle.token(),
+                            properties::Mutation::Class(attr, class_value),
+                        );
+                        let _ = bridge.style_result(&ctx, result)?;
+                    }
+                    "onClick" | "onPointerDown" | "onPointerMove" | "onPointerUp" | "onPointerEnter"
+                    | "onPointerLeave" | "onKeyDown" | "onKeyUp" | "onFocus" | "onBlur" | "onInput"
+                    | "onChange" => {
+                        if !value.is_null() && !value.is_undefined() {
+                            bridge.require_creation(&ctx)?;
+                        }
+                        bridge.events.borrow_mut().set(
+                            &ctx,
+                            handle,
+                            native,
+                            &key,
+                            value,
+                            bridge.event_dispatcher.clone(),
+                        )?;
+                    }
+                    _ => {
+                        bridge.apply_named_property(&ctx, handle, &key, value)?;
+                    }
+                }
+            }
+            bridge.wrap_fresh(&ctx, handle)
         }))?;
         let weak = Rc::downgrade(self);
         api.set("createPortal", Func::from(move |ctx: Ctx<'js>, layer: String| {
@@ -1454,14 +1606,14 @@ impl UiBridge {
             bridge.require_creation(&ctx)?;
             let layer = overlay_layer(&ctx, &layer)?;
             let handle = bridge.registry.borrow_mut().create_portal(layer).map_err(|e| host_error(&ctx, e))?;
-            bridge.wrap(&ctx, handle)
+            bridge.wrap_fresh(&ctx, handle)
         }))?;
         let weak = Rc::downgrade(self);
         api.set("createTextNode", Func::from(move |ctx: Ctx<'js>, text: String| {
             let bridge = owner(&weak, &ctx)?;
             bridge.require_creation(&ctx)?;
             let handle = bridge.registry.borrow_mut().create_text(&text).map_err(|e| host_error(&ctx, e))?;
-            bridge.wrap(&ctx, handle)
+            bridge.wrap_fresh(&ctx, handle)
         }))?;
         let weak = Rc::downgrade(self);
         api.set("replaceText", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>, text: String| {
@@ -2164,6 +2316,65 @@ fn relation_handles<'js>(ctx: &Ctx<'js>, value: Value<'js>, limit: usize) -> rqu
     Ok(vec![node(ctx, value)?])
 }
 
+/// Compact integer table for high-frequency native properties, matching `PROP_IDS` in `@hewel/zgui/renderer`.
+fn prop_name_from_id(id: u32) -> Option<&'static str> {
+    Some(match id {
+        0 => "class",
+        1 => "__zguiClass",
+        2 => "style",
+        3 => "__zguiStyle",
+        4 => "__zguiInvariantStyle",
+        5 => "id",
+        6 => "testId",
+        7 => "title",
+        8 => "tabIndex",
+        9 => "disabled",
+        10 => "inert",
+        11 => "readOnly",
+        12 => "value",
+        13 => "defaultValue",
+        14 => "placeholder",
+        15 => "secure",
+        16 => "role",
+        17 => "ariaLabel",
+        18 => "ariaDescription",
+        19 => "ariaHidden",
+        20 => "ariaModal",
+        21 => "ariaBusy",
+        22 => "ariaLive",
+        23 => "ariaSort",
+        24 => "ariaCurrent",
+        25 => "ariaHasPopup",
+        26 => "ariaLevel",
+        27 => "ariaKeyShortcuts",
+        28 => "checked",
+        29 => "expanded",
+        30 => "selected",
+        31 => "open",
+        32 => "invalid",
+        33 => "required",
+        34 => "orientation",
+        35 => "src",
+        36 => zgui::vocab::prop::drawing::PATHS,
+        37 => zgui::vocab::prop::drawing::VIEW_BOX,
+        38 => zgui::vocab::prop::drawing::DOCUMENT,
+        39 => zgui::vocab::prop::drawing::CANVAS,
+        40 => "onClick",
+        41 => "onPointerDown",
+        42 => "onPointerMove",
+        43 => "onPointerUp",
+        44 => "onPointerEnter",
+        45 => "onPointerLeave",
+        46 => "onKeyDown",
+        47 => "onKeyUp",
+        48 => "onFocus",
+        49 => "onBlur",
+        50 => "onInput",
+        51 => "onChange",
+        _ => return None,
+    })
+}
+
 fn owner(weak: &Weak<UiBridge>, ctx: &Ctx<'_>) -> rquickjs::Result<Rc<UiBridge>> {
     weak.upgrade().ok_or_else(|| Exception::throw_reference(ctx, "native session no longer exists"))
 }
@@ -2410,5 +2621,68 @@ mod group_tests {
         );
 
         group.dispose();
+    }
+
+    #[test]
+    fn integer_ids_and_binary_canvas_fast_paths() {
+        use std::rc::Rc;
+        use js_runtime::{JsRuntime, RuntimeLimits};
+        use zgui::view::{DocumentId, Dom as _, DomHandle, ElementName, HostHandle, stub::{StubDom, StubHost}};
+
+        let mut engine = JsRuntime::new(RuntimeLimits::default()).expect("js runtime");
+        let dom = Rc::new(StubDom::new(DocumentId::new(1).expect("doc id")));
+        let root = dom.create_element(ElementName::new("box"));
+        let bridge = UiBridge::new(
+            NodeRegistry::new(DomHandle::from_rc(Rc::clone(&dom) as Rc<dyn zgui::view::Dom>), root, 1, 1, 64),
+            HostHandle::from_rc(Rc::new(StubHost::default())),
+            HostPort::queued(),
+        );
+        engine
+            .with_context(|ctx| {
+                bridge.install(&ctx)?;
+                ctx.globals().set("root", bridge.root(&ctx)?)
+            })
+            .expect("install");
+
+        let out = bridge
+            .run_turn(engine.turn(), |_turn, js| {
+                js.evaluate_script(
+                    r#"
+                    const row = __zgui.createElementId(1);
+                    __zgui.insertNode(root, row, null);
+                    __zgui.setPropertyId(row, 0, "item-row");
+                    __zgui.setPropertyId(row, 9, true);
+                    const vec = __zgui.createElementId(11);
+                    __zgui.insertNode(row, vec, null);
+                    const scene = __zgui.createCanvasScene();
+                    __zgui.setPropertyId(vec, 39, scene);
+                    // Build a minimal ZCV1 binary buffer: 1 filled rect (10, 20, 30, 40) RGBA(255,0,128,255)
+                    const buf = new Uint8Array(8 + 2 + 16 + 5);
+                    const dv = new DataView(buf.buffer);
+                    buf.set([0x5a, 0x43, 0x56, 0x31], 0);
+                    dv.setUint32(4, 1, true);
+                    buf[8] = 0; // rect
+                    buf[9] = 1; // has_fill
+                    dv.setFloat32(10, 10, true);
+                    dv.setFloat32(14, 20, true);
+                    dv.setFloat32(18, 30, true);
+                    dv.setFloat32(22, 40, true);
+                    buf[26] = 0; // solid brush
+                    buf.set([255, 0, 128, 255], 27);
+                    scene.update(buf, new Float32Array([1, 0, 0, 1, 5, 6]));
+                    let badId = false;
+                    try { __zgui.setPropertyId(row, 999, "x"); } catch { badId = true; }
+                    let badMagic = false;
+                    try { scene.update(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 0])); } catch { badMagic = true; }
+                    scene.dispose();
+                    `${badId}:${badMagic}`
+                    "#,
+                )
+            })
+            .expect("script ok");
+        assert_eq!(out, "true:true");
+        let row_native = dom.children(root)[0];
+        assert_eq!(dom.classes(row_native), vec!["item-row"]);
+        bridge.dispose();
     }
 }

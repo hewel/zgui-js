@@ -770,6 +770,11 @@ impl LayoutStore {
         self.boxes_of_node.get(node).map_or(&[], |list| &list[..])
     }
 
+    /// Every distinct computed style currently held by at least one live box.
+    pub fn live_styles(&self) -> impl Iterator<Item = &ComputedStyle> {
+        self.styles.iter_styles()
+    }
+
     /// Walks every live box, in no particular order.
     pub fn keys(&self) -> Vec<BoxKey> {
         self.structure().keys()

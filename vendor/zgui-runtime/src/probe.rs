@@ -39,20 +39,48 @@
 
 use crate::window::Window;
 
-/// Wall-time phase durations in microseconds for one probed frame.
+/// Wall-time phase durations in microseconds and frame-level work counters for one probed frame.
 ///
 /// Populated only when a [`FrameProbe`] is installed on the window; zero-cost
 /// in non-probed production frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FramePhaseTimings {
-    /// Stylo cascade/restyle phase duration in microseconds.
+    /// Stylo cascade/restyle phase duration in microseconds (accumulated across passes in frame).
     pub style_us: u64,
-    /// Taffy + Parley box-building and layout phase duration in microseconds.
+    /// Aggregate box-building, imperative updates, layout, and fragment composition duration in microseconds.
     pub layout_us: u64,
-    /// Vello scene emit and GPU draw submission duration in microseconds.
+    /// Aggregate paint emit, resource upload, and GPU draw submission duration in microseconds.
     pub paint_us: u64,
-    /// End-to-end frame duration in microseconds.
+    /// End-to-end native frame duration in microseconds (stopping before `FrameProbe::frame_ended`).
     pub total_us: u64,
+    /// Subphase: box tree patch/build/retext duration across all passes in this frame.
+    pub boxes_us: u64,
+    /// Subphase: Taffy/Parley measure & arrange duration across all passes in this frame.
+    pub measure_us: u64,
+    /// Subphase: fragment diff & hit-index composition duration across all passes in this frame.
+    pub fragments_us: u64,
+    /// Subphase: damage expansion, `Painter::emit`, and scene finish duration in microseconds.
+    pub paint_emit_us: u64,
+    /// Subphase: atlas/texture upload flush duration in microseconds.
+    pub upload_us: u64,
+    /// Subphase: `Renderer::draw` CPU submission duration in microseconds (not GPU completion time).
+    pub draw_us: u64,
+    /// Subphase: native accessibility mark drain and delta publish duration in microseconds.
+    pub a11y_us: u64,
+    /// Number of layout passes in this frame that actually measured/arranged boxes.
+    pub relaid_out_passes: u32,
+    /// Number of layout passes in this frame served by the held-layout path.
+    pub held_layout_passes: u32,
+    /// Number of fragment diff passes served by the fast `repaint_only` walk.
+    pub repaint_only_served: u32,
+    /// Number of fragment diff passes that fell back to the ordinary dirty-aware walk.
+    pub repaint_only_fallback: u32,
+    /// Device pixels redrawn inside damage rectangles when presented (0 otherwise).
+    pub damage_px: u64,
+    /// Bytes copied to the device during draw when presented (0 otherwise).
+    pub bytes_uploaded: u64,
+    /// Draw calls issued when presented (0 otherwise).
+    pub draw_calls: u32,
 }
 
 /// Read-only evidence about one completed native frame.

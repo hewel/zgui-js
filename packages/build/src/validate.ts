@@ -100,6 +100,7 @@ const workerDisallowedGlobals = new Set([
 const workerGlobals = new Set([
   ...[...globals].filter(name => !workerDisallowedGlobals.has(name)),
   "postMessage",
+  "postImagePixels",
   "self",
 ]);
 
@@ -475,6 +476,9 @@ export function validateWorkerImport(specifier: string): void {
     throw new Error(`Compute worker cannot import CSS module: ${specifier}`);
   }
   validateImport(specifier);
+  if (specifier === "@hewel/zgui/canvas-buffer") {
+    return;
+  }
   if (
     /^@hewel\/zgui(?:$|\/|-services(?:$|\/))/.test(specifier) ||
     /^solid-js(?:$|\/)/.test(specifier) ||

@@ -429,6 +429,28 @@ impl NodeRegistry {
         Ok(self.register(native, kind))
     }
 
+    /// Integer tag-ID fast path avoiding per-call JS-to-Rust tag string allocation.
+    pub fn create_element_by_id(&mut self, tag_id: u8) -> Result<Handle, BridgeError> {
+        self.check_allocation()?;
+        let (kind, tag) = match tag_id {
+            0 => (Kind::Box, "box"),
+            1 => (Kind::Row, "row"),
+            2 => (Kind::Column, "column"),
+            3 => (Kind::Stack, "stack"),
+            4 => (Kind::TextElement, "text"),
+            5 => (Kind::Label, "label"),
+            6 => (Kind::Scroll, "scroll"),
+            7 => (Kind::Control, "control"),
+            8 => (Kind::Field, "field"),
+            9 => (Kind::Editor, "editor"),
+            10 => (Kind::Image, "image"),
+            11 => (Kind::Vector, "vector"),
+            _ => return Err(BridgeError::UnsupportedTag(format!("#{tag_id}"))),
+        };
+        let native = self.dom.create_element(ElementName::new(tag));
+        Ok(self.register(native, kind))
+    }
+
     pub fn create_portal(&mut self, layer: OverlayLayer) -> Result<Handle, BridgeError> {
         self.check_allocation()?;
         let parking = match self.portal_parking {

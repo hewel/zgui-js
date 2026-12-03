@@ -91,14 +91,109 @@ const createNativeRenderer = createRenderer as (
   },
 ) => NativeRenderer;
 
-function setNativeProperty(
+const TAG_IDS: Record<string, number | undefined> = Object.assign(Object.create(null), {
+  box: 0,
+  row: 1,
+  column: 2,
+  stack: 3,
+  text: 4,
+  label: 5,
+  scroll: 6,
+  control: 7,
+  field: 8,
+  editor: 9,
+  image: 10,
+  vector: 11,
+});
+
+const PROP_IDS: Record<string, number | undefined> = Object.assign(Object.create(null), {
+  class: 0,
+  __zguiClass: 1,
+  style: 2,
+  __zguiStyle: 3,
+  __zguiInvariantStyle: 4,
+  id: 5,
+  testId: 6,
+  title: 7,
+  tabIndex: 8,
+  disabled: 9,
+  inert: 10,
+  readOnly: 11,
+  value: 12,
+  defaultValue: 13,
+  placeholder: 14,
+  secure: 15,
+  role: 16,
+  ariaLabel: 17,
+  ariaDescription: 18,
+  ariaHidden: 19,
+  ariaModal: 20,
+  ariaBusy: 21,
+  ariaLive: 22,
+  ariaSort: 23,
+  ariaCurrent: 24,
+  ariaHasPopup: 25,
+  ariaLevel: 26,
+  ariaKeyShortcuts: 27,
+  checked: 28,
+  expanded: 29,
+  selected: 30,
+  open: 31,
+  invalid: 32,
+  required: 33,
+  orientation: 34,
+  src: 35,
+  d: 36,
+  viewBox: 37,
+  svg: 38,
+  canvas: 39,
+  onClick: 40,
+  onPointerDown: 41,
+  onPointerMove: 42,
+  onPointerUp: 43,
+  onPointerEnter: 44,
+  onPointerLeave: 45,
+  onKeyDown: 46,
+  onKeyUp: 47,
+  onFocus: 48,
+  onBlur: 49,
+  onInput: 50,
+  onChange: 51,
+});
+
+const wiredEventInvokers = new WeakSet<UiBridge>();
+
+function ensureEventInvoker(bridge: UiBridge): boolean {
+  if (bridge.setEventInvoker === undefined) {
+    return false;
+  }
+  if (!wiredEventInvokers.has(bridge)) {
+    bridge.setEventInvoker((callback, event) => withCallbackBridge(bridge, () => callback(event)));
+    wiredEventInvokers.add(bridge);
+  }
+  return true;
+}
+
+function setNativePropertyOn(
+  bridge: UiBridge,
   node: NativeNode,
   name: string,
   value: unknown,
   previous?: unknown,
 ): void {
-  const bridge = bridgeFor(node);
-  if (name.startsWith("on") && typeof value === "function") {
+  const propId = PROP_IDS[name];
+  if (propId !== undefined) {
+    if (propId >= 40 && typeof value === "function" && !ensureEventInvoker(bridge)) {
+      const callback = value as (this: unknown, event: unknown) => unknown;
+      value = function (this: unknown, event: unknown) {
+        return withCallbackBridge(bridge, () => callback.call(this, event));
+      };
+    }
+    if (bridge.setPropertyId !== undefined) {
+      bridge.setPropertyId(node, propId, value);
+      return;
+    }
+  } else if (name.startsWith("on") && typeof value === "function" && !ensureEventInvoker(bridge)) {
     const callback = value as (this: unknown, event: unknown) => unknown;
     value = function (this: unknown, event: unknown) {
       return withCallbackBridge(bridge, () => callback.call(this, event));
@@ -107,14 +202,36 @@ function setNativeProperty(
   bridge.setProperty(node, name, value, previous);
 }
 
+function setNativeProperty(
+  node: NativeNode,
+  name: string,
+  value: unknown,
+  previous?: unknown,
+): void {
+  setNativePropertyOn(bridgeFor(node), node, name, value, previous);
+}
+
 // Resolve the bridge at invocation, so module preflight never allocates native nodes.
 const renderer = createNativeRenderer({
   createElement: (tag, staticProps) => {
     const bridge = bridgeFor();
-    const node = rememberBridge(bridge.createElement(tag), bridge);
+    const tagId = TAG_IDS[tag];
+    if (
+      staticProps !== undefined &&
+      tagId !== undefined &&
+      bridge.createElementWithProps !== undefined &&
+      ensureEventInvoker(bridge)
+    ) {
+      return rememberBridge(bridge.createElementWithProps(tagId, staticProps), bridge);
+    }
+    const raw =
+      tagId !== undefined && bridge.createElementId !== undefined
+        ? bridge.createElementId(tagId)
+        : bridge.createElement(tag);
+    const node = rememberBridge(raw, bridge);
     if (staticProps) {
       for (const key of Object.keys(staticProps)) {
-        if (key !== "children") setNativeProperty(node, key, staticProps[key]);
+        if (key !== "children") setNativePropertyOn(bridge, node, key, staticProps[key]);
       }
     }
     return node;

@@ -178,10 +178,66 @@ impl SessionModule {
 
 type TeardownReporter = Rc<dyn Fn(&ResourceCounts)>;
 
+/// Maximum consecutive soft-yielded checkpoints that may defer strict rejection checks
+/// while queued Promise jobs remain pending, preventing both premature faults and
+/// unbounded rejection deferral via infinite Promise chains.
+const MAX_DEFERRED_STRICT_REJECTION_SLICES: u8 = 8;
+
+/// Dual admission strategy for `Session::checkpoint`:
+/// live runs bound macro-work admission with a wall-clock soft slice (checked only
+/// between complete steps, never passed to QuickJS as an interrupt deadline) plus a
+/// bounded microtask tail, while virtual-time preview yields on fixed work-unit quotas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckpointAdmission {
+    Live {
+        macro_slice: Duration,
+        microtask_tail: Duration,
+    },
+    Deterministic {
+        max_macro_steps: usize,
+    },
+}
+
+impl CheckpointAdmission {
+    pub(crate) fn live_default() -> Self {
+        if cfg!(debug_assertions) {
+            Self::Live {
+                macro_slice: Duration::from_millis(12),
+                microtask_tail: Duration::from_millis(6),
+            }
+        } else {
+            Self::Live {
+                macro_slice: Duration::from_millis(6),
+                microtask_tail: Duration::from_millis(3),
+            }
+        }
+    }
+
+    pub(crate) fn deterministic_default() -> Self {
+        Self::Deterministic {
+            max_macro_steps: 192,
+        }
+    }
+}
+
+/// Cumulative checkpoint pacing telemetry split between out-of-frame and in-frame turns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CheckpointTelemetry {
+    pub out_of_frame_count: u64,
+    pub in_frame_count: u64,
+    pub out_of_frame_total_us: u64,
+    pub in_frame_total_us: u64,
+    pub max_step_us: u64,
+    pub soft_yields: u64,
+    pub tail_overflows: u64,
+}
+
 /// Execution and provider policy is fixed before the application module is evaluated.
 #[derive(Clone)]
 pub(crate) struct SessionPolicy {
     limits: RuntimeLimits,
+    checkpoint_admission: CheckpointAdmission,
     memory_limit_override: Option<usize>,
     stack_limit_override: Option<usize>,
     deadline: Option<Rc<Cell<Instant>>>,
@@ -211,6 +267,7 @@ impl SessionPolicy {
     pub(crate) fn live(executor: host_services::Executor) -> Self {
         Self {
             limits: RuntimeLimits::default(),
+            checkpoint_admission: CheckpointAdmission::live_default(),
             memory_limit_override: None,
             stack_limit_override: None,
             deadline: None,
@@ -252,8 +309,14 @@ impl SessionPolicy {
         environment: Rc<Environment>,
         fixtures: Rc<crate::assets::fixture::FixtureRuntime>,
     ) -> Self {
+        let checkpoint_admission = if environment.is_virtual() {
+            CheckpointAdmission::deterministic_default()
+        } else {
+            CheckpointAdmission::live_default()
+        };
         Self {
             limits,
+            checkpoint_admission,
             memory_limit_override: None,
             stack_limit_override: None,
             deadline,
@@ -326,6 +389,12 @@ impl SessionPolicy {
     pub(crate) fn with_stack_limit_bytes(mut self, stack_limit_bytes: usize) -> Self {
         self.stack_limit_override = Some(stack_limit_bytes);
         self.limits.stack_limit_bytes = stack_limit_bytes;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_checkpoint_admission(mut self, admission: CheckpointAdmission) -> Self {
+        self.checkpoint_admission = admission;
         self
     }
 
@@ -683,6 +752,8 @@ pub(crate) struct Session {
     background_blur_mode: Cell<BackgroundBlurMode>,
     checkpoint_cursor: Cell<usize>,
     phase0_cursor: Cell<bool>,
+    checkpoint_telemetry: Cell<CheckpointTelemetry>,
+    deferred_strict_rejection_slices: Cell<u8>,
     waker: Arc<dyn Waker>,
     notifications_after: Cell<u32>,
 }
@@ -1042,6 +1113,8 @@ impl Session {
                 background_blur_mode: Cell::new(BackgroundBlurMode::None),
                 checkpoint_cursor: Cell::new(0),
                 phase0_cursor: Cell::new(false),
+                checkpoint_telemetry: Cell::new(CheckpointTelemetry::default()),
+                deferred_strict_rejection_slices: Cell::new(0),
                 waker,
                 notifications_after: Cell::new(0),
             }
@@ -1978,18 +2051,34 @@ impl Session {
                 .deliverable_work(engine.is_job_pending())
                 .unwrap_or(true);
         if needs_wake {
-            self.wake_owner();
+            // Wake the owner loop to run `checkpoint()` without forcing an unconditional
+            // `ReactiveWork` redraw: if this input dispatch ran inside a frame's `drain_input`,
+            // the enclosing frame's `binding.checkpoint()` will already drain queued Solid
+            // microtasks before paint; only remaining work found by `SessionHost::checkpoint`
+            // requests another frame.
+            self.waker.wake(WakeReason::AppWork);
         }
         DispatchOutcome::Executed
     }
 
     pub(crate) fn checkpoint(&self) -> Result<bool> {
-        let result = self.checkpoint_inner();
+        let result = self.checkpoint_inner(false);
         self.mark_reported(result)
     }
 
-    fn checkpoint_inner(&self) -> Result<bool> {
-        let result = self.checkpoint_work();
+    pub(crate) fn checkpoint_telemetry(&self) -> CheckpointTelemetry {
+        self.checkpoint_telemetry.get()
+    }
+
+    pub(crate) fn checkpoint_admission_mode(&self) -> &'static str {
+        match self.policy.checkpoint_admission {
+            CheckpointAdmission::Live { .. } => "live-wall-budget",
+            CheckpointAdmission::Deterministic { .. } => "deterministic-fixed-quota",
+        }
+    }
+
+    fn checkpoint_inner(&self, in_frame: bool) -> Result<bool> {
+        let result = self.checkpoint_work(in_frame);
         // A native provider guard can throw during any job/event entry. Preserve
         // its typed contract failure even when that entry returned a JS exception.
         let result = self.check_contract().and(result);
@@ -2028,7 +2117,7 @@ impl Session {
         self.work.offer_control(inbound);
     }
 
-    fn checkpoint_work(&self) -> Result<bool> {
+    fn checkpoint_work(&self, in_frame: bool) -> Result<bool> {
         if let Some(error) = self.fault.borrow_mut().take() {
             return Err(error);
         }
@@ -2044,8 +2133,9 @@ impl Session {
         let Some(engine) = engine.as_mut() else {
             return Ok(false);
         };
-        let end = self.deadline(Instant::now() + engine.limits().job_timeout);
-        if Instant::now() >= end {
+        let started = Instant::now();
+        let hard_end = self.deadline(started + engine.limits().job_timeout);
+        if started >= hard_end {
             return Err(js_runtime::Diagnostic {
                 kind: js_runtime::DiagnosticKind::BudgetExceeded,
                 phase: "checkpoint",
@@ -2060,21 +2150,45 @@ impl Session {
         let mut worked = self.frame_streams().take_changed();
         let mut remaining = [32, 32, 32, max_jobs, 32, 16, 16, 16];
         let mut idle_phases = 0usize;
-        // Interleave work classes and preserve the next class across deadlines.
+        let mut steps_run = 0usize;
+        let mut macro_steps = 0usize;
+        let mut max_step_us = 0u64;
+        let admission = self.policy.checkpoint_admission;
+        let soft_macro_end = match admission {
+            CheckpointAdmission::Live { macro_slice, .. } => hard_end.min(started + macro_slice),
+            CheckpointAdmission::Deterministic { .. } => hard_end,
+        };
+        // Interleave work classes and preserve the next class across slices.
         // Ready native work, network floods, and workers must not starve timers or promise jobs.
         // Do not permanently zero an empty phase's budget mid-checkpoint: a later phase (such as
-        // a rAF or timer callback) can enqueue JS microtasks or notifications that must drain in
+        // a rAF or timer callback) can enqueue JS microtasks or notifications that can drain in
         // this same checkpoint before paint instead of spilling into a spurious extra frame.
-        while Instant::now() < end
-            && idle_phases < remaining.len()
-            && remaining.iter().any(|&count| count != 0)
-        {
+        // Soft admission targets are checked only between complete steps and are never passed to
+        // QuickJS as interrupt deadlines.
+        while idle_phases < remaining.len() && remaining.iter().any(|&count| count != 0) {
+            let now = Instant::now();
+            if now >= hard_end {
+                break;
+            }
+            match admission {
+                CheckpointAdmission::Live { .. } => {
+                    if steps_run > 0 && now >= soft_macro_end {
+                        break;
+                    }
+                }
+                CheckpointAdmission::Deterministic { max_macro_steps } => {
+                    if macro_steps >= max_macro_steps {
+                        break;
+                    }
+                }
+            }
             let phase = self.checkpoint_cursor.get();
             self.checkpoint_cursor.set((phase + 1) % remaining.len());
             if remaining[phase] == 0 {
                 idle_phases += 1;
                 continue;
             }
+            let step_start = Instant::now();
             let attempted = match phase {
                 0 => {
                     let activation_ready = self.activation.has_ready();
@@ -2208,11 +2322,80 @@ impl Session {
                 }
             };
             if attempted {
+                let step_us = step_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                max_step_us = max_step_us.max(step_us);
                 worked = true;
+                steps_run += 1;
+                if phase != 3 {
+                    macro_steps += 1;
+                }
                 remaining[phase] -= 1;
                 idle_phases = 0;
             } else {
                 idle_phases += 1;
+            }
+        }
+        // Bounded microtask tail: after soft macro-work admission stops, drain queued Promise/Solid
+        // jobs within the remaining shared `max_jobs_per_pump` quota to reduce extra frames without
+        // passing the soft tail deadline as an engine interrupt.
+        let mut soft_yielded = false;
+        let mut tail_overflow = false;
+        match admission {
+            CheckpointAdmission::Live { microtask_tail, .. } => {
+                let now = Instant::now();
+                let hit_soft = steps_run > 0 && now >= soft_macro_end && now < hard_end;
+                if hit_soft {
+                    soft_yielded = true;
+                    if remaining[3] > 0 && engine.is_job_pending() {
+                        let tail_end = hard_end.min(now + microtask_tail);
+                        while Instant::now() < tail_end
+                            && remaining[3] > 0
+                            && engine.is_job_pending()
+                        {
+                            let step_start = Instant::now();
+                            let job_budget = engine.limits().job_timeout;
+                            let ran = self
+                                .bridges
+                                .run(engine.turn(), |js| js.execute_job(job_budget))
+                                .map_err(|error| self.diagnostic(error))?;
+                            if !ran {
+                                break;
+                            }
+                            let step_us =
+                                step_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                            max_step_us = max_step_us.max(step_us);
+                            worked = true;
+                            remaining[3] -= 1;
+                        }
+                        if engine.is_job_pending() {
+                            tail_overflow = true;
+                        }
+                    }
+                }
+            }
+            CheckpointAdmission::Deterministic { max_macro_steps } => {
+                if macro_steps >= max_macro_steps {
+                    soft_yielded = true;
+                    while Instant::now() < hard_end && remaining[3] > 0 && engine.is_job_pending() {
+                        let step_start = Instant::now();
+                        let job_budget = engine.limits().job_timeout;
+                        let ran = self
+                            .bridges
+                            .run(engine.turn(), |js| js.execute_job(job_budget))
+                            .map_err(|error| self.diagnostic(error))?;
+                        if !ran {
+                            break;
+                        }
+                        let step_us =
+                            step_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                        max_step_us = max_step_us.max(step_us);
+                        worked = true;
+                        remaining[3] -= 1;
+                    }
+                    if engine.is_job_pending() {
+                        tail_overflow = true;
+                    }
+                }
             }
         }
         let policy = if self.strict_rejections() {
@@ -2220,23 +2403,34 @@ impl Session {
         } else {
             RejectionPolicy::Log
         };
-        let drain = engine
-            .drain_rejections(policy)
-            .map_err(|error| self.diagnostic(error))?;
-        worked |= !drain.updates.is_empty();
-        if policy == RejectionPolicy::Log {
-            if drain.dropped_rejections != 0 {
-                eprintln!(
-                    "promise-rejection: evicted={} (tracking limit)",
-                    drain.dropped_rejections
-                );
-            }
-            for rejection in drain.updates {
-                let diagnostic = self.diagnostic(rejection.diagnostic);
-                eprintln!(
-                    "promise-rejection: id={} handled={} {diagnostic}",
-                    rejection.id, rejection.handled
-                );
+        let jobs_pending = engine.is_job_pending();
+        let defer_strict_rejections = policy == RejectionPolicy::Strict
+            && soft_yielded
+            && jobs_pending
+            && self.deferred_strict_rejection_slices.get() < MAX_DEFERRED_STRICT_REJECTION_SLICES;
+        if defer_strict_rejections {
+            self.deferred_strict_rejection_slices
+                .set(self.deferred_strict_rejection_slices.get() + 1);
+        } else {
+            self.deferred_strict_rejection_slices.set(0);
+            let drain = engine
+                .drain_rejections(policy)
+                .map_err(|error| self.diagnostic(error))?;
+            worked |= !drain.updates.is_empty();
+            if policy == RejectionPolicy::Log {
+                if drain.dropped_rejections != 0 {
+                    eprintln!(
+                        "promise-rejection: evicted={} (tracking limit)",
+                        drain.dropped_rejections
+                    );
+                }
+                for rejection in drain.updates {
+                    let diagnostic = self.diagnostic(rejection.diagnostic);
+                    eprintln!(
+                        "promise-rejection: id={} handled={} {diagnostic}",
+                        rejection.id, rejection.handled
+                    );
+                }
             }
         }
         self.check_contract()?;
@@ -2244,9 +2438,28 @@ impl Session {
         if !jobs_pending {
             self.shell.clear_cleanup_jobs_pending();
         }
-        if self.deliverable_work(jobs_pending)? {
+        let has_more = self.deliverable_work(jobs_pending)?;
+        if has_more {
             self.wake_owner();
         }
+        let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        let mut telemetry = self.checkpoint_telemetry.get();
+        if in_frame {
+            telemetry.in_frame_count = telemetry.in_frame_count.saturating_add(1);
+            telemetry.in_frame_total_us = telemetry.in_frame_total_us.saturating_add(elapsed_us);
+        } else {
+            telemetry.out_of_frame_count = telemetry.out_of_frame_count.saturating_add(1);
+            telemetry.out_of_frame_total_us =
+                telemetry.out_of_frame_total_us.saturating_add(elapsed_us);
+        }
+        telemetry.max_step_us = telemetry.max_step_us.max(max_step_us);
+        if soft_yielded && has_more {
+            telemetry.soft_yields = telemetry.soft_yields.saturating_add(1);
+        }
+        if tail_overflow {
+            telemetry.tail_overflows = telemetry.tail_overflows.saturating_add(1);
+        }
+        self.checkpoint_telemetry.set(telemetry);
         if worked {
             self.record_dev_warnings(engine);
         }
@@ -2291,7 +2504,7 @@ impl Session {
             return;
         }
         if let Err(error) = self
-            .checkpoint_inner()
+            .checkpoint_inner(true)
             .and_then(|_| self.reconcile_inert_drags())
         {
             *self.fault.borrow_mut() = Some(error);
@@ -2648,16 +2861,36 @@ impl Session {
         }
         let layout = window.layout().borrow();
         let mut missing = std::collections::BTreeSet::new();
-        for node in owned.bridge.snapshot(100_000).nodes {
-            let Some(key) = zgui_view_dom::id::to_document(node.native) else {
+        let mut seen_fonts: Vec<usize> = Vec::new();
+        for style in layout.live_styles() {
+            let font = style.get_font();
+            let font_ptr = std::ptr::from_ref(font) as usize;
+            if seen_fonts.contains(&font_ptr) {
                 continue;
-            };
-            for box_id in layout.boxes_of(key) {
-                let Some(node) = layout.get(*box_id) else {
-                    continue;
-                };
-                let entries = zgui_text_style::lower::font::family(node.style.get_font());
-                if self.policy.strict_rejections {
+            }
+            seen_fonts.push(font_ptr);
+            let entries = zgui_text_style::lower::font::family(font);
+            if self.policy.strict_rejections {
+                for family in entries.entries() {
+                    if let zgui_text_style::FamilyName::Named(name) = family {
+                        let name = name.as_str();
+                        if !is_css_generic_font_family(name)
+                            && !owned.region.fonts.contains_family(name)
+                        {
+                            missing.insert(name.to_owned());
+                        }
+                    }
+                }
+            } else {
+                let resolves_cleanly = entries.entries().iter().any(|family| match family {
+                    zgui_text_style::FamilyName::Generic(_) => true,
+                    zgui_text_style::FamilyName::Named(name) => {
+                        let name = name.as_str();
+                        is_css_generic_font_family(name)
+                            || owned.region.fonts.contains_family(name)
+                    }
+                });
+                if !resolves_cleanly {
                     for family in entries.entries() {
                         if let zgui_text_style::FamilyName::Named(name) = family {
                             let name = name.as_str();
@@ -2665,27 +2898,6 @@ impl Session {
                                 && !owned.region.fonts.contains_family(name)
                             {
                                 missing.insert(name.to_owned());
-                            }
-                        }
-                    }
-                } else {
-                    let resolves_cleanly = entries.entries().iter().any(|family| match family {
-                        zgui_text_style::FamilyName::Generic(_) => true,
-                        zgui_text_style::FamilyName::Named(name) => {
-                            let name = name.as_str();
-                            is_css_generic_font_family(name)
-                                || owned.region.fonts.contains_family(name)
-                        }
-                    });
-                    if !resolves_cleanly {
-                        for family in entries.entries() {
-                            if let zgui_text_style::FamilyName::Named(name) = family {
-                                let name = name.as_str();
-                                if !is_css_generic_font_family(name)
-                                    && !owned.region.fonts.contains_family(name)
-                                {
-                                    missing.insert(name.to_owned());
-                                }
                             }
                         }
                     }

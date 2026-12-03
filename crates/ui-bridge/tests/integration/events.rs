@@ -434,3 +434,67 @@ fn reentrant_busy_faulted_and_overflow_dispatch_enforce_queue_and_lifecycle_boun
     assert_eq!(q.backend.handler_count(), 0);
     assert_eq!(q.bridge.has_queued_notifications(), Err(QueueOverflow));
 }
+
+#[test]
+fn batched_create_element_with_props_and_event_invoker_preserve_semantics() {
+    let sync = SyncFixture::synchronous(12, 100);
+    sync.script(r#"
+        globalThis.invoked = [];
+        let badType = false;
+        try { __zgui.setEventInvoker(42); } catch (e) { badType = e instanceof TypeError; }
+        if (!badType) throw Error('expected TypeError for invalid event invoker');
+
+        __zgui.setEventInvoker((fn, event) => {
+            invoked.push('wrap:' + event.type);
+            fn(event);
+            invoked.push('after:' + event.type);
+        });
+
+        const btn = __zgui.createElementWithProps(0, {
+            class: 'primary active',
+            'data-role': 'row',
+            children: 'ignored-by-host',
+            onClick: e => {
+                invoked.push('click:' + e.type);
+                e.preventDefault();
+                e.stopPropagation();
+            },
+        });
+        __zgui.insertNode(root, btn, null);
+
+        // Also test clearing the invoker restores direct callback dispatch.
+        globalThis.btnNode = btn;
+        'ready'
+    "#);
+
+    let btn = sync.backend.children(sync.mount)[0];
+    assert_eq!(
+        sync.backend.classes(btn),
+        vec!["primary", "active"],
+        "createElementWithProps must apply space-separated class list"
+    );
+    assert_eq!(
+        sync.backend.attribute(btn, zgui::view::AttrName::new("data-role")).as_deref(),
+        Some("row"),
+        "createElementWithProps must apply attributes while skipping children/ref"
+    );
+    assert_eq!(registrations(&sync.backend, btn).len(), 1);
+
+    let payload = Payload::Pointer(PointerEvent::mouse(Point::new(CssPx(5.0), CssPx(6.0))));
+    let got = fire_event(&sync, btn, btn, EventKind::Click, Phase::Target, &payload);
+    assert_eq!(got, (DefaultAction::Prevented, Propagation::Stop));
+    assert_eq!(
+        sync.eval("invoked.join('|')"),
+        "wrap:click|click:click|after:click",
+        "installed event invoker must wrap listener execution and preserve sync preventDefault/stopPropagation"
+    );
+
+    sync.script("__zgui.setEventInvoker(null); invoked.length = 0; 'cleared'");
+    let got2 = fire_event(&sync, btn, btn, EventKind::Click, Phase::Target, &payload);
+    assert_eq!(got2, (DefaultAction::Prevented, Propagation::Stop));
+    assert_eq!(
+        sync.eval("invoked.join('|')"),
+        "click:click",
+        "clearing event invoker with null must restore direct listener calls"
+    );
+}

@@ -51,6 +51,10 @@ impl Geometry {
         Self { dom, root, host, observations: HashMap::new(), attachments: HashMap::new(), next: 1, limit }
     }
 
+    pub(crate) fn has_attachments(&self) -> bool {
+        !self.attachments.is_empty()
+    }
+
     pub(crate) fn reserve(&mut self, ctx: &Ctx<'_>) -> rquickjs::Result<u64> {
         if self.observations.len() >= self.limit {
             return Err(Exception::throw_range(ctx, "native geometry observation limit reached"));

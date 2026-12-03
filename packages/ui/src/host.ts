@@ -71,6 +71,11 @@ export type NativeBlurRegion =
 /** The native operations Solid Universal needs, independent of session and region services. */
 export interface UniversalRendererBridge {
   readonly createElement: (tag: string) => NativeNode;
+  readonly createElementId?: (tagId: number) => NativeNode;
+  readonly createElementWithProps?: (tagId: number, props: Record<string, unknown>) => NativeNode;
+  readonly setEventInvoker?: (
+    invoker: ((callback: (event: unknown) => unknown, event: unknown) => unknown) | null,
+  ) => void;
   readonly createTextNode: (text: string) => NativeNode;
   readonly replaceText: (node: NativeNode, text: string) => void;
   readonly isTextNode: (node: NativeNode) => boolean;
@@ -85,6 +90,7 @@ export interface UniversalRendererBridge {
     value: unknown,
     previous?: unknown,
   ) => void;
+  readonly setPropertyId?: (node: NativeNode, propId: number, value: unknown) => void;
 }
 
 /** Selected background blur protocol, or unknown when an older host only reports support. */

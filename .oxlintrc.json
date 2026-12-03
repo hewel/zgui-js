@@ -50,7 +50,8 @@
         "packages/ui/src/primitives/overlay.ts",
         "packages/ui/src/spring.ts",
         "packages/ui/src/timers.ts",
-        "packages/services/src/kv-state.ts"
+        "packages/services/src/kv-state.ts",
+        "packages/services/src/unix-ipc.ts"
       ],
       "rules": {
         "no-restricted-globals": "off"

@@ -11,6 +11,11 @@ pub(crate) fn configure(app: zgui::runtime::App, package: &Package) -> zgui::run
 /// Pending allowances are exact current request IDs, never sources or stale generations.
 /// A coherent placeholder may be captured without polling/publishing outstanding workers.
 pub(crate) fn snapshot(window: &zgui::runtime::Window, allowed_pending: &[String], session: Option<&crate::session::Session>) -> Result<Value, Error> {
+    snapshot_timed(window, allowed_pending, session).map(|(value, _)| value)
+}
+
+/// Same as [`snapshot`], also returning wall-clock microseconds spent inside `Session::validate_font_families`.
+pub(crate) fn snapshot_timed(window: &zgui::runtime::Window, allowed_pending: &[String], session: Option<&crate::session::Session>) -> Result<(Value, u64), Error> {
     let snapshot = window.image_resources();
     if let Some(error) = snapshot.graphics_failure {
         return Err(Error::new("E_GRAPHICS_UPLOAD", 7, error));
@@ -52,8 +57,11 @@ pub(crate) fn snapshot(window: &zgui::runtime::Window, allowed_pending: &[String
     }
     let ready = pending.iter().all(|id| allowed_pending.contains(id));
     let owner = session.and_then(|session| session.mount_region(window.document_id()).map(|region| (session, region)));
+    let mut font_validation_us = 0u64;
     let fonts = if let Some((session, region)) = &owner {
+        let font_start = std::time::Instant::now();
         session.validate_font_families(window).map_err(|error| Error::new("E_FONT_FAMILY", 6, error.to_string()))?;
+        font_validation_us = font_start.elapsed().as_micros() as u64;
         session.package().map(|package| package.manifest.fonts.iter().map(|font| {
             let registered = region.region.fonts.contains_family(&font.family);
             json!({"family":font.family,"path":font.path,"digest":package.manifest.artifact_digests[&font.path],
@@ -61,7 +69,7 @@ pub(crate) fn snapshot(window: &zgui::runtime::Window, allowed_pending: &[String
         }).collect::<Vec<_>>()).unwrap_or_default()
     } else { Vec::new() };
     let fonts_ready = owner.is_some() && fonts.iter().all(|font| font["state"] == "ready");
-    Ok(json!({
+    Ok((json!({
         "requiredAssetsReady": ready && fonts_ready,
         "requiredFontsReady": fonts_ready,
         "fonts": fonts,
@@ -73,5 +81,5 @@ pub(crate) fn snapshot(window: &zgui::runtime::Window, allowed_pending: &[String
         "droppedDeclaredAssets": snapshot.dropped_declarations,
         "publicationPolicy": "complete-batch-launch-order-v1",
         "resourceRevision": window.image_resource_revision(),
-    }))
+    }), font_validation_us))
 }

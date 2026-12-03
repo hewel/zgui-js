@@ -1112,6 +1112,47 @@ test("Stage 1 TS-aware validation, Stage 2 scope/typeof narrowing, and UI/worker
   }
 });
 
+test("compute workers allow @hewel/zgui/canvas-buffer and still reject sibling SDK and services imports", async t => {
+  const dir = await fixture(t);
+  await writeFile(path.join(dir, "src/main.tsx"), validEntry);
+  await writeFile(
+    path.join(dir, "src/worker.ts"),
+    [
+      'import { createCanvasBuffer } from "@hewel/zgui/canvas-buffer";',
+      "declare function postMessage(message: unknown): void;",
+      "export function buildRectBytes(w: number, h: number): Uint8Array {",
+      "  const buf = createCanvasBuffer();",
+      "  buf.rect(4, 6, w, h, { fill: [0.2, 0.5, 0.9, 1] });",
+      "  return buf.finish();",
+      "}",
+      "export function onMessage(msg: { w: number; h: number }) {",
+      "  postMessage(buildRectBytes(msg.w, msg.h));",
+      "}",
+    ].join("\n"),
+  );
+  await writeFile(
+    path.join(dir, "package.json"),
+    JSON.stringify({ zgui: { workers: { canvas: "src/worker.ts" } } }),
+  );
+  const { dist, manifest } = await buildApplication("fixture", { appDirectory: dir });
+  const workerMod = await import(pathToFileURL(path.join(dist, manifest.workers[0].path)));
+  const bytes = workerMod.buildRectBytes(120, 48);
+  assert.ok(bytes instanceof Uint8Array && bytes.byteLength > 8);
+  assert.deepEqual(Array.from(bytes.subarray(0, 4)), [0x5a, 0x43, 0x56, 0x31]);
+
+  for (const forbidden of ["@hewel/zgui", "@hewel/zgui/components", "@hewel/zgui-services"]) {
+    await writeFile(
+      path.join(dir, "src/worker.ts"),
+      `import * as x from "${forbidden}";\nexport function onMessage() { void x; }\n`,
+    );
+    await assert.rejects(
+      () => buildApplication("fixture", { appDirectory: dir }),
+      /Compute worker cannot import UI, Solid, or host service module/,
+      forbidden,
+    );
+  }
+});
+
 test("Rolldown onlyRemoveTypeImports erases import type while preserving non-type side-effect imports", async t => {
   const dir = await fixture(t);
   await writeFile(

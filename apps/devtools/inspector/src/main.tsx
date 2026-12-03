@@ -77,6 +77,20 @@ interface FramePhases {
   readonly layoutUs: number;
   readonly paintUs: number;
   readonly totalUs: number;
+  readonly boxesUs?: number;
+  readonly measureUs?: number;
+  readonly fragmentsUs?: number;
+  readonly paintEmitUs?: number;
+  readonly uploadUs?: number;
+  readonly drawUs?: number;
+  readonly a11yUs?: number;
+  readonly relaidOutPasses?: number;
+  readonly heldLayoutPasses?: number;
+  readonly repaintOnlyServed?: number;
+  readonly repaintOnlyFallback?: number;
+  readonly damagePx?: number;
+  readonly bytesUploaded?: number;
+  readonly drawCalls?: number;
 }
 
 interface InspectorSurface {
@@ -127,6 +141,16 @@ interface InspectorSnapshot {
       readonly unixSockets?: number;
     };
   };
+  readonly checkpoints?: {
+    readonly mode?: string;
+    readonly outOfFrameCount?: number;
+    readonly inFrameCount?: number;
+    readonly outOfFrameTotalUs?: number;
+    readonly inFrameTotalUs?: number;
+    readonly maxStepUs?: number;
+    readonly softYields?: number;
+    readonly tailOverflows?: number;
+  } | null;
   readonly profiler?: {
     readonly frameCount?: number;
     readonly frames?: readonly {
@@ -135,6 +159,13 @@ interface InspectorSnapshot {
       readonly layoutUs?: number;
       readonly paintUs?: number;
       readonly totalUs?: number;
+      readonly boxesUs?: number;
+      readonly measureUs?: number;
+      readonly fragmentsUs?: number;
+      readonly paintEmitUs?: number;
+      readonly uploadUs?: number;
+      readonly drawUs?: number;
+      readonly a11yUs?: number;
     }[];
   };
 }
@@ -592,6 +623,32 @@ function InspectorApp() {
                             {`${frame().totalUs}us`}
                           </text>
                         </box>
+                        <Show
+                          when={frame().fragmentsUs !== undefined || frame().drawUs !== undefined}
+                        >
+                          <box class={styles.row}>
+                            <text class={styles.muted}>Boxes / Measure / Frag / A11y</text>
+                            <text class={styles.mono} testId="inspector-frame-subphases">
+                              {`${frame().boxesUs ?? 0}us / ${frame().measureUs ?? 0}us / ${frame().fragmentsUs ?? 0}us / ${frame().a11yUs ?? 0}us`}
+                            </text>
+                          </box>
+                          <box class={styles.row}>
+                            <text class={styles.muted}>Emit / Upload / Draw</text>
+                            <text class={styles.mono} testId="inspector-frame-paint-subphases">
+                              {`${frame().paintEmitUs ?? 0}us / ${frame().uploadUs ?? 0}us / ${frame().drawUs ?? 0}us`}
+                            </text>
+                          </box>
+                        </Show>
+                      </box>
+                    )}
+                  </Show>
+                  <Show when={snapshot()?.checkpoints}>
+                    {cp => (
+                      <box class={styles.row}>
+                        <text class={styles.muted}>Checkpoints (out / in / yield)</text>
+                        <text class={styles.mono} testId="inspector-checkpoints">
+                          {`${cp().outOfFrameCount ?? 0} / ${cp().inFrameCount ?? 0} / ${cp().softYields ?? 0}`}
+                        </text>
                       </box>
                     )}
                   </Show>

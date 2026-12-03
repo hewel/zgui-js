@@ -209,6 +209,7 @@ pub struct Driver {
     run_deadline: Instant,
     teardown_budget: Duration,
     step_start_frame: Cell<u64>,
+    step_start_checkpoints: Cell<(u64, crate::session::CheckpointTelemetry)>,
     limits: Limits,
     dimensions: (u32,u32),
     surface: Surface,
@@ -403,7 +404,7 @@ impl Driver {
             retired: None,
             retired_telemetry,
         })?;
-        let mut driver = Self { pipeline,observers,shell_geometry:BTreeMap::new(),deadline,run_deadline,teardown_budget,step_start_frame:Cell::new(0),limits:profile.profile.limits.clone(),
+        let mut driver = Self { pipeline,observers,shell_geometry:BTreeMap::new(),deadline,run_deadline,teardown_budget,step_start_frame:Cell::new(0),step_start_checkpoints:Cell::new((0, crate::session::CheckpointTelemetry::default())),limits:profile.profile.limits.clone(),
             dimensions:(profile.physical_width,profile.physical_height),surface:surface.clone(),
             environment,fixtures,maximum_time_us:start+profile.profile.limits.max_virtual_duration_ms*1000,startup_fault:None,pure_shell,shell_capable,lock_capable,bundle_dir,scenario_dir };
         let setup = if pure_shell { driver.check() } else { driver.bind_main() };
@@ -662,7 +663,58 @@ impl Driver {
     }
     pub fn begin_step(&self, action: u64, timeout_ms: Option<u64>) {
         self.step_start_frame.set(self.observers.begin_step(action));
+        let cp = self
+            .pipeline
+            .app()
+            .session()
+            .map(|s| (s.generation, s.checkpoint_telemetry()))
+            .unwrap_or_default();
+        self.step_start_checkpoints.set(cp);
         self.deadline.set(self.run_deadline.min(Instant::now()+Duration::from_millis(timeout_ms.unwrap_or(self.limits.max_step_wall_ms).min(self.limits.max_step_wall_ms))));
+    }
+
+    pub fn take_step_telemetry(&mut self) -> Value {
+        let mut telemetry = self.observers.take_step_telemetry();
+        let (start_gen, start_cp) = self.step_start_checkpoints.get();
+        if let Some(session) = self.pipeline.app().session() {
+            let end_cp = session.checkpoint_telemetry();
+            let base = if session.generation == start_gen {
+                start_cp
+            } else {
+                crate::session::CheckpointTelemetry::default()
+            };
+            telemetry["checkpoints"] = json!({
+                "generation": session.generation,
+                "mode": session.checkpoint_admission_mode(),
+                "outOfFrameCount": end_cp.out_of_frame_count.saturating_sub(base.out_of_frame_count),
+                "inFrameCount": end_cp.in_frame_count.saturating_sub(base.in_frame_count),
+                "outOfFrameTotalUs": end_cp.out_of_frame_total_us.saturating_sub(base.out_of_frame_total_us),
+                "inFrameTotalUs": end_cp.in_frame_total_us.saturating_sub(base.in_frame_total_us),
+                "cumulativeMaxStepUs": end_cp.max_step_us,
+                "softYields": end_cp.soft_yields.saturating_sub(base.soft_yields),
+                "tailOverflows": end_cp.tail_overflows.saturating_sub(base.tail_overflows),
+            });
+        }
+        telemetry
+    }
+
+    pub fn run_telemetry(&self) -> Value {
+        let mut summary = self.observers.run_telemetry();
+        if let Some(session) = self.pipeline.app().session() {
+            let c = session.checkpoint_telemetry();
+            summary["checkpoints"] = json!({
+                "generation": session.generation,
+                "mode": session.checkpoint_admission_mode(),
+                "outOfFrameCount": c.out_of_frame_count,
+                "inFrameCount": c.in_frame_count,
+                "outOfFrameTotalUs": c.out_of_frame_total_us,
+                "inFrameTotalUs": c.in_frame_total_us,
+                "maxStepUs": c.max_step_us,
+                "softYields": c.soft_yields,
+                "tailOverflows": c.tail_overflows,
+            });
+        }
+        summary
     }
     pub fn check(&mut self) -> Result<(), Fault> {
         if let Some(fault) = self.startup_fault.take() { return Err(fault); }

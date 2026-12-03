@@ -13,6 +13,7 @@ pub(super) trait StepDriver {
     fn begin_step(&mut self,action:u64,step:&Step)->Value;
     fn execute(&mut self,step:&Step)->Result<Value,Fault>;
     fn readiness(&self)->Value;
+    fn take_step_telemetry(&mut self)->Option<Value> { None }
 }
 
 impl StepDriver for Driver {
@@ -54,6 +55,7 @@ impl StepDriver for Driver {
         }
     }
     fn readiness(&self)->Value { Driver::readiness(self) }
+    fn take_step_telemetry(&mut self)->Option<Value> { Some(Driver::take_step_telemetry(self)) }
 }
 
 fn compact_build(build:&Value)->Value {
@@ -88,6 +90,7 @@ pub(super) struct RunLedger {
     frames:u64,
     generation:u64,
     telemetry:Option<RuntimeTelemetry>,
+    run_telemetry:Option<Value>,
     max_js_heap_used_bytes: Option<usize>,
     max_js_heap_post_dispose_bytes: Option<usize>,
 }
@@ -98,7 +101,7 @@ impl RunLedger {
             timing_deterministic:false,steps:Vec::new(),diagnostics:Vec::new(),captures:0,latest:None,
             assertions_passed:0,assertions_failed:0,cause_write_failed:false,
             failure:None,original_error:None,failure_evidence:json!({"available":false}),
-            teardown:json!({"verified":true,"clean":true,"sessionCreated":false}),frames:0,generation:1,telemetry:None,
+            teardown:json!({"verified":true,"clean":true,"sessionCreated":false}),frames:0,generation:1,telemetry:None,run_telemetry:None,
             max_js_heap_used_bytes:None,max_js_heap_post_dispose_bytes:None }
     }
 
@@ -164,9 +167,12 @@ impl RunLedger {
                 // terminal and no completed action result exists for this step.
                 if self.cause_write_failed { return Err(self.failure.clone().expect("publication fault recorded")); }
             }
-            let row=json!({"sequence":self.action,"id":step.id(),"op":self.stage,"status":if result.is_ok(){"passed"}else{"failed"},
+            let mut row=json!({"sequence":self.action,"id":step.id(),"op":self.stage,"status":if result.is_ok(){"passed"}else{"failed"},
                 "wallDurationUs":step_started.elapsed().as_micros(),"readiness":driver.readiness(),
                 "result":result.as_ref().ok(),"error":result.as_ref().err().map(|fault|&fault.error)});
+            if let Some(step_telemetry) = driver.take_step_telemetry() {
+                row["telemetry"] = step_telemetry;
+            }
             let published={
                 let mut held=output.borrow_mut();
                 held.json(&format!("progress/result-{:06}.json",self.action),"action-result",&row)
@@ -258,6 +264,10 @@ impl RunLedger {
 
     pub fn record_evidence(&mut self,failure_evidence:Value) { self.failure_evidence=failure_evidence; }
 
+    pub fn record_run_telemetry(&mut self, run_telemetry: Value) {
+        self.run_telemetry = Some(run_telemetry);
+    }
+
     pub fn observations(&mut self,generation:u64,frames:u64,telemetry:Option<RuntimeTelemetry>,failure_evidence:Value) {
         self.generation=generation;
         self.frames=frames;
@@ -293,13 +303,14 @@ impl RunLedger {
             let frames=self.frames;
             let captures=self.captures;
             let telemetry=self.telemetry;
+            let run_telemetry=self.run_telemetry.clone();
             let publication=(|| -> Result<(),Error> {
                 let mut held=output.borrow_mut();
                 held.bytes("steps.jsonl","steps",&json_lines(&steps))?;
                 held.bytes("diagnostics.jsonl","diagnostics",&json_lines(&diagnostics))?;
                 if let Some(fixtures)=fixtures { held.json("services.json","fixture-services",&fixtures.trace())?; }
                 let process_memory = telemetry.and_then(|item| item.process_memory);
-                held.json("metrics.json","metrics",&json!({
+                let mut metrics = json!({
                     "wallDurationUs":started.elapsed().as_micros(),
                     "nativeFrames":frames,
                     "captures":captures,
@@ -320,9 +331,19 @@ impl RunLedger {
                         "jsHeap":telemetry.is_some(),
                         "jsEntryDuration":telemetry.is_some(),
                         "mutationCost":false,
-                        "rss":process_memory.is_some()
+                        "rss":process_memory.is_some(),
+                        "framePhases":run_telemetry.is_some(),
+                        "checkpoints":run_telemetry.as_ref().is_some_and(|v| !v["checkpoints"].is_null())
                     }
-                }))?;
+                });
+                if let Some(rt) = &run_telemetry {
+                    metrics["framePhases"] = rt["framePhases"].clone();
+                    metrics["previewOverhead"] = rt["previewOverhead"].clone();
+                    if !rt["checkpoints"].is_null() {
+                        metrics["checkpoints"] = rt["checkpoints"].clone();
+                    }
+                }
+                held.json("metrics.json","metrics",&metrics)?;
                 held.seal_worker()
             })();
             if let Err(error)=publication {

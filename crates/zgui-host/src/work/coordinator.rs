@@ -982,6 +982,7 @@ impl Work {
                 self.invocations.clear();
                 self.network.clear(self.generation);
                 self.sqlite.clear();
+                self.revoke_all_worker_images();
                 self.workers.clear();
                 self.frame_streams.clear();
                 self.external.clear(self.generation);

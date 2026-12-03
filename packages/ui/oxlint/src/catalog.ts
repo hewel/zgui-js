@@ -6,7 +6,8 @@ export type CatalogSource =
   | "@hewel/zgui/dnd"
   | "@hewel/zgui/shell-host"
   | "@hewel/zgui/icons"
-  | "@hewel/zgui/renderer";
+  | "@hewel/zgui/renderer"
+  | "@hewel/zgui/canvas-buffer";
 
 export type KnownImportSource = CatalogSource | "@hewel/zgui/components" | "#solid";
 
@@ -108,6 +109,7 @@ export const EXPORT_CATALOG: Readonly<
     beginWindowMoveDrag: PURE,
     clearDocumentSelection: PURE,
     closeWindow: PURE,
+    createCanvasBuffer: PURE,
     createCanvasScene: OWNER_DISPOSABLE,
     createContext: CONTEXT,
     createDelay: OWNER_OPT,
@@ -190,11 +192,13 @@ export const EXPORT_CATALOG: Readonly<
     clipboardReadText: HOST_OPT,
     collatorSortIndices: HOST_STATELESS,
     compareStrings: HOST_STATELESS,
+    connectTypedUnixSocket: HOST_DISPOSABLE,
     connectUnixSocket: HOST_DISPOSABLE,
     connectWebSocket: HOST_DISPOSABLE,
     createHostQuery: HOST_REQ,
     createKvState: HOST_REQ,
     createScopedFetch: PURE,
+    createUnixSocketRpc: HOST_DISPOSABLE,
     formatDateTime: HOST_STATELESS,
     fromZonedDateTime: HOST_STATELESS,
     getAuthorizedEndpoint: HOST_STATELESS,
@@ -372,6 +376,9 @@ export const EXPORT_CATALOG: Readonly<
     renderRegion: OWNED_ARG0,
     setProp: PURE,
     spread: PURE,
+  }),
+  "@hewel/zgui/canvas-buffer": sealMap({
+    createCanvasBuffer: PURE,
   }),
 });
 

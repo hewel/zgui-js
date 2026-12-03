@@ -334,6 +334,7 @@ pub fn worker(args: impl Iterator<Item=String>) -> supervisor::Report {
         }
         let generation=active.generation();
         let frames=active.frames();
+        ledger.record_run_telemetry(active.run_telemetry());
         let (teardown,cleanup_fault,telemetry)=active.finish();
         ledger.observations(generation,frames,telemetry,found);
         ledger.cleanup(teardown,cleanup_fault,output.as_ref());

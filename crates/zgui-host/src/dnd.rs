@@ -589,7 +589,7 @@ impl Session {
                         Rc::new(Cell::new(None)),
                         Rc::new(Cell::new(false)),
                     )?;
-                    cb.restore(ctx)?.call::<_, ()>((ev,))?;
+                    bridge.invoke_event_callback(ctx, cb, ev)?;
                 }
             }
         }
@@ -736,7 +736,7 @@ impl Session {
                                         Rc::new(Cell::new(None)),
                                         Rc::new(Cell::new(false)),
                                     )?;
-                                    cb.restore(&ctx)?.call::<_, ()>((ev,))?;
+                                    bridge.invoke_event_callback(&ctx, cb, ev)?;
                                 }
                             }
                             Ok(())
@@ -914,7 +914,7 @@ impl Session {
                                     Rc::new(Cell::new(None)),
                                     Rc::new(Cell::new(false)),
                                 )?;
-                                cb.restore(&ctx)?.call::<_, ()>((ev,))?;
+                                bridge.invoke_event_callback(&ctx, cb, ev)?;
                             }
                         }
                         if let Some(on_end) = drag.on_end {
@@ -1014,7 +1014,7 @@ impl Session {
                                     Rc::new(Cell::new(None)),
                                     Rc::new(Cell::new(false)),
                                 )?;
-                                cb.restore(&ctx)?.call::<_, ()>((ev,))?;
+                                bridge.invoke_event_callback(&ctx, cb, ev)?;
                             }
                         }
                         Ok(())
@@ -1064,7 +1064,7 @@ impl Session {
                                         Rc::new(Cell::new(None)),
                                         Rc::new(Cell::new(false)),
                                     )?;
-                                    cb.restore(&ctx)?.call::<_, ()>((ev,))?;
+                                    bridge.invoke_event_callback(&ctx, cb, ev)?;
                                 }
                             }
                         }
@@ -1127,7 +1127,7 @@ impl Session {
                     Rc::new(Cell::new(None)),
                     Rc::new(Cell::new(false)),
                 )?;
-                cb.restore(ctx)?.call::<_, ()>((ev,))?;
+                bridge.invoke_event_callback(ctx, cb, ev)?;
             }
         }
         if let Some(effects) = &mut enter_effects {
@@ -1151,7 +1151,7 @@ impl Session {
                     acc_cell.clone(),
                     Rc::new(Cell::new(false)),
                 )?;
-                cb.restore(ctx)?.call::<_, ()>((ev,))?;
+                bridge.invoke_event_callback(ctx, cb, ev)?;
                 if let Some(effects) = &mut enter_effects
                     && let Some(effect) = acc_cell.get().filter(|effect| *effect != DragEffect::None)
                 {
@@ -1183,7 +1183,7 @@ impl Session {
                     acc_cell.clone(),
                     stopped.clone(),
                 )?;
-                cb.restore(ctx)?.call::<_, ()>((ev,))?;
+                bridge.invoke_event_callback(ctx, cb, ev)?;
                 effect = acc_cell.get().or(effect);
             }
             if accepted.is_none()
@@ -1262,7 +1262,7 @@ impl Session {
                         stop_cell.set(true);
                     })),
                 )?;
-                cb.restore(ctx)?.call::<_, ()>((ev,))?;
+                bridge.invoke_event_callback(ctx, cb, ev)?;
             }
         }
         Ok(!cancelled.get())

@@ -130,6 +130,24 @@ impl Animations {
             .collect()
     }
 
+    /// Whether the last cascade cancelled any animation or transition whose `animationcancel` or
+    /// `transitioncancel` lifecycle event has not yet been collected by an animation tick.
+    pub fn has_pending_cancellations(&self) -> bool {
+        let sets = self.set.sets.read();
+        if sets.is_empty() {
+            return false;
+        }
+        sets.values().any(|set| {
+            set.animations
+                .iter()
+                .any(|animation| animation.state == style::animation::AnimationState::Canceled)
+                || set
+                    .transitions
+                    .iter()
+                    .any(|transition| transition.state == style::animation::AnimationState::Canceled)
+        })
+    }
+
     /// The table itself, for the cascade to read and write as it styles the document.
     ///
     /// The value shares its storage with this one rather than copying it, which is what lets the

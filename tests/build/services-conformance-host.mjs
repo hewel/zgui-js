@@ -16,6 +16,7 @@ export function createConformanceHost() {
   let mode = "mounted";
   let nextId = 1;
   let lastSqliteTx = null;
+  let lastUnixSocket = null;
   const [pendingRequests, queues] = [new Map(), new Map()];
   const sets = Object.fromEntries(SET_KEYS.map(k => [k, new Set()]));
 
@@ -115,9 +116,46 @@ export function createConformanceHost() {
       if (b.byteLength !== w * h * 4) throw new RangeError("bad RGBA8 length");
       return mintImageHandle("zgui-blob://rgba");
     }),
-    connectUnixSocket: checked((p, options) =>
-      mint(sets.unixSockets, { path: p, options, send() {} }),
-    ),
+    connectUnixSocket: checked((p, options) => {
+      const sent = [];
+      const handoffs = [];
+      let failNextSend = null;
+      const sock = mint(sets.unixSockets, {
+        path: p,
+        options,
+        sent,
+        handoffs,
+        setFailNextSend(err) {
+          failNextSend = err;
+        },
+        emitMessage(text) {
+          options?.onMessage?.(text);
+        },
+        emitBinaryImage(handle) {
+          options?.onBinaryImage?.(handle);
+        },
+        emitRawImage(delivery) {
+          options?.onRawImage?.(delivery);
+        },
+        emitClose(error = null) {
+          drop(sets.unixSockets, sock);
+          options?.onClose?.(error);
+        },
+        send(text) {
+          if (failNextSend) {
+            const err = failNextSend;
+            failNextSend = null;
+            throw err;
+          }
+          sent.push(text);
+        },
+        sendDescriptorHandoff(headerJson, descriptors) {
+          handoffs.push({ headerJson, descriptors });
+        },
+      });
+      lastUnixSocket = sock;
+      return sock;
+    }),
     openEventStream: checked((options, callbacks) =>
       mint(sets.eventStreams, { options, callbacks }),
     ),
@@ -247,6 +285,7 @@ export function createConformanceHost() {
     },
     triggerLastSqliteTimeout: err => lastSqliteTx.triggerTimeout(err),
     lastSqliteTx: () => lastSqliteTx,
+    lastUnixSocket: () => lastUnixSocket,
     async retire(disposeSolidRoot) {
       const unhandled = [];
       const onUnhandled = r => unhandled.push(r);

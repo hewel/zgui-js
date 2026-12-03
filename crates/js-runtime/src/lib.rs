@@ -1360,6 +1360,72 @@ pub fn alloc_bytes<'js>(ctx: &Ctx<'js>, bytes: &[u8]) -> rquickjs::Result<TypedA
     retry_on_oom(ctx, || TypedArray::<u8>::new_copy(ctx.clone(), bytes))
 }
 
+/// Borrows the intrinsic byte slice of a `Uint8Array` without copying, rejecting detached
+/// buffers and views larger than `max_bytes`.
+#[allow(unsafe_code)]
+pub fn with_uint8_array<'js, R>(
+    ctx: &Ctx<'js>,
+    view: &TypedArray<'js, u8>,
+    max_bytes: usize,
+    label: &str,
+    f: impl FnOnce(&[u8]) -> rquickjs::Result<R>,
+) -> rquickjs::Result<R> {
+    let raw = view
+        .as_raw()
+        .ok_or_else(|| Exception::throw_type(ctx, &format!("{label} buffer is detached")))?;
+    if raw.len() > max_bytes {
+        return Err(Exception::throw_range(
+            ctx,
+            &format!("{label} exceeds {max_bytes} byte limit"),
+        ));
+    }
+    // SAFETY: `view` roots the backing ArrayBuffer for the duration of this synchronous call,
+    // and QuickJS executes single-threaded on the owner/worker thread so no JS mutation can
+    // alias or detach the buffer while `f` reads the slice without re-entering JS.
+    let bytes = unsafe { raw.as_ref() };
+    f(bytes)
+}
+
+/// Copies the intrinsic bytes of a `Uint8Array` into an owned `Vec<u8>`, rejecting detached
+/// buffers and views larger than `max_bytes`.
+pub fn read_uint8_array<'js>(
+    ctx: &Ctx<'js>,
+    view: &TypedArray<'js, u8>,
+    max_bytes: usize,
+    label: &str,
+) -> rquickjs::Result<Vec<u8>> {
+    with_uint8_array(ctx, view, max_bytes, label, |bytes| Ok(bytes.to_vec()))
+}
+
+/// Reads an exact number of native-endian `f32` elements from a `Float32Array`, rejecting
+/// detached or mis-sized views.
+#[allow(unsafe_code)]
+pub fn read_float32_array<'js, const N: usize>(
+    ctx: &Ctx<'js>,
+    view: &TypedArray<'js, f32>,
+    label: &str,
+) -> rquickjs::Result<[f32; N]> {
+    let raw = view
+        .as_raw()
+        .ok_or_else(|| Exception::throw_type(ctx, &format!("{label} buffer is detached")))?;
+    let expected_bytes = N * size_of::<f32>();
+    if raw.len() != expected_bytes {
+        return Err(Exception::throw_range(
+            ctx,
+            &format!("{label} must have {N} coefficients"),
+        ));
+    }
+    // SAFETY: `view` roots the backing ArrayBuffer synchronously; we read each `f32` from
+    // little-endian/native byte chunks without assuming slice alignment.
+    let bytes = unsafe { raw.as_ref() };
+    let (chunks, _) = bytes.as_chunks::<4>();
+    let mut out = [0.0f32; N];
+    for (slot, chunk) in out.iter_mut().zip(chunks) {
+        *slot = f32::from_ne_bytes(*chunk);
+    }
+    Ok(out)
+}
+
 /// Allocates a QuickJS `String` from UTF-8 `text`, running one cycle-GC pass and
 /// retrying if uncollected cyclic garbage blocks the initial allocation.
 pub fn alloc_string<'js>(ctx: &Ctx<'js>, text: &str) -> rquickjs::Result<rquickjs::String<'js>> {

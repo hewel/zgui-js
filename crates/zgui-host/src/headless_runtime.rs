@@ -260,20 +260,18 @@ fn sync_virtual_clock(platform: &Headless, last_wall: &mut Instant) {
 }
 
 fn drain_wakes(app: &mut Application, cx: &HeadlessCx<'_>, platform: &Headless, last_wall: &mut Instant) {
-    for _ in 0..MAX_SETTLE_PASSES_PER_TURN {
+    if cx.is_exiting() {
+        return;
+    }
+    let wakes = platform.drain_wakes();
+    if wakes.is_empty() {
+        return;
+    }
+    sync_virtual_clock(platform, last_wall);
+    for reason in wakes {
+        app.wake(cx, reason);
         if cx.is_exiting() {
             break;
-        }
-        let wakes = platform.drain_wakes();
-        if wakes.is_empty() {
-            break;
-        }
-        sync_virtual_clock(platform, last_wall);
-        for reason in wakes {
-            app.wake(cx, reason);
-            if cx.is_exiting() {
-                break;
-            }
         }
     }
 }

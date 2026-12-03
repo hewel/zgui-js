@@ -192,6 +192,13 @@ impl StyleTable {
         }
     }
 
+    /// Every distinct computed style currently held by at least one live box.
+    pub(crate) fn iter_styles(&self) -> impl Iterator<Item = &ComputedStyle> {
+        self.entries
+            .iter()
+            .filter_map(|slot| slot.as_ref().map(|entry| &entry.style))
+    }
+
     /// The device scale the held lowerings were lowered for, defaulting to `1.0`.
     pub(crate) fn device_scale(&self) -> f32 {
         self.lowered_for.map_or(1.0, |device| device.scale)

@@ -151,14 +151,22 @@ impl ImageLoader {
         self.audited_revision = Some(revision);
         let document = document.borrow();
         let store = document.store();
+        // Sparse column has zero allocated pages when no node carries an inline `style`.
+        if store.columns().inline_style.pages() == 0 {
+            return;
+        }
         let Some(root) = document.root_index() else { return; };
         let mut stack = vec![root];
+        let mut seen_blocks = rustc_hash::FxHashSet::default();
         let guard = store.lock().read();
         while let Some(index) = stack.pop() {
             let key = store.key_of(index);
             if let Some(block) = store.columns().inline_style.get(key).and_then(Option::as_ref) {
-                let mut css = String::new();
-                if block.read_with(&guard).to_css(&mut css).is_ok() { self.audit_css(&css); }
+                let locked = block.read_with(&guard);
+                if seen_blocks.insert(std::ptr::from_ref(locked) as usize) {
+                    let mut css = String::new();
+                    if locked.to_css(&mut css).is_ok() { self.audit_css(&css); }
+                }
             }
             let mut child = store.core(index).first_child();
             while let Some(index) = child {

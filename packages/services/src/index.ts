@@ -177,6 +177,17 @@ export function connectUnixSocket(path: string, options: UnixSocketOptions): Uni
   return owned(host().connectUnixSocket(path, options), socket => socket.close());
 }
 
+export { connectTypedUnixSocket, createUnixSocketRpc } from "./unix-ipc.js";
+export type {
+  TypedUnixSocket,
+  TypedUnixSocketOptions,
+  UnixSocketRpc,
+  UnixSocketRpcInbound,
+  UnixSocketRpcOptions,
+  UnixSocketRpcRequestOptions,
+  UnixSocketSideChannels,
+} from "./unix-ipc.js";
+
 /** Captured output and exit code; status is null if the process did not exit normally. */
 export interface CommandResult {
   status: number | null;
@@ -498,7 +509,7 @@ export type {
 } from "./network.js";
 
 export { spawnWorker } from "./worker.js";
-export type { WorkerErrorEvent, WorkerHandle, WorkerOptions } from "./worker.js";
+export type { WorkerErrorEvent, WorkerHandle, WorkerImageHandle, WorkerOptions } from "./worker.js";
 
 export { getInitialActivation, onActivation } from "./activation.js";
 export type { ActivationInfo } from "./activation.js";

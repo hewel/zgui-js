@@ -1086,3 +1086,250 @@ fn strict_session_retirement_silences_pending_requests_before_disposer_cleanup()
     let report = s.retire();
     assert!(report.failure.is_none() && report.counts == ResourceCounts::default());
 }
+
+#[test]
+fn soft_checkpoint_admission_tail_strict_rejection_and_timer_raf_order() {
+    let native = Native::new();
+
+    // 1. Live soft macro slice stops admitting extra timers without faulting, drains microtask
+    // tail within the shared job budget, tracks in-frame vs out-of-frame telemetry, and wakes.
+    let slice_fx = Fixture::new(r#"export const hostApiVersion = 1;
+        export let timersRun = 0, microRan = 0;
+        export function mount(root) {
+            setTimeout(() => { timersRun++; Promise.resolve().then(() => { microRan++; }); }, 0);
+            setTimeout(() => { timersRun++; }, 0);
+            setTimeout(() => { timersRun++; }, 0);
+            return () => __zgui.clearRoot(root);
+        }
+    "#, "");
+    let s1 = Session::prepare(
+        native.region.clone(),
+        SessionModule::package(slice_fx.package()),
+        1,
+        native.waker.clone(),
+        SurfaceId::new(7),
+        SessionPolicy::live(native.executor.clone()).with_checkpoint_admission(
+            CheckpointAdmission::Live {
+                macro_slice: Duration::ZERO,
+                microtask_tail: Duration::from_secs(1),
+            },
+        ),
+    ).unwrap();
+    s1.mount().unwrap();
+    native.host.advance(Duration::from_millis(1));
+    assert!(s1.checkpoint().unwrap());
+    let (t_run, m_run) = s1.engine.borrow_mut().as_mut().unwrap().with_module(|_, m| {
+        Ok((m.get::<_, u32>("timersRun")?, m.get::<_, u32>("microRan")?))
+    }).unwrap();
+    assert_eq!((t_run, m_run), (1, 1));
+    assert!(s1.has_deliverable_work());
+    let tel = s1.checkpoint_telemetry();
+    assert_eq!((tel.out_of_frame_count, tel.in_frame_count, tel.soft_yields, tel.tail_overflows), (1, 0, 1, 0));
+    s1.frame_checkpoint();
+    assert_eq!(s1.checkpoint_telemetry().in_frame_count, 1);
+    while s1.has_deliverable_work() {
+        s1.checkpoint().unwrap();
+    }
+    assert_eq!(s1.engine.borrow_mut().as_mut().unwrap().with_module(|_, m| m.get::<_, u32>("timersRun")).unwrap(), 3);
+    let _ = s1.retire();
+
+    // 2. Strict rejection mode does NOT falsely retire a session when a soft yield stops
+    // before a later queued Promise job attaches `.catch(...)`, and still catches real leaks.
+    let defer_fx = Fixture::new(r#"export const hostApiVersion = 1;
+        export let caught = false;
+        export function mount() {
+            setTimeout(() => {
+                const p = Promise.reject(Error('late-catch'));
+                Promise.resolve().then(() => { p.catch(() => { caught = true; }); });
+            }, 0);
+            return () => {};
+        }
+    "#, "");
+    let dl = || Rc::new(Cell::new(Instant::now() + Duration::from_secs(5)));
+    let env = Environment::new(Arc::new(zgui::platform::VirtualClock::new()), Some(0), 1);
+    let fixtures = crate::assets::fixture::FixtureRuntime::new(
+        crate::assets::fixture::FixtureDefinition::package_preflight(),
+        env.clone(),
+    );
+    let s2 = Session::prepare(
+        native.region.clone(),
+        SessionModule::package(defer_fx.package()),
+        2,
+        native.waker.clone(),
+        SurfaceId::new(7),
+        SessionPolicy::preview(RuntimeLimits::default(), dl(), env.clone(), fixtures.clone())
+            .with_checkpoint_admission(CheckpointAdmission::Live {
+                macro_slice: Duration::ZERO,
+                microtask_tail: Duration::ZERO,
+            }),
+    ).unwrap();
+    s2.mount().unwrap();
+    native.host.advance(Duration::from_millis(1));
+    // Slice 1 runs the timer (1 macro step) and yields with 0ms tail while the `.catch` job is pending.
+    assert!(s2.checkpoint().unwrap());
+    assert!(s2.checkpoint_telemetry().tail_overflows >= 1);
+    // Subsequent slices drain the queued `.catch` job cleanly with zero false fault.
+    for _ in 0..8 {
+        if !s2.has_deliverable_work() { break; }
+        s2.checkpoint().unwrap();
+    }
+    assert!(s2.engine.borrow_mut().as_mut().unwrap().with_module(|_, m| m.get::<_, bool>("caught")).unwrap());
+    let _ = s2.retire();
+
+    // 3. Earlier ready timer cancelling a ready rAF in the shared FIFO still cancels before rAF runs.
+    let cancel_fx = Fixture::new(r#"export const hostApiVersion = 1;
+        export let rafRan = false;
+        export function mount() {
+            let rafId = 0;
+            setTimeout(() => { cancelAnimationFrame(rafId); }, 0);
+            rafId = requestAnimationFrame(() => { rafRan = true; });
+            return () => {};
+        }
+    "#, "");
+    let s3 = native.prepare(cancel_fx.package(), 3).unwrap();
+    s3.mount().unwrap();
+    native.host.advance(Duration::from_millis(1));
+    native.host.frame(zgui::vocab::Timestamp::from_origin(Duration::from_millis(16)));
+    s3.checkpoint().unwrap();
+    assert!(!s3.engine.borrow_mut().as_mut().unwrap().with_module(|_, m| m.get::<_, bool>("rafRan")).unwrap());
+    let _ = s3.retire();
+
+    // 4. Deterministic virtual preview slices by fixed macro-step quota rather than wall clock.
+    let det_fx = Fixture::new(r#"export const hostApiVersion = 1;
+        export let ran = 0;
+        export function mount() {
+            for (let i = 0; i < 5; i++) setTimeout(() => { ran++; }, 0);
+            return () => {};
+        }
+    "#, "");
+    let s4 = Session::prepare(
+        native.region.clone(),
+        SessionModule::package(det_fx.package()),
+        4,
+        native.waker.clone(),
+        SurfaceId::new(7),
+        SessionPolicy::preview(RuntimeLimits::default(), dl(), env, fixtures)
+            .with_checkpoint_admission(CheckpointAdmission::Deterministic { max_macro_steps: 2 }),
+    ).unwrap();
+    s4.mount().unwrap();
+    native.host.advance(Duration::from_millis(1));
+    assert!(s4.checkpoint().unwrap());
+    assert_eq!(s4.engine.borrow_mut().as_mut().unwrap().with_module(|_, m| m.get::<_, u32>("ran")).unwrap(), 2);
+    assert!(s4.has_deliverable_work());
+    while s4.has_deliverable_work() {
+        s4.checkpoint().unwrap();
+    }
+    assert_eq!(s4.engine.borrow_mut().as_mut().unwrap().with_module(|_, m| m.get::<_, u32>("ran")).unwrap(), 5);
+    let _ = s4.retire();
+}
+
+#[test]
+fn compute_worker_binary_channel_and_worker_bound_image_handles() {
+    let worker_src = r#"
+        export function onMessage(payload) {
+            if (payload instanceof Uint8Array) {
+                const out = new Uint8Array(payload.byteLength);
+                for (let i = 0; i < payload.byteLength; i++) {
+                    out[i] = payload[i] ^ 0x5a;
+                }
+                postMessage(out);
+                return;
+            }
+            if (payload && payload.kind === "raster") {
+                const pixels = new Uint8Array(8 * 4 * 4);
+                pixels.fill(180);
+                postImagePixels(pixels, 8, 4, { premultiplied: false });
+            }
+        }
+    "#;
+    let app_src = r#"
+        export const hostApiVersion = 1;
+        export let status = "PENDING";
+        export let handleCount = 0;
+        let worker = null;
+        export function terminateWorker() {
+            if (worker) {
+                worker.terminate();
+                worker = null;
+            }
+        }
+        export function mount() {
+            let oversizedCode = "NONE";
+            worker = __zguiServices.spawnWorker("bg", {
+                onMessage(msg) {
+                    if (msg instanceof Uint8Array) {
+                        if (msg.byteLength === 131072 && msg[0] === (7 ^ 0x5a) && msg[131071] === (9 ^ 0x5a)) {
+                            worker.postMessage({ kind: "raster" });
+                            worker.postMessage({ kind: "raster" });
+                        } else {
+                            status = "BAD_BINARY";
+                        }
+                        return;
+                    }
+                    if (msg && msg.kind === "imageHandle") {
+                        handleCount += 1;
+                        if (handleCount === 1) {
+                            // Explicitly release the first handle; leave the second owned by the worker.
+                            msg.release();
+                            msg.release(); // idempotent
+                        } else if (handleCount === 2) {
+                            status = `READY|${oversizedCode}|${msg.width}x${msg.height}|${msg.src.startsWith("zgui-blob://")}`;
+                        }
+                    }
+                },
+                onError(err) {
+                    status = `ERR:${err.code}:${err.message}`;
+                },
+            });
+            try {
+                worker.postMessage(new Uint8Array(4 * 1024 * 1024 + 1));
+            } catch (err) {
+                oversizedCode = err.code ?? err.name;
+            }
+            const big = new Uint8Array(131072);
+            big[0] = 7;
+            big[131071] = 9;
+            worker.postMessage(big);
+            return () => {
+                terminateWorker();
+            };
+        }
+    "#;
+
+    let fx = Fixture::new(app_src, "").with_worker(worker_src);
+    let native = Native::new();
+    let s = native.prepare(fx.package(), 1).unwrap();
+    s.mount().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        let _ = s.checkpoint();
+        let cur = s
+            .engine
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .with_module(|_, m| m.get::<_, String>("status"))
+            .unwrap();
+        if cur != "PENDING" {
+            break cur;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for worker binary/image flow");
+        let _ = native.wakes.recv_timeout(Duration::from_millis(10));
+    };
+    assert_eq!(status, "READY|E_PAYLOAD_INVALID|8x4|true");
+    // Exactly one worker-owned image remains live (the first was released explicitly).
+    assert_eq!(s.work.image_blobs().len(), 1);
+
+    // Terminating the worker deterministically revokes all native handles it produced.
+    s.engine
+        .borrow_mut()
+        .as_mut()
+        .unwrap()
+        .with_module(|_, m| m.get::<_, Function<'_>>("terminateWorker")?.call::<_, ()>(()))
+        .unwrap();
+    assert_eq!(s.work.image_blobs().len(), 0);
+
+    let report = s.retire();
+    assert_eq!(report.counts, ResourceCounts::default());
+}

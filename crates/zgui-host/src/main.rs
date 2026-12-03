@@ -152,8 +152,10 @@ impl Application {
         if let Some(session) = self.host.live_sessions().next() {
             inspector.record_checkpoint(
                 session.generation,
+                session.checkpoint_admission_mode(),
                 session.checkpoint_queue_depth(),
                 session.live_telemetry(),
+                session.checkpoint_telemetry(),
             );
         }
         let Some(server) = &self.dev_inspect_server else {

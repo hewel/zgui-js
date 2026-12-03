@@ -520,19 +520,53 @@ impl Properties {
 
     pub(crate) fn finish_turn(&mut self, dom: &DomHandle, targets: Vec<(u64, NodeId)>) -> Vec<crate::StyleDiagnostic> {
         let diagnostics = Vec::new();
+        let mut classes = Vec::new();
+        let mut fingerprint = String::new();
         for (token, native) in targets {
             self.class_dirty.remove(&token);
             let Some(state) = self.classes.get_mut(&token) else { continue; };
-            let mut classes = Vec::new();
-            for value in [state.internal.as_deref(), state.canonical.as_deref()].into_iter().flatten() {
-                for class in value.split_ascii_whitespace().map(ClassName::new) {
-                    if !classes.contains(&class) { classes.push(class); }
+            classes.clear();
+            fingerprint.clear();
+            // Fast path: single class string with no internal SDK class and no duplicate tokens.
+            if state.internal.is_none()
+                && let Some(canonical) = state.canonical.as_deref()
+            {
+                let trimmed = canonical.trim_ascii();
+                if !trimmed.is_empty() && !trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+                    if state.native.as_deref() != Some(trimmed) {
+                        let single = [ClassName::new(trimmed)];
+                        dom.set_classes(native, &single);
+                        match state.native.as_mut() {
+                            Some(existing) => {
+                                existing.clear();
+                                existing.push_str(trimmed);
+                            }
+                            None => state.native = Some(trimmed.to_owned()),
+                        }
+                    }
+                    continue;
                 }
             }
-            let fingerprint = classes.iter().map(|class| class.as_str()).collect::<Vec<_>>().join(" ");
+            for value in [state.internal.as_deref(), state.canonical.as_deref()].into_iter().flatten() {
+                for class in value.split_ascii_whitespace().map(ClassName::new) {
+                    if !classes.contains(&class) {
+                        if !fingerprint.is_empty() {
+                            fingerprint.push(' ');
+                        }
+                        fingerprint.push_str(class.as_str());
+                        classes.push(class);
+                    }
+                }
+            }
             if state.native.as_deref() != Some(fingerprint.as_str()) {
                 dom.set_classes(native, &classes);
-                state.native = Some(fingerprint);
+                match state.native.as_mut() {
+                    Some(existing) => {
+                        existing.clear();
+                        existing.push_str(&fingerprint);
+                    }
+                    None => state.native = Some(fingerprint.clone()),
+                }
             }
         }
         diagnostics

@@ -584,6 +584,146 @@ struct ObserverData {
     last: Option<OwnedFrame>,
 }
 
+const MAX_STEP_FRAME_DETAILS: usize = 32;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PhaseTotals {
+    frames: u64,
+    presented_frames: u64,
+    undamaged_frames: u64,
+    skipped_frames: u64,
+    style_us: u64,
+    layout_us: u64,
+    paint_us: u64,
+    total_us: u64,
+    boxes_us: u64,
+    measure_us: u64,
+    fragments_us: u64,
+    paint_emit_us: u64,
+    upload_us: u64,
+    draw_us: u64,
+    a11y_us: u64,
+    relaid_out_passes: u64,
+    held_layout_passes: u64,
+    repaint_only_served: u64,
+    repaint_only_fallback: u64,
+    damage_px: u64,
+    bytes_uploaded: u64,
+    draw_calls: u64,
+}
+
+impl PhaseTotals {
+    fn absorb(&mut self, outcome: FrameOutcome, p: zgui::runtime::FramePhaseTimings) {
+        self.frames += 1;
+        match outcome {
+            FrameOutcome::Presented(_) => self.presented_frames += 1,
+            FrameOutcome::Skipped(SkipReason::Undamaged) => self.undamaged_frames += 1,
+            FrameOutcome::Skipped(_) | FrameOutcome::Recovered => self.skipped_frames += 1,
+            _ => self.skipped_frames += 1,
+        }
+        self.style_us = self.style_us.saturating_add(p.style_us);
+        self.layout_us = self.layout_us.saturating_add(p.layout_us);
+        self.paint_us = self.paint_us.saturating_add(p.paint_us);
+        self.total_us = self.total_us.saturating_add(p.total_us);
+        self.boxes_us = self.boxes_us.saturating_add(p.boxes_us);
+        self.measure_us = self.measure_us.saturating_add(p.measure_us);
+        self.fragments_us = self.fragments_us.saturating_add(p.fragments_us);
+        self.paint_emit_us = self.paint_emit_us.saturating_add(p.paint_emit_us);
+        self.upload_us = self.upload_us.saturating_add(p.upload_us);
+        self.draw_us = self.draw_us.saturating_add(p.draw_us);
+        self.a11y_us = self.a11y_us.saturating_add(p.a11y_us);
+        self.relaid_out_passes = self.relaid_out_passes.saturating_add(u64::from(p.relaid_out_passes));
+        self.held_layout_passes = self.held_layout_passes.saturating_add(u64::from(p.held_layout_passes));
+        self.repaint_only_served = self.repaint_only_served.saturating_add(u64::from(p.repaint_only_served));
+        self.repaint_only_fallback = self.repaint_only_fallback.saturating_add(u64::from(p.repaint_only_fallback));
+        self.damage_px = self.damage_px.saturating_add(p.damage_px);
+        self.bytes_uploaded = self.bytes_uploaded.saturating_add(p.bytes_uploaded);
+        self.draw_calls = self.draw_calls.saturating_add(u64::from(p.draw_calls));
+    }
+
+    fn to_json(self) -> Value {
+        json!({
+            "frames": self.frames,
+            "presentedFrames": self.presented_frames,
+            "undamagedFrames": self.undamaged_frames,
+            "skippedFrames": self.skipped_frames,
+            "styleUs": self.style_us,
+            "layoutUs": self.layout_us,
+            "paintUs": self.paint_us,
+            "totalUs": self.total_us,
+            "boxesUs": self.boxes_us,
+            "measureUs": self.measure_us,
+            "fragmentsUs": self.fragments_us,
+            "paintEmitUs": self.paint_emit_us,
+            "uploadUs": self.upload_us,
+            "drawUs": self.draw_us,
+            "a11yUs": self.a11y_us,
+            "relaidOutPasses": self.relaid_out_passes,
+            "heldLayoutPasses": self.held_layout_passes,
+            "repaintOnlyServed": self.repaint_only_served,
+            "repaintOnlyFallback": self.repaint_only_fallback,
+            "damagePx": self.damage_px,
+            "bytesUploaded": self.bytes_uploaded,
+            "drawCalls": self.draw_calls,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PreviewOverheadTotals {
+    semantics_us: u64,
+    font_validation_us: u64,
+    resources_us: u64,
+    inspect_us: u64,
+    serialize_publish_us: u64,
+    checkpoints_written: u64,
+}
+
+impl PreviewOverheadTotals {
+    fn add(&mut self, other: Self) {
+        self.semantics_us = self.semantics_us.saturating_add(other.semantics_us);
+        self.font_validation_us = self.font_validation_us.saturating_add(other.font_validation_us);
+        self.resources_us = self.resources_us.saturating_add(other.resources_us);
+        self.inspect_us = self.inspect_us.saturating_add(other.inspect_us);
+        self.serialize_publish_us = self.serialize_publish_us.saturating_add(other.serialize_publish_us);
+        self.checkpoints_written = self.checkpoints_written.saturating_add(other.checkpoints_written);
+    }
+
+    fn total_us(self) -> u64 {
+        self.semantics_us
+            .saturating_add(self.font_validation_us)
+            .saturating_add(self.resources_us)
+            .saturating_add(self.inspect_us)
+            .saturating_add(self.serialize_publish_us)
+    }
+
+    fn to_json(self) -> Value {
+        json!({
+            "semanticsUs": self.semantics_us,
+            "fontValidationUs": self.font_validation_us,
+            "resourcesUs": self.resources_us,
+            "inspectUs": self.inspect_us,
+            "serializePublishUs": self.serialize_publish_us,
+            "totalUs": self.total_us(),
+            "checkpointsWritten": self.checkpoints_written,
+        })
+    }
+}
+
+#[derive(Default)]
+struct StepTelemetryBucket {
+    phases: PhaseTotals,
+    preview_overhead: PreviewOverheadTotals,
+    frames: Vec<Value>,
+    truncated_frames: u64,
+}
+
+#[derive(Default)]
+struct RunTelemetrySummary {
+    phases: PhaseTotals,
+    preview_overhead: PreviewOverheadTotals,
+}
+
 struct ObservationContext {
     sink: RefCell<Box<dyn CheckpointSink>>,
     build_id: String,
@@ -595,6 +735,8 @@ struct ObservationContext {
     current_checkpoint: Cell<Option<SurfaceId>>,
     graphics: RefCell<Value>,
     fault: RefCell<Option<Error>>,
+    step_telemetry: RefCell<StepTelemetryBucket>,
+    run_telemetry: RefCell<RunTelemetrySummary>,
 }
 
 struct ObserverInner {
@@ -642,6 +784,8 @@ impl FrameObservers {
             current_checkpoint: Cell::new(None),
             graphics: RefCell::new(Value::Null),
             fault: RefCell::new(None),
+            step_telemetry: RefCell::new(StepTelemetryBucket::default()),
+            run_telemetry: RefCell::new(RunTelemetrySummary::default()),
         });
         let main = has_primary.then(|| FrameObserver::new(context.clone()));
         Self(Rc::new(ObserverRegistry {
@@ -704,7 +848,26 @@ impl FrameObservers {
 
     pub fn begin_step(&self, action: u64) -> u64 {
         self.0.context.action.set(action);
+        *self.0.context.step_telemetry.borrow_mut() = StepTelemetryBucket::default();
         self.frames()
+    }
+
+    pub fn take_step_telemetry(&self) -> Value {
+        let bucket = std::mem::take(&mut *self.0.context.step_telemetry.borrow_mut());
+        json!({
+            "nativeFrames": bucket.phases.to_json(),
+            "previewOverhead": bucket.preview_overhead.to_json(),
+            "frames": bucket.frames,
+            "truncatedFrames": bucket.truncated_frames,
+        })
+    }
+
+    pub fn run_telemetry(&self) -> Value {
+        let run = self.0.context.run_telemetry.borrow();
+        json!({
+            "framePhases": run.phases.to_json(),
+            "previewOverhead": run.preview_overhead.to_json(),
+        })
     }
 
     pub fn frames(&self) -> u64 {
@@ -743,6 +906,58 @@ impl FrameProbe for FrameObservers {
 }
 
 impl ObserverInner {
+    fn record_telemetry(
+        &self,
+        surface: &str,
+        generation: u64,
+        observation: &zgui::runtime::CompletedFrame,
+        overhead: PreviewOverheadTotals,
+    ) {
+        let p = observation.phases;
+        let outcome = format!("{:?}", observation.outcome);
+        {
+            let mut run = self.context.run_telemetry.borrow_mut();
+            run.phases.absorb(observation.outcome, p);
+            run.preview_overhead.add(overhead);
+        }
+        let mut step = self.context.step_telemetry.borrow_mut();
+        step.phases.absorb(observation.outcome, p);
+        step.preview_overhead.add(overhead);
+        if step.frames.len() < MAX_STEP_FRAME_DETAILS {
+            step.frames.push(json!({
+                "actionSequence": self.context.action.get(),
+                "generation": generation,
+                "surface": surface,
+                "ordinal": observation.ordinal,
+                "outcome": outcome,
+                "coherent": observation.layout_document_coherent,
+                "phases": {
+                    "styleUs": p.style_us,
+                    "layoutUs": p.layout_us,
+                    "paintUs": p.paint_us,
+                    "totalUs": p.total_us,
+                    "boxesUs": p.boxes_us,
+                    "measureUs": p.measure_us,
+                    "fragmentsUs": p.fragments_us,
+                    "paintEmitUs": p.paint_emit_us,
+                    "uploadUs": p.upload_us,
+                    "drawUs": p.draw_us,
+                    "a11yUs": p.a11y_us,
+                    "relaidOutPasses": p.relaid_out_passes,
+                    "heldLayoutPasses": p.held_layout_passes,
+                    "repaintOnlyServed": p.repaint_only_served,
+                    "repaintOnlyFallback": p.repaint_only_fallback,
+                    "damagePx": p.damage_px,
+                    "bytesUploaded": p.bytes_uploaded,
+                    "drawCalls": p.draw_calls,
+                },
+                "previewOverhead": overhead.to_json(),
+            }));
+        } else {
+            step.truncated_frames += 1;
+        }
+    }
+
     fn on_frame_ended(&self, window: &Window, sequence: u64) {
         let Some(observation) = window.completed_frame() else {
             return;
@@ -760,11 +975,16 @@ impl ObserverInner {
         if region.surface != window.surface().id() {
             return;
         }
-        if let Some(surface) = data.surface.as_ref()
-            && let Err(error) = data.semantics.consume(surface, window)
-        {
-            self.context.fault.replace(Some(error));
-            return;
+        let mut overhead = PreviewOverheadTotals::default();
+        if let Some(surface) = data.surface.as_ref() {
+            let sem_start = Instant::now();
+            let sem_res = data.semantics.consume(surface, window);
+            overhead.semantics_us = sem_start.elapsed().as_micros() as u64;
+            if let Err(error) = sem_res {
+                self.record_telemetry(&region.name, session.generation, &observation, overhead);
+                self.context.fault.replace(Some(error));
+                return;
+            }
         }
         let state = self.capture.state();
         let time_us =
@@ -786,14 +1006,24 @@ impl ObserverInner {
             generation: session.generation,
         };
         let Some((stamp, presentation)) = data.ledger.record_outcome(&input) else {
+            self.record_telemetry(&region.name, session.generation, &observation, overhead);
             return;
         };
         if data.surface.is_none() {
+            self.record_telemetry(&region.name, session.generation, &observation, overhead);
             return;
         }
-        let resources = match resources::snapshot(window, &[], Some(&session)) {
-            Ok(resources) => resources,
+        let res_start = Instant::now();
+        let resources = match resources::snapshot_timed(window, &[], Some(&session)) {
+            Ok((resources, font_us)) => {
+                let res_total = res_start.elapsed().as_micros() as u64;
+                overhead.font_validation_us = font_us;
+                overhead.resources_us = res_total.saturating_sub(font_us);
+                resources
+            }
             Err(error) => {
+                overhead.resources_us = res_start.elapsed().as_micros() as u64;
+                self.record_telemetry(&region.name, session.generation, &observation, overhead);
                 self.context.fault.replace(Some(error));
                 return;
             }
@@ -807,6 +1037,7 @@ impl ObserverInner {
             surface_configuration: Some(surface_configuration),
             style_revision: Some(observation.style_revision),
         };
+        let inspect_start = Instant::now();
         let snapshot = inspect::snapshot(
             window,
             &region,
@@ -815,6 +1046,7 @@ impl ObserverInner {
             &data.semantics,
             &identity,
         );
+        overhead.inspect_us = inspect_start.elapsed().as_micros() as u64;
         let mut tree = snapshot.tree;
         let mut extra = serde_json::Map::new();
         for (key, value) in [
@@ -911,6 +1143,7 @@ impl ObserverInner {
             observation.ordinal,
             named.then_some(sequence),
         );
+        let pub_start = Instant::now();
         let publication = (|| {
             let tree_value = serde_json::to_value(&tree)
                 .map_err(|e| Error::new("E_OUTPUT_IO", 8, e.to_string()))?;
@@ -923,10 +1156,14 @@ impl ObserverInner {
                 &frame_value,
             )
         })();
+        overhead.serialize_publish_us = pub_start.elapsed().as_micros() as u64;
         if let Err(error) = publication {
+            self.record_telemetry(&region.name, session.generation, &observation, overhead);
             self.context.fault.replace(Some(error));
             return;
         }
+        overhead.checkpoints_written = 1;
+        self.record_telemetry(&region.name, session.generation, &observation, overhead);
         data.ledger.commit(CommittedMeta {
             generation: session.generation,
             document_revision: observation.document_revision,
@@ -939,6 +1176,10 @@ impl ObserverInner {
             ordinal: observation.ordinal,
             time_us,
         });
+        data.requested_metadata = snapshot.metadata_revision;
+        data.requested_blur = blur_revision;
+        data.requested_emit_blur_shapes = self.context.emit_blur_shapes.get();
+        data.requested_window_geometry = window_geometry_revision;
         data.last = Some(OwnedFrame {
             configuration: state.configuration_id,
             presentation: state.presentation_id,

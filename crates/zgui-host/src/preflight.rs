@@ -90,6 +90,10 @@ fn preflight_workers(package: &Package) -> Result<(), Box<dyn Error>> {
             VerifiedModulePayload::Source(source) => WorkerConfig::new(name, module_id, source),
             VerifiedModulePayload::Bytecode(bytes) => WorkerConfig::new(name, module_id, "").with_bytecode(bytes),
         };
+        config.max_binary_message_bytes = package
+            .manifest
+            .resource_profile
+            .max_worker_binary_message_bytes();
         config.deterministic_env = Some(DeterministicWorkerEnv {
             initial_epoch_ms: 0,
             rng_seed: 1,

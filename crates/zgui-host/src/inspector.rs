@@ -43,7 +43,7 @@ use crate::{
         RedactionMode, SnapshotBudgets, SnapshotNodeEntry, SnapshotRequest, SurfaceSnapshot,
     },
     preview::evidence::Bounds,
-    session::{ResourceCounts, RuntimeTelemetry, Session, SessionRegion},
+    session::{CheckpointTelemetry, ResourceCounts, RuntimeTelemetry, Session, SessionRegion},
     session_host::MountRegion,
 };
 
@@ -108,15 +108,37 @@ pub(crate) struct FrameSample {
     pub layout_us: u64,
     pub paint_us: u64,
     pub total_us: u64,
+    pub boxes_us: u64,
+    pub measure_us: u64,
+    pub fragments_us: u64,
+    pub paint_emit_us: u64,
+    pub upload_us: u64,
+    pub draw_us: u64,
+    pub a11y_us: u64,
+    pub relaid_out_passes: u32,
+    pub held_layout_passes: u32,
+    pub repaint_only_served: u32,
+    pub repaint_only_fallback: u32,
+    pub damage_px: u64,
+    pub bytes_uploaded: u64,
+    pub draw_calls: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CheckpointSample {
     pub generation: u64,
+    pub mode: &'static str,
     pub queue_depth: usize,
     pub js_entry_max_us: u64,
     pub js_heap_bytes: u64,
+    pub out_of_frame_count: u64,
+    pub in_frame_count: u64,
+    pub out_of_frame_total_us: u64,
+    pub in_frame_total_us: u64,
+    pub max_step_us: u64,
+    pub soft_yields: u64,
+    pub tail_overflows: u64,
 }
 
 #[derive(Default)]
@@ -534,17 +556,27 @@ impl DevInspector {
     pub(crate) fn record_checkpoint(
         &self,
         generation: u64,
+        mode: &'static str,
         queue_depth: usize,
         telemetry: Option<RuntimeTelemetry>,
+        checkpoints: CheckpointTelemetry,
     ) {
         let (js_entry_max_us, js_heap_bytes) = telemetry.map_or((0, 0), |t| {
             (t.max_entry_duration.as_micros() as u64, t.js_heap_bytes)
         });
         self.ring.borrow_mut().push_checkpoint(CheckpointSample {
             generation,
+            mode,
             queue_depth,
             js_entry_max_us,
             js_heap_bytes,
+            out_of_frame_count: checkpoints.out_of_frame_count,
+            in_frame_count: checkpoints.in_frame_count,
+            out_of_frame_total_us: checkpoints.out_of_frame_total_us,
+            in_frame_total_us: checkpoints.in_frame_total_us,
+            max_step_us: checkpoints.max_step_us,
+            soft_yields: checkpoints.soft_yields,
+            tail_overflows: checkpoints.tail_overflows,
         });
     }
 
@@ -559,6 +591,7 @@ impl DevInspector {
             .trim_end_matches(')')
             .parse::<u64>()
             .unwrap_or(0);
+        let p = completed.phases;
         self.ring.borrow_mut().push_frame(FrameSample {
             surface_id: numeric_surface,
             ordinal: completed.ordinal,
@@ -567,10 +600,24 @@ impl DevInspector {
             style_revision: completed.style_revision,
             layout_revision: completed.layout_revision,
             coherent: completed.layout_document_coherent,
-            style_us: completed.phases.style_us,
-            layout_us: completed.phases.layout_us,
-            paint_us: completed.phases.paint_us,
-            total_us: completed.phases.total_us,
+            style_us: p.style_us,
+            layout_us: p.layout_us,
+            paint_us: p.paint_us,
+            total_us: p.total_us,
+            boxes_us: p.boxes_us,
+            measure_us: p.measure_us,
+            fragments_us: p.fragments_us,
+            paint_emit_us: p.paint_emit_us,
+            upload_us: p.upload_us,
+            draw_us: p.draw_us,
+            a11y_us: p.a11y_us,
+            relaid_out_passes: p.relaid_out_passes,
+            held_layout_passes: p.held_layout_passes,
+            repaint_only_served: p.repaint_only_served,
+            repaint_only_fallback: p.repaint_only_fallback,
+            damage_px: p.damage_px,
+            bytes_uploaded: p.bytes_uploaded,
+            draw_calls: p.draw_calls,
         });
     }
 
@@ -636,6 +683,19 @@ impl DevInspector {
                 "jsMemoryLimitBytes": t.js_memory_limit_bytes,
                 "jsStackLimitBytes": t.js_stack_limit_bytes,
             })),
+            "checkpoints": session.map(|s| {
+                let c = s.checkpoint_telemetry();
+                json!({
+                    "mode": s.checkpoint_admission_mode(),
+                    "outOfFrameCount": c.out_of_frame_count,
+                    "inFrameCount": c.in_frame_count,
+                    "outOfFrameTotalUs": c.out_of_frame_total_us,
+                    "inFrameTotalUs": c.in_frame_total_us,
+                    "maxStepUs": c.max_step_us,
+                    "softYields": c.soft_yields,
+                    "tailOverflows": c.tail_overflows,
+                })
+            }),
             "picker": self.picker_snapshot(session_locked),
             "surfaces": surfaces,
         });
@@ -800,6 +860,20 @@ fn frame_meta_json(frame: FrameMeta) -> Value {
                 "layoutUs": completed.phases.layout_us,
                 "paintUs": completed.phases.paint_us,
                 "totalUs": completed.phases.total_us,
+                "boxesUs": completed.phases.boxes_us,
+                "measureUs": completed.phases.measure_us,
+                "fragmentsUs": completed.phases.fragments_us,
+                "paintEmitUs": completed.phases.paint_emit_us,
+                "uploadUs": completed.phases.upload_us,
+                "drawUs": completed.phases.draw_us,
+                "a11yUs": completed.phases.a11y_us,
+                "relaidOutPasses": completed.phases.relaid_out_passes,
+                "heldLayoutPasses": completed.phases.held_layout_passes,
+                "repaintOnlyServed": completed.phases.repaint_only_served,
+                "repaintOnlyFallback": completed.phases.repaint_only_fallback,
+                "damagePx": completed.phases.damage_px,
+                "bytesUploaded": completed.phases.bytes_uploaded,
+                "drawCalls": completed.phases.draw_calls,
             },
         }),
     }
@@ -1290,11 +1364,22 @@ mod tests {
     fn profiler_ring_buffer_is_strictly_bounded() {
         let inspector = DevInspector::new();
         for i in 0..400u64 {
-            inspector.record_checkpoint(1, i as usize, None);
+            inspector.record_checkpoint(
+                1,
+                "live-wall-budget",
+                i as usize,
+                None,
+                CheckpointTelemetry::default(),
+            );
             inspector.ring.borrow_mut().push_frame(FrameSample {
                 surface_id: 1, ordinal: i + 1, outcome: "Presented".into(), document_revision: i,
                 style_revision: 1, layout_revision: Some(i), coherent: true,
                 style_us: 10, layout_us: 20, paint_us: 30, total_us: 60,
+                boxes_us: 5, measure_us: 7, fragments_us: 8, paint_emit_us: 12,
+                upload_us: 3, draw_us: 15, a11y_us: 2,
+                relaid_out_passes: 1, held_layout_passes: 0,
+                repaint_only_served: 0, repaint_only_fallback: 1,
+                damage_px: 1000, bytes_uploaded: 256, draw_calls: 4,
             });
         }
         let snap = inspector.profiler_snapshot();

@@ -82,6 +82,14 @@ impl ResourceProfile {
     }
 
     #[must_use]
+    pub const fn max_worker_binary_message_bytes(self) -> usize {
+        match self {
+            Self::Standard => host_services::compute_worker::STANDARD_MAX_BINARY_MESSAGE_BYTES,
+            Self::Extended => host_services::compute_worker::EXTENDED_MAX_BINARY_MESSAGE_BYTES,
+        }
+    }
+
+    #[must_use]
     pub fn worker_session_budget(self) -> host_services::compute_worker::WorkerSessionMemoryBudget {
         match self {
             Self::Standard => host_services::compute_worker::WorkerSessionMemoryBudget::standard(),

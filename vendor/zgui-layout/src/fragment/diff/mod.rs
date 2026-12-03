@@ -183,18 +183,22 @@ pub fn rebuild_in(
             Admitted::everything(),
         );
     }
+    let mut repaint_only_served = false;
     match walk::mode() {
         walk::Mode::Off => {
             pass.visit(root, descent, None, None, (0, HitOrder::MAX));
         }
         walk::Mode::On => {
-            if !pass.repaint_only(root) {
+            if pass.repaint_only(root) {
+                repaint_only_served = true;
+            } else {
                 pass.visit(root, descent, None, None, (0, HitOrder::MAX));
             }
         }
         walk::Mode::Shadow => {
             let before = *pass.damage;
             let served = pass.repaint_only(root);
+            repaint_only_served = served;
             let walked = core::mem::replace(pass.damage, before);
             pass.proven = served;
             pass.visit(root, descent, None, None, (0, HitOrder::MAX));
@@ -207,7 +211,8 @@ pub fn rebuild_in(
             );
         }
     }
-    let moves = pass.moves;
+    let mut moves = pass.moves;
+    moves.repaint_only_served = repaint_only_served;
     // Every rigid move the walk made wrote its entries and left the hierarchy above them for here,
     // so that a scroll repairs it once instead of once per entry. Nothing may query the index
     // between the walk and this line.
@@ -384,6 +389,8 @@ pub struct RigidMoves {
     /// moves this damage with them, because the pixels it names have moved. A caller that keeps
     /// the pixels where they are uses it as it is.
     pub drawn: DamageSet,
+    /// Whether this fragment diff pass was served by the fast `repaint_only` walk.
+    pub repaint_only_served: bool,
 }
 
 impl Default for RigidMoves {
@@ -395,6 +402,7 @@ impl Default for RigidMoves {
             count: 0,
             beyond: DamageSet::new(),
             drawn: DamageSet::new(),
+            repaint_only_served: false,
         }
     }
 }
@@ -429,6 +437,7 @@ impl RigidMoves {
         self.count += other.count;
         self.beyond.absorb_set(&other.beyond);
         self.drawn.absorb_set(&other.drawn);
+        self.repaint_only_served &= other.repaint_only_served;
         self
     }
 

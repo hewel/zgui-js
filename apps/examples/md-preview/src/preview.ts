@@ -1,7 +1,16 @@
 import { createSignal, onCleanup } from "@hewel/zgui";
 import type { Accessor } from "@hewel/zgui";
-import { connectUnixSocket, getAuthorizedEndpoint, writeClipboardText } from "@hewel/zgui-services";
-import type { HostRequest, ImageHandle, RawImageDelivery, UnixSocket } from "@hewel/zgui-services";
+import {
+  connectTypedUnixSocket,
+  getAuthorizedEndpoint,
+  writeClipboardText,
+} from "@hewel/zgui-services";
+import type {
+  HostRequest,
+  ImageHandle,
+  RawImageDelivery,
+  TypedUnixSocket,
+} from "@hewel/zgui-services";
 
 type Point = { readonly x: number; readonly y: number };
 type Rectangle = Point & { readonly width: number; readonly height: number };
@@ -29,11 +38,79 @@ type Selection = {
   readonly text: string;
   readonly rectangles: readonly Rectangle[];
 };
+type OutboundRequest = Select | (Layout & { readonly op: "layout" });
 type Reply =
   | (PageSize & { readonly op: "page" })
   | Selection
   | { readonly op: "ready"; readonly generation: number }
   | { readonly op: "error"; readonly generation: number; readonly message: string };
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function decodeRectangle(raw: unknown): Rectangle {
+  if (typeof raw !== "object" || raw === null) {
+    throw new Error("Invalid selection rectangle in Markdown renderer reply.");
+  }
+  const rect = raw as Record<string, unknown>;
+  if (
+    !isFiniteNumber(rect.x) ||
+    !isFiniteNumber(rect.y) ||
+    !isFiniteNumber(rect.width) ||
+    !isFiniteNumber(rect.height)
+  ) {
+    throw new Error("Invalid selection rectangle coordinates in Markdown renderer reply.");
+  }
+  return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+}
+
+function decodeReply(raw: unknown): Reply {
+  if (typeof raw !== "object" || raw === null) {
+    throw new Error("Markdown renderer reply must be a JSON object.");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (!isFiniteNumber(obj.generation)) {
+    throw new Error("Markdown renderer reply is missing a valid generation.");
+  }
+  switch (obj.op) {
+    case "page":
+      if (!isFiniteNumber(obj.width) || !isFiniteNumber(obj.height) || !isFiniteNumber(obj.scale)) {
+        throw new Error("Markdown renderer page reply is missing numeric dimensions.");
+      }
+      return {
+        op: "page",
+        generation: obj.generation,
+        width: obj.width,
+        height: obj.height,
+        scale: obj.scale,
+      };
+    case "selection":
+      if (
+        !isFiniteNumber(obj.seq) ||
+        typeof obj.text !== "string" ||
+        !Array.isArray(obj.rectangles)
+      ) {
+        throw new Error("Markdown renderer selection reply is malformed.");
+      }
+      return {
+        op: "selection",
+        generation: obj.generation,
+        seq: obj.seq,
+        text: obj.text,
+        rectangles: obj.rectangles.map(decodeRectangle),
+      };
+    case "ready":
+      return { op: "ready", generation: obj.generation };
+    case "error":
+      if (typeof obj.message !== "string") {
+        throw new Error("Markdown renderer error reply is missing a message.");
+      }
+      return { op: "error", generation: obj.generation, message: obj.message };
+    default:
+      throw new Error(`Unsupported Markdown renderer reply op: ${String(obj.op)}`);
+  }
+}
 
 export interface Preview {
   readonly page: Accessor<MarkdownPage | undefined>;
@@ -61,7 +138,7 @@ export function createPreview(): Preview {
   const [error, setError] = createSignal<string>();
   const [highlights, setHighlights] = createSignal<readonly Rectangle[]>([]);
   const [copyError, setCopyError] = createSignal<string>();
-  let socket: UnixSocket | undefined;
+  let socket: TypedUnixSocket<OutboundRequest> | undefined;
   let requested: Layout | undefined;
   let rendering: Layout | undefined;
   let loading: PageLoad | undefined;
@@ -94,9 +171,9 @@ export function createPreview(): Preview {
     setError(message);
   }
 
-  function send(request: Select | (Layout & { readonly op: "layout" })) {
+  function send(request: OutboundRequest) {
     try {
-      socket?.send(JSON.stringify(request));
+      socket?.send(request);
     } catch (cause) {
       fail(errorMessage(cause));
     }
@@ -214,9 +291,8 @@ export function createPreview(): Preview {
     loading.endY += delivery.height;
   }
 
-  function acceptMessage(message: string) {
+  function acceptMessage(reply: Reply) {
     try {
-      const reply = JSON.parse(message) as Reply;
       if (reply.op === "selection") {
         acceptSelection(reply);
         return;
@@ -270,10 +346,14 @@ export function createPreview(): Preview {
     const endpoint = getAuthorizedEndpoint("mdPreview");
     if (!endpoint)
       throw new Error("No Markdown renderer socket is bound. Start the Markdown preview launcher.");
-    socket = connectUnixSocket(endpoint, {
+    socket = connectTypedUnixSocket<OutboundRequest, Reply>(endpoint, {
       framing: "length",
       acceptRawImages: true,
+      decode: decodeReply,
       onMessage: acceptMessage,
+      onProtocolError(cause) {
+        fail(errorMessage(cause));
+      },
       onRawImage: acceptStrip,
       onClose(cause) {
         socket = undefined;

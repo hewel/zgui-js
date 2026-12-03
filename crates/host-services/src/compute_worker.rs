@@ -2,11 +2,17 @@
 //!
 //! Each live worker owns a dedicated OS thread and a dedicated QuickJS `Runtime`
 //! with zero UI bridge, zero Solid graph, zero inherited host capabilities, and
-//! no transferable native handles. In deterministic preview mode, the exact same
-//! `WorkerEngine` runs in lockstep quanta without spawning OS threads.
+//! no inbound native handles. Workers exchange bounded plain JSON values,
+//! bounded binary `Uint8Array` payloads, or raw RGBA8 rasters (`postImagePixels`)
+//! whose host `ImageHandle`s remain strictly bound to the producing worker's
+//! lifetime. In deterministic preview mode, the exact same `WorkerEngine` runs
+//! in lockstep quanta without spawning OS threads.
 
 use js_runtime::{Diagnostic, DiagnosticKind, JsRuntime, RejectionPolicy, RuntimeLimits};
-use rquickjs::{Ctx, Exception, Function, Object, Value, function::Func};
+use rquickjs::{
+    Ctx, Exception, Function, Object, TypedArray, Value,
+    function::{Func, Opt},
+};
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -33,6 +39,14 @@ pub const WORKER_STACK_BYTES: usize = 1024 * 1024;
 pub const WORKER_OS_THREAD_STACK_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 pub const MAX_MESSAGE_DEPTH: usize = 32;
+/// Maximum binary `Uint8Array` payload exchanged per worker message under the Standard profile.
+pub const STANDARD_MAX_BINARY_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum binary `Uint8Array` payload exchanged per worker message under the Extended profile.
+pub const EXTENDED_MAX_BINARY_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum raw RGBA8 raster payload produced by `postImagePixels` (matches `registerImagePixels`).
+pub const MAX_WORKER_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum width or height accepted by `postImagePixels` (matches `registerImagePixels`).
+pub const MAX_WORKER_IMAGE_DIMENSION: u32 = 8192;
 pub const INBOUND_MAILBOX_CAPACITY: usize = 32;
 pub const OUTBOUND_MAILBOX_CAPACITY: usize = 32;
 
@@ -87,10 +101,27 @@ impl fmt::Display for WorkerError {
 
 impl std::error::Error for WorkerError {}
 
+/// Bounded payload exchanged across a compute worker mailbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkerPayload {
+    /// Serialized plain JSON value (<= 64 KiB, depth <= 32).
+    Json(String),
+    /// Copied `Uint8Array` bytes bounded by `ResourceProfile` (4 MiB Standard / 16 MiB Extended).
+    Binary(Vec<u8>),
+    /// Worker-produced tightly packed RGBA8 pixels registered directly as a
+    /// worker-lifetime-bound native `ImageHandle` without entering the Owner-thread JS heap.
+    ImagePixels {
+        width: u32,
+        height: u32,
+        premultiplied: bool,
+        pixels: Arc<[u8]>,
+    },
+}
+
 /// Event delivered from a compute worker to its owning session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkerEvent {
-    Message(String),
+    Message(WorkerPayload),
     Error(WorkerError),
     Terminated,
 }
@@ -113,6 +144,7 @@ pub struct WorkerConfig {
     pub source: String,
     pub bytecode: Option<Vec<u8>>,
     pub heap_limit_bytes: usize,
+    pub max_binary_message_bytes: usize,
     pub turn_timeout: Duration,
     pub init_timeout: Duration,
     pub max_jobs_per_turn: usize,
@@ -127,6 +159,7 @@ impl WorkerConfig {
             source: source.into(),
             bytecode: None,
             heap_limit_bytes: DEFAULT_WORKER_HEAP_BYTES,
+            max_binary_message_bytes: STANDARD_MAX_BINARY_MESSAGE_BYTES,
             turn_timeout: default_turn_timeout(),
             init_timeout: default_init_timeout(),
             max_jobs_per_turn: 128,
@@ -228,6 +261,30 @@ pub struct WorkerMemoryLease {
 impl Drop for WorkerMemoryLease {
     fn drop(&mut self) {
         self.inner.used_bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+/// Validates an inbound owner-to-worker payload against JSON or profile binary limits.
+pub fn validate_inbound_payload(
+    payload: &WorkerPayload,
+    max_binary_bytes: usize,
+) -> Result<(), WorkerError> {
+    match payload {
+        WorkerPayload::Json(raw) => validate_json_payload(raw),
+        WorkerPayload::Binary(bytes) => {
+            if bytes.len() > max_binary_bytes {
+                Err(WorkerError::new(
+                    "E_PAYLOAD_INVALID",
+                    format!("worker binary message exceeds {max_binary_bytes} byte limit"),
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        WorkerPayload::ImagePixels { .. } => Err(WorkerError::new(
+            "E_PAYLOAD_INVALID",
+            "image pixel payloads are only valid from worker to owner",
+        )),
     }
 }
 
@@ -340,7 +397,7 @@ const PLAIN_JSON_SERIALIZER_SCRIPT: &str = r#"(function(value, maxBytes, maxDept
 pub struct WorkerEngine {
     runtime: JsRuntime,
     cancel: Arc<AtomicBool>,
-    outbound: Rc<RefCell<VecDeque<String>>>,
+    outbound: Rc<RefCell<VecDeque<WorkerPayload>>>,
     outbound_overflow: Rc<Cell<bool>>,
     virtual_now_ms: Option<Rc<Cell<u64>>>,
     max_jobs_per_turn: usize,
@@ -376,12 +433,20 @@ impl WorkerEngine {
 
         let out_ref = Rc::clone(&outbound);
         let overflow_ref = Rc::clone(&outbound_overflow);
+        let max_binary_message_bytes = config.max_binary_message_bytes;
         let det_env = config.deterministic_env;
         let now_ref = virtual_now_ms.clone();
 
         runtime
             .with_context(move |ctx| {
-                install_worker_globals(&ctx, out_ref, overflow_ref, det_env, now_ref)
+                install_worker_globals(
+                    &ctx,
+                    out_ref,
+                    overflow_ref,
+                    max_binary_message_bytes,
+                    det_env,
+                    now_ref,
+                )
             })
             .map_err(WorkerError::from_diagnostic)?;
 
@@ -411,19 +476,28 @@ impl WorkerEngine {
         }
     }
 
-    pub fn deliver_message(&mut self, json_payload: &str) -> Vec<WorkerEvent> {
+    pub fn deliver_message(&mut self, payload: WorkerPayload) -> Vec<WorkerEvent> {
         if self.cancel.load(Ordering::Acquire) {
             return vec![WorkerEvent::Terminated];
         }
-        let payload = json_payload.to_owned();
+        if matches!(payload, WorkerPayload::ImagePixels { .. }) {
+            return vec![WorkerEvent::Error(WorkerError::new(
+                "E_PAYLOAD_INVALID",
+                "image pixel payloads are only valid from worker to owner",
+            ))];
+        }
         let invoke = self.runtime.with_module(move |ctx, module| {
-            let parsed: Value<'_> = ctx.json_parse(payload.as_bytes())?;
+            let value: Value<'_> = match payload {
+                WorkerPayload::Json(raw) => ctx.json_parse(raw.as_bytes())?,
+                WorkerPayload::Binary(bytes) => js_runtime::alloc_bytes(&ctx, &bytes)?.into_value(),
+                WorkerPayload::ImagePixels { .. } => unreachable!(),
+            };
             if let Ok(handler) = module.get::<_, Function<'_>>("onMessage") {
-                handler.call::<_, ()>((parsed,))?;
+                handler.call::<_, ()>((value,))?;
                 return Ok(());
             }
             if let Ok(handler) = ctx.globals().get::<_, Function<'_>>("onmessage") {
-                handler.call::<_, ()>((parsed,))?;
+                handler.call::<_, ()>((value,))?;
                 return Ok(());
             }
             Err(Exception::throw_type(
@@ -483,31 +557,150 @@ fn max_jobs_per_turn_compat(value: usize) -> usize {
     value.max(1)
 }
 
+fn parse_worker_image_dimension(ctx: &Ctx<'_>, value: &Value<'_>) -> rquickjs::Result<u32> {
+    let number = value
+        .as_number()
+        .ok_or_else(|| Exception::throw_type(ctx, "worker image dimensions must be numbers"))?;
+    if !(1.0..=f64::from(MAX_WORKER_IMAGE_DIMENSION)).contains(&number) || number.fract() != 0.0 {
+        return Err(Exception::throw_range(
+            ctx,
+            "worker image dimensions must be integers between 1 and 8192",
+        ));
+    }
+    Ok(number as u32)
+}
+
+fn parse_worker_image_premultiplied<'js>(
+    ctx: &Ctx<'js>,
+    options: Option<Value<'js>>,
+) -> rquickjs::Result<bool> {
+    let Some(value) = options.filter(|value| !value.is_undefined() && !value.is_null()) else {
+        return Ok(false);
+    };
+    let object = value
+        .as_object()
+        .filter(|object| !object.is_array() && !object.is_function())
+        .ok_or_else(|| Exception::throw_type(ctx, "postImagePixels options must be an object"))?;
+    let flag: Value<'js> = object.get("premultiplied")?;
+    if flag.is_undefined() {
+        return Ok(false);
+    }
+    flag.as_bool().ok_or_else(|| {
+        Exception::throw_type(ctx, "postImagePixels options.premultiplied must be a boolean")
+    })
+}
+
+fn push_worker_outbound<'js>(
+    ctx: &Ctx<'js>,
+    outbound: &RefCell<VecDeque<WorkerPayload>>,
+    outbound_overflow: &Cell<bool>,
+    payload: WorkerPayload,
+) -> rquickjs::Result<()> {
+    let mut queue = outbound.borrow_mut();
+    if queue.len() >= OUTBOUND_MAILBOX_CAPACITY {
+        outbound_overflow.set(true);
+        return Err(Exception::throw_range(
+            ctx,
+            "worker outbound mailbox capacity exceeded",
+        ));
+    }
+    queue.push_back(payload);
+    Ok(())
+}
+
 fn install_worker_globals<'js>(
     ctx: &Ctx<'js>,
-    outbound: Rc<RefCell<VecDeque<String>>>,
+    outbound: Rc<RefCell<VecDeque<WorkerPayload>>>,
     outbound_overflow: Rc<Cell<bool>>,
+    max_binary_message_bytes: usize,
     deterministic_env: Option<DeterministicWorkerEnv>,
     virtual_now_ms: Option<Rc<Cell<u64>>>,
 ) -> rquickjs::Result<()> {
     let globals = ctx.globals();
 
+    let post_out = Rc::clone(&outbound);
+    let post_overflow = Rc::clone(&outbound_overflow);
     let post_fn = Func::from(move |ctx: Ctx<'js>, payload: Value<'js>| -> rquickjs::Result<()> {
-        let raw = serialize_plain_js_payload(&ctx, payload)?;
-        validate_json_payload(&raw)
-            .map_err(|err| Exception::throw_range(&ctx, &err.message))?;
-        let mut queue = outbound.borrow_mut();
-        if queue.len() >= OUTBOUND_MAILBOX_CAPACITY {
-            outbound_overflow.set(true);
-            return Err(Exception::throw_range(
+        let message = if let Ok(view) = TypedArray::<u8>::from_value(payload.clone()) {
+            let bytes = js_runtime::read_uint8_array(
                 &ctx,
-                "worker outbound mailbox capacity exceeded",
-            ));
-        }
-        queue.push_back(raw);
-        Ok(())
+                &view,
+                max_binary_message_bytes,
+                "worker binary message",
+            )?;
+            WorkerPayload::Binary(bytes)
+        } else {
+            let raw = serialize_plain_js_payload(&ctx, payload)?;
+            validate_json_payload(&raw)
+                .map_err(|err| Exception::throw_range(&ctx, &err.message))?;
+            WorkerPayload::Json(raw)
+        };
+        push_worker_outbound(&ctx, &post_out, &post_overflow, message)
     });
     globals.set("postMessage", post_fn)?;
+
+    let post_image_fn = Func::from(
+        move |ctx: Ctx<'js>,
+              bytes: Opt<Value<'js>>,
+              width: Opt<Value<'js>>,
+              height: Opt<Value<'js>>,
+              options: Opt<Value<'js>>,
+              extra: Opt<Value<'js>>|
+              -> rquickjs::Result<()> {
+            let (Some(bytes), Some(width), Some(height), None) =
+                (bytes.0, width.0, height.0, extra.0)
+            else {
+                return Err(Exception::throw_type(
+                    &ctx,
+                    "postImagePixels requires a Uint8Array, width, height, and optional options",
+                ));
+            };
+            let width = parse_worker_image_dimension(&ctx, &width)?;
+            let height = parse_worker_image_dimension(&ctx, &height)?;
+            let expected_len = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|pixels| pixels.checked_mul(4))
+                .filter(|&len| len <= MAX_WORKER_IMAGE_BYTES)
+                .ok_or_else(|| {
+                    Exception::throw_range(
+                        &ctx,
+                        "worker RGBA8 image exceeds 8 MiB limit",
+                    )
+                })?;
+            // Read options before borrowing the Uint8Array view in case an accessor detaches it.
+            let premultiplied = parse_worker_image_premultiplied(&ctx, options.0)?;
+            let view = TypedArray::<u8>::from_value(bytes).map_err(|_| {
+                Exception::throw_type(&ctx, "postImagePixels bytes must be a Uint8Array")
+            })?;
+            let pixels = js_runtime::with_uint8_array(
+                &ctx,
+                &view,
+                MAX_WORKER_IMAGE_BYTES,
+                "worker image pixels",
+                |slice| {
+                    if slice.len() != expected_len {
+                        return Err(Exception::throw_range(
+                            &ctx,
+                            "worker RGBA8 image bytes must contain exactly four bytes per pixel",
+                        ));
+                    }
+                    Ok(Arc::<[u8]>::from(slice))
+                },
+            )?;
+            push_worker_outbound(
+                &ctx,
+                &outbound,
+                &outbound_overflow,
+                WorkerPayload::ImagePixels {
+                    width,
+                    height,
+                    premultiplied,
+                    pixels,
+                },
+            )
+        },
+    );
+    globals.set("postImagePixels", post_image_fn)?;
     globals.set("self", globals.clone())?;
     // Compute workers intentionally omit timers and wall-clock performance counters.
     globals.remove("performance")?;
@@ -551,9 +744,10 @@ fn install_worker_globals<'js>(
 /// Dropping or terminating closes admission immediately, triggers QuickJS
 /// interrupt, and never blocks the UI thread on `thread::join`.
 pub struct LiveWorkerHandle {
-    inbound: Option<SyncSender<String>>,
+    inbound: Option<SyncSender<WorkerPayload>>,
     outbound: Option<Receiver<WorkerEvent>>,
     cancel: Arc<AtomicBool>,
+    max_binary_message_bytes: usize,
     closed: bool,
 }
 
@@ -564,8 +758,9 @@ impl LiveWorkerHandle {
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self, WorkerError> {
         let heap = config.effective_heap_bytes();
+        let max_binary_message_bytes = config.max_binary_message_bytes;
         let lease = budget.try_reserve(heap)?;
-        let (in_tx, in_rx) = mpsc::sync_channel::<String>(INBOUND_MAILBOX_CAPACITY);
+        let (in_tx, in_rx) = mpsc::sync_channel::<WorkerPayload>(INBOUND_MAILBOX_CAPACITY);
         let (out_tx, out_rx) = mpsc::sync_channel::<WorkerEvent>(OUTBOUND_MAILBOX_CAPACITY);
         let cancel = Arc::new(AtomicBool::new(false));
         let thread_cancel = Arc::clone(&cancel);
@@ -588,19 +783,20 @@ impl LiveWorkerHandle {
             inbound: Some(in_tx),
             outbound: Some(out_rx),
             cancel,
+            max_binary_message_bytes,
             closed: false,
         })
     }
 
-    pub fn post_message(&mut self, json_payload: String) -> Result<(), WorkerError> {
+    pub fn post_message(&mut self, payload: WorkerPayload) -> Result<(), WorkerError> {
         if self.closed {
             return Err(WorkerError::new("E_WORKER_CLOSED", "worker is terminated"));
         }
-        validate_json_payload(&json_payload)?;
+        validate_inbound_payload(&payload, self.max_binary_message_bytes)?;
         let Some(tx) = &self.inbound else {
             return Err(WorkerError::new("E_WORKER_CLOSED", "worker is terminated"));
         };
-        match tx.try_send(json_payload) {
+        match tx.try_send(payload) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => Err(WorkerError::new(
                 "E_BACKPRESSURE",
@@ -657,7 +853,7 @@ fn run_worker_thread(
     config: WorkerConfig,
     cancel: Arc<AtomicBool>,
     lease: WorkerMemoryLease,
-    in_rx: Receiver<String>,
+    in_rx: Receiver<WorkerPayload>,
     out_tx: SyncSender<WorkerEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
@@ -699,7 +895,7 @@ fn run_worker_thread(
         if cancel.load(Ordering::Acquire) {
             break;
         }
-        let events = engine.deliver_message(&payload);
+        let events = engine.deliver_message(payload);
         for event in events {
             if matches!(event, WorkerEvent::Terminated) || !send_event(event) {
                 return;
@@ -716,7 +912,8 @@ pub struct LockstepWorker {
     engine: Option<WorkerEngine>,
     lease: Option<WorkerMemoryLease>,
     cancel: Arc<AtomicBool>,
-    inbound: VecDeque<String>,
+    max_binary_message_bytes: usize,
+    inbound: VecDeque<WorkerPayload>,
     outbound: VecDeque<WorkerEvent>,
     initialized: bool,
     closed: bool,
@@ -728,12 +925,14 @@ impl LockstepWorker {
         budget: &WorkerSessionMemoryBudget,
     ) -> Result<Self, WorkerError> {
         let heap = config.effective_heap_bytes();
+        let max_binary_message_bytes = config.max_binary_message_bytes;
         let lease = budget.try_reserve(heap)?;
         Ok(Self {
             config: Some(config),
             engine: None,
             lease: Some(lease),
             cancel: Arc::new(AtomicBool::new(false)),
+            max_binary_message_bytes,
             inbound: VecDeque::new(),
             outbound: VecDeque::new(),
             initialized: false,
@@ -741,18 +940,18 @@ impl LockstepWorker {
         })
     }
 
-    pub fn post_message(&mut self, json_payload: String) -> Result<(), WorkerError> {
+    pub fn post_message(&mut self, payload: WorkerPayload) -> Result<(), WorkerError> {
         if self.closed {
             return Err(WorkerError::new("E_WORKER_CLOSED", "worker is terminated"));
         }
-        validate_json_payload(&json_payload)?;
+        validate_inbound_payload(&payload, self.max_binary_message_bytes)?;
         if self.inbound.len() >= INBOUND_MAILBOX_CAPACITY {
             return Err(WorkerError::new(
                 "E_BACKPRESSURE",
                 "worker inbound mailbox is full",
             ));
         }
-        self.inbound.push_back(json_payload);
+        self.inbound.push_back(payload);
         Ok(())
     }
 
@@ -799,7 +998,7 @@ impl LockstepWorker {
             return false;
         };
         engine.set_virtual_now_ms(virtual_now_ms);
-        let events = engine.deliver_message(&payload);
+        let events = engine.deliver_message(payload);
         self.push_outbound(events);
         true
     }
@@ -874,7 +1073,7 @@ mod tests {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let mut handle = LiveWorkerHandle::spawn(config, &budget, wake).expect("spawn worker");
         handle
-            .post_message(r#"{"a":19,"b":23}"#.into())
+            .post_message(WorkerPayload::Json(r#"{"a":19,"b":23}"#.into()))
             .expect("post message");
 
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -885,7 +1084,10 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for worker reply");
             thread::sleep(Duration::from_millis(5));
         };
-        assert_eq!(reply, WorkerEvent::Message(r#"{"sum":42,"isolated":true}"#.into()));
+        assert_eq!(
+            reply,
+            WorkerEvent::Message(WorkerPayload::Json(r#"{"sum":42,"isolated":true}"#.into()))
+        );
         handle.terminate();
     }
 
@@ -900,7 +1102,7 @@ mod tests {
         config.turn_timeout = Duration::from_secs(10);
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let mut handle = LiveWorkerHandle::spawn(config, &budget, wake).expect("spawn spin worker");
-        handle.post_message("{}".into()).expect("post spin");
+        handle.post_message(WorkerPayload::Json("{}".into())).expect("post spin");
         thread::sleep(Duration::from_millis(20));
 
         let start = Instant::now();
@@ -944,7 +1146,7 @@ mod tests {
         assert_eq!(err.code, "E_RESOURCE_LIMIT");
 
         assert!(w1.step_quantum(1_700_000_000_000));
-        w1.post_message(r#"{"seq":1}"#.into()).expect("post");
+        w1.post_message(WorkerPayload::Json(r#"{"seq":1}"#.into())).expect("post");
         assert!(w1.step_quantum(1_700_000_000_500));
         let ev1 = w1.try_recv().expect("ev1");
         w1.terminate();
@@ -953,7 +1155,7 @@ mod tests {
         // Re-running with the same seed and timestamps yields byte-identical output.
         let mut w2 = LockstepWorker::new(config, &budget).expect("w2");
         assert!(w2.step_quantum(1_700_000_000_000));
-        w2.post_message(r#"{"seq":1}"#.into()).expect("post");
+        w2.post_message(WorkerPayload::Json(r#"{"seq":1}"#.into())).expect("post");
         assert!(w2.step_quantum(1_700_000_000_500));
         let ev2 = w2.try_recv().expect("ev2");
         assert_eq!(ev1, ev2);
@@ -965,15 +1167,94 @@ mod tests {
         let config = WorkerConfig::new("echo", "workers/echo.mjs", "export function onMessage(x) { postMessage(x); }");
         let mut worker = LockstepWorker::new(config, &budget).expect("worker");
         let oversized = format!("\"{}\"", "a".repeat(MAX_MESSAGE_BYTES + 16));
-        assert_eq!(worker.post_message(oversized).unwrap_err().code, "E_PAYLOAD_INVALID");
+        assert_eq!(
+            worker
+                .post_message(WorkerPayload::Json(oversized))
+                .unwrap_err()
+                .code,
+            "E_PAYLOAD_INVALID"
+        );
+        assert_eq!(
+            worker
+                .post_message(WorkerPayload::Binary(vec![0u8; STANDARD_MAX_BINARY_MESSAGE_BYTES + 1]))
+                .unwrap_err()
+                .code,
+            "E_PAYLOAD_INVALID"
+        );
 
         for i in 0..INBOUND_MAILBOX_CAPACITY {
-            worker.post_message(format!("{i}")).expect("within cap");
+            worker
+                .post_message(WorkerPayload::Json(format!("{i}")))
+                .expect("within cap");
         }
         assert_eq!(
-            worker.post_message("999".into()).unwrap_err().code,
+            worker
+                .post_message(WorkerPayload::Json("999".into()))
+                .unwrap_err()
+                .code,
             "E_BACKPRESSURE"
         );
+    }
+
+    #[test]
+    fn worker_exchanges_large_binary_uint8array_and_image_pixels() {
+        let budget = WorkerSessionMemoryBudget::default();
+        let config = WorkerConfig::new(
+            "bin",
+            "workers/bin.mjs",
+            r#"
+                export function onMessage(payload) {
+                    if (payload instanceof Uint8Array) {
+                        const out = new Uint8Array(payload.byteLength);
+                        for (let i = 0; i < payload.byteLength; i++) {
+                            out[i] = (payload[i] + 1) & 0xff;
+                        }
+                        postMessage(out);
+                        return;
+                    }
+                    if (payload && payload.makeImage) {
+                        const rgba = new Uint8Array(4 * 4 * 4);
+                        rgba.fill(200);
+                        postImagePixels(rgba, 4, 4, { premultiplied: true });
+                    }
+                }
+            "#,
+        );
+        let mut worker = LockstepWorker::new(config, &budget).expect("worker");
+        assert!(worker.step_quantum(0));
+
+        // Exchange 128 KiB (> 64 KiB JSON limit) directly as a Uint8Array.
+        let input: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
+        worker
+            .post_message(WorkerPayload::Binary(input.clone()))
+            .expect("post 128 KiB binary");
+        assert!(worker.step_quantum(10));
+        let WorkerEvent::Message(WorkerPayload::Binary(reply)) =
+            worker.try_recv().expect("binary reply")
+        else {
+            panic!("expected binary worker reply");
+        };
+        assert_eq!(reply.len(), input.len());
+        assert_eq!(reply[0], input[0].wrapping_add(1));
+        assert_eq!(reply[reply.len() - 1], input[input.len() - 1].wrapping_add(1));
+
+        // Emit raw RGBA8 raster via postImagePixels.
+        worker
+            .post_message(WorkerPayload::Json(r#"{"makeImage":true}"#.into()))
+            .expect("post makeImage");
+        assert!(worker.step_quantum(20));
+        let WorkerEvent::Message(WorkerPayload::ImagePixels {
+            width,
+            height,
+            premultiplied,
+            pixels,
+        }) = worker.try_recv().expect("image reply")
+        else {
+            panic!("expected ImagePixels reply");
+        };
+        assert_eq!((width, height, premultiplied, pixels.len()), (4, 4, true, 64));
+        assert!(pixels.iter().all(|&b| b == 200));
+        worker.terminate();
     }
 
     #[test]
@@ -1018,7 +1299,7 @@ mod tests {
         let mut handle =
             LiveWorkerHandle::spawn(heavy, &ext_budget, wake).expect("spawn 96 MiB live worker");
         handle
-            .post_message(r#"{"depth":400}"#.into())
+            .post_message(WorkerPayload::Json(r#"{"depth":400}"#.into()))
             .expect("post heavy task");
 
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -1034,16 +1315,16 @@ mod tests {
         };
         assert_eq!(
             reply,
-            WorkerEvent::Message(format!(
+            WorkerEvent::Message(WorkerPayload::Json(format!(
                 r#"{{"bytes":{},"sum":16,"depth":410}}"#,
                 48 * 1024 * 1024
-            )),
+            ))),
         );
 
         // Exceeding the 1 MiB JS stack limit (~1.8 MiB C stack) reports a clean worker exception
         // rather than overflowing the 4 MiB OS thread stack.
         handle
-            .post_message(r#"{"depth":2000}"#.into())
+            .post_message(WorkerPayload::Json(r#"{"depth":2000}"#.into()))
             .expect("post overflow check");
         let overflow = loop {
             if let Some(event) = handle.try_recv() {
@@ -1077,9 +1358,11 @@ mod tests {
             cfg.deterministic_env = Some(DeterministicWorkerEnv { initial_epoch_ms: 0, rng_seed: 99, crypto_seed });
             let mut w = LockstepWorker::new(cfg, &budget).unwrap();
             assert!(w.step_quantum(0));
-            w.post_message("{}".into()).unwrap();
+            w.post_message(WorkerPayload::Json("{}".into())).unwrap();
             assert!(w.step_quantum(0));
-            let WorkerEvent::Message(raw) = w.try_recv().unwrap() else { panic!("expected worker message") };
+            let WorkerEvent::Message(WorkerPayload::Json(raw)) = w.try_recv().unwrap() else {
+                panic!("expected worker message");
+            };
             w.terminate();
             serde_json::from_str(&raw).unwrap()
         };

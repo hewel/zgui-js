@@ -421,6 +421,7 @@ impl Window {
         self.imperative_space_moved = false;
         if self.probe.is_some() {
             self.probed_layout_revision = None;
+            self.probed_phases = crate::probe::FramePhaseTimings::default();
         }
 
         // The starvation probe. The retry deadline this frame was woken at is the one attempt the
@@ -513,9 +514,7 @@ impl Window {
         self.drop_focus_that_went(timestamp);
         self.reconcile_inert(timestamp);
         mark("f.restyle");
-        let style_start = probed.then(Instant::now);
         let restyled = self.restyle();
-        let style_us = style_start.map_or(0, |t| t.elapsed().as_micros() as u64);
         zgui_profile::latency::note_with("f.restyled", || restyled.to_string());
         // The cascade is what starts a keyframe animation, and the tick above ran before it. An
         // element whose animation this frame created is therefore in no report and owes nothing;
@@ -702,7 +701,14 @@ impl Window {
         // that `end_frame` is what drops.
         self.reconcile_inert(timestamp);
         mark("f.a11y");
+        let a11y_start = probed.then(Instant::now);
         self.publish_a11y();
+        if let Some(t) = a11y_start {
+            self.probed_phases.a11y_us = self
+                .probed_phases
+                .a11y_us
+                .saturating_add(t.elapsed().as_micros() as u64);
+        }
 
         mark("f.recycle");
         self.dom.end_frame();
@@ -744,7 +750,8 @@ impl Window {
             || flush.needs_another_frame
             || drained
             || observed
-            || self.blur.updated_since_snapshot();
+            || self.blur.updated_since_snapshot()
+            || self.engine.animations().has_pending_cancellations();
 
         // The renderer's own answer is a source too, and it is the only one that speaks for the
         // frame *after* the work was submitted. An acquisition that timed out, one against a surface
@@ -814,6 +821,15 @@ impl Window {
         if let Some(probe) = self.probe.clone() {
             let document_revision = self.dom.revision();
             let total_us = report.elapsed.as_micros() as u64;
+            let mut phases = self.probed_phases;
+            phases.layout_us = layout_us;
+            phases.paint_us = paint_us;
+            phases.total_us = total_us;
+            if let FrameOutcome::Presented(stats) = outcome {
+                phases.damage_px = stats.damage_px;
+                phases.bytes_uploaded = stats.bytes_uploaded;
+                phases.draw_calls = stats.draw_calls;
+            }
             self.completed_frame = Some(crate::probe::CompletedFrame {
                 ordinal: self.completed_frame.map_or(1, |last| last.ordinal + 1),
                 timestamp,
@@ -826,12 +842,7 @@ impl Window {
                 layout_document_coherent: self.probed_layout_revision == Some(document_revision)
                     && self.consumed_style_revision == self.style_revision
                     && !self.owes_further_work(),
-                phases: crate::probe::FramePhaseTimings {
-                    style_us,
-                    layout_us,
-                    paint_us,
-                    total_us,
-                },
+                phases,
             });
             probe.frame_ended(self);
         }
@@ -1322,6 +1333,7 @@ impl Window {
     /// be rebuilt — the rebuild replaces the subtrees that owe one and no others, and an element
     /// restyled outside them would otherwise keep painting from the previous cascade.
     pub(crate) fn restyle(&mut self) -> usize {
+        let started = self.probe.is_some().then(Instant::now);
         // Commands can replace/remove sheets after the early-frame filter decision. Retire
         // held rule-chain caches before consuming that late change, not one frame afterwards.
         self.engine.disable_filters_if_sheets_changed();
@@ -1346,6 +1358,12 @@ impl Window {
                 &document,
                 pass.records.iter().map(|record| record.index),
             );
+        }
+        if let Some(t) = started {
+            self.probed_phases.style_us = self
+                .probed_phases
+                .style_us
+                .saturating_add(t.elapsed().as_micros() as u64);
         }
         pass.styled
     }
@@ -1496,6 +1514,7 @@ impl Window {
     /// Re-shaping is deliberately *not* retired, because the fragment pass reads it to decide that
     /// a line holding different glyphs must be painted again where it stands.
     pub(crate) fn build_boxes(&mut self) {
+        let started = self.probe.is_some().then(Instant::now);
         let mut document = self.document.borrow_mut();
         let Some(root) = document.root_index() else {
             return;
@@ -1532,6 +1551,12 @@ impl Window {
         });
         if rebuild {
             zgui_layout::boxtree::build(&mut layout, &document);
+        }
+        if let Some(t) = started {
+            self.probed_phases.boxes_us = self
+                .probed_phases
+                .boxes_us
+                .saturating_add(t.elapsed().as_micros() as u64);
         }
     }
 
@@ -1669,8 +1694,9 @@ impl Window {
     pub(crate) fn lay_out(&mut self) {
         // Capture the input, not whatever callbacks or late delivery may leave behind. The
         // stamp is published only if the fragment pass completes; an early exit invalidates it.
-        let probed_revision = self.probe.as_ref().map(|_| self.dom.revision());
-        if self.probe.is_some() {
+        let probed = self.probe.is_some();
+        let probed_revision = probed.then(|| self.dom.revision());
+        if probed {
             self.probed_layout_revision = None;
         }
         let device = DeviceStyle {
@@ -1686,6 +1712,7 @@ impl Window {
         let surface = self.surface.size();
         let width = surface.width.0;
         let height = surface.height.0;
+        let measure_start = probed.then(Instant::now);
         let relaid_out = {
             let mut layout = self.layout.borrow_mut();
             // The pool's frames shape dirty plain-text paragraphs on workers before layout asks
@@ -1723,6 +1750,19 @@ impl Window {
             }
             outcome.ran()
         };
+        if let Some(t) = measure_start {
+            self.probed_phases.measure_us = self
+                .probed_phases
+                .measure_us
+                .saturating_add(t.elapsed().as_micros() as u64);
+            if relaid_out {
+                self.probed_phases.relaid_out_passes =
+                    self.probed_phases.relaid_out_passes.saturating_add(1);
+            } else {
+                self.probed_phases.held_layout_passes =
+                    self.probed_phases.held_layout_passes.saturating_add(1);
+            }
+        }
         // Between the two halves, and it can be nowhere else. A held offset is clamped against an
         // extent this pass has just recomputed, and the pass below composes every fragment against
         // whatever the offsets say — so an offset left past the end here is a subtree translated
@@ -1787,6 +1827,7 @@ impl Window {
             self.damage_extent
                 .map(|extent| zgui_geom::Rect::new(zgui_geom::Point::new(0, 0), extent)),
         );
+        let fragments_start = probed.then(Instant::now);
         let mut moved = zgui_layout::fragment::diff::rebuild_in(
             &mut self.diff_scratch,
             &mut layout,
@@ -1796,6 +1837,19 @@ impl Window {
             root,
             &mut self.damage,
         );
+        if let Some(t) = fragments_start {
+            self.probed_phases.fragments_us = self
+                .probed_phases
+                .fragments_us
+                .saturating_add(t.elapsed().as_micros() as u64);
+            if moved.repaint_only_served {
+                self.probed_phases.repaint_only_served =
+                    self.probed_phases.repaint_only_served.saturating_add(1);
+            } else {
+                self.probed_phases.repaint_only_fallback =
+                    self.probed_phases.repaint_only_fallback.saturating_add(1);
+            }
+        }
         // A pass measures old ink on the placements the pass before it published. After a pass
         // that moved a content space, those are the places a pixel move puts the drawn pixels, so
         // that old ink is not moved again.
@@ -2005,7 +2059,14 @@ impl Window {
             } else {
                 self.surface.clear_staged_blur_region();
             }
+            let draw_start = self.probe.is_some().then(Instant::now);
             let outcome = self.renderer.draw(&self.scene, &DamageSet::full());
+            if let Some(t) = draw_start {
+                self.probed_phases.draw_us = self
+                    .probed_phases
+                    .draw_us
+                    .saturating_add(t.elapsed().as_micros() as u64);
+            }
             match outcome {
                 FrameOutcome::Presented(_) => {
                     self.surface.finalize_presented_blur();
@@ -2058,6 +2119,7 @@ impl Window {
         // own frame, and the renderer is not reachable while the layout store is borrowed.
         let shift: Option<zgui_render::ScrollShift>;
         let vector_report;
+        let paint_emit_start = self.probe.is_some().then(Instant::now);
         {
             let layout = self.layout.borrow();
             // Before anything reads the set. What a scroll absorbs is where every moved fragment
@@ -2336,12 +2398,19 @@ impl Window {
         // it was reached, which is every frame that rasterises as it walks.
         self.scene.resolve_resources(self.content.registry());
         self.scene.finish(&self.damage);
+        if let Some(t) = paint_emit_start {
+            self.probed_phases.paint_emit_us = self
+                .probed_phases
+                .paint_emit_us
+                .saturating_add(t.elapsed().as_micros() as u64);
+        }
         // Before the renderer indexes a dense array of matrices with the numbers this list carries.
         // A primitive whose coordinate system changed hands under it draws a real box's content
         // through an unrelated box's matrix, and every other check the project has agrees with the
         // result: the bytes did not move, the geometry did not move, and the pixels are plausible.
         self.scene.check_spatial_dependencies();
         mark("p.upload");
+        let upload_start = self.probe.is_some().then(Instant::now);
         let upload_error = match self.content.flush(self.renderer.texture_sink()) {
             // Every queued write reached the device, so a shared attachment's tile can stand in
             // for its host texels from here on: the cache gives its copies back, and the loader
@@ -2365,6 +2434,12 @@ impl Window {
         };
         self.images
             .finish_paint(image_refusals.into_inner(), upload_error);
+        if let Some(t) = upload_start {
+            self.probed_phases.upload_us = self
+                .probed_phases
+                .upload_us
+                .saturating_add(t.elapsed().as_micros() as u64);
+        }
         // Uploaded pictures whose tiles this frame found gone — evicted, or lost with the device
         // — have no host copy to re-upload from; the loader decodes them again from their
         // sources, and the completion's wake brings the frame that shows them.
@@ -2441,7 +2516,14 @@ impl Window {
         if let Some(shift) = shift {
             self.renderer.shift_composed(shift);
         }
+        let draw_start = self.probe.is_some().then(Instant::now);
         let outcome = self.renderer.draw(&self.scene, &self.damage);
+        if let Some(t) = draw_start {
+            self.probed_phases.draw_us = self
+                .probed_phases
+                .draw_us
+                .saturating_add(t.elapsed().as_micros() as u64);
+        }
         mark("p.draw.done");
         match outcome {
             FrameOutcome::Presented(_) => {
