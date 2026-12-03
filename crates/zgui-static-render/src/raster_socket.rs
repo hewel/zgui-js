@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     fs::{self, File, Permissions},
     io::{self, IoSlice, Read, Write},
     mem::MaybeUninit,
@@ -27,7 +28,10 @@ use rustix::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::wire::{Fault, MAX_RASTER_BYTES, MAX_RAW_DIMENSION, Result};
+use crate::{
+    RasterImage, RasterPixels,
+    wire::{Fault, MAX_RASTER_BYTES, MAX_RAW_DIMENSION, Result},
+};
 
 const MAX_HEADER: usize = 4096;
 const TEXT_KIND: u8 = 0x00;
@@ -36,15 +40,31 @@ const AUTH_WINDOW: Duration = Duration::from_secs(1);
 const AUTH_OVERHEAD: usize = br#"{"op":"auth","version":1,"token":""}"#.len();
 type Peer = Mutex<Option<Arc<UnixStream>>>;
 
-pub(crate) struct RasterSocket {
+/// Authenticated Unix domain socket listener that streams sealed-`memfd` RGBA8 frames to a host.
+pub struct RasterSocket {
     peer: Arc<Peer>,
     stop: UnixStream,
     acceptor: Option<JoinHandle<()>>,
-    _path: BoundPath,
+    path: BoundPath,
+}
+
+impl fmt::Debug for RasterSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RasterSocket")
+            .field("path", &self.path.path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RasterSocket {
-    pub(crate) fn bind(path: &Path, token: Option<String>) -> io::Result<Self> {
+    /// Removes a stale socket at `path`, binds with mode `0600`, and starts accepting peers.
+    ///
+    /// When `token` is `Some`, each connecting peer must authenticate with a matching hex token
+    /// within one second; otherwise filesystem permissions govern admission.
+    ///
+    /// # Errors
+    /// Returns an I/O error if `token` is invalid, `path` is active or not a socket, or binding fails.
+    pub fn bind(path: &Path, token: Option<String>) -> io::Result<Self> {
         if token.as_ref().is_some_and(|token| {
             token.is_empty()
                 || token.len() > MAX_HEADER - AUTH_OVERHEAD
@@ -107,15 +127,35 @@ impl RasterSocket {
             peer,
             stop,
             acceptor: Some(acceptor),
-            _path: path,
+            path,
         })
     }
 
-    pub(crate) fn require_peer(&self) -> Result<()> {
+    /// Returns `Ok(())` when an authenticated peer is currently connected, or `ERR_RESOURCE_DENIED`.
+    ///
+    /// # Errors
+    /// Returns a resource-denied fault when no authenticated client is connected.
+    pub fn require_peer(&self) -> Result<()> {
         if self.peer.lock().expect("raster peer lock").is_none() {
             return Err(no_peer());
         }
         Ok(())
+    }
+
+    /// Streams one premultiplied RGBA8 [`RasterImage`] to the active peer over a sealed `memfd`.
+    ///
+    /// # Errors
+    /// Returns a fault if `image` does not hold valid premultiplied RGBA pixels, metadata exceeds
+    /// limits, or no authenticated peer is connected.
+    pub fn send_image(&self, image: &RasterImage, ticket: &str, raster_key: &str) -> Result<()> {
+        let RasterPixels::PremultipliedRgba(pixels) = &image.pixels else {
+            return Err(Fault::invalid("raster socket delivery requires raw RGBA"));
+        };
+        let frame = image_frame(ticket, raster_key, image.pixel_width, image.pixel_height)?;
+        if pixels.len() != image.pixel_width as usize * image.pixel_height as usize * 4 {
+            return Err(Fault::invalid("invalid raw RGBA length"));
+        }
+        self.send(&frame, pixels)
     }
 
     pub(crate) fn send(&self, frame: &[u8], pixels: &[u8]) -> Result<()> {

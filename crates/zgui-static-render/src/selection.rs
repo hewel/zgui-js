@@ -31,7 +31,7 @@ type DevicePoint = Point<DevicePx, Device>;
 type DeviceRect = GeomRect<DevicePx, Device>;
 
 /// A point in the prepared document's logical coordinate space, in CSS pixels.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LogicalPoint {
     /// Distance from the document origin along the horizontal axis.
     pub x: f64,

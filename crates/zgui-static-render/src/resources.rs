@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap},
     fmt, fs, io,
     path::{Path, PathBuf},
@@ -6,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zgui_image::{Decoded, Limits};
 use zgui_static_core::{
@@ -49,14 +50,37 @@ impl Serialize for FontFamily {
     }
 }
 
+impl<'de> Deserialize<'de> for FontFamily {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            name: Option<String>,
+            family: Option<String>,
+            #[serde(default)]
+            faces: Vec<FontFace>,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let name = wire
+            .name
+            .or(wire.family)
+            .ok_or_else(|| serde::de::Error::missing_field("name"))?;
+        Ok(Self {
+            name,
+            faces: wire.faces,
+        })
+    }
+}
+
 /// CSS matching properties of an available font face.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct FontFace {
     /// CSS `font-weight` value.
     pub weight: f32,
     /// CSS `font-style` name.
-    pub style: &'static str,
+    pub style: Cow<'static, str>,
     /// Width multiplier, with `1.0` denoting normal width.
     pub stretch: f32,
 }
@@ -152,7 +176,7 @@ impl Resources {
                     .into_iter()
                     .map(|face| FontFace {
                         weight: face.weight,
-                        style: face.style.as_css_str(),
+                        style: Cow::Borrowed(face.style.as_css_str()),
                         stretch: face.stretch,
                     })
                     .collect(),

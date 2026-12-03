@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, fmt, path::PathBuf};
+use std::{borrow::Cow, collections::BTreeMap, fmt, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -8,18 +8,18 @@ pub(crate) const MAX_RASTER_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_DOCUMENTS: usize = 128;
 
 /// An invalid request, denied resource, layout limit, or offscreen rendering error.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fault {
     /// Machine-readable error code; the diagnostic message may change.
-    pub code: &'static str,
+    pub code: Cow<'static, str>,
     /// Human-readable detail about this failure.
     pub message: String,
 }
 
 impl Fault {
-    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: impl Into<Cow<'static, str>>, message: impl Into<String>) -> Self {
         Self {
-            code,
+            code: code.into(),
             message: message.into(),
         }
     }
@@ -100,7 +100,7 @@ impl Rect {
 }
 
 /// Insets around a box, in logical CSS pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Edges {
     /// Inset above the box.
     pub top: f64,
@@ -113,7 +113,7 @@ pub struct Edges {
 }
 
 /// The prepared geometry and computed layout state for one addressable node.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct LayoutMetricsDto {
@@ -138,9 +138,9 @@ pub struct LayoutMetricsDto {
     /// Whether the node is visible.
     pub visible: bool,
     /// Computed CSS `display` value.
-    pub display: &'static str,
+    pub display: Cow<'static, str>,
     /// Computed CSS `position` value.
-    pub position: &'static str,
+    pub position: Cow<'static, str>,
 }
 
 impl LayoutMetricsDto {
@@ -165,14 +165,14 @@ impl LayoutMetricsDto {
             scroll_overflow_y: m.scroll_overflow_y,
             text_truncated: m.text_truncated,
             visible: m.visible,
-            display: m.display,
-            position: m.position,
+            display: Cow::Borrowed(m.display),
+            position: Cow::Borrowed(m.position),
         }
     }
 }
 
 /// Color scheme used by the prepared document's style engine.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ColorScheme {
     /// Light color scheme.
@@ -183,7 +183,7 @@ pub enum ColorScheme {
 }
 
 /// Text antialiasing requested when rasterizing the prepared document.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TextAa {
     /// Grayscale antialiasing on any background.
@@ -194,7 +194,7 @@ pub enum TextAa {
 }
 
 /// Font discovery policy for a resource set.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FontMode {
     /// Include system fonts and configured font directories.
@@ -205,7 +205,7 @@ pub enum FontMode {
 }
 
 /// One local font file to register in a resource set.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FontFile {
     /// Path to a regular font file.
@@ -216,7 +216,7 @@ pub struct FontFile {
 }
 
 /// Local font and image access policy for a prepared document.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceConfig {
     /// Selects system discovery or hermetic font loading.
@@ -233,7 +233,7 @@ pub struct ResourceConfig {
 }
 
 /// A native element supported in a static document tree.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum Tag {
     /// Generic container.
@@ -276,7 +276,7 @@ impl Tag {
 }
 
 /// One addressable element of a static document tree.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StaticNode {
     /// Unique, case-sensitive key within the document.
@@ -347,7 +347,7 @@ impl fmt::Debug for StaticNode {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Prepare {
     pub viewport: Extent,
@@ -436,6 +436,30 @@ pub struct MissingAsset<'a> {
     pub src: &'a str,
     /// Diagnostic detail about why the image could not be loaded.
     pub reason: &'a str,
+}
+
+impl MissingAsset<'_> {
+    /// Copies the diagnostic fields into an owned, deserializable record.
+    #[must_use]
+    pub fn to_owned_record(&self) -> OwnedMissingAsset {
+        OwnedMissingAsset {
+            key: self.key.to_owned(),
+            src: self.src.to_owned(),
+            reason: self.reason.to_owned(),
+        }
+    }
+}
+
+/// Owned diagnostic for a missing, denied, or undecodable image in a prepared layout.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnedMissingAsset {
+    /// Key of the affected image node.
+    pub key: String,
+    /// Requested source (empty if absent).
+    pub src: String,
+    /// Diagnostic detail about why the image could not be loaded.
+    pub reason: String,
 }
 
 #[derive(Debug, Serialize)]
