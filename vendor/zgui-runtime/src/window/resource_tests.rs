@@ -198,3 +198,149 @@ fn live_package_images_publish_asynchronously_and_same_path_reload_uses_new_byte
     assert_eq!(&third_texels[..4], &[255, 0, 0, 255]);
     app.shut_down();
 }
+
+#[test]
+fn retained_swap_placeholder_tiles_share_safely_and_free_on_completion_or_forget() {
+    let red: Arc<[u8]> = Arc::from(include_bytes!("../../tests/fixtures/red2x2.png").as_slice());
+    let blue = blue_png();
+    let blobs = crate::ImageBlobs::new(21);
+    let b1 = blobs.register(Arc::clone(&red)).unwrap();
+    let b1_for_view = b1.clone();
+    let handler = App::new()
+        .with_size(400.0, 300.0)
+        .with_stylesheet(
+            "column { display:flex; flex-direction:column } \
+             image { display:block; width:32px; height:32px } \
+             image.second { clip-path:circle(50%) }",
+        )
+        .with_image_policy(ImagePolicy::package_only([]).with_blobs(blobs.clone()))
+        .with_renderer(Box::new(|_, target| {
+            let mut renderer = zgui_testkit_scene::CaptureRenderer::new();
+            renderer.configure(target);
+            Ok(Box::new(renderer))
+        }))
+        .into_handler(move |cx: &mut BuildCx<'_>| {
+            Box::new(
+                zgui_elements::column()
+                    .child(zgui_elements::image().class("first").src(Some(b1_for_view.clone())))
+                    .child(zgui_elements::image().class("second").src(Some(b1_for_view.clone())))
+                    .into_view()
+                    .build(cx),
+            )
+        })
+        .unwrap();
+    let mut app = Harness::new(handler);
+    app.settle(8);
+    publish(&mut app);
+
+    let (n1, n2, k1, k2, h1) = {
+        let window = &app.app().windows()[0];
+        let n1 = window.nodes_with_class("first")[0];
+        let n2 = window.nodes_with_class("second")[0];
+        let k1 = zgui_view_dom::id::to_document(n1).unwrap();
+        let k2 = zgui_view_dom::id::to_document(n2).unwrap();
+        let h1 = window.images.attached_handle_for_tests(k1).unwrap();
+        assert_eq!(window.images.attached_handle_for_tests(k2), Some(h1));
+        assert!(window.content.image_tile_resident(h1));
+        (n1, n2, k1, k2, h1)
+    };
+
+    // Detaching one node after starting a swap must keep the shared tile alive for its sibling.
+    let b2 = blobs.register(Arc::clone(&blue)).unwrap();
+    {
+        let window = &app.app().windows()[0];
+        let dom = DomHandle::from_rc(window.dom().clone());
+        dom.set_attribute(n1, AttrName::new("src"), Some(&b2));
+        window.request_frame();
+    }
+    app.settle(8);
+    {
+        let window = &app.app().windows()[0];
+        let dom = DomHandle::from_rc(window.dom().clone());
+        dom.set_attribute(n1, AttrName::new("src"), None);
+        window.request_frame();
+    }
+    app.settle(8);
+    {
+        let window = &app.app().windows()[0];
+        assert_eq!(window.images.attached_handle_for_tests(k1), None);
+        assert_eq!(window.images.attached_handle_for_tests(k2), Some(h1));
+        assert!(window.content.image_tile_resident(h1));
+    }
+
+    // Swapping the last holder with same-turn old-blob release keeps h1 resident until b2 lands,
+    // then immediately frees h1 from the atlas once h2 replaces it.
+    let b2_fresh = blobs.register(Arc::clone(&blue)).unwrap();
+    {
+        let window = &app.app().windows()[0];
+        let dom = DomHandle::from_rc(window.dom().clone());
+        dom.set_attribute(n2, AttrName::new("src"), Some(&b2_fresh));
+        window.request_frame();
+    }
+    assert!(blobs.release(&b1));
+    app.settle(8);
+    {
+        let window = &app.app().windows()[0];
+        assert_eq!(window.images.attached_handle_for_tests(k2), Some(h1));
+        assert!(window.content.image_tile_resident(h1));
+    }
+    publish(&mut app);
+    let h2 = {
+        let window = &app.app().windows()[0];
+        let h2 = window.images.attached_handle_for_tests(k2).unwrap();
+        assert_ne!(h2, h1);
+        assert!(window.content.image_tile_resident(h2));
+        assert!(
+            !window.content.image_tile_resident(h1),
+            "released placeholder tile must be freed once replacement attaches"
+        );
+        h2
+    };
+
+    // Swapping a clip-path-only holder must also free its derived clipped tile after paint drops
+    // the replay hold.
+    let b3 = blobs.register(Arc::clone(&red)).unwrap();
+    {
+        let window = &app.app().windows()[0];
+        let dom = DomHandle::from_rc(window.dom().clone());
+        dom.set_attribute(n2, AttrName::new("src"), Some(&b3));
+        window.request_frame();
+    }
+    assert!(blobs.release(&b2_fresh));
+    app.settle(8);
+    assert!(app.app().windows()[0].content.image_tile_resident(h2));
+    publish(&mut app);
+    let h3 = {
+        let window = &app.app().windows()[0];
+        let h3 = window.images.attached_handle_for_tests(k2).unwrap();
+        assert_ne!(h3, h2);
+        assert!(window.content.image_tile_resident(h3));
+        assert!(
+            !window.content.image_tile_resident(h2),
+            "released clipped placeholder tile must be freed after paint replaces it"
+        );
+        h3
+    };
+
+    // Forgetting caches while holding a released placeholder must clear both attachment and tile.
+    let b4 = blobs.register(Arc::clone(&blue)).unwrap();
+    {
+        let window = &app.app().windows()[0];
+        let dom = DomHandle::from_rc(window.dom().clone());
+        dom.set_attribute(n2, AttrName::new("src"), Some(&b4));
+        window.request_frame();
+    }
+    assert!(blobs.release(&b3));
+    app.settle(8);
+    assert!(app.app().windows()[0].content.image_tile_resident(h3));
+    app.app_mut().windows_mut()[0].forget_caches();
+    {
+        let window = &app.app().windows()[0];
+        assert_eq!(window.images.attached_handle_for_tests(k2), None);
+        assert!(
+            !window.content.image_tile_resident(h3),
+            "forget_caches must drop tiles retained only as swap placeholders"
+        );
+    }
+    app.shut_down();
+}

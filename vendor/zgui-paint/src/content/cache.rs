@@ -407,9 +407,15 @@ impl ContentCache {
     pub fn remove_shared_tile(&mut self, handle: u64) -> bool {
         let key = crate::content::images::shared_key(handle);
         let mut removed = self.atlas.remove_if_unreferenced(key);
-        if let Some(masked_keys) = self.clipped_tiles.borrow_mut().remove(&key.handle()) {
-            for masked in masked_keys {
-                removed |= self.atlas.remove_if_unreferenced(masked);
+        let mut clipped = self.clipped_tiles.borrow_mut();
+        if let Some(masked_keys) = clipped.get_mut(&key.handle()) {
+            masked_keys.retain(|&masked| {
+                let gone = self.atlas.remove_if_unreferenced(masked);
+                removed |= gone;
+                !gone && self.atlas.contains(masked)
+            });
+            if masked_keys.is_empty() {
+                clipped.remove(&key.handle());
             }
         }
         removed

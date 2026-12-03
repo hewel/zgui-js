@@ -197,6 +197,7 @@ pub struct DrawnFrame {
 pub struct FrameRecorder {
     inner: zgui_testkit_scene::CaptureRenderer,
     frames: Arc<Mutex<Vec<DrawnFrame>>>,
+    color_sprites: Option<Arc<Mutex<Vec<Vec<zgui_scene::SpriteTile>>>>>,
 }
 
 impl FrameRecorder {
@@ -204,7 +205,22 @@ impl FrameRecorder {
     pub fn new(target: RenderTarget, frames: Arc<Mutex<Vec<DrawnFrame>>>) -> Self {
         let mut inner = zgui_testkit_scene::CaptureRenderer::new();
         inner.configure(target);
-        Self { inner, frames }
+        Self {
+            inner,
+            frames,
+            color_sprites: None,
+        }
+    }
+
+    /// Also records the [`zgui_scene::SpriteTile`] list of `scene.primitives.color_sprites` for
+    /// each drawn frame.
+    #[must_use]
+    pub fn with_color_sprites(
+        mut self,
+        color_sprites: Arc<Mutex<Vec<Vec<zgui_scene::SpriteTile>>>>,
+    ) -> Self {
+        self.color_sprites = Some(color_sprites);
+        self
     }
 }
 
@@ -231,6 +247,16 @@ impl Renderer for FrameRecorder {
             viewport_height: scene.viewport().height,
             quad_count: scene.primitives.quads.len(),
         });
+        if let Some(color_sprites) = &self.color_sprites {
+            color_sprites.lock().expect("color sprite log lock").push(
+                scene
+                    .primitives
+                    .color_sprites
+                    .iter()
+                    .map(|sprite| sprite.tile)
+                    .collect(),
+            );
+        }
         outcome
     }
 

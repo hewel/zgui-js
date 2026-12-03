@@ -725,3 +725,16 @@ Regression gates:
 
     bun run test:vendor zgui-platform zgui-platform-wayland zgui-platform-headless
     cargo test -j 4 --manifest-path vendor/zgui-platform-wayland/Cargo.toml --test session_lock_protocol --test layer_protocol --test popup_protocol --offline
+
+## Blank-frame-free async `<Image>` source swaps and post-paint tile sweep
+
+`vendor/zgui-runtime/src/images.rs` and `src/images/policy.rs` preserve a node's previously attached shared tile (and its intrinsic extent until the replacement probes) across asynchronous `src` swaps instead of detaching `ContentCache` before background probe/decode finishes:
+
+- `ImageLoader::settle` drains pending `src` writes before `retire_released_blobs`, so same-turn swap-and-release (`setSrc(nextBlob); prevBlob.release()`) moves the node onto the incoming source and retains the outgoing blob's tile as a placeholder until the replacement attaches, fails, clears, detaches, or `forget`/`replace_policy` runs, while unreplaced blob revocation still clears pixels immediately and marks `ImageState::Failed`.
+- `ImageLoader::attached_handles` tracks live per-node shared handles so multi-node shared tiles stay resident while any sibling or swap placeholder holds them; `ImageLoader::retired_tiles` defers `remove_shared_tile` calls blocked by the previous frame's replay cache during `settle` and sweeps them on post-paint `retain` once paint drops those holds.
+- `vendor/zgui-paint/src/content/cache.rs` retains still-referenced `clip-path` entries in `ContentCache::clipped_tiles` across `remove_shared_tile` retries so `image_tile_resident` stays accurate and post-paint sweeps reclaim derived clipped tiles.
+
+Regression gates:
+
+    bun run test:vendor zgui-paint zgui-runtime
+    cargo test -j 4 --manifest-path vendor/zgui-runtime/Cargo.toml --test image_policy --lib retained_swap_placeholder --offline

@@ -41,6 +41,10 @@ impl ImageLoader {
             }).expect("image state updates require a live document");
         }
         let mut document = document.borrow_mut();
+        for (node, handle) in self.attached_handles.drain() {
+            content.remove_image(ReplacedId::new(node));
+            self.retired_tiles.insert(handle);
+        }
         for node in previous.into_keys() {
             self.retire_request(node);
             let id = ReplacedId::new(node);
@@ -52,9 +56,10 @@ impl ImageLoader {
         }
         for entry in self.entries.drain().map(|(_, entry)| entry) {
             for variant in entry.variants.into_values() {
-                content.remove_shared_tile(variant.handle);
+                self.retired_tiles.insert(variant.handle);
             }
         }
+        self.sweep_retired_tiles(content);
         // Source strings may be identical across packages; the completion domain and every
         // lease are not. Handle/request counters intentionally survive to prevent reuse.
         self.completed = Tasks::new(policy);

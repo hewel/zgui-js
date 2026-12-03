@@ -391,6 +391,14 @@ pub(crate) struct ImageLoader {
     entries: FxHashMap<SourceKey, Entry>,
     /// Which source each node shows.
     by_node: FxHashMap<NodeKey, SourceKey>,
+    /// The shared atlas handle currently attached in `ContentCache` for each node.
+    ///
+    /// Preserved across async `src` swaps until the replacement attaches, fails, clears, or the
+    /// node detaches, preventing blank-frame flashes while keeping retired tile lifetimes exact.
+    attached_handles: FxHashMap<NodeKey, u64>,
+    /// Retired shared atlas handles whose tiles were still referenced by the previous frame's
+    /// replay cache during `settle`, retried on post-paint `retain` once paint drops those holds.
+    retired_tiles: FxHashSet<u64>,
     /// The images slot of the window's replaced-content mux.
     intrinsics: Arc<IntrinsicTable>,
     /// What the attribute hook heard since the last settle.
@@ -428,6 +436,8 @@ impl ImageLoader {
         Self {
             entries: FxHashMap::default(),
             by_node: FxHashMap::default(),
+            attached_handles: FxHashMap::default(),
+            retired_tiles: FxHashSet::default(),
             intrinsics,
             pending: Rc::new(RefCell::new(Vec::new())),
             source_epoch: 0,
@@ -522,8 +532,9 @@ impl ImageLoader {
         let kicked_before = self.kicked;
         self.clock += 1;
         let mut touched: Vec<NodeKey> = Vec::new();
-        self.retire_released_blobs(content, &mut touched);
 
+        // Drain source writes before blob revocation so a same-turn swap + old-handle release
+        // moves the node onto the replacement source before the old blob retires.
         self.advance_source_epoch();
         let mut pending = std::mem::take(&mut *self.pending.borrow_mut());
         if let Some((_, earlier)) = pending.split_last()
@@ -542,9 +553,11 @@ impl ImageLoader {
             self.set_source(node, src.as_deref(), content, &mut touched);
         }
 
+        self.retire_released_blobs(content, &mut touched);
+
         let completed = self.completed.take();
         for (key, generation, arrival) in completed {
-            self.land(key, generation, arrival, &mut touched);
+            self.land(key, generation, arrival, content, &mut touched);
         }
 
         self.ensure_and_attach(content, &mut touched);
@@ -653,6 +666,46 @@ impl ImageLoader {
         !self.completed.strict() && self.kicked != kicked_before
     }
 
+    /// Whether any live attachment (including a swap placeholder) or cached variant still names `handle`.
+    fn handle_in_use(&self, handle: u64) -> bool {
+        self.attached_handles.values().any(|&held| held == handle)
+            || self
+                .entries
+                .values()
+                .any(|entry| entry.variants.values().any(|variant| variant.handle == handle))
+    }
+
+    /// Drops `handle`'s shared tile once no attachment or cached variant names it, deferring to
+    /// post-paint `retain` when the previous frame's replay cache still holds the tile.
+    pub(super) fn retire_handle(&mut self, handle: u64, content: &mut ContentCache) {
+        if self.handle_in_use(handle) {
+            return;
+        }
+        content.remove_shared_tile(handle);
+        if content.image_tile_resident(handle) {
+            self.retired_tiles.insert(handle);
+        } else {
+            self.retired_tiles.remove(&handle);
+        }
+    }
+
+    /// Retries freeing deferred handles whose replay holds have been dropped by paint or cache
+    /// resets.
+    pub(super) fn sweep_retired_tiles(&mut self, content: &mut ContentCache) {
+        self.retired_tiles.retain(|&handle| {
+            content.remove_shared_tile(handle);
+            content.image_tile_resident(handle)
+        });
+    }
+
+    /// Removes `node`'s attachment from `content` and frees its shared tile once no holder remains.
+    fn detach_node_image(&mut self, node: NodeKey, content: &mut ContentCache) {
+        content.remove_image(ReplacedId::new(node));
+        if let Some(handle) = self.attached_handles.remove(&node) {
+            self.retire_handle(handle, content);
+        }
+    }
+
     /// Points `node` at `src`, or at nothing.
     fn set_source(
         &mut self,
@@ -670,6 +723,7 @@ impl ImageLoader {
             return;
         }
 
+        let id = ReplacedId::new(node);
         if let Some(previous) = previous {
             if let Some(entry) = self.entries.get_mut(&previous) {
                 entry.nodes.remove(&node);
@@ -677,23 +731,22 @@ impl ImageLoader {
                     entry.orphaned_at = self.clock;
                 }
             }
-            let id = ReplacedId::new(node);
-            content.remove_image(id);
-            self.intrinsics.remove(id);
             self.by_node.remove(&node);
             self.retire_request(node);
             touched.push(node);
         }
 
         let Some(key) = next else {
+            self.detach_node_image(node, content);
+            self.intrinsics.remove(id);
             return;
         };
         self.by_node.insert(node, key.clone());
-        let id = ReplacedId::new(node);
         let policy_error = self
             .completed
             .policy_error(&key)
             .map(|error| error.to_string());
+        let had_policy_error = policy_error.is_some();
         if let Some(error) = &policy_error {
             self.policy_failure(error);
         }
@@ -770,14 +823,25 @@ impl ImageLoader {
             entry
         });
         entry.nodes.insert(node);
-        // The intrinsic the node gets right now: the real one when the probe has answered for an
-        // earlier node, otherwise known-and-unsized, which is what keeps the box replaced while
-        // the probe runs.
-        match entry.intrinsic {
-            Some(native) => self.intrinsics.set(id, intrinsic_of(native)),
-            None => self.intrinsics.set(id, Intrinsic::default()),
-        }
+        let failed = had_policy_error
+            || matches!(entry.probe, Probe::Failed)
+            || (entry.failure.is_some() && entry.active.is_none());
+        let entry_intrinsic = entry.intrinsic;
         entry.attach_owed = true;
+        if failed {
+            self.detach_node_image(node, content);
+            self.intrinsics.set(id, Intrinsic::default());
+        } else {
+            // Retain any already-attached image (and its intrinsic while unprobed) until the
+            // replacement finishes decoding or fails, avoiding blank-frame flashes on src swaps.
+            match entry_intrinsic {
+                Some(native) => self.intrinsics.set(id, intrinsic_of(native)),
+                None if !self.attached_handles.contains_key(&node) => {
+                    self.intrinsics.set(id, Intrinsic::default());
+                }
+                None => {}
+            }
+        }
         touched.push(node);
     }
 
@@ -785,6 +849,8 @@ impl ImageLoader {
         if !self.completed.blobs_were_revoked() {
             return;
         }
+        let mut detached_nodes = Vec::new();
+        let mut drained_handles = Vec::new();
         for (key, entry) in &mut self.entries {
             let SourceKey::Blob(uri) = key else {
                 continue;
@@ -792,14 +858,9 @@ impl ImageLoader {
             if self.completed.owns_blob(uri) {
                 continue;
             }
-            for &node in &entry.nodes {
-                let id = ReplacedId::new(node);
-                content.remove_image(id);
-                self.intrinsics.set(id, Intrinsic::default());
-                touched.push(node);
-            }
+            detached_nodes.extend(entry.nodes.iter().copied());
             for variant in entry.variants.drain().map(|(_, variant)| variant) {
-                content.remove_shared_tile(variant.handle);
+                drained_handles.push(variant.handle);
             }
             // An in-flight worker may still own bytes; its result must never reattach them.
             self.next_generation += 1;
@@ -811,6 +872,15 @@ impl ImageLoader {
             entry.probe = Probe::Failed;
             entry.failure = Some(tasks::missing_blob(uri).to_string());
         }
+        for node in detached_nodes {
+            self.detach_node_image(node, content);
+            self.intrinsics
+                .set(ReplacedId::new(node), Intrinsic::default());
+            touched.push(node);
+        }
+        for handle in drained_handles {
+            self.retire_handle(handle, content);
+        }
     }
 
     /// Files what one background task produced.
@@ -819,6 +889,7 @@ impl ImageLoader {
         key: SourceKey,
         generation: u64,
         arrival: Arrival,
+        content: &mut ContentCache,
         touched: &mut Vec<NodeKey>,
     ) {
         let Some(entry) = self.entries.get_mut(&key) else {
@@ -827,6 +898,7 @@ impl ImageLoader {
         if entry.generation != generation {
             return;
         }
+        let mut detach_nodes = Vec::new();
         match arrival {
             Arrival::Probe(Ok(probed)) => {
                 entry.probe = Probe::Done;
@@ -843,7 +915,8 @@ impl ImageLoader {
                 entry.probe = Probe::Failed;
                 entry.failure = Some(error.to_string());
                 // The nodes stay claimed and unsized: a broken picture is a blank box, not a
-                // relayout.
+                // relayout. Clear any placeholder retained from a previous source.
+                detach_nodes.extend(entry.nodes.iter().copied());
                 touched.extend(entry.nodes.iter().copied());
             }
             Arrival::Variant(class, handle, Ok(decoded)) => {
@@ -864,7 +937,22 @@ impl ImageLoader {
                     entry.failure = Some(error.to_string());
                     variant.state = VariantState::Failed;
                 }
+                if entry.active.is_none() {
+                    detach_nodes.extend(entry.nodes.iter().copied());
+                }
                 touched.extend(entry.nodes.iter().copied());
+            }
+        }
+        for node in detach_nodes {
+            self.detach_node_image(node, content);
+            if self
+                .by_node
+                .get(&node)
+                .and_then(|source| self.entries.get(source))
+                .is_none_or(|entry| entry.intrinsic.is_none())
+            {
+                self.intrinsics
+                    .set(ReplacedId::new(node), Intrinsic::default());
             }
         }
     }
@@ -872,84 +960,97 @@ impl ImageLoader {
     /// Kicks the decodes current demands are missing, and attaches the best decoded variant
     /// wherever attachment is owed or a better one has landed.
     fn ensure_and_attach(&mut self, content: &mut ContentCache, touched: &mut Vec<NodeKey>) {
-        let Self {
-            entries,
-            completed,
-            limits,
-            next_handle,
-            kicked,
-            intrinsics,
-            ..
-        } = self;
-        for (key, entry) in entries.iter_mut() {
-            if entry.nodes.is_empty() {
-                continue;
-            }
-            ensure_variant(entry, key, completed, *limits, next_handle, kicked);
-            let Some(best) = entry.best_attachable(limits.max_dimension) else {
-                continue;
-            };
-            if !entry.attach_owed && entry.active == Some(best) {
-                continue;
-            }
-            let variant = entry.variants.get(&best).expect("best_attachable chose it");
-            for &node in &entry.nodes {
-                let id = ReplacedId::new(node);
-                match &variant.state {
-                    VariantState::Ready(ready) => {
-                        let mips = ready
-                            .mips
-                            .iter()
-                            .map(|level| zgui_paint::MipLevel {
-                                size: level.size,
-                                texels: Arc::clone(&level.texels),
-                            })
-                            .collect();
-                        if content
-                            .set_image_shared_mipped(
+        let mut retired_handles = Vec::new();
+        {
+            let Self {
+                entries,
+                attached_handles,
+                completed,
+                limits,
+                next_handle,
+                kicked,
+                intrinsics,
+                ..
+            } = self;
+            for (key, entry) in entries.iter_mut() {
+                if entry.nodes.is_empty() {
+                    continue;
+                }
+                ensure_variant(entry, key, completed, *limits, next_handle, kicked);
+                let Some(best) = entry.best_attachable(limits.max_dimension) else {
+                    continue;
+                };
+                if !entry.attach_owed && entry.active == Some(best) {
+                    continue;
+                }
+                let variant = entry.variants.get(&best).expect("best_attachable chose it");
+                let variant_handle = variant.handle;
+                for &node in &entry.nodes {
+                    let id = ReplacedId::new(node);
+                    match &variant.state {
+                        VariantState::Ready(ready) => {
+                            let mips = ready
+                                .mips
+                                .iter()
+                                .map(|level| zgui_paint::MipLevel {
+                                    size: level.size,
+                                    texels: Arc::clone(&level.texels),
+                                })
+                                .collect();
+                            if content
+                                .set_image_shared_mipped(
+                                    id,
+                                    variant_handle,
+                                    ready.decoded.size,
+                                    entry.intrinsic.unwrap_or(ready.decoded.size),
+                                    Arc::clone(&ready.decoded.texels),
+                                    mips,
+                                )
+                                .is_err()
+                            {
+                                debug_assert!(false, "a decode checked its own byte count");
+                            }
+                        }
+                        // The tile stands in for the texels: a node joining a settled picture costs
+                        // no host bytes at all.
+                        VariantState::Uploaded { size } => {
+                            content.set_image_uploaded(
                                 id,
-                                variant.handle,
-                                ready.decoded.size,
-                                entry.intrinsic.unwrap_or(ready.decoded.size),
-                                Arc::clone(&ready.decoded.texels),
-                                mips,
-                            )
-                            .is_err()
-                        {
-                            debug_assert!(false, "a decode checked its own byte count");
+                                variant_handle,
+                                entry.intrinsic.unwrap_or(*size),
+                            );
+                        }
+                        VariantState::Pending | VariantState::Failed => {
+                            unreachable!("best_attachable checked the state")
                         }
                     }
-                    // The tile stands in for the texels: a node joining a settled picture costs
-                    // no host bytes at all.
-                    VariantState::Uploaded { size } => {
-                        content.set_image_uploaded(
-                            id,
-                            variant.handle,
-                            entry.intrinsic.unwrap_or(*size),
-                        );
-                    }
-                    VariantState::Pending | VariantState::Failed => {
-                        unreachable!("best_attachable checked the state")
-                    }
-                }
-                if let Some(native) = entry.intrinsic {
-                    intrinsics.set(id, intrinsic_of(native));
-                }
-                touched.push(node);
-            }
-            entry.active = Some(best);
-            entry.attach_owed = false;
-            if entry.scalable {
-                entry.variants.retain(|&class, variant| {
-                    if class == best
-                        || matches!(variant.state, VariantState::Pending | VariantState::Failed)
+                    if let Some(previous_handle) = attached_handles.insert(node, variant_handle)
+                        && previous_handle != variant_handle
                     {
-                        return true;
+                        retired_handles.push(previous_handle);
                     }
-                    content.remove_shared_tile(variant.handle);
-                    false
-                });
+                    if let Some(native) = entry.intrinsic {
+                        intrinsics.set(id, intrinsic_of(native));
+                    }
+                    touched.push(node);
+                }
+                entry.active = Some(best);
+                entry.attach_owed = false;
+                if entry.scalable {
+                    entry.variants.retain(|&class, variant| {
+                        if class == best
+                            || matches!(variant.state, VariantState::Pending | VariantState::Failed)
+                        {
+                            return true;
+                        }
+                        retired_handles.push(variant.handle);
+                        false
+                    });
+                }
             }
+        }
+        for handle in retired_handles {
+            self.retire_handle(handle, content);
         }
     }
 
@@ -1061,9 +1162,8 @@ impl ImageLoader {
                     entry.orphaned_at = self.clock;
                 }
             }
-            let id = ReplacedId::new(node);
-            content.remove_image(id);
-            self.intrinsics.remove(id);
+            self.detach_node_image(node, content);
+            self.intrinsics.remove(ReplacedId::new(node));
         }
         // An orphaned entry is a cache while anything of it remains: held texels a re-shown
         // picture attaches without decoding, or a resident tile it attaches without even an
@@ -1071,6 +1171,7 @@ impl ImageLoader {
         // because the handles leave with the entry and nothing can ever ask for them again.
         // The atlas budget bounds the tiles, and through the residency check here, the tiles
         // bound this map.
+        let mut dropped_handles = Vec::new();
         self.entries.retain(|_, entry| {
             if !entry.nodes.is_empty() {
                 return true;
@@ -1082,11 +1183,15 @@ impl ImageLoader {
             });
             if !worth_keeping {
                 for variant in entry.variants.values() {
-                    content.remove_shared_tile(variant.handle);
+                    dropped_handles.push(variant.handle);
                 }
             }
             worth_keeping
         });
+        for handle in dropped_handles {
+            self.retire_handle(handle, content);
+        }
+        self.sweep_retired_tiles(content);
         self.recount();
     }
 
@@ -1109,6 +1214,7 @@ impl ImageLoader {
     /// returned with it, unless a replayed range still holds one.
     pub(crate) fn evict(&mut self, want: u64, content: &mut ContentCache) -> u64 {
         let mut freed = 0;
+        let mut evicted_handles = Vec::new();
         for entry in self.entries.values_mut() {
             if freed >= want {
                 break;
@@ -1128,7 +1234,7 @@ impl ImageLoader {
                     return true;
                 }
                 freed += held;
-                content.remove_shared_tile(variant.handle);
+                evicted_handles.push(variant.handle);
                 false
             });
         }
@@ -1147,10 +1253,13 @@ impl ImageLoader {
                 if let Some(entry) = self.entries.remove(&key) {
                     freed += entry.held_bytes();
                     for variant in entry.variants.values() {
-                        content.remove_shared_tile(variant.handle);
+                        evicted_handles.push(variant.handle);
                     }
                 }
             }
+        }
+        for handle in evicted_handles {
+            self.retire_handle(handle, content);
         }
         self.recount();
         freed
@@ -1163,9 +1272,13 @@ impl ImageLoader {
     /// window with every cache empty".
     pub(crate) fn forget(&mut self, content: &mut ContentCache) {
         self.revision += 1;
+        for (node, handle) in self.attached_handles.drain() {
+            content.remove_image(ReplacedId::new(node));
+            self.retired_tiles.insert(handle);
+        }
         self.entries.retain(|_, entry| {
             for variant in entry.variants.values() {
-                content.remove_shared_tile(variant.handle);
+                self.retired_tiles.insert(variant.handle);
             }
             if entry.nodes.is_empty() {
                 return false;
@@ -1178,6 +1291,7 @@ impl ImageLoader {
             entry.attach_owed = true;
             true
         });
+        self.sweep_retired_tiles(content);
         self.recount();
     }
 
@@ -1219,6 +1333,10 @@ impl ImageLoader {
         }
     }
 
+    pub(crate) fn attached_handle_for_tests(&self, node: NodeKey) -> Option<u64> {
+        self.attached_handles.get(&node).copied()
+    }
+
     pub(crate) fn hold_next_for_tests(&self) -> std::sync::mpsc::Sender<()> {
         self.completed.hold_next()
     }
@@ -1238,6 +1356,7 @@ impl ImageLoader {
         if let Some(previous) = self.entries.remove(&key) {
             for node in previous.nodes {
                 self.by_node.remove(&node);
+                self.attached_handles.remove(&node);
             }
         }
         self.next_handle += 1;
@@ -1270,6 +1389,7 @@ impl ImageLoader {
         };
         for &node in nodes {
             self.by_node.insert(node, key.clone());
+            self.attached_handles.insert(node, self.next_handle);
         }
         self.entries.insert(key, entry);
         self.recount();

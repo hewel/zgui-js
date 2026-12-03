@@ -718,3 +718,232 @@ fn svg_blob_supersamples_on_hidpi_and_prunes_superseded_variants() {
     );
     app.shut_down();
 }
+
+fn solid_png(width: u32, height: u32, rgba: [u8; 4]) -> Arc<[u8]> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&rgba.repeat((width * height) as usize))
+            .unwrap();
+    }
+    bytes.into()
+}
+
+type RecordedSprites = Arc<std::sync::Mutex<Vec<Vec<zgui_scene::SpriteTile>>>>;
+
+fn recorded_window(src: &str, css: &str, policy: ImagePolicy) -> (Harness<Runtime>, RecordedSprites) {
+    let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sprites = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sprites_for_renderer = Arc::clone(&sprites);
+    let src = src.to_owned();
+    let handler = App::new()
+        .with_size(400.0, 300.0)
+        .with_stylesheet(css)
+        .with_renderer(Box::new(move |_, target| {
+            Ok(Box::new(
+                support::FrameRecorder::new(target, Arc::clone(&frames))
+                    .with_color_sprites(Arc::clone(&sprites_for_renderer)),
+            ))
+        }))
+        .with_image_policy(policy)
+        .into_handler(move |cx: &mut BuildCx<'_>| {
+            Box::new(
+                zgui_elements::image()
+                    .class("picture")
+                    .src(Some(src.clone()))
+                    .into_view()
+                    .build(cx),
+            )
+        })
+        .unwrap();
+    (Harness::new(handler), sprites)
+}
+
+#[test]
+fn async_blob_swap_with_same_turn_release_retains_previous_image_without_blank_frames() {
+    let blobs = ImageBlobs::new(11);
+    let first = blobs.register(solid_png(4, 4, [255, 0, 0, 255])).unwrap();
+    let (mut app, sprites) = recorded_window(
+        &first,
+        CSS,
+        ImagePolicy::package_only([]).with_blobs(blobs.clone()),
+    );
+    app.settle(8);
+    publish(&mut app);
+
+    let tile_a = {
+        let log = sprites.lock().unwrap();
+        let last = log.last().expect("initial ready frame must draw");
+        assert_eq!(last.len(), 1, "initial blob must paint one color sprite");
+        last[0]
+    };
+    sprites.lock().unwrap().clear();
+
+    // Mirror useDaemonMedia: register replacement, swap src, and immediately release the old handle.
+    let second = blobs.register(solid_png(4, 4, [0, 0, 255, 255])).unwrap();
+    set_src(&mut app, Some(&second));
+    assert!(blobs.release(&first));
+    app.settle(8);
+
+    // While the replacement is still probing/decoding, readiness must report Loading (never Ready),
+    // yet every intermediate drawn frame must keep painting the previous tile with zero blank gap.
+    let pending = app.app().windows()[0].image_resources();
+    let active = pending
+        .resources
+        .iter()
+        .find(|image| image.source == second)
+        .expect("replacement request must exist");
+    assert_eq!(active.state, ImageState::Loading, "{pending:?}");
+    assert_eq!(active.attached_variant, None, "{pending:?}");
+    assert!(!active.uploaded, "{pending:?}");
+    {
+        let log = sprites.lock().unwrap();
+        assert!(!log.is_empty(), "swap turn must draw an intermediate frame");
+        for (idx, frame_sprites) in log.iter().enumerate() {
+            assert_eq!(
+                frame_sprites.as_slice(),
+                &[tile_a],
+                "intermediate frame #{idx} flashed blank instead of retaining previous tile: {log:?}"
+            );
+        }
+    }
+
+    publish(&mut app);
+    let settled = app.app().windows()[0].image_resources();
+    let active = settled
+        .resources
+        .iter()
+        .find(|image| image.source == second)
+        .expect("replacement request must settle");
+    assert_eq!(active.state, ImageState::Ready, "{settled:?}");
+    assert!(active.uploaded, "{settled:?}");
+    assert!(settled.failures.is_empty(), "{settled:?}");
+
+    {
+        let log = sprites.lock().unwrap();
+        for (idx, frame_sprites) in log.iter().enumerate() {
+            assert_eq!(
+                frame_sprites.len(),
+                1,
+                "frame #{idx} during swap emitted a blank frame: {log:?}"
+            );
+        }
+        let tile_b = log.last().expect("settled frame must draw")[0];
+        assert_ne!(tile_b, tile_a, "settled frame must advance to replacement tile");
+    }
+    app.shut_down();
+}
+
+#[test]
+fn rapid_async_file_swaps_retain_last_attached_tile_and_clear_on_failure_clear_or_revoke() {
+    let f1 = "file:///fixture/tray/a.png";
+    let f2 = "file:///fixture/tray/b.png";
+    let f3 = "file:///fixture/tray/c.png";
+    let bad = "file:///fixture/tray/corrupt.png";
+    let denied = "file:///fixture/other/denied.png";
+    let blobs = ImageBlobs::new(12);
+    let policy = ImagePolicy::package_only([])
+        .with_fixture_files(
+            &["/fixture/tray".into()],
+            [
+                (f1.into(), solid_png(4, 4, [255, 0, 0, 255])),
+                (f2.into(), solid_png(4, 4, [0, 255, 0, 255])),
+                (f3.into(), solid_png(4, 4, [0, 0, 255, 255])),
+                (bad.into(), Arc::from(&b"not a png"[..])),
+            ],
+        )
+        .with_blobs(blobs.clone());
+    let (mut app, sprites) = recorded_window(f1, CSS, policy);
+    app.settle(8);
+    publish(&mut app);
+    let tile_1 = sprites.lock().unwrap().last().unwrap()[0];
+    sprites.lock().unwrap().clear();
+
+    // Rapid A -> B -> C while B never finishes decoding: A must remain visible throughout.
+    set_src(&mut app, Some(f2));
+    app.settle(8);
+    set_src(&mut app, Some(f3));
+    app.settle(8);
+    {
+        let log = sprites.lock().unwrap();
+        assert!(!log.is_empty());
+        for frame_sprites in log.iter() {
+            assert_eq!(
+                frame_sprites.as_slice(),
+                &[tile_1],
+                "rapid A -> B -> C swap must keep A visible until C lands: {log:?}"
+            );
+        }
+    }
+    publish(&mut app);
+    let tile_3 = {
+        let log = sprites.lock().unwrap();
+        assert!(log.iter().all(|frame| frame.len() == 1), "{log:?}");
+        log.last().unwrap()[0]
+    };
+    assert_ne!(tile_3, tile_1);
+    sprites.lock().unwrap().clear();
+
+    // Swapping to a corrupt image clears the retained tile once the probe fails.
+    set_src(&mut app, Some(bad));
+    app.settle(8);
+    assert_eq!(
+        sprites.lock().unwrap().last().unwrap().as_slice(),
+        &[tile_3],
+        "while bad probe is in flight, previous image remains visible"
+    );
+    publish(&mut app);
+    let failed = app.app().windows()[0].image_resources();
+    assert_eq!(
+        failed.resources.iter().rev().find(|r| r.source == bad).unwrap().state,
+        ImageState::Failed
+    );
+    assert!(
+        sprites.lock().unwrap().last().unwrap().is_empty(),
+        "stale placeholder must clear when replacement fails"
+    );
+
+    // Recover to a valid blob, then verify immediate policy failure clears immediately.
+    let b1 = blobs.register(solid_png(4, 4, [255, 255, 0, 255])).unwrap();
+    set_src(&mut app, Some(&b1));
+    app.settle(8);
+    publish(&mut app);
+    assert_eq!(sprites.lock().unwrap().last().unwrap().len(), 1);
+    set_src(&mut app, Some(denied));
+    app.settle(8);
+    assert!(
+        sprites.lock().unwrap().last().unwrap().is_empty(),
+        "immediate policy rejection must clear previous image immediately"
+    );
+
+    // Explicit clear (src = None) must clear immediately.
+    set_src(&mut app, Some(&b1));
+    app.settle(8);
+    publish(&mut app);
+    assert_eq!(sprites.lock().unwrap().last().unwrap().len(), 1);
+    set_src(&mut app, None);
+    app.settle(8);
+    assert!(
+        sprites.lock().unwrap().last().unwrap().is_empty(),
+        "clearing src must remove image immediately"
+    );
+
+    // Releasing an active blob WITHOUT replacing src must still revoke and clear immediately.
+    set_src(&mut app, Some(&b1));
+    app.settle(8);
+    publish(&mut app);
+    assert_eq!(sprites.lock().unwrap().last().unwrap().len(), 1);
+    assert!(blobs.release(&b1));
+    app.app().windows()[0].request_frame();
+    app.settle(8);
+    assert!(
+        sprites.lock().unwrap().last().unwrap().is_empty(),
+        "revoking an unreplaced active blob must clear its pixels immediately"
+    );
+    app.shut_down();
+}
