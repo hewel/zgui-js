@@ -60,7 +60,7 @@ Captures refuse any target or sampled backdrop that intersects a `secure` contro
 
 ## Sealed artifacts and visual comparison
 
-Every preview output directory writes `result.json`, `metrics.json`, `services.json`, capture artifacts, and `inventory.json` (the SHA-256 digest manifest of all owned files).
+Every preview output directory writes `result.json`, `metrics.json`, `steps.jsonl` (recording bounded per-step native frame subphases, preview overhead, and per-generation checkpoint deltas), `services.json`, capture artifacts, and `inventory.json` (the SHA-256 digest manifest of all owned files).
 
 `preview compare` verifies both inventories before inspecting pixels. It rejects mismatches in engine, profile, font, root stylesheet, or lockfile provenance with `E_BASELINE_INCOMPATIBLE` and lists the incompatible fields. Comparison policies (`schemas/preview/comparison-policy.schema.json`) govern channel tolerances, changed-pixel ratios, optional masks, and subset matching. Rescaling mismatched image dimensions is forbidden.
 

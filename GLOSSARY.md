@@ -6,7 +6,16 @@ Canonical domain vocabulary for `zgui-js`. Use these exact terms in code, issues
 
 **Session.** One running application generation owning zero or more mount regions. A retired session cannot update any of its regions.
 
+**Owner thread.** The single execution thread that owns a session's application state, mount regions, and frame lifecycle.
+_Avoid:_ UI thread, frame thread.
+
 **Bridge turn.** One bounded application entry allowed to mutate its session's mount regions. Detached nodes become invalid when the turn finishes. An uncaught turn fault retires the session's ownership of its regions.
+
+**Checkpoint.** One time-bounded scheduling slice on the owner thread that interleaves ready completions, scheduled callbacks, deferred notifications, and queued jobs, yielding remaining work to a later wake without faulting the session.
+_Avoid:_ Event loop tick, microtask flush.
+
+**Compute worker.** An isolated background execution unit owned by a session with no mount-region access and no inherited host capabilities, communicating through bounded messages. Any host-held resource produced by a compute worker is bound to that worker's lifetime.
+_Avoid:_ Background thread, web worker.
 
 **Session host.** The owner of session replacement, retirement, and recovery for its mount regions.
 

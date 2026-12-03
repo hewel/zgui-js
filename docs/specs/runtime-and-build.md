@@ -63,7 +63,7 @@ UI sessions also expose `performance.now()`, `setTimeout`, `clearTimeout`, `setI
 - **Mount entry.** Standard apps export `hostApiVersion = 1` and synchronous `mount(root)` returning the disposer from `renderApp`. Pure-shell apps run with `--pure-shell` and export synchronous `mount()` returning the disposer from `renderShell`.
 - **Solid 2.0 staged commits.** Microtask-staged reactive writes drain during `Session::checkpoint`. Synchronous `flush()` runs only for initial mount and disposal, intra-frame `observeGeometry` callbacks, and explicit test boundaries.
 - **Bridge turn ownership.** Detached native nodes become invalid when the turn completes. An uncaught turn fault or unhandled rejection under strict rejection policy retires the session's ownership of its mount regions.
-- **Fair checkpoint limits.** Each session permits at most 1,024 scheduled callbacks and 64 outstanding asset requests. One owner checkpoint interleaves completions, scheduled callbacks, deferred notifications (up to 32 entries per class), and up to 256 Promise jobs within a 10 ms shared deadline. Remaining work schedules an explicit owner wake.
+- **Fair soft-sliced checkpoints.** Each session permits at most 1,024 scheduled callbacks and 64 outstanding asset requests. One owner `Session::checkpoint` interleaves completions, scheduled callbacks, deferred notifications (up to 32 entries per class), host I/O, network, workers, and up to `max_jobs_per_pump` (256) Promise jobs. Live sessions apply a soft wall-clock macro admission budget (6 ms release / 12 ms debug, checked only between complete steps and never passed to QuickJS as an interrupt) followed by a bounded microtask tail (3 ms release / 6 ms debug) sharing the same per-checkpoint job budget; virtual-time preview yields deterministically after a fixed macro-step quota (192 steps) rather than wall clock. When a checkpoint soft-yields with pending Promise jobs, `RejectionPolicy::Strict` defers unhandled-rejection checks across bounded consecutive slices (at most 8) so a later queued `.catch()` is not falsely faulted. Remaining work schedules a coalesced owner wake (`PingWaker`).
 - **Occluded frame callbacks.** `requestAnimationFrame` callbacks stay pending while a window is occluded and drain before layout on visibility resume. Native timers and host service completions continue while occluded.
 - **Bounded array and console reads.** Rust reads inbound JS array lengths with one bounded `u32` snapshot before allocation. `console.*` formatting is bounded and never invokes application getters or `toString`.
 - **Idempotent shutdown.** Stopping first rejects new nodes, listeners, and async work while allowing cleanup. The JS disposer runs under a deadline, and a cleanup throw never skips native lease cancellation, root release, or engine destruction.
@@ -72,10 +72,10 @@ UI sessions also expose `performance.now()`, `setTimeout`, `clearTimeout`, `setI
 
 Base packages may declare a top-level `zgui.resourceProfile` field outside `capabilities`. Extension overlays cannot escalate it. Changing `resourceProfile` forces a full session reload in dev mode.
 
-| Tier                   | UI JS heap | UI JS stack | Default worker heap | Max worker heap | Session worker pool | JS bundle warn | JS bundle error |
-| ---------------------- | ---------: | ----------: | ------------------: | --------------: | ------------------: | -------------: | --------------: |
-| `"standard"` (default) |     64 MiB |       1 MiB |              32 MiB |          64 MiB |              64 MiB |          2 MiB |           6 MiB |
-| `"extended"`           |    256 MiB |       2 MiB |              32 MiB |         128 MiB |             256 MiB |          6 MiB |          16 MiB |
+| Tier                   | UI JS heap | UI JS stack | Default worker heap | Max worker heap | Session worker pool | Worker binary message | JS bundle warn | JS bundle error |
+| ---------------------- | ---------: | ----------: | ------------------: | --------------: | ------------------: | --------------------: | -------------: | --------------: |
+| `"standard"` (default) |     64 MiB |       1 MiB |              32 MiB |          64 MiB |              64 MiB |                 4 MiB |          2 MiB |           6 MiB |
+| `"extended"`           |    256 MiB |       2 MiB |              32 MiB |         128 MiB |             256 MiB |                16 MiB |          6 MiB |          16 MiB |
 
 Worker OS threads allocate a 4 MiB thread stack so debug Rust frames and QuickJS C frames do not hit guard pages. Stack limits stay identical across debug and release builds so preview metrics stay deterministic.
 

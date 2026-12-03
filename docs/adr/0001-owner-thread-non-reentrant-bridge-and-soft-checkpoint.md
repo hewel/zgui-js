@@ -1,0 +1,22 @@
+---
+status: accepted
+---
+
+# Owner-thread non-reentrant bridge and soft-sliced checkpoints
+
+Like NitroUI, `zgui-js` executes JavaScript on the single **Owner thread** alongside the native event and frame loop rather than behind an asynchronous multi-thread bridge. Unlike NitroUI, `zgui-js` forbids _nested_ entry into an active **Bridge turn** (no `flushSync` or commit-time synchronous layout re-entrancy) — while still dispatching native events synchronously when the engine is idle (`dispatch_step`) and allowing scoped SDK timers to `flush()` synchronously — and feeds a deferred 16-step frame pipeline. For **Checkpoint** scheduling, `zgui-js` keeps one cross-slice round-robin core with per-bucket FIFO ordering and adopts two admission policies: live runs check a measurement-tuned wall-clock soft admission target _only between complete steps_ (never passed to QuickJS as an interrupt deadline) plus a bounded microtask tail sharing the existing `max_jobs_per_pump` cap, whereas virtual-time preview yields on fixed deterministic work quotas while retaining wall-clock limits strictly as failure guardrails. Hard per-entry timeouts (`entry_timeout`, 100 ms in release) remain reserved for runaway JS, and all surfaces plus `--extensions-overlay` extensions continue to share one **Session** with whole-session retirement and automatic `SafeBaseShell` rollback on fault.
+
+## Considered Options
+
+- **Synchronous native re-entrancy and commit-time layout (NitroUI model).** Enables native recycling lists (`UICollectionView`/`RecyclerView`) and synchronous gesture predicates, but breaks single-pass frame determinism, complicates native borrow safety, and exposes the frame to mid-commit layout thrash.
+- **Single 100 ms checkpoint budget without soft slicing (current live host behavior).** Simple, but allows host I/O, network, or timer bursts to monopolize the **Owner thread** for multiple frames before painting.
+- **In-checkpoint native `pending_input` / `frame_due` probing.** Rejected: `WaylandSource` exclusively owns socket read/dispatch/flush, platform event batches live on the delivery stack outside `Session`, and `HostBinding::checkpoint` runs after frame input drain without `PlatformCx`. Any batch-coalescing optimization belongs at the platform delivery site, not inside `Session`.
+- **Global 3-tier priority queues with aging and JS `scheduleIdle` / `shouldYield` (React Scheduler adaptation).** Rejected: promoting `rAF` over earlier ready timers breaks `cancelAnimationFrame` in the shared `ScheduledCalls` FIFO, demoting network/worker buckets causes dependency inversion and `E_BACKPRESSURE` failures on bounded live worker mailboxes, time-based aging stalls under a held virtual clock, and pure CPU work already belongs in **Compute workers**.
+- **Multiple QuickJS runtimes on the Owner thread to isolate shell extensions.** Reduces extension blast radius, but forfeits a single shared Solid 2.0 reactive graph and forces cross-runtime serialization across theme and shell state.
+
+## Consequences
+
+- **Target implementation alignment:** `crates/zgui-host/src/session.rs` (currently enforcing `job_timeout` at 100 ms release / 250 ms debug) and `docs/specs/runtime-and-build.md` (currently citing a 10 ms shared deadline) must be aligned around this dual-policy soft-admission model.
+- **Bounded tail semantics:** A bounded microtask tail reduces spurious extra frames but cannot guarantee zero tearing (QuickJS exposes only "next job", not atomic Solid commits, and post-layout geometry callbacks can enqueue additional jobs). Soft yields must not trigger premature `RejectionPolicy::Strict` faults when a later queued job installs `.catch`, without weakening popup-dismissal or unlock settlement gates.
+- **Measurement-driven budgets and wake coalescing:** Specific live admission targets must be calibrated against 60/120 Hz telemetry (in-frame vs out-of-frame cumulative checkpoint time, longest single step, cross-frame `rAF` drift, and tail overflow count) rather than fixed unmeasured millisecond constants. Pending Owner-thread continuation wakes must coalesce so shorter slices do not flood `PingWaker`.
+- **Extension isolation and dev reload:** Heavy or untrusted shell extensions offload compute to a **Compute worker** or a separate process rather than splitting the **Owner thread** into multiple JS runtimes. Development reload stays CSS-only live swap plus atomic staged JS reload (no AST HMR), prioritizing host-assisted scroll, focus, and route/dev-state restoration across staged reloads.
