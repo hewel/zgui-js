@@ -1,0 +1,265 @@
+use std::collections::HashSet;
+
+use ui_bridge::registry::BridgeError;
+use zgui::view::ElementName;
+
+use super::common::NativeDoc;
+
+#[test]
+fn mixed_children_moves_and_list_reordering_preserve_native_identity() {
+    let native = NativeDoc::new();
+    let mut reg = native.registry(1, 1, 100);
+    let root = reg.root();
+    reg.begin_turn();
+    let row = reg.create_element("row").unwrap();
+    let left = reg.create_text("left").unwrap();
+    let anchor = reg.create_text("").unwrap();
+    let right = reg.create_element("text").unwrap();
+    let text = reg.create_text("right").unwrap();
+    reg.insert(root, row, None).unwrap();
+    for h in [left, anchor, right] {
+        reg.insert(row, h, None).unwrap();
+    }
+    reg.insert(right, text, None).unwrap();
+    assert!(reg.is_text(anchor).unwrap() && !reg.is_text(right).unwrap());
+    assert_eq!(reg.replace_text(right, "no"), Err(BridgeError::NotText));
+    reg.replace_text(left, "LEFT").unwrap();
+    assert_eq!(native.backend.text_content(native.mount), "LEFTright");
+
+    let right_native = reg.native(right).unwrap();
+    reg.insert(row, right, Some(anchor)).unwrap();
+    reg.insert(row, right, Some(right)).unwrap();
+    native.assert_children(&reg, row, &[left, right, anchor]);
+    reg.insert(row, left, None).unwrap();
+    native.assert_children(&reg, row, &[right, anchor, left]);
+    reg.remove(row, right).unwrap();
+    reg.insert(root, right, Some(row)).unwrap();
+    assert_eq!(reg.native(right).unwrap(), right_native);
+    native.assert_children(&reg, root, &[right, row]);
+    assert!(reg.finish_turn().is_empty());
+    native.backend.end_frame();
+    assert_eq!(reg.native(right).unwrap(), right_native);
+    reg.dispose();
+    native.backend.end_frame();
+
+    // Deterministic 32-item shuffle preserves native identities and order at every step.
+    let mut reg = native.registry(2, 1, 100);
+    let root = reg.root();
+    reg.begin_turn();
+    let nodes: Vec<_> = (0..32).map(|i| reg.create_text(&i.to_string()).unwrap()).collect();
+    for &n in &nodes {
+        reg.insert(root, n, None).unwrap();
+    }
+    let ids: Vec<_> = nodes.iter().map(|&n| reg.native(n).unwrap()).collect();
+    let mut expected = nodes.clone();
+    for step in 0..80 {
+        let from = (step * 7 + 3) % expected.len();
+        let node = expected.remove(from);
+        let to = (step * 11 + 5) % (expected.len() + 1);
+        reg.insert(root, node, expected.get(to).copied()).unwrap();
+        expected.insert(to, node);
+        native.assert_children(&reg, root, &expected);
+    }
+    assert!(reg.finish_turn().is_empty());
+    native.backend.end_frame();
+    for (&n, id) in nodes.iter().zip(ids) {
+        assert_eq!(reg.native(n).unwrap(), id);
+    }
+    reg.dispose();
+    native.backend.end_frame();
+}
+
+#[test]
+fn snapshots_bound_attached_preorder_without_retaining_detached_subtrees() {
+    let native = NativeDoc::new();
+    let mut reg = native.registry(1, 1, 10);
+    let root = reg.root();
+    reg.begin_turn();
+    let sibling = reg.create_element("box").unwrap();
+    let branch = reg.create_element("row").unwrap();
+    let text = reg.create_text("mounted").unwrap();
+    let orphan = reg.create_element("box").unwrap();
+    let orphan_text = reg.create_text("never").unwrap();
+    reg.insert(root, sibling, None).unwrap();
+    reg.insert(root, branch, Some(sibling)).unwrap();
+    reg.insert(branch, text, None).unwrap();
+    reg.insert(orphan, orphan_text, None).unwrap();
+    reg.finish_turn();
+
+    let snap = reg.snapshot(4);
+    assert!(!snap.truncated);
+    assert_eq!(
+        snap.nodes.iter().map(|n| (n.token, n.parent)).collect::<Vec<_>>(),
+        vec![(0, None), (branch.token(), Some(0)), (text.token(), Some(branch.token())), (sibling.token(), Some(0))]
+    );
+    assert!(reg.snapshot(0).truncated && reg.snapshot(0).nodes.is_empty());
+    let limited = reg.snapshot(2);
+    assert_eq!(limited.nodes, snap.nodes[..2]);
+    assert!(limited.truncated);
+
+    reg.begin_turn();
+    reg.remove(root, branch).unwrap();
+    assert!(native.dom.is_live(snap.nodes[2].native));
+    assert_eq!(reg.snapshot(2).nodes.iter().map(|n| n.token).collect::<Vec<_>>(), vec![0, sibling.token()]);
+    reg.insert(root, branch, None).unwrap();
+    reg.finish_turn();
+    assert_eq!(reg.snapshot(4).nodes.iter().map(|n| n.token).collect::<Vec<_>>(), vec![0, sibling.token(), branch.token(), text.token()]);
+    reg.dispose();
+    assert!(!reg.snapshot(0).truncated);
+    native.backend.end_frame();
+}
+
+#[test]
+fn invalid_topology_host_boundary_foreign_handles_and_turn_limits_leave_trees_unchanged() {
+    let native = NativeDoc::new();
+    let rust_sibling = native.dom.create_element(ElementName::new("row"));
+    native.dom.insert(native.backend.root_node(), rust_sibling, None);
+    let rust_child = native.dom.create_text("host owned");
+    native.dom.insert(native.mount, rust_child, None);
+    let before = native.count();
+
+    let mut reg = native.registry(1, 1, 100);
+    let root = reg.root();
+    assert_eq!((reg.parent(root).unwrap(), reg.next_sibling(root).unwrap(), reg.first_child(root).unwrap()), (None, None, None));
+    assert_eq!(reg.create_text("outside"), Err(BridgeError::TurnNotActive));
+
+    reg.begin_turn();
+    assert!(matches!(reg.create_element("script"), Err(BridgeError::UnsupportedTag(_))));
+    let parent = reg.create_element("column").unwrap();
+    let child = reg.create_element("box").unwrap();
+    let other = reg.create_element("stack").unwrap();
+    let text = reg.create_text("").unwrap();
+    reg.insert(root, parent, None).unwrap();
+    reg.insert(parent, child, None).unwrap();
+    reg.insert(root, other, None).unwrap();
+    reg.insert(other, text, None).unwrap();
+    assert_eq!(reg.insert(child, parent, None), Err(BridgeError::Cycle));
+    assert_eq!(reg.insert(child, child, None), Err(BridgeError::Cycle));
+    assert_eq!(reg.insert(parent, child, Some(text)), Err(BridgeError::InvalidAnchor));
+    assert_eq!(reg.remove(other, child), Err(BridgeError::WrongParent));
+    assert_eq!(reg.insert(text, child, None), Err(BridgeError::TextParent));
+    assert_eq!(reg.insert(child, root, None), Err(BridgeError::RootBoundary));
+    assert_eq!(reg.remove(root, root), Err(BridgeError::RootBoundary));
+
+    // Foreign session, generation, and document handles rejected before native access.
+    let other_doc = NativeDoc::with_id(zgui_dom::DocumentId::new(1).unwrap());
+    let foreign_session = native.registry(2, 1, 10);
+    let foreign_gen = native.registry(1, 2, 10);
+    let foreign_doc = other_doc.registry(1, 1, 10);
+    assert_eq!(reg.native(foreign_session.root()), Err(BridgeError::WrongSession));
+    assert_eq!(reg.parent(foreign_gen.root()), Err(BridgeError::WrongGeneration));
+    assert_eq!(reg.is_text(foreign_doc.root()), Err(BridgeError::WrongDocument));
+    assert_eq!(reg.insert(root, foreign_doc.root(), None), Err(BridgeError::WrongDocument));
+    assert_eq!(reg.insert(root, child, Some(foreign_session.root())), Err(BridgeError::WrongSession));
+
+    assert_eq!(reg.first_child(root).unwrap(), Some(parent));
+    assert_eq!(reg.next_sibling(parent).unwrap(), Some(other));
+    assert_eq!(reg.next_sibling(other).unwrap(), None);
+    native.assert_children(&reg, parent, &[child]);
+    native.assert_children(&reg, other, &[text]);
+    reg.finish_turn();
+    assert_eq!(reg.replace_text(text, "outside"), Err(BridgeError::TurnNotActive));
+    let invalidated: HashSet<_> = reg.dispose().into_iter().collect();
+    assert!(invalidated.contains(&root) && invalidated.contains(&parent));
+    assert_eq!(reg.native(root), Err(BridgeError::Disposed));
+    native.backend.end_frame();
+    assert!(native.dom.is_live(native.mount) && native.dom.is_live(rust_sibling) && native.dom.is_live(rust_child));
+    assert_eq!(native.count(), before);
+
+    // Node limit check leaves no orphans.
+    let mut tiny = native.registry(3, 1, 2);
+    tiny.begin_turn();
+    let _ = tiny.create_text("").unwrap();
+    let _ = tiny.create_element("box").unwrap();
+    assert_eq!(tiny.create_text("over"), Err(BridgeError::NodeLimit));
+    assert_eq!(native.count(), before + 2);
+    tiny.dispose();
+    native.backend.end_frame();
+    assert_eq!(native.count(), before);
+}
+
+#[test]
+fn removal_rescue_reparenting_orphans_and_external_reclamation_maintain_liveness() {
+    let native = NativeDoc::new();
+    let baseline = native.count();
+    let mut reg = native.registry(1, 1, 20);
+    let root = reg.root();
+
+    // Rescue survivor out of removed branch; pending detached reparented under pending parent retires together.
+    reg.begin_turn();
+    let branch = reg.create_element("box").unwrap();
+    let survivor = reg.create_element("label").unwrap();
+    let survivor_text = reg.create_text("escape").unwrap();
+    let discarded = reg.create_element("box").unwrap();
+    let leaf = reg.create_text("discard").unwrap();
+    let first = reg.create_element("box").unwrap();
+    let second = reg.create_element("box").unwrap();
+    let never_linked = reg.create_element("scroll").unwrap();
+    reg.insert(root, branch, None).unwrap();
+    reg.insert(branch, survivor, None).unwrap();
+    reg.insert(survivor, survivor_text, None).unwrap();
+    reg.insert(branch, discarded, None).unwrap();
+    reg.insert(discarded, leaf, None).unwrap();
+    reg.insert(root, first, None).unwrap();
+    reg.insert(root, second, None).unwrap();
+    reg.remove(root, branch).unwrap();
+    reg.remove(branch, discarded).unwrap();
+    reg.insert(root, survivor, None).unwrap();
+    reg.remove(root, first).unwrap();
+    reg.remove(root, second).unwrap();
+    reg.insert(second, first, None).unwrap();
+    let branch_native = reg.native(branch).unwrap();
+    let invalid: HashSet<_> = reg.finish_turn().into_iter().collect();
+    assert_eq!(invalid, HashSet::from([branch, discarded, leaf, first, second]));
+    assert_eq!(reg.native(branch), Err(BridgeError::StaleHandle));
+    assert!(native.dom.is_live(branch_native));
+    native.backend.end_frame();
+    assert!(!native.dom.is_live(branch_native));
+    assert_eq!(native.backend.text_content(native.mount), "escape");
+    assert_eq!(reg.parent(never_linked).unwrap(), None);
+
+    // Defensive native-liveness check on unexpected external detach.
+    let ext = reg.native(survivor_text).unwrap();
+    native.dom.detach(ext);
+    native.backend.end_frame();
+    assert_eq!(reg.native(survivor_text), Err(BridgeError::StaleHandle));
+    reg.begin_turn();
+    assert_eq!(reg.replace_text(survivor_text, "late"), Err(BridgeError::StaleHandle));
+    reg.abort_turn();
+    native.backend.end_frame();
+    assert_eq!(native.count(), baseline);
+}
+
+#[test]
+fn aborted_construction_reclaims_attached_preexisting_and_never_linked_nodes_across_generations() {
+    let native = NativeDoc::new();
+    let baseline = native.count();
+    for generation in 1..=10 {
+        let mut reg = native.registry(1, generation, 10);
+        let root = reg.root();
+        reg.begin_turn();
+        let existing = reg.create_element("column").unwrap();
+        let existing_text = reg.create_text("pre").unwrap();
+        reg.insert(root, existing, None).unwrap();
+        reg.insert(existing, existing_text, None).unwrap();
+        reg.finish_turn();
+        native.backend.end_frame();
+
+        reg.begin_turn();
+        reg.remove(root, existing).unwrap();
+        let orphan = reg.create_element("control").unwrap();
+        let orphan_child = reg.create_text("orphan").unwrap();
+        reg.insert(orphan, orphan_child, None).unwrap();
+        let attached = reg.create_element("row").unwrap();
+        reg.insert(root, attached, None).unwrap();
+        let owned = [existing, existing_text, orphan, orphan_child, attached];
+        let native_nodes: Vec<_> = owned.iter().map(|&n| reg.native(n).unwrap()).collect();
+        let invalid: HashSet<_> = reg.abort_turn().into_iter().collect();
+        assert_eq!(invalid.len(), owned.len() + 1);
+        assert_eq!(reg.live_count(), 0);
+        assert_eq!(reg.create_text("late"), Err(BridgeError::Disposed));
+        native.backend.end_frame();
+        assert!(native_nodes.iter().all(|&n| !native.dom.is_live(n)));
+        assert_eq!(native.count(), baseline, "orphan growth after generation {generation}");
+    }
+}

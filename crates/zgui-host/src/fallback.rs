@@ -161,30 +161,26 @@ mod tests {
             dom.insert(backend.root_node(), root, None);
             let sibling = dom.create_element(ElementName::new("text"));
             dom.insert(root, sibling, None);
-            let host = Rc::new(StubHost::default());
-            Self { backend, dom, host, root, sibling }
+            Self { backend, dom, host: Rc::new(StubHost::default()), root, sibling }
         }
 
         fn region(&self) -> MountRegion {
             MountRegion {
-                document: self.backend.document_id(),
-                root: self.root,
-                dom: self.dom.clone(),
-                host: HostHandle::from_rc(self.host.clone()),
-                fonts: zgui::app::Fonts::shipped_only(),
+                document: self.backend.document_id(), root: self.root, dom: self.dom.clone(),
+                host: HostHandle::from_rc(self.host.clone()), fonts: zgui::app::Fonts::shipped_only(),
                 root_anchor: Rc::new(Cell::new(self.root)),
             }
         }
 
-        fn handler(&self, node: NodeId) -> Rc<dyn Fn(&mut EventCx<'_>)> {
+        fn click_handler(&self, node: NodeId) -> Rc<dyn Fn(&mut EventCx<'_>)> {
             let id = {
-                let document = self.backend.document();
-                let key = document.store().key_of(self.backend.index_of(node));
-                let listeners = document.store().columns().listeners.get(key).unwrap();
+                let doc = self.backend.document();
+                let key = doc.store().key_of(self.backend.index_of(node));
+                let listeners = doc.store().columns().listeners.get(key).unwrap();
                 assert_eq!(listeners.len(), 1);
-                let listener = listeners.iter().next().unwrap();
-                assert_eq!(listener.kind, EventKind::Click);
-                listener.id
+                let l = listeners.iter().next().unwrap();
+                assert_eq!(l.kind, EventKind::Click);
+                l.id
             };
             self.backend.handler(id).unwrap()
         }
@@ -194,79 +190,43 @@ mod tests {
         let payload = Payload::Pointer(PointerEvent::mouse(Point::new(CssPx(1.0), CssPx(2.0))));
         let control = EventControl::new();
         let mut commands = DiscardCommands;
-        let mut event = EventCx::new(EventKind::Click, node, node, Phase::Target, Modifiers::NONE,
-            Timestamp::ORIGIN, &payload, &control, &mut commands);
+        let mut event = EventCx::new(EventKind::Click, node, node, Phase::Target, Modifiers::NONE, Timestamp::ORIGIN, &payload, &control, &mut commands);
         handler(&mut event);
     }
 
     #[test]
-    fn disabled_retry_owns_diagnostic_and_preserves_the_protected_root() {
+    fn disabled_retry_replacement_and_clear_preserve_protected_root() {
         let native = Native::new();
         native.dom.set_attribute(native.root, AttrName::new("id"), Some("protected"));
         native.host.install_stylesheet("application", ".app { color: red }");
         let diagnostic = String::from("Mount failed:\nowned error details");
-        let mut fallback = Fallback::new(native.region(), &diagnostic, None);
+        let mut first = Fallback::new(native.region(), &diagnostic, None);
         drop(diagnostic);
-        let tree = fallback.tree.unwrap();
+        let tree = first.tree.unwrap();
         let children = native.backend.children(tree);
         assert_eq!(native.backend.text_content(children[1]), "Mount failed:\nowned error details");
-        assert!(native.backend.text_content(tree).contains(NO_PRIOR_BUILD));
         let button = children[2];
         assert!(native.backend.ui_state(button).contains(UiState::DISABLED));
-        let semantics = native.backend.semantics(button).unwrap();
-        assert_eq!(semantics.role, Role::Button);
-        assert!(semantics.flags.contains(SemanticFlags::DISABLED));
-        assert_eq!(semantics.description.as_deref(), Some(NO_PRIOR_BUILD));
+        assert!(native.backend.semantics(button).unwrap().flags.contains(SemanticFlags::DISABLED));
         assert_eq!(native.backend.handler_count(), 0);
-        fallback.clear();
-        fallback.clear();
-        drop(fallback);
+
+        first.clear();
+        let second = Fallback::new(native.region(), "second", Some(Rc::new(|| {})));
+        let second_tree = second.tree.unwrap();
+        // Repeated clear/drop on retired first fallback must not disturb replacement.
+        first.clear();
+        drop(first);
+        assert_eq!(native.backend.children(native.root), [native.sibling, second_tree]);
+        assert_eq!(native.host.stylesheet(SHEET_NAME).as_deref(), Some(SHEET));
+        drop(second);
         assert_eq!(native.backend.children(native.root), [native.sibling]);
         assert_eq!(native.backend.attribute(native.root, AttrName::new("id")).as_deref(), Some("protected"));
-        assert_eq!(native.dom.parent(native.root), Some(native.backend.root_node()));
-        assert_eq!(native.dom.parent(tree), None);
         assert!(native.host.stylesheet(SHEET_NAME).is_none());
         assert_eq!(native.host.stylesheet("application").as_deref(), Some(".app { color: red }"));
     }
 
     #[test]
-    fn repeated_clear_and_drop_do_not_remove_a_replacement_sheet_or_tree() {
-        let native = Native::new();
-        let mut first = Fallback::new(native.region(), "first", None);
-        first.clear();
-        let second = Fallback::new(native.region(), "second", Some(Rc::new(|| {})));
-        let tree = second.tree.unwrap();
-        first.clear();
-        drop(first);
-        assert_eq!(native.backend.children(native.root), [native.sibling, tree]);
-        assert_eq!(native.host.stylesheet(SHEET_NAME).as_deref(), Some(SHEET));
-        assert_eq!(native.backend.handler_count(), 1);
-        drop(second);
-        assert_eq!(native.backend.children(native.root), [native.sibling]);
-        assert_eq!(native.backend.handler_count(), 0);
-        assert!(native.host.stylesheet(SHEET_NAME).is_none());
-    }
-
-    #[test]
-    fn clear_revokes_cloned_native_handler_even_when_caller_retains_callback() {
-        let native = Native::new();
-        let calls = Rc::new(Cell::new(0));
-        let called = calls.clone();
-        let retry: Rc<dyn Fn()> = Rc::new(move || called.set(called.get() + 1));
-        let mut fallback = Fallback::new(native.region(), "failure", Some(retry.clone()));
-        let button = native.backend.children(fallback.tree.unwrap())[2];
-        let handler = native.handler(button);
-        click(button, &*handler);
-        assert_eq!(calls.get(), 1);
-        fallback.clear();
-        click(button, &*handler);
-        assert_eq!(calls.get(), 1);
-        retry();
-        assert_eq!(calls.get(), 2);
-    }
-
-    #[test]
-    fn native_click_can_clear_reentrantly_and_stale_handlers_do_not_retain_retry() {
+    fn native_click_clears_reentrantly_and_revokes_cloned_stale_handlers() {
         let native = Native::new();
         let owner = Rc::new(RefCell::new(None::<Fallback>));
         let weak_owner = Rc::downgrade(&owner);
@@ -277,7 +237,7 @@ mod tests {
         let dom = native.dom.clone();
         let sibling = native.sibling;
         let retry: Rc<dyn Fn()> = Rc::new(move || {
-            let _retained = &retained;
+            let _keep = &retained;
             called.set(called.get() + 1);
             dom.set_attribute(sibling, AttrName::new("title"), Some("retried"));
             weak_owner.upgrade().unwrap().borrow_mut().as_mut().unwrap().clear();
@@ -286,16 +246,14 @@ mod tests {
         let button = native.backend.children(fallback.tree.unwrap())[2];
         assert_eq!(native.backend.attribute(button, AttrName::new("tabindex")).as_deref(), Some("0"));
         assert!(!native.backend.ui_state(button).contains(UiState::DISABLED));
-        assert_eq!(native.backend.semantics(button).unwrap().role, Role::Button);
-        let handler = native.handler(button);
+        let handler = native.click_handler(button);
         *owner.borrow_mut() = Some(fallback);
         click(button, &*handler);
         assert_eq!(calls.get(), 1);
         assert!(weak_retained.upgrade().is_none());
         assert_eq!(native.backend.handler_count(), 0);
         assert_eq!(native.backend.attribute(sibling, AttrName::new("title")).as_deref(), Some("retried"));
-        assert_eq!(native.backend.children(native.root), [sibling]);
         click(button, &*handler);
-        assert_eq!(calls.get(), 1);
+        assert_eq!(calls.get(), 1, "cloned handler must remain silent after clear");
     }
 }

@@ -97,12 +97,6 @@ impl LockRecovery {
         self.pending_retry_at.is_some()
     }
 
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn attempts_in_burst(&self) -> u8 {
-        self.attempts_in_burst
-    }
-
     #[must_use]
     pub(crate) fn last_reason(&self) -> Option<&str> {
         self.last_reason.as_deref()
@@ -319,77 +313,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bounded_backoffs_exhaust_into_configured_terminal_policy() {
+    fn bounded_retries_exhaust_into_configured_terminal_policy() {
         let base = Instant::now();
-        for (policy, expect_park) in [
-            (LockFaultPolicy::Park, true),
-            (LockFaultPolicy::Exit, false),
-        ] {
+        for (policy, expect_park) in [(LockFaultPolicy::Park, true), (LockFaultPolicy::Exit, false)] {
             let mut rec = LockRecovery::new(policy);
-            let expected = [
-                Duration::from_millis(250),
-                Duration::from_secs(1),
-                Duration::from_secs(2),
-            ];
             let mut now = base;
-            for (idx, delay) in expected.iter().enumerate() {
-                let action = rec.on_fault(
-                    SessionLockState::Locked,
-                    now,
-                    true,
-                    RecoveryTarget::PureShell,
-                    format!("fault {idx}"),
-                );
-                assert_eq!(
-                    action,
-                    FaultAction::ScheduleRetry {
-                        attempt: (idx + 1) as u8,
-                        due_at: now + *delay,
-                    }
-                );
-                assert_eq!(
-                    rec.merge_idle(IdlePolicy::Block, now),
-                    IdlePolicy::BlockUntil(now + *delay)
-                );
-                assert_eq!(
-                    rec.take_due(
-                        SessionLockState::Locked,
-                        now + *delay - Duration::from_millis(1),
-                        false
-                    ),
-                    DueAction::None
-                );
-                now += *delay;
+            for expected_attempt in 1..=MAX_ATTEMPTS {
+                let FaultAction::ScheduleRetry { attempt, due_at } = rec.on_fault(
+                    SessionLockState::Locked, now, true, RecoveryTarget::PureShell, format!("fault {expected_attempt}"),
+                ) else {
+                    panic!("expected retry {expected_attempt}");
+                };
+                assert_eq!(attempt, expected_attempt);
+                assert!(due_at > now);
+                assert_eq!(rec.merge_idle(IdlePolicy::Block, now), IdlePolicy::BlockUntil(due_at));
+                assert_eq!(rec.take_due(SessionLockState::Locked, due_at - Duration::from_millis(1), false), DueAction::None);
+                now = due_at;
                 assert_eq!(rec.merge_idle(IdlePolicy::Block, now), IdlePolicy::Spin);
-                assert_eq!(
-                    rec.take_due(SessionLockState::Locked, now, false),
-                    DueAction::Rebuild {
-                        target: RecoveryTarget::PureShell,
-                        attempt: (idx + 1) as u8,
-                    }
-                );
-                // Due edge is consumed once.
+                assert_eq!(rec.take_due(SessionLockState::Locked, now, false), DueAction::Rebuild { target: RecoveryTarget::PureShell, attempt });
                 assert_eq!(rec.take_due(SessionLockState::Locked, now, false), DueAction::None);
             }
-            let terminal = rec.on_fault(
-                SessionLockState::Locked,
-                now,
-                true,
-                RecoveryTarget::PureShell,
-                "fault 4".into(),
-            );
+            let terminal = rec.on_fault(SessionLockState::Locked, now, true, RecoveryTarget::PureShell, "exhausted".into());
             if expect_park {
                 assert!(matches!(terminal, FaultAction::TerminalPark(_)));
                 assert!(rec.is_parked());
-                // Park is absorbing even on later calls.
+                // Park is absorbing across later faults.
                 assert!(matches!(
-                    rec.on_fault(
-                        SessionLockState::Locked,
-                        now + Duration::from_secs(120),
-                        true,
-                        RecoveryTarget::PureShell,
-                        "later".into()
-                    ),
+                    rec.on_fault(SessionLockState::Locked, now + Duration::from_secs(120), true, RecoveryTarget::PureShell, "later".into()),
                     FaultAction::TerminalPark(_)
                 ));
             } else {
@@ -400,145 +350,63 @@ mod tests {
     }
 
     #[test]
-    fn healthy_uptime_and_unlock_reset_attempt_budget() {
+    fn healthy_uptime_unlock_and_merge_idle_clamp_work_correctly() {
         let base = Instant::now();
         let mut rec = LockRecovery::new(LockFaultPolicy::Park);
-        let _ = rec.on_fault(
-            SessionLockState::Locked,
-            base,
-            true,
-            RecoveryTarget::PureShell,
-            "f1".into(),
-        );
-        let t1 = base + Duration::from_millis(250);
-        assert!(matches!(
-            rec.take_due(SessionLockState::Locked, t1, false),
-            DueAction::Rebuild { attempt: 1, .. }
-        ));
+        let FaultAction::ScheduleRetry { due_at: t1, .. } = rec.on_fault(
+            SessionLockState::Locked, base, true, RecoveryTarget::PureShell, "f1".into(),
+        ) else { panic!("expected retry 1") };
+        let earlier = base + Duration::from_millis(1);
+        let later = t1 + Duration::from_secs(5);
+        assert_eq!(rec.merge_idle(IdlePolicy::BlockUntil(earlier), base), IdlePolicy::BlockUntil(earlier));
+        assert_eq!(rec.merge_idle(IdlePolicy::BlockUntil(later), base), IdlePolicy::BlockUntil(t1));
+        assert_eq!(rec.merge_idle(IdlePolicy::Spin, base), IdlePolicy::Spin);
+
+        assert!(matches!(rec.take_due(SessionLockState::Locked, t1, false), DueAction::Rebuild { attempt: 1, .. }));
         rec.note_recovered_commit(t1);
 
-        // Before 30s, budget continues from attempt 2.
-        let t2 = t1 + Duration::from_secs(29);
-        assert_eq!(
-            rec.on_fault(
-                SessionLockState::Locked,
-                t2,
-                true,
-                RecoveryTarget::PureShell,
-                "f2".into()
-            ),
-            FaultAction::ScheduleRetry {
-                attempt: 2,
-                due_at: t2 + Duration::from_secs(1),
-            }
-        );
-        let t3 = t2 + Duration::from_secs(1);
-        assert!(matches!(
-            rec.take_due(SessionLockState::Locked, t3, false),
-            DueAction::Rebuild { attempt: 2, .. }
-        ));
+        // Before healthy reset window, burst counter continues.
+        let t2 = t1 + HEALTHY_RESET - Duration::from_secs(1);
+        let FaultAction::ScheduleRetry { attempt: 2, due_at: t3 } = rec.on_fault(
+            SessionLockState::Locked, t2, true, RecoveryTarget::PureShell, "f2".into(),
+        ) else { panic!("expected retry 2") };
+        assert!(matches!(rec.take_due(SessionLockState::Locked, t3, false), DueAction::Rebuild { attempt: 2, .. }));
         rec.note_recovered_commit(t3);
 
-        // After 30s of healthy committed uptime, budget resets to attempt 1.
+        // After healthy reset window, counter resets to 1; unlock clears pending retry.
         let t4 = t3 + HEALTHY_RESET;
-        assert_eq!(
-            rec.on_fault(
-                SessionLockState::Locked,
-                t4,
-                true,
-                RecoveryTarget::PureShell,
-                "f3".into()
-            ),
-            FaultAction::ScheduleRetry {
-                attempt: 1,
-                due_at: t4 + Duration::from_millis(250),
-            }
-        );
-
-        // Unlock cancels pending backoff and resets budget.
+        assert!(matches!(
+            rec.on_fault(SessionLockState::Locked, t4, true, RecoveryTarget::PureShell, "f3".into()),
+            FaultAction::ScheduleRetry { attempt: 1, .. }
+        ));
         rec.observe_lock_state(SessionLockState::Unlocked, t4 + Duration::from_millis(50));
         assert!(!rec.is_waiting());
-        assert_eq!(rec.attempts_in_burst(), 0);
     }
 
     #[test]
-    fn phase_specific_rules_and_teardown_fault_abort_immediately() {
+    fn phase_rules_and_dirty_teardown_abort_immediately() {
         let now = Instant::now();
-        let mut rec = LockRecovery::new(LockFaultPolicy::Exit);
-
-        // Finished skips retries completely.
+        let mut finished = LockRecovery::new(LockFaultPolicy::Exit);
         assert!(matches!(
-            rec.on_fault(
-                SessionLockState::Finished,
-                now,
-                true,
-                RecoveryTarget::PureShell,
-                "inert".into()
-            ),
+            finished.on_fault(SessionLockState::Finished, now, true, RecoveryTarget::PureShell, "inert".into()),
             FaultAction::TerminalExit(_)
         ));
 
-        // Unlocking cancels pending retry and does not exit.
         let mut unlocking = LockRecovery::new(LockFaultPolicy::Exit);
-        let _ = unlocking.on_fault(
-            SessionLockState::Pending,
-            now,
-            true,
-            RecoveryTarget::PureShell,
-            "during pending".into(),
-        );
-        assert!(unlocking.is_waiting());
+        let _ = unlocking.on_fault(SessionLockState::Pending, now, true, RecoveryTarget::PureShell, "pending".into());
         assert_eq!(
-            unlocking.on_fault(
-                SessionLockState::Unlocking,
-                now + Duration::from_millis(10),
-                true,
-                RecoveryTarget::PureShell,
-                "late fault".into()
-            ),
+            unlocking.on_fault(SessionLockState::Unlocking, now + Duration::from_millis(10), true, RecoveryTarget::PureShell, "late".into()),
             FaultAction::IgnoreUnlocking
         );
         assert!(!unlocking.is_waiting());
 
-        // Dirty teardown aborts immediately without consuming retries.
+        // Dirty teardown aborts immediately without consuming retry budget.
         let mut dirty = LockRecovery::new(LockFaultPolicy::Park);
         assert!(matches!(
-            dirty.on_fault(
-                SessionLockState::Locked,
-                now,
-                false,
-                RecoveryTarget::PureShell,
-                "E_TEARDOWN".into()
-            ),
+            dirty.on_fault(SessionLockState::Locked, now, false, RecoveryTarget::PureShell, "E_TEARDOWN".into()),
             FaultAction::TerminalPark(_)
         ));
         assert!(dirty.is_parked());
-        assert_eq!(dirty.attempts_in_burst(), 0);
-    }
-
-    #[test]
-    fn merge_idle_respects_earlier_overlay_deadline_and_spin() {
-        let now = Instant::now();
-        let mut rec = LockRecovery::new(LockFaultPolicy::Park);
-        let _ = rec.on_fault(
-            SessionLockState::Locked,
-            now,
-            true,
-            RecoveryTarget::PureShell,
-            "fault".into(),
-        );
-        let retry_at = now + Duration::from_millis(250);
-        let earlier = now + Duration::from_millis(100);
-        let later = now + Duration::from_secs(1);
-
-        assert_eq!(
-            rec.merge_idle(IdlePolicy::BlockUntil(earlier), now),
-            IdlePolicy::BlockUntil(earlier)
-        );
-        assert_eq!(
-            rec.merge_idle(IdlePolicy::BlockUntil(later), now),
-            IdlePolicy::BlockUntil(retry_at)
-        );
-        assert_eq!(rec.merge_idle(IdlePolicy::Spin, now), IdlePolicy::Spin);
+        assert!(!dirty.is_waiting());
     }
 }

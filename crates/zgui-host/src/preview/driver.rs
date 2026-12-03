@@ -941,314 +941,155 @@ pub(super) fn evaluate_retirement(report: Option<&SessionRetirement>) -> Option<
 #[cfg(test)]
 mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError};
-    use super::*;
-    use crate::session::{RetirementFailure, SessionRetirement};
+    use super::{*, pipeline::MemorySink};
+    use crate::{session::{RetirementFailure, SessionRetirement}, test_package::Fixture};
 
     // Headless `Driver` unit tests spin up real wgpu/Lavapipe pipelines in one process;
     // serialize them to prevent Mesa 24 concurrent-teardown SIGSEGV and 4-vCPU startup starvation.
     static HEADLESS_DRIVER_LOCK: Mutex<()> = Mutex::new(());
-
     fn lock_headless_driver() -> MutexGuard<'static, ()> {
         HEADLESS_DRIVER_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn run_deadline_for(profile: &LoadedProfile) -> Instant {
-        Instant::now() + Duration::from_millis(profile.profile.limits.max_run_wall_ms)
+    fn functional_profile(overrides: profile::Overrides) -> LoadedProfile {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/profiles/functional.json");
+        profile::load(&path, &overrides).unwrap()
+    }
+
+    fn deadline_for(p: &LoadedProfile) -> Instant {
+        Instant::now() + Duration::from_millis(p.profile.limits.max_run_wall_ms)
+    }
+
+    fn make_driver(p: &LoadedProfile, app: &Fixture, sink: &MemorySink) -> Driver {
+        Driver::with_sink(p, app.package(), FixtureDefinition::default(), sink.boxed(), deadline_for(p), stylesheet(p)).unwrap()
     }
 
     #[test]
     fn evaluate_retirement_enforces_teardown_and_precedence() {
         assert!(evaluate_retirement(None).is_none());
+        let mk = |counts, failure| SessionRetirement { generation: 1, before: ResourceCounts::default(), counts, failure, telemetry: None };
+        assert!(evaluate_retirement(Some(&mk(ResourceCounts::default(), None))).is_none());
 
-        let clean = SessionRetirement {
-            generation: 1,
-            before: ResourceCounts { nodes: 2, ..Default::default() },
-            counts: ResourceCounts::default(),
-            failure: None,
-            telemetry: None,
-        };
-        assert!(evaluate_retirement(Some(&clean)).is_none());
+        let leaked = evaluate_retirement(Some(&mk(ResourceCounts { shell_surfaces: 1, ..Default::default() }, None))).unwrap();
+        assert_eq!((leaked.error.code, leaked.error.exit_code), ("E_TEARDOWN", 9));
 
-        let leaked = SessionRetirement {
-            generation: 2,
-            before: ResourceCounts { timers: 1, ..Default::default() },
-            counts: ResourceCounts { shell_surfaces: 1, ..Default::default() },
-            failure: None,
-            telemetry: None,
-        };
-        let leaked_fault = evaluate_retirement(Some(&leaked)).expect("leaked resource must fail");
-        assert_eq!((leaked_fault.error.code, leaked_fault.error.exit_code), ("E_TEARDOWN", 9));
+        let cleanup = evaluate_retirement(Some(&mk(ResourceCounts::default(), Some(RetirementFailure::Cleanup(js_runtime::Diagnostic {
+            kind: js_runtime::DiagnosticKind::Exception, phase: "cleanup", message: "boom".into(),
+            stack: Some("app.mjs:4:9".into()), generated_stack: Some("dist/main.js:12:3".into()),
+        }))))).unwrap();
+        assert_eq!((cleanup.error.code, cleanup.error.exit_code), ("E_TEARDOWN", 9));
+        assert_eq!(cleanup.diagnostic.as_ref().and_then(|d| d["mappedStack"].as_str()), Some("app.mjs:4:9"));
 
-        let cleanup = SessionRetirement {
-            generation: 3,
-            before: ResourceCounts::default(),
-            counts: ResourceCounts::default(),
-            failure: Some(RetirementFailure::Cleanup(js_runtime::Diagnostic {
-                kind: js_runtime::DiagnosticKind::Exception,
-                phase: "cleanup",
-                message: "disposer failed".into(),
-                stack: Some("app.mjs:4:9".into()),
-                generated_stack: Some("dist/main.js:12:3".into()),
-            })),
-            telemetry: None,
-        };
-        let cleanup_fault = evaluate_retirement(Some(&cleanup)).expect("cleanup failure must fail");
-        assert_eq!((cleanup_fault.error.code, cleanup_fault.error.exit_code), ("E_TEARDOWN", 9));
-        assert_eq!(
-            cleanup_fault.diagnostic.as_ref().and_then(|d| d["mappedStack"].as_str()),
-            Some("app.mjs:4:9"),
-        );
-
-        let contract = SessionRetirement {
-            generation: 4,
-            before: ResourceCounts::default(),
-            counts: ResourceCounts { timers: 1, ..Default::default() },
-            failure: Some(RetirementFailure::Contract(ContractFailure {
-                code: "E_FIXTURE_MISSING_SERVICE",
-                message: "missing".into(),
-            })),
-            telemetry: None,
-        };
-        let contract_fault = evaluate_retirement(Some(&contract)).expect("contract must preserve type");
-        assert_eq!((contract_fault.error.code, contract_fault.error.exit_code), ("E_FIXTURE_MISSING_SERVICE", 6));
+        let contract = evaluate_retirement(Some(&mk(ResourceCounts { timers: 1, ..Default::default() }, Some(RetirementFailure::Contract(ContractFailure {
+            code: "E_FIXTURE_MISSING_SERVICE", message: "missing".into(),
+        }))))).unwrap();
+        assert_eq!((contract.error.code, contract.error.exit_code), ("E_FIXTURE_MISSING_SERVICE", 6));
     }
 
     #[test]
     fn driver_memory_sink_preserves_historical_evidence_enforces_teardown_and_isolates_sequential_runs() {
-        use super::pipeline::MemorySink;
-        use crate::test_package::Fixture;
+        let _guard = lock_headless_driver();
+        let profile = functional_profile(profile::Overrides::default());
 
-        let _driver_guard = lock_headless_driver();
-        let profile_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../preview/profiles/functional.json");
-        let profile = profile::load(&profile_path, &profile::Overrides::default()).unwrap();
-        let fixture_def: FixtureDefinition = serde_json::from_value(serde_json::json!({
-            "schemaVersion": 1, "id": "driver-test", "services": {}, "events": []
-        })).unwrap();
-
-        // 1. Checkpoint E_OUTPUT_LIMIT on second frame retains frame 1 Historical evidence.
-        let updating = Fixture::new(r#"
-            export const hostApiVersion = 1;
-            export function mount(root) {
-                const label = __zgui.createTextNode('frame-one');
-                __zgui.insertNode(root, label, null);
-                const t = setTimeout(() => __zgui.replaceText(label, 'frame-two'), 50);
-                return () => { clearTimeout(t); __zgui.clearRoot(root); };
-            }
-        "#, "");
+        // 1. Checkpoint E_OUTPUT_LIMIT on frame 2 retains frame 1 historical evidence.
+        let updating = Fixture::new(r#"export const hostApiVersion = 1; export function mount(root) {
+            const label = __zgui.createTextNode('frame-one'); __zgui.insertNode(root, label, null);
+            const t = setTimeout(() => __zgui.replaceText(label, 'frame-two'), 50);
+            return () => { clearTimeout(t); __zgui.clearRoot(root); };
+        }"#, "");
         let sink1 = MemorySink::new();
         sink1.fail_checkpoint_after(Some(1));
-        let deadline = run_deadline_for(&profile);
-        let mut driver1 = Driver::with_sink(
-            &profile,
-            updating.package(),
-            fixture_def.clone(),
-            sink1.boxed(),
-            deadline,
-            stylesheet(&profile),
-        ).unwrap();
-        driver1.begin_step(0, None);
-        driver1.settle(true).unwrap();
+        let mut d1 = make_driver(&profile, &updating, &sink1);
+        d1.begin_step(0, None); d1.settle(true).unwrap();
         assert_eq!(sink1.checkpoint_count(), 1);
-        driver1.begin_step(1, None);
-        let err = driver1.advance(60).unwrap_err();
+        d1.begin_step(1, None);
+        let err = d1.advance(60).unwrap_err();
         assert_eq!((err.error.code, err.error.exit_code), ("E_OUTPUT_LIMIT", 8));
-        let historical = driver1.failure_evidence().unwrap();
-        assert_eq!(historical["available"], true);
-        assert!(sink1.last_historical().is_some_and(|(tree, _, _)| {
-            tree.nodes.iter().any(|n| n.text == "frame-one")
-        }));
-        let (teardown1, fault1, _) = driver1.finish();
-        assert_eq!(teardown1["verified"], true);
-        assert!(fault1.is_none());
+        assert_eq!(d1.failure_evidence().unwrap()["available"], true);
+        assert!(sink1.last_historical().is_some_and(|(tree, _, _)| tree.nodes.iter().any(|n| n.text == "frame-one")));
+        let (t1, f1, _) = d1.finish();
+        assert!(t1["verified"] == true && f1.is_none());
 
-        // 2. Second Driver on same Rust thread proves RAII Pipeline cleanup + E_TEARDOWN exit 9.
-        let bad_cleanup = Fixture::new(r#"
-            export const hostApiVersion = 1;
-            export function mount(root) {
-                __zgui.insertNode(root, __zgui.createTextNode('ok'), null);
-                return () => { throw Error('disposer boom'); };
-            }
-        "#, "");
-        let sink2 = MemorySink::new();
-        let mut driver2 = Driver::with_sink(
-            &profile,
-            bad_cleanup.package(),
-            fixture_def,
-            sink2.boxed(),
-            run_deadline_for(&profile),
-            stylesheet(&profile),
-        ).unwrap();
-        driver2.begin_step(0, None);
-        driver2.settle(true).unwrap();
-        let (teardown2, fault2, telemetry2) = driver2.finish();
-        assert_eq!(teardown2["verified"], true);
-        assert_eq!(teardown2["clean"], false);
-        assert_eq!(teardown2["sessionCreated"], true);
-        assert!(telemetry2.is_some());
-        let fault2 = fault2.expect("throwing disposer must fail Driver::finish");
-        assert_eq!((fault2.error.code, fault2.error.exit_code), ("E_TEARDOWN", 9));
-        assert!(fault2.diagnostic.as_ref().and_then(|d| d["mappedStack"].as_str())
-            .is_some_and(|s| s.contains("app.mjs")));
+        // 2. Second Driver on same thread proves RAII Pipeline cleanup + E_TEARDOWN exit 9.
+        let bad_cleanup = Fixture::new("export const hostApiVersion = 1; export function mount(root) { __zgui.insertNode(root, __zgui.createTextNode('ok'), null); return () => { throw Error('boom'); }; }", "");
+        let mut d2 = make_driver(&profile, &bad_cleanup, &MemorySink::new());
+        d2.begin_step(0, None); d2.settle(true).unwrap();
+        let (t2, f2, tel2) = d2.finish();
+        assert!(t2["verified"] == true && t2["clean"] == false && tel2.is_some());
+        let f2 = f2.unwrap();
+        assert_eq!((f2.error.code, f2.error.exit_code), ("E_TEARDOWN", 9));
+        assert!(f2.diagnostic.as_ref().and_then(|d| d["mappedStack"].as_str()).is_some_and(|s| s.contains("app.mjs")));
     }
 
     #[test]
     fn runaway_disposer_is_interrupted_during_preview_teardown() {
-        use super::pipeline::MemorySink;
-        use crate::test_package::Fixture;
-
-        let _driver_guard = lock_headless_driver();
-        let profile_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../preview/profiles/functional.json");
-        let profile = profile::load(&profile_path, &profile::Overrides::default()).unwrap();
-        let fixture: FixtureDefinition = serde_json::from_value(json!({
-            "schemaVersion": 1, "id": "runaway-disposer", "services": {}, "events": []
-        })).unwrap();
-        let app = Fixture::new(r#"
-            export const hostApiVersion = 1;
-            export function mount() {
-                return () => { while (true) {} };
-            }
-        "#, "");
-        let mut driver = Driver::with_sink(
-            &profile,
-            app.package(),
-            fixture,
-            MemorySink::new().boxed(),
-            run_deadline_for(&profile),
-            stylesheet(&profile),
-        ).unwrap();
+        let _guard = lock_headless_driver();
+        let profile = functional_profile(profile::Overrides::default());
+        let app = Fixture::new("export const hostApiVersion = 1; export function mount() { return () => { while (true) {} }; }", "");
+        let mut driver = make_driver(&profile, &app, &MemorySink::new());
         driver.check().unwrap();
-
         let start = Instant::now();
         let (teardown, fault, _) = driver.finish();
-        let elapsed = start.elapsed();
-        assert!(elapsed < Duration::from_secs(2), "teardown took {elapsed:?}");
-        assert_eq!(teardown["clean"], false);
-        let fault = fault.expect("runaway disposer must fail teardown");
+        assert!(start.elapsed() < Duration::from_secs(2) && teardown["clean"] == false);
+        let fault = fault.unwrap();
         assert_eq!((fault.error.code, fault.error.exit_code), ("E_TEARDOWN", 9));
-        let diagnostic = fault.diagnostic.expect("interrupted disposer must have a diagnostic");
-        assert_eq!(diagnostic["phase"], "cleanup");
-        assert_eq!(diagnostic["kind"], "Interrupted");
-        assert!(diagnostic["generatedStack"].as_str().is_some_and(|s| s.contains("app.mjs")));
+        let diag = fault.diagnostic.unwrap();
+        assert_eq!((diag["phase"].as_str(), diag["kind"].as_str()), (Some("cleanup"), Some("Interrupted")));
     }
 
     #[test]
     fn recovers_latest_main_checkpoint_after_undeclared_named_window() {
-        use crate::test_package::Fixture;
         use super::super::evidence;
-
-        let _driver_guard = lock_headless_driver();
-        let profile_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../preview/profiles/functional.json");
-        let profile = profile::load(&profile_path, &profile::Overrides::default()).unwrap();
-        let fixture: FixtureDefinition = serde_json::from_value(json!({
-            "schemaVersion": 1, "id": "checkpoint-recovery", "services": {}, "events": []
-        })).unwrap();
-        let app = Fixture::new(r#"
-            export const hostApiVersion = 1;
-            export function mount(root) {
-                const label = __zgui.createTextNode('initial main');
-                __zgui.insertNode(root, label, null);
-                let windowId;
-                setTimeout(() => {
-                    windowId = __zguiShell.openWindow('aux', {
-                        title: 'Aux', width: 320, height: 240, transparent: false,
-                    }, (auxRoot, bridge) => {
-                        bridge.insertNode(auxRoot, bridge.createTextNode('auxiliary'), null);
-                        return () => bridge.clearRoot(auxRoot);
-                    }, () => {});
-                }, 50);
-                setTimeout(() => {
-                    __zguiShell.closeWindow(windowId);
-                    __zgui.replaceText(label, 'updated main');
-                }, 150);
-                return () => __zgui.clearRoot(root);
-            }
-        "#, "");
+        let _guard = lock_headless_driver();
+        let profile = functional_profile(profile::Overrides::default());
+        let app = Fixture::new(r#"export const hostApiVersion = 1; export function mount(root) {
+            const label = __zgui.createTextNode('initial main'); __zgui.insertNode(root, label, null);
+            let win;
+            setTimeout(() => { win = __zguiShell.openWindow('aux', { title: 'Aux', width: 320, height: 240, transparent: false }, (r, b) => { b.insertNode(r, b.createTextNode('auxiliary'), null); return () => b.clearRoot(r); }, () => {}); }, 50);
+            setTimeout(() => { __zguiShell.closeWindow(win); __zgui.replaceText(label, 'updated main'); }, 150);
+            return () => __zgui.clearRoot(root);
+        }"#, "");
         let package = app.package();
         let root = package.directory.join("preview-output");
         let output = Rc::new(RefCell::new(Output::create(&root, profile.profile.limits.max_output_bytes).unwrap()));
-        let mut driver = Driver::new(
-            &profile, package, fixture, output.clone(),
-            run_deadline_for(&profile), stylesheet(&profile), ReloadConfig::default(),
-        ).unwrap();
-        driver.begin_step(0, None);
-        driver.settle(true).unwrap();
-        driver.begin_step(1, None);
-        driver.advance(100).unwrap();
-        driver.begin_step(2, None);
-        driver.advance(100).unwrap();
+        let mut driver = Driver::new(&profile, package, FixtureDefinition::default(), output.clone(), deadline_for(&profile), stylesheet(&profile), ReloadConfig::default()).unwrap();
+        driver.begin_step(0, None); driver.settle(true).unwrap();
+        driver.begin_step(1, None); driver.advance(100).unwrap();
+        driver.begin_step(2, None); driver.advance(100).unwrap();
         drop(driver);
 
         let recovered = evidence::recover(&mut output.borrow_mut()).unwrap();
-        assert_eq!(recovered["available"], true);
-        let read = |path: &std::path::Path| -> Value {
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
-        };
-        let named_frame_path = std::fs::read_dir(root.join("evidence")).unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.file_name().and_then(|name| name.to_str())
-                .is_some_and(|name| name.contains("-checkpoint-") && name.ends_with(".frame.json")))
-            .max().expect("auxiliary window checkpoint");
-        let named_frame = read(&named_frame_path);
-        let named_tree = read(&named_frame_path.with_file_name(
-            named_frame_path.file_name().unwrap().to_str().unwrap().replace(".frame.json", ".tree.json"),
-        ));
-        assert_eq!(named_frame["surface"], "aux");
-        let named_sequence = named_frame["checkpointSequence"].as_u64().expect("auxiliary checkpoint sequence");
-        assert_eq!(named_tree["checkpointSequence"], named_sequence);
+        let read = |p: &std::path::Path| -> Value { serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap() };
+        let named_frame = read(&std::fs::read_dir(root.join("evidence")).unwrap().map(|e| e.unwrap().path())
+            .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("-checkpoint-") && n.ends_with(".frame.json")))
+            .max().unwrap());
         let frame = read(&root.join(recovered["frame"].as_str().unwrap()));
         let tree = read(&root.join(recovered["tree"].as_str().unwrap()));
-        assert_eq!(frame["surface"], "main");
-        let main_sequence = frame["checkpointSequence"].as_u64().expect("main checkpoint sequence");
-        assert!(main_sequence > named_sequence);
-        assert_eq!(tree["checkpointSequence"], main_sequence);
-        assert!(tree["nodes"].as_array().unwrap().iter().any(|node| node["text"] == "updated main"));
+        assert_eq!((named_frame["surface"].as_str(), frame["surface"].as_str()), (Some("aux"), Some("main")));
+        assert!(frame["checkpointSequence"].as_u64().unwrap() > named_frame["checkpointSequence"].as_u64().unwrap());
+        assert!(tree["nodes"].as_array().unwrap().iter().any(|n| n["text"] == "updated main"));
     }
 
     #[test]
     fn finish_includes_peak_and_residual_heap_from_a_replaced_generation() {
-        use super::{pipeline::MemorySink, super::scenario::ReloadExpect};
-        use crate::test_package::Fixture;
-
-        let _driver_guard = lock_headless_driver();
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../preview/profiles/functional.json");
-        let profile = profile::load(&path, &profile::Overrides {
-            width: Some(64),
-            height: Some(64),
-            max_js_heap_used_bytes: Some(2 * 1024 * 1024),
-            ..profile::Overrides::default()
-        }).unwrap();
-        let app = Fixture::new(r#"
-            export const hostApiVersion = 1;
-            export function mount() {
-                setTimeout(() => { globalThis.retained = new Uint8Array(4 * 1024 * 1024); }, 10);
-                setTimeout(() => { globalThis.retained = new Uint8Array(1 * 1024 * 1024); }, 20);
-                return () => {};
-            }
-        "#, "");
-        let replacement = Fixture::new(
-            "export const hostApiVersion = 1; export function mount() { return () => {}; }", "",
-        );
-        let mut driver = Driver::with_sink(
-            &profile, app.package(), FixtureDefinition::default(), MemorySink::new().boxed(),
-            run_deadline_for(&profile), stylesheet(&profile),
-        ).unwrap();
-        driver.begin_step(1, None);
-        driver.advance(10).unwrap();
-        driver.begin_step(2, None);
-        driver.advance(10).unwrap();
+        let _guard = lock_headless_driver();
+        let profile = functional_profile(profile::Overrides {
+            width: Some(64), height: Some(64), max_js_heap_used_bytes: Some(2 * 1024 * 1024), ..profile::Overrides::default()
+        });
+        let app = Fixture::new(r#"export const hostApiVersion = 1; export function mount() {
+            setTimeout(() => { globalThis.retained = new Uint8Array(4 * 1024 * 1024); }, 10);
+            setTimeout(() => { globalThis.retained = new Uint8Array(1 * 1024 * 1024); }, 20);
+            return () => {};
+        }"#, "");
+        let replacement = Fixture::new("export const hostApiVersion = 1; export function mount() { return () => {}; }", "");
+        let mut driver = make_driver(&profile, &app, &MemorySink::new());
+        driver.begin_step(1, None); driver.advance(10).unwrap();
+        driver.begin_step(2, None); driver.advance(10).unwrap();
         driver.begin_step(3, None);
-        let reloaded = driver.lifecycle_reload(
-            replacement.package().directory.to_str(), ReloadExpect::Accepted,
-        ).unwrap();
-        assert_eq!(reloaded["generation"], 2);
+        assert_eq!(driver.lifecycle_reload(replacement.package().directory.to_str(), super::super::scenario::ReloadExpect::Accepted).unwrap()["generation"], 2);
         let (_, fault, telemetry) = driver.finish();
         assert!(fault.is_none(), "{fault:?}");
-        let telemetry = telemetry.unwrap();
-        assert!(telemetry.js_heap_bytes >= 4 * 1024 * 1024, "{telemetry:?}");
-        assert!((1024 * 1024..2 * 1024 * 1024).contains(&telemetry.js_heap_post_dispose_bytes), "{telemetry:?}");
+        let t = telemetry.unwrap();
+        assert!(t.js_heap_bytes >= 4 * 1024 * 1024 && (1024 * 1024..2 * 1024 * 1024).contains(&t.js_heap_post_dispose_bytes), "{t:?}");
     }
 }

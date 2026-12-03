@@ -127,7 +127,7 @@
       }
     },
     {
-      "files": ["tests/build/**", "tests/preview/*.mjs", "tests/native-controls/**"],
+      "files": ["tests/build/**", "tests/preview/*.mjs"],
       "rules": {
         "zgui/no-direct-bridge": "off",
         "zgui/no-raw-insert-or-provider": "off",

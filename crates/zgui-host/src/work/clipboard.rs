@@ -420,14 +420,6 @@ impl Work {
             .retain(|_, other| *other != id);
     }
 
-    #[cfg(test)]
-    pub(crate) fn next_clipboard_completion(&self) -> Option<ClipboardCompletion> {
-        if self.mode.get() != Mode::Mounted {
-            return None;
-        }
-        self.clipboard.next_completion()
-    }
-
     /// Dispatches queued clipboard requests against the active platform backend.
     pub(crate) fn drain_clipboard(&self, clipboard: &dyn Clipboard) -> bool {
         let mut produced_completion = false;

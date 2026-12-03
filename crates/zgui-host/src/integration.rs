@@ -38,10 +38,6 @@ pub(crate) fn baseline_module() -> SessionModule {
     SessionModule::inline("zgui-js-baseline.mjs", BASELINE_SOURCE, Vec::new())
 }
 
-/// Existing callers that used `Session::advance` now invoke the module export.
-#[cfg(test)]
-pub(crate) fn advance(session: &Session) -> crate::session::Result<()> { session.invoke("advance") }
-
 struct Armed {
     host: HostHandle,
     timer: Cell<Option<TimerId>>,

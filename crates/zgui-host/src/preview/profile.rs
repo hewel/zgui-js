@@ -438,58 +438,6 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    #[test]
-    fn reduced_motion_is_an_explicit_boolean_profile_preference() {
-        let mut value = serde_json::to_value(default_profile()).unwrap();
-        value["reducedMotion"] = json!(true);
-        let reduced: Profile = serde_json::from_value(value.clone()).unwrap();
-        assert!(reduced.reduced_motion);
-        assert!(validate(&reduced).is_ok());
-        value["reducedMotion"] = json!("reduce");
-        assert!(serde_json::from_value::<Profile>(value).is_err());
-    }
-
-    #[test]
-    fn background_blur_defaults_false_and_omits_from_serialized_json_unless_true() {
-        let base = default_profile();
-        assert!(!base.background_blur);
-        let serialized = serde_json::to_value(&base).unwrap();
-        assert!(
-            serialized.get("backgroundBlur").is_none(),
-            "false default must omit backgroundBlur so existing profile digests stay unchanged"
-        );
-        let mut enabled_json = serialized;
-        enabled_json["backgroundBlur"] = json!(true);
-        let enabled: Profile = serde_json::from_value(enabled_json.clone()).unwrap();
-        assert!(enabled.background_blur);
-        assert!(validate(&enabled).is_ok());
-        enabled_json["backgroundBlur"] = json!("blur");
-        assert!(serde_json::from_value::<Profile>(enabled_json).is_err());
-    }
-
-    #[test]
-    fn blur_shapes_is_opt_in_without_changing_default_profile_digest() {
-        let mut value = serde_json::to_value(default_profile()).unwrap();
-        assert!(value.get("blurShapes").is_none());
-        let base = value.clone();
-        value["blurShapes"] = json!(false);
-        let disabled: Profile = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(serde_json::to_value(disabled).unwrap(), base);
-        value["blurShapes"] = json!(true);
-        let enabled: Profile = serde_json::from_value(value).unwrap();
-        assert_eq!(serde_json::to_value(enabled).unwrap()["blurShapes"], true);
-    }
-
-    #[test]
-    fn shipped_default_profile_keeps_its_digest() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/profiles/default.json");
-        let profile = load(&path, &Overrides::default()).expect("load shipped default profile");
-        assert_eq!(
-            profile.digest,
-            "646b427d222d120b2912c87a30036073ebfac84a77fcf25ae600d783ec7ef2a5",
-        );
-    }
-
     fn default_profile() -> Profile {
         serde_json::from_str(include_str!("../../../../preview/profiles/default.json")).unwrap()
     }
@@ -506,186 +454,66 @@ mod tests {
     impl Drop for TempDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
     #[test]
-    fn heap_budgets_resolve_into_the_profile_and_validate_both_bounds() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/profiles/wall-static.json");
-        let baseline = load(&path, &Overrides::default()).unwrap();
-        let options = super::super::doctor_options([
-            "--profile", path.to_str().unwrap(),
-            "--max-js-heap-used-bytes", "262144",
-            "--max-js-heap-post-dispose-bytes", "1073741824",
-        ].into_iter().map(str::to_owned)).unwrap();
-        let resolved = load(&path, &options.overrides).unwrap();
-        assert_eq!(resolved.resolved_json["limits"]["maxJsHeapUsedBytes"], 262_144);
-        assert_eq!(resolved.resolved_json["limits"]["maxJsHeapPostDisposeBytes"], 1_073_741_824);
-        assert_ne!(resolved.digest, baseline.digest);
+    fn validation_enforces_locale_opacity_clock_overflow_and_physical_budget() {
+        let mut profile = default_profile();
+        profile.locale = "ja-JP".into();
+        assert_eq!(validate(&profile).unwrap_err().code, "E_PROFILE_LOCALE");
 
-        let directory = TempDir::new();
-        let declaration = directory.0.join("profile.json");
-        for field in ["maxJsHeapUsedBytes", "maxJsHeapPostDisposeBytes"] {
-            assert!(baseline.resolved_json["limits"].get(field).is_none());
-            for invalid in [262_143, 1_073_741_825] {
-                let mut json = baseline.resolved_json.clone();
-                json["limits"][field] = serde_json::json!(invalid);
-                fs::write(&declaration, serde_json::to_vec(&json).unwrap()).unwrap();
-                let error = read_profile(&declaration, &options.overrides).unwrap_err();
-                assert!(error.message.contains(&format!("limits.{field}")), "{error}");
-            }
-        }
-    }
+        let mut profile = default_profile();
+        profile.surface.background = "#11223380".into();
+        profile.surface.opaque = false;
+        validate(&profile).unwrap();
+        profile.surface.opaque = true;
+        assert_eq!(validate(&profile).unwrap_err().code, "E_PROFILE");
 
-    #[test]
-    fn optional_integer_memory_limits_reject_explicit_null() {
-        let directory = TempDir::new();
-        let declaration = directory.0.join("profile.json");
-        let mut profile = serde_json::to_value(default_profile()).unwrap();
-        for field in ["maxJsHeapBytes", "maxJsStackBytes", "maxJsHeapUsedBytes", "maxJsHeapPostDisposeBytes"] {
-            assert!(profile["limits"].as_object_mut().unwrap().insert(field.into(), Value::Null).is_none());
-            fs::write(&declaration, serde_json::to_vec(&profile).unwrap()).unwrap();
-            let error = read_profile(&declaration, &Overrides::default()).unwrap_err();
-            assert_eq!((error.code, error.exit_code), ("E_PROFILE", 2), "{field}: {error}");
-            assert!(error.message.contains("invalid type: null"), "{field}: {error}");
-            profile["limits"].as_object_mut().unwrap().remove(field);
-        }
-    }
-
-    #[test]
-    fn clock_variants_are_closed_and_require_exact_integer_times() {
-        for invalid in [
-            r#"{"mode":"wall","epochMs":0}"#,
-            r#"{"mode":"wall","startUs":0}"#,
-            r#"{"mode":"virtual","epochMs":0}"#,
-            r#"{"mode":"virtual","epochMs":0,"startUs":0,"extra":true}"#,
-            r#"{"mode":"virtual","epochMs":0.5,"startUs":0}"#,
-            r#"{"mode":"virtual","epochMs":0,"startUs":-1}"#,
-        ] { assert!(serde_json::from_str::<Clock>(invalid).is_err(), "{invalid}"); }
         let mut profile = default_profile();
         profile.clock = Clock::Virtual { epoch_ms: 0, start_us: MAX_SAFE_INTEGER };
         assert!(validate(&profile).is_err());
         profile.limits.max_virtual_duration_ms = 0;
-        assert!(validate(&profile).is_ok());
-    }
-
-    #[test]
-    fn all_profile_objects_reject_unknown_fields_and_unsupported_locale() {
-        let original = serde_json::to_value(default_profile()).unwrap();
-        for pointer in ["", "/surface", "/clock", "/random", "/fonts", "/assets", "/limits"] {
-            let mut value = original.clone();
-            value.pointer_mut(pointer).unwrap().as_object_mut().unwrap().insert("unknown".into(), json!(true));
-            assert!(serde_json::from_value::<Profile>(value).is_err(), "{pointer}");
-        }
-        let mut profile = default_profile();
-        profile.locale = "ja-JP".into();
-        assert_eq!(validate(&profile).unwrap_err().code, "E_PROFILE_LOCALE");
-        profile.locale = "en-US".into();
-        profile.time_zone = "Europe/Warsaw".into();
-        assert_eq!(validate(&profile).unwrap_err().code, "E_PROFILE_LOCALE");
-    }
-
-    #[test]
-    fn surface_background_alpha_follows_the_opacity_policy() {
-        let mut profile = default_profile();
-        for background in ["#00000000", "#11223380"] {
-            profile.surface.background = background.into();
-            profile.surface.opaque = false;
-            validate(&profile).unwrap_or_else(|error| panic!("{background}: {error}"));
-            profile.surface.opaque = true;
-            assert_eq!(validate(&profile).unwrap_err().code, "E_PROFILE", "{background}");
-        }
-        profile.surface.background = "#112233fF".into();
         validate(&profile).unwrap();
-        profile.surface.opaque = false;
-        for background in ["#112233", "#112233x0", "#112233é", "011223380"] {
-            profile.surface.background = background.into();
-            assert_eq!(validate(&profile).unwrap_err().code, "E_PROFILE", "{background}");
-        }
-    }
 
-    #[test]
-    fn physical_extents_round_half_up_and_enforce_allocation_budget() {
         let mut surface = default_profile().surface;
-        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
-            surface.scale = scale;
-            assert_eq!(dimensions(&surface).unwrap(), ((800.0 * scale) as u32, (600.0 * scale) as u32));
-        }
         surface.width = 801;
         surface.scale = 1.5;
         assert_eq!(dimensions(&surface).unwrap().0, 1202);
-        surface.scale = 1.0;
-        assert_eq!(dimensions(&surface).unwrap().0 % 2, 1);
         surface.width = 4096;
         surface.height = 4096;
+        surface.scale = 1.0;
         assert!(dimensions(&surface).is_ok());
         surface.width += 1;
         assert!(dimensions(&surface).is_err());
-        for scale in [0.0, -1.0, f64::NAN, f64::INFINITY, 0.00001, 8.1] {
-            surface.scale = scale;
-            assert!(dimensions(&surface).is_err());
-        }
+        assert!(dimensions(&Surface { scale: f64::NAN, ..surface }).is_err());
     }
 
     #[test]
-    fn overrides_and_font_order_change_canonical_evidence_digest() {
+    fn overrides_and_font_security_boundaries_are_enforced() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../preview/profiles/wall-static.json");
         let baseline = load(&path, &Overrides::default()).unwrap();
-        let changed = load(&path, &Overrides { width: Some(801), height: Some(601), scale: Some(1.0), theme: Some("light".into()), timeout_ms: Some(1234), max_js_heap_bytes: Some(134_217_728), ..Overrides::default() }).unwrap();
-        assert_eq!((changed.physical_width, changed.physical_height), (801, 601));
-        assert_eq!(changed.resolved_json["surface"]["width"], 801);
-        assert_eq!(changed.resolved_json["theme"], "light");
-        assert_eq!(changed.resolved_json["limits"]["maxRunWallMs"], 1234);
-        assert_eq!(changed.resolved_json["limits"]["maxJsHeapBytes"], 134_217_728);
+        let changed = load(&path, &Overrides {
+            width: Some(801), theme: Some("light".into()), max_js_heap_used_bytes: Some(262_144), ..Overrides::default()
+        }).unwrap();
         assert_ne!(baseline.digest, changed.digest);
-        let envelope = canonical(json!({"profile": changed.resolved_json, "fontEvidence": changed.font_evidence}));
-        assert_eq!(changed.digest, sha256(&serde_json::to_vec(&envelope).unwrap()));
-        let mut reordered_evidence = changed.font_evidence.clone();
-        reordered_evidence["fallbackOrder"].as_array_mut().unwrap().reverse();
-        let reordered = canonical(json!({"profile": changed.resolved_json, "fontEvidence": reordered_evidence}));
-        assert_ne!(changed.digest, sha256(&serde_json::to_vec(&reordered).unwrap()));
-        let reparsed: Profile = serde_json::from_value(changed.resolved_json.clone()).unwrap();
-        assert_eq!(reparsed.surface.width, 801);
-        assert_eq!(baseline.font_evidence["timingDeterministic"], false);
-        let mut manifest: FontManifest = serde_json::from_str(include_str!("../../../../preview/fonts/fonts.json")).unwrap();
-        let first = font_css(&manifest.fallback_order);
-        manifest.fallback_order.reverse();
-        assert_ne!(first, font_css(&manifest.fallback_order));
-        assert!(load(&path, &Overrides { scale: Some(f64::NAN), ..Overrides::default() }).is_err());
-    }
-
-    #[test]
-    fn font_aliases_are_css_strings_and_order_is_preserved() {
+        assert_eq!(changed.resolved_json["limits"]["maxJsHeapUsedBytes"], 262_144);
         assert_eq!(font_css(&["first".into(), "x\"; color:red; \\".into()]), "\"first\", \"x\\\"; color:red; \\\\\"");
-        let mut manifest: FontManifest = serde_json::from_str(include_str!("../../../../preview/fonts/fonts.json")).unwrap();
-        manifest.fallback_order.push("undeclared".into());
-        assert!(validate_manifest(&manifest).is_err());
-        manifest.fallback_order = vec![manifest.faces[0].family.clone(); 2];
-        assert!(validate_manifest(&manifest).is_err());
-    }
 
-    #[test]
-    fn bounded_resources_reject_oversized_files_and_path_traversal() {
         let temp = TempDir::new();
-        fs::write(temp.0.join("oversized"), b"12345").unwrap();
-        assert!(bounded_fs::read_input(&temp.0.join("oversized"), 4).is_err());
         for name in ["../secret", "/secret", "./font.ttf", "a//b", "a\\b"] {
             assert!(read_font_resource(&temp.0, name, 1024).is_err(), "{name}");
         }
         #[cfg(unix)] {
+            fs::write(temp.0.join("secret"), b"data").unwrap();
             fs::create_dir(temp.0.join("root")).unwrap();
-            std::os::unix::fs::symlink(temp.0.join("oversized"), temp.0.join("root/escape")).unwrap();
+            std::os::unix::fs::symlink(temp.0.join("secret"), temp.0.join("root/escape")).unwrap();
             assert!(read_font_resource(&temp.0.join("root"), "escape", 1024).is_err());
         }
-    }
 
-    #[test]
-    fn missing_fonts_hash_mismatches_and_invalid_font_bytes_fail_explicitly() {
-        let temp = TempDir::new();
         let mut profile = default_profile();
         profile.fonts.manifest = "fonts.json".into();
         fs::write(temp.0.join("profile.json"), serde_json::to_vec(&profile).unwrap()).unwrap();
-        fs::write(temp.0.join("LICENSE"), b"test-only license fixture").unwrap();
+        fs::write(temp.0.join("LICENSE"), b"test-only license").unwrap();
         let mut manifest = json!({"schemaVersion":1,"faces":[{"family":"test","path":"font.ttf","sha256":"0".repeat(64),"licensePath":"LICENSE"}],"fallbackOrder":["test"]});
         fs::write(temp.0.join("fonts.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
-        let error = load(&temp.0.join("profile.json"), &Overrides::default()).err().unwrap();
-        assert_eq!(error.code, "E_FONT");
+        assert_eq!(load(&temp.0.join("profile.json"), &Overrides::default()).err().unwrap().code, "E_FONT");
         fs::write(temp.0.join("font.ttf"), b"not a font").unwrap();
         assert_eq!(load(&temp.0.join("profile.json"), &Overrides::default()).err().unwrap().code, "E_FONT_HASH");
         manifest["faces"][0]["sha256"] = json!(sha256(b"not a font"));

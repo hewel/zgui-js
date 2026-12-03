@@ -679,8 +679,8 @@
       "op": "pointer.click",
       "button": "primary",
       "position": {
-        "x": 262,
-        "y": 229
+        "x": 238,
+        "y": 167
       },
       "surface": "main"
     },

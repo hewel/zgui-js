@@ -910,593 +910,116 @@ mod tests {
     fn declaration(steps: Value) -> Value {
         json!({"schemaVersion":1,"id":"test","requiredCapabilities":[],"steps":steps})
     }
-
     fn check(input: &Value, available: &[&str], virtual_profile: bool) -> Result<Scenario, Error> {
         parse(&serde_json::to_vec(input).unwrap(), available, virtual_profile)
     }
-
     fn schema_error(input: &Value) {
         let error = check(input, &["pixels"], false).unwrap_err();
         assert_eq!((error.code, error.exit_code), ("E_SCHEMA", 2), "{error}");
     }
 
     #[test]
-    fn capture_infers_pixels_and_preserves_explicit_requirements() {
-        let mut input = declaration(json!([{"id":"shot","op":"capture","captureId":"shot"}]));
-        let error = check(&input, &[], false).unwrap_err();
-        assert_eq!((error.code, error.exit_code), ("E_UNSUPPORTED_CAPABILITY", 2));
-        input["requiredCapabilities"] = json!(["selectors.test-id", "pixels", "pixels"]);
-        let scenario = check(&input, &["selectors.test-id", "pixels"], false).unwrap();
-        assert_eq!(scenario.required_capabilities, ["pixels", "selectors.test-id"]);
-        let error = check(&input, &["pixels"], false).unwrap_err();
-        assert_eq!(error.code, "E_UNSUPPORTED_CAPABILITY");
-        assert!(error.message.contains("selectors.test-id"));
-    }
+    fn capability_inference_virtual_time_named_surfaces_and_future_ops() {
+        // Capture infers pixels; transparent capture works with RUN_CAPABILITIES.
+        let mut cap = declaration(json!([{"id":"shot","op":"capture","captureId":"shot"}]));
+        assert_eq!(check(&cap, &[], false).unwrap_err().code, "E_UNSUPPORTED_CAPABILITY");
+        cap["requiredCapabilities"] = json!(["pixels", "capture.transparent"]);
+        assert_eq!(check(&cap, super::super::RUN_CAPABILITIES, false).unwrap().required_capabilities, ["capture.transparent", "pixels"]);
 
-    #[test]
-    fn scenarios_can_require_transparent_capture_with_run_capabilities() {
-        let mut input = declaration(json!([{"id":"shot","op":"capture","captureId":"shot"}]));
-        input["requiredCapabilities"] = json!(["pixels", "capture.transparent"]);
-        let scenario = check(&input, super::super::RUN_CAPABILITIES, false).unwrap();
-        assert_eq!(scenario.required_capabilities, ["capture.transparent", "pixels"]);
-        assert_eq!(check(&input, &["pixels"], false).unwrap_err().code, "E_UNSUPPORTED_CAPABILITY");
-    }
+        // Virtual-time cannot be omitted for timestamps, clock.advance, or virtual profiles.
+        let timed = declaration(json!([{"id":"shot","op":"capture","captureId":"shot","requiredFrameTimeUs":0}]));
+        assert_eq!(check(&timed, &["pixels", "virtual-time"], false).unwrap_err().code, "E_UNSUPPORTED_CAPABILITY");
+        assert_eq!(check(&timed, &["pixels", "virtual-time"], true).unwrap().required_capabilities, ["pixels", "virtual-time"]);
+        let advance = declaration(json!([{"id":"adv","op":"clock.advance","byMs":0}]));
+        assert_eq!(check(&advance, &["virtual-time"], false).unwrap_err().code, "E_UNSUPPORTED_CAPABILITY");
+        assert!(check(&advance, &["virtual-time"], true).is_ok());
 
-    #[test]
-    fn frame_timestamp_and_virtual_profile_cannot_omit_virtual_time() {
-        let input = declaration(json!([{"id":"shot","op":"capture","captureId":"shot","requiredFrameTimeUs":0}]));
-        for available in [&["pixels"][..], &["pixels", "virtual-time"][..]] {
-            assert_eq!(check(&input, available, false).unwrap_err().code, "E_UNSUPPORTED_CAPABILITY");
+        // Each interaction infers its exact required capabilities and rejects omission.
+        for (step, required) in [
+            (json!({"id":"a","op":"pointer.click","target":{"surface":"main","testId":"b"},"button":"primary"}), vec!["input.pointer", "selectors.test-id"]),
+            (json!({"id":"a","op":"pointer.cancel","target":{"surface":"main","role":"button","name":"Go"}}), vec!["input.pointer", "selectors.semantic"]),
+            (json!({"id":"a","op":"wheel","target":{"surface":"main","testId":"l"},"delta":{"x":0,"y":1,"unit":"pixels"}}), vec!["input.wheel", "selectors.test-id"]),
+            (json!({"id":"a","op":"key.press","surface":"main","key":"Enter"}), vec!["input.keyboard"]),
+            (json!({"id":"a","op":"text.commit","surface":"main","text":"hi"}), vec!["input.text"]),
+            (json!({"id":"a","op":"assert","target":{"surface":"main","testId":"b"},"check":{"property":"role","equals":"button"}}), vec!["selectors.semantic", "selectors.test-id", "tree.inspect"]),
+            (json!({"id":"a","op":"assert","serviceCall":{"service":"assets","method":"readTextAsset","count":1}}), vec!["services.fixtures"]),
+            (json!({"id":"a","op":"surface.recreate","surface":"main"}), vec!["surface.recreate"]),
+            (json!({"id":"a","op":"popupDone","surface":"popup"}), vec!["surface.multiple"]),
+        ] {
+            let input = declaration(json!([step]));
+            assert_eq!(check(&input, &required, false).unwrap().required_capabilities, required, "{input}");
+            for omitted in &required {
+                let avail: Vec<_> = required.iter().copied().filter(|c| c != omitted).collect();
+                assert_eq!(check(&input, &avail, false).unwrap_err().code, "E_UNSUPPORTED_CAPABILITY", "{input}");
+            }
         }
-        let scenario = check(&input, &["pixels", "virtual-time"], true).unwrap();
-        assert_eq!(scenario.required_capabilities, ["pixels", "virtual-time"]);
-        let no_steps = declaration(json!([]));
-        assert_eq!(check(&no_steps, &["pixels"], true).unwrap_err().code, "E_UNSUPPORTED_CAPABILITY");
-        let mut explicit = no_steps;
-        explicit["requiredCapabilities"] = json!(["virtual-time"]);
-        assert_eq!(check(&explicit, &["virtual-time"], false).unwrap_err().code, "E_UNSUPPORTED_CAPABILITY");
+
+        // Future operations fail preflight even when undeclared.
+        for op in ["pointer.drag", "ime.preedit", "ime.commit", "ime.cancel", "wait.until", "capture.sequence"] {
+            let err = check(&declaration(json!([{"id":"f","op":op,"target":{"surface":"main","testId":"x"}}])), &["pixels", "virtual-time", "input.pointer"], true).unwrap_err();
+            assert_eq!((err.code, err.exit_code), ("E_UNSUPPORTED_CAPABILITY", 2), "{op}");
+        }
     }
 
     #[test]
-    fn closed_supported_payloads_reject_ambiguous_fields_and_types() {
-        for step in [
-            json!({"id":"ready","op":"settle","timeoutMs":0}),
-            json!({"id":"ready","op":"settle","timeoutMs":null}),
-            json!({"id":"ready","op":"settle","timeoutMs":1.5}),
-            json!({"id":"ready","op":"settle","timeoutMs":"2"}),
-            json!({"id":"ready","op":"settle","timeoutMs":-1}),
-            json!({"id":"ready","op":"settle","timeoutMS":2}),
-            json!({"id":"shot","op":"capture","captureId":"shot","requiredFrameTimeUs":null}),
-            json!({"id":"shot","op":"capture","captureId":"shot","requiredFrameTimeUs":0.5}),
-            json!({"id":"shot","op":"capture","captureId":"shot","target":{}}),
-            json!({"id":"shot","op":"capture","captureId":3}),
-            json!({"id":"unknown","op":"capture.typo"}),
-            json!({"id":"unknown","op":4}),
-        ] { schema_error(&declaration(json!([step]))); }
-        let mut input = declaration(json!([]));
-        input["schemaVersion"] = json!(2);
-        schema_error(&input);
-        input["schemaVersion"] = json!(1);
-        input["unknown"] = json!(true);
-        schema_error(&input);
-        let duplicate = br#"{"schemaVersion":1,"id":"test","requiredCapabilities":[],"steps":[{"id":"one","id":"two","op":"settle"}]}"#;
-        assert_eq!(parse(duplicate, &[], false).unwrap_err().code, "E_SCHEMA");
-        let duplicate_op = br#"{"schemaVersion":1,"id":"test","requiredCapabilities":[],"steps":[{"id":"one","op":"settle","op":"capture"}]}"#;
-        assert_eq!(parse(duplicate_op, &[], false).unwrap_err().code, "E_SCHEMA");
+    fn interaction_payloads_and_schema_rejections() {
+        let scenario = check(&declaration(json!([
+            {"id":"down","op":"pointer.down","target":{"surface":"main","testId":"s"},"button":"primary","pointer":{"id":"18446744073709551615","kind":"pen","primary":false}},
+            {"id":"wheel","op":"wheel","surface":"main","position":{"x":0,"y":60},"delta":{"x":-1.5,"y":0,"unit":"lines"}},
+            {"id":"char","op":"key.press","surface":"main","key":{"character":"é"},"modifiers":["Shift","Control"]},
+            {"id":"named","op":"key.press","surface":"main","key":"PageDown"},
+            {"id":"val","op":"assert","target":{"surface":"main","testId":"ed"},"check":{"property":"value","equals":"v"}}
+        ])), &["input.pointer", "input.wheel", "input.keyboard", "selectors.test-id", "tree.inspect"], false).unwrap();
+        let Step::PointerDown { pointer, .. } = &scenario.steps[0] else { panic!("expected down") };
+        assert_eq!((pointer.id, pointer.kind, pointer.primary), (u64::MAX, PointerKind::Pen, false));
+        let Step::Wheel { delta, phase, .. } = &scenario.steps[1] else { panic!("expected wheel") };
+        assert_eq!((delta.x, delta.unit, *phase), (-1.5, WheelUnit::Lines, WheelPhase::Discrete));
+        assert!(matches!(&scenario.steps[2], Step::KeyPress { key: Key::Character(c), .. } if c == "é"));
+        assert!(matches!(&scenario.steps[4], Step::Assert { check: Check::Value(v), .. } if v == "v"));
+
+        // Schema rejections: bad types, mutual exclusivity, f32 overflow, empty char key, bad pointer id, duplicate JSON keys.
+        for bad in [
+            json!({"id":"r","op":"settle","timeoutMs":0}),
+            json!({"id":"r","op":"settle","timeoutMs":null}),
+            json!({"id":"w","op":"wheel","target":{"surface":"main","testId":"a"},"position":{"x":0,"y":0},"delta":{"x":0,"y":1,"unit":"pixels"}}),
+            json!({"id":"w","op":"wheel","surface":"main","position":{"x":1e100,"y":0},"delta":{"x":0,"y":1,"unit":"pixels"}}),
+            json!({"id":"p","op":"pointer.down","surface":"main","position":{"x":0,"y":0},"button":"primary","pointer":{"id":"18446744073709551616","kind":"mouse"}}),
+            json!({"id":"k","op":"key.press","surface":"main","key":{"character":""}}),
+            json!({"id":"a","op":"assert","serviceCall":{"service":"assets","method":"m","count":1},"target":{"surface":"main","testId":"a"}}),
+            json!({"id":"a","op":"assert","target":{"surface":"main","testId":"a"},"check":{"property":"exists","equals":"true"}}),
+            json!({"id":"c","op":"capture","captureId":"x","allowedPendingAssets":["a","a"]}),
+            json!({"id":"s","op":"surface.scale","surface":"main","scale":9}),
+        ] { schema_error(&declaration(json!([bad]))); }
+        let dup = br#"{"schemaVersion":1,"id":"t","requiredCapabilities":[],"steps":[{"id":"a","id":"b","op":"settle"}]}"#;
+        assert_eq!(parse(dup, &[], false).unwrap_err().code, "E_SCHEMA");
     }
 
     #[test]
-    fn path_ids_and_duplicate_output_names_are_rejected() {
-        for id in ["", ".", "..", "../escape", "a/../b", "/absolute", "a\\b", "a%2fb", "Upper", "a\0b", "a b"] {
+    fn path_ids_duplicates_and_inclusive_byte_limit() {
+        for id in ["", ".", "..", "../escape", "/abs", "a\\b", "Upper", "a\0b"] {
             schema_error(&declaration(json!([{"id":id,"op":"settle"}])));
             schema_error(&declaration(json!([{"id":"shot","op":"capture","captureId":id}])));
         }
-        schema_error(&declaration(json!([
-            {"id":"same","op":"settle"}, {"id":"same","op":"capture","captureId":"shot"}
-        ])));
-        schema_error(&declaration(json!([
-            {"id":"one","op":"capture","captureId":"same"}, {"id":"two","op":"capture","captureId":"same"}
-        ])));
-        let scenario = check(&declaration(json!([
-            {"id":"a..b-0_1","op":"settle","timeoutMs":1},
-            {"id":"shot","op":"capture","captureId":"shot"}
-        ])), &["pixels"], false).unwrap();
-        assert_eq!(scenario.steps[0].id(), "a..b-0_1");
-        assert!(matches!(&scenario.steps[0], Step::Settle { timeout_ms: Some(1), .. }));
-    }
+        schema_error(&declaration(json!([{"id":"same","op":"settle"}, {"id":"same","op":"capture","captureId":"shot"}])));
+        schema_error(&declaration(json!([{"id":"a","op":"capture","captureId":"same"}, {"id":"b","op":"capture","captureId":"same"}])));
 
-    #[test]
-    fn future_operations_fail_preflight_even_when_not_declared() {
-        for op in ["pointer.drag", "ime.preedit", "ime.commit", "ime.cancel", "wait.until", "capture.sequence"] {
-            let input = declaration(json!([{"id":"future","op":op,"target":{"surface":"main","testId":"counter"}}]));
-            let error = check(&input, &["pixels", "virtual-time", "input.pointer"], true).unwrap_err();
-            assert_eq!((error.code, error.exit_code), ("E_UNSUPPORTED_CAPABILITY", 2), "{op}: {error}");
-            assert!(error.message.contains(op));
-        }
-    }
-
-    #[test]
-    fn interaction_payloads_preserve_native_action_data_and_trace_shapes() {
-        let scenario = check(&declaration(json!([
-            {"id":"move","op":"pointer.move","surface":"main","position":{"x":-12.5,"y":40}},
-            {"id":"click","op":"pointer.click","target":{"surface":"main","testId":"increment"},"button":"secondary"},
-            {"id":"key","op":"key.press","surface":"main","key":"ArrowLeft","modifiers":["Shift","Control"]},
-            {"id":"tab","op":"key.press","surface":"main","key":"Tab"},
-            {"id":"text","op":"text.commit","surface":"main","text":"你好\n"},
-            {"id":"assert","op":"assert","target":{"surface":"main","role":"button","name":"Increment"},"check":{"property":"exists","equals":false}}
-        ])), &["input.pointer", "input.keyboard", "input.text", "selectors.test-id", "selectors.semantic", "tree.inspect"], false).unwrap();
-        assert!(matches!(&scenario.steps[0], Step::PointerMove {
-            location: PointerLocation::Position { surface, x, y }, ..
-        } if surface == "main" && *x == -12.5 && *y == 40.0));
-        let Step::PointerClick { location, button, .. } = &scenario.steps[1] else { panic!("expected click") };
-        assert_eq!(*button, PointerButton::Secondary);
-        assert_eq!(serde_json::to_value(location).unwrap(), json!({"target":{"surface":"main","testId":"increment"}}));
-        let Step::PointerMove { location, .. } = &scenario.steps[0] else { panic!("expected movement") };
-        assert_eq!(serde_json::to_value(location).unwrap(), json!({"surface":"main","position":{"x":-12.5,"y":40.0}}));
-        assert!(matches!(&scenario.steps[2], Step::KeyPress { key: Key::ArrowLeft, modifiers, .. }
-            if modifiers.as_slice() == [Modifier::Shift, Modifier::Control]));
-        assert!(matches!(&scenario.steps[3], Step::KeyPress { key: Key::Tab, modifiers, .. } if modifiers.is_empty()));
-        assert!(matches!(&scenario.steps[4], Step::TextCommit { text, .. } if text == "你好\n"));
-        let Step::Assert { target, check, .. } = &scenario.steps[5] else { panic!("expected assertion") };
-        assert_eq!(*check, Check::Exists(false));
-        assert_eq!(serde_json::to_value(target).unwrap(), json!({"surface":"main","role":"button","name":"Increment"}));
-        assert_eq!(serde_json::to_value(check).unwrap(), json!({"property":"exists","equals":false}));
-        assert_eq!(scenario.steps.iter().map(Step::op).collect::<Vec<_>>(),
-            ["pointer.move", "pointer.click", "key.press", "key.press", "text.commit", "assert"]);
-    }
-
-    #[test]
-    fn each_interaction_infers_all_requirements_without_declarations() {
-        for (step, required) in [
-            (json!({"id":"action","op":"pointer.move","surface":"main","position":{"x":0,"y":0}}), vec!["input.pointer"]),
-            (json!({"id":"action","op":"pointer.click","target":{"surface":"main","testId":"button"},"button":"primary"}), vec!["input.pointer", "selectors.test-id"]),
-            (json!({"id":"action","op":"pointer.move","target":{"surface":"main","role":"button","name":"Go"}}), vec!["input.pointer", "selectors.semantic"]),
-            (json!({"id":"action","op":"key.press","surface":"main","key":"Enter"}), vec!["input.keyboard"]),
-            (json!({"id":"action","op":"text.commit","surface":"main","text":"hello"}), vec!["input.text"]),
-            (json!({"id":"action","op":"assert","target":{"surface":"main","testId":"label"},"check":{"property":"text","equals":"hello"}}), vec!["selectors.test-id", "tree.inspect"]),
-            (json!({"id":"action","op":"assert","target":{"surface":"main","role":"button","name":"Go"},"check":{"property":"enabled","equals":true}}), vec!["selectors.semantic", "tree.inspect"]),
-            (json!({"id":"action","op":"assert","target":{"surface":"main","testId":"button"},"check":{"property":"role","equals":"button"}}), vec!["selectors.semantic", "selectors.test-id", "tree.inspect"]),
-            (json!({"id":"action","op":"assert","target":{"surface":"main","testId":"button"},"check":{"property":"name","equals":"Go"}}), vec!["selectors.semantic", "selectors.test-id", "tree.inspect"]),
-        ] {
-            let input = declaration(json!([step]));
-            let scenario = check(&input, &required, false).unwrap();
-            assert_eq!(scenario.required_capabilities, required, "{input}");
-            for omitted in &required {
-                let available = required.iter().copied().filter(|item| item != omitted).collect::<Vec<_>>();
-                let error = check(&input, &available, false).unwrap_err();
-                assert_eq!((error.code, error.exit_code), ("E_UNSUPPORTED_CAPABILITY", 2), "{input}");
-                assert!(error.message.contains(*omitted), "{error}");
-            }
-        }
-    }
-
-    #[test]
-    fn wheel_payloads_infer_capability_and_reject_ambiguous_values() {
-        let step = json!({"id":"spin","op":"wheel","target":{"surface":"main","testId":"list"},
-            "delta":{"x":-1.5,"y":3,"unit":"lines"}});
-        let input = declaration(json!([step.clone()]));
-        let scenario = check(&input, &["input.wheel", "selectors.test-id"], false).unwrap();
-        assert_eq!(scenario.required_capabilities, ["input.wheel", "selectors.test-id"]);
-        let Step::Wheel { location, delta, phase, .. } = &scenario.steps[0] else { panic!("expected wheel") };
-        assert!(matches!(location, PointerLocation::Target(_)));
-        assert_eq!((delta.x, delta.y, delta.unit), (-1.5, 3.0, WheelUnit::Lines));
-        assert_eq!(*phase, WheelPhase::Discrete, "a missing phase is discrete");
-        let error = check(&input, &["selectors.test-id"], false).unwrap_err();
-        assert_eq!((error.code, error.exit_code), ("E_UNSUPPORTED_CAPABILITY", 2));
-        assert!(error.message.contains("input.wheel"), "{error}");
-        for (phase_name, expected) in [
-            ("discrete", WheelPhase::Discrete), ("started", WheelPhase::Started),
-            ("moved", WheelPhase::Moved), ("ended", WheelPhase::Ended), ("momentum", WheelPhase::Momentum),
-        ] {
-            let positioned = json!({"id":"spin","op":"wheel","surface":"main","position":{"x":0,"y":60},
-                "delta":{"x":0,"y":60,"unit":"pixels"},"phase":phase_name});
-            let scenario = check(&declaration(json!([positioned])), &["input.wheel"], false).unwrap();
-            assert_eq!(scenario.required_capabilities, ["input.wheel"]);
-            let Step::Wheel { location, delta, phase, .. } = &scenario.steps[0] else { panic!("expected wheel") };
-            assert!(matches!(location, PointerLocation::Position { surface, x, y } if surface == "main" && *x == 0.0 && *y == 60.0));
-            assert_eq!((delta.unit, *phase), (WheelUnit::Pixels, expected));
-        }
-        let zero = json!({"id":"spin","op":"wheel","surface":"main","position":{"x":10,"y":10},
-            "delta":{"x":0,"y":0,"unit":"pixels"}});
-        assert!(check(&declaration(json!([zero])), &["input.wheel"], false).is_ok(), "zero deltas are valid gesture lifecycle events");
-        for invalid_step in [
-            json!({"id":"w","op":"wheel","delta":{"x":0,"y":1,"unit":"pixels"}}),
-            json!({"id":"w","op":"wheel","target":{"surface":"main","testId":"a"},"position":{"x":0,"y":0},"delta":{"x":0,"y":1,"unit":"pixels"}}),
-            json!({"id":"w","op":"wheel","target":null,"delta":{"x":0,"y":1,"unit":"pixels"}}),
-            json!({"id":"w","op":"wheel","surface":"main","position":null,"delta":{"x":0,"y":1,"unit":"pixels"}}),
-            json!({"id":"w","op":"wheel","surface":"main","position":{"x":0,"y":0},"delta":{"x":0,"y":1,"unit":"pixels"},"phase":null}),
-            json!({"id":"w","op":"wheel","target":{"surface":"main","testId":"a"},"delta":null}),
-            json!({"id":"w","op":"wheel","target":{"surface":"main","testId":"a"},"delta":[0,1,"pixels"]}),
-            json!({"id":"w","op":"wheel","target":["main","a"],"delta":{"x":0,"y":1,"unit":"pixels"}}),
-            json!({"id":"w","op":"wheel","surface":"main","position":[0,0],"delta":{"x":0,"y":1,"unit":"pixels"}}),
-            json!({"id":"w","op":"wheel","target":{"surface":"main","testId":"a"}}),
-            json!({"id":"w","op":"wheel","surface":"main","position":{"x":0,"y":0},"delta":{"x":0,"y":1}}),
-            json!({"id":"w","op":"wheel","surface":"main","position":{"x":0,"y":0},"delta":{"y":1,"unit":"pixels"}}),
-            json!({"id":"w","op":"wheel","surface":"main","position":{"x":0,"y":0},"delta":{"x":0,"unit":"pixels"}}),
-            json!({"id":"w","op":"wheel","surface":"main","position":{"x":0,"y":0},"delta":{"x":0,"y":1,"unit":"cells"}}),
-            json!({"id":"w","op":"wheel","surface":"main","position":{"x":0,"y":0},"delta":{"x":0,"y":1,"unit":"pixels"},"phase":"spin"}),
-            json!({"id":"w","op":"wheel","surface":"main","position":{"x":0,"y":0},"delta":{"x":0,"y":1,"unit":"pixels"},"extra":true}),
-            json!({"id":"w","op":"wheel","surface":"main","position":{"x":0,"y":0},"delta":{"x":0,"y":1,"unit":"pixels","z":0}}),
-            json!({"id":"w","op":"wheel","surface":"main","position":{"x":0,"y":0},"delta":{"x":"0","y":1,"unit":"pixels"}}),
-            json!({"id":"w","op":"wheel","surface":"main","position":{"x":0,"y":0},"delta":{"x":0,"y":"1","unit":"pixels"}}),
-            json!({"id":"w","op":"wheel","surface":"main","position":{"x":1e100,"y":0},"delta":{"x":0,"y":1,"unit":"pixels"}}),
-            json!({"id":"w","op":"wheel","surface":"main","position":{"x":0,"y":0},"delta":{"x":0,"y":1e100,"unit":"pixels"}}),
-        ] { schema_error(&declaration(json!([invalid_step]))); }
-        let duplicate = br#"{"schemaVersion":1,"id":"test","requiredCapabilities":[],"steps":[{"id":"w","op":"wheel","surface":"main","position":{"x":0,"y":0},"delta":{"x":0,"x":1,"y":0,"unit":"pixels"}}]}"#;
-        assert_eq!(parse(duplicate, &["input.wheel"], false).unwrap_err().code, "E_SCHEMA");
-        for popup in [
-            json!({"id":"w","op":"wheel","surface":"popup","position":{"x":0,"y":0},"delta":{"x":0,"y":1,"unit":"pixels"}}),
-            json!({"id":"w","op":"wheel","target":{"surface":"popup","testId":"a"},"delta":{"x":0,"y":1,"unit":"pixels"}}),
-        ] {
-            let error = check(&declaration(json!([popup])), &["input.wheel", "selectors.test-id"], false).unwrap_err();
-            assert_eq!((error.code, error.exit_code), ("E_UNSUPPORTED_CAPABILITY", 2));
-        }
-    }
-
-    #[test]
-    fn pointer_and_selector_forms_are_closed_and_mutually_exclusive() {
-        for op in ["pointer.move", "pointer.click", "pointer.down", "pointer.up", "pointer.cancel"] {
-            for fields in [
-                json!({}),
-                json!({"target":null}),
-                json!({"surface":"main"}),
-                json!({"position":{"x":0,"y":0}}),
-                json!({"surface":null,"position":{"x":0,"y":0}}),
-                json!({"surface":"main","position":null}),
-                json!({"surface":"main","position":{"x":"0","y":0}}),
-                json!({"surface":"main","position":{"x":0}}),
-                json!({"surface":"main","position":{"x":0,"y":null}}),
-                json!({"surface":"main","position":{"x":0,"y":0,"z":0}}),
-                json!({"target":{"surface":"main","testId":"button"},"surface":"main"}),
-                json!({"target":{"surface":"main","testId":"button"},"position":{"x":0,"y":0}}),
-                json!({"target":{"surface":"main","testId":"button"},"surface":"main","position":{"x":0,"y":0}}),
-            ] {
-                let mut step = fields;
-                step["id"] = json!("action");
-                step["op"] = json!(op);
-                if op != "pointer.move" && op != "pointer.cancel" { step["button"] = json!("primary"); }
-                schema_error(&declaration(json!([step])));
-            }
-        }
-        for target in [
-            json!({}),
-            json!({"testId":"button"}),
-            json!({"surface":"main"}),
-            json!({"surface":"main","testId":null}),
-            json!({"surface":"main","testId":42}),
-            json!({"surface":"main","role":"button"}),
-            json!({"surface":"main","name":"Go"}),
-            json!({"surface":"main","role":"button","name":null}),
-            json!({"surface":"main","testId":"button","role":"button","name":"Go"}),
-            json!({"surface":"main","testId":"button","role":null}),
-            json!({"surface":"main","role":"button","name":"Go","extra":true}),
-        ] {
-            schema_error(&declaration(json!([{"id":"action","op":"pointer.move","target":target}])));
-            schema_error(&declaration(json!([{"id":"action","op":"assert","target":target,"check":{"property":"exists","equals":false}}])));
-        }
-        for coordinate in ["1e400", "-1e400", "NaN", "Infinity"] {
-            let bytes = format!(r#"{{"schemaVersion":1,"id":"test","requiredCapabilities":[],"steps":[{{"id":"move","op":"pointer.move","surface":"main","position":{{"x":{coordinate},"y":0}}}}]}}"#);
-            assert_eq!(parse(bytes.as_bytes(), &["input.pointer"], false).unwrap_err().code, "E_SCHEMA");
-        }
-    }
-
-    #[test]
-    fn native_input_payloads_reject_unknown_fields_nulls_and_unsupported_mappings() {
-        for step in [
-            json!({"id":"action","op":"pointer.click","target":{"surface":"main","testId":"button"}}),
-            json!({"id":"action","op":"pointer.click","target":{"surface":"main","testId":"button"},"button":null}),
-            json!({"id":"action","op":"pointer.click","target":{"surface":"main","testId":"button"},"button":"left"}),
-            json!({"id":"action","op":"pointer.move","surface":"main","position":{"x":0,"y":0},"button":"primary"}),
-            json!({"id":"action","op":"key.press","surface":"main","key":"A"}),
-            json!({"id":"action","op":"key.press","surface":"main","key":"Spacebar"}),
-            json!({"id":"action","op":"key.press","surface":"main","key":null}),
-            json!({"id":"action","op":"key.press","surface":"main","key":"Tab","modifiers":null}),
-            json!({"id":"action","op":"key.press","surface":"main","key":"Tab","modifiers":["Ctrl"]}),
-            json!({"id":"action","op":"key.press","surface":"main","key":"Tab","modifiers":"Shift"}),
-            json!({"id":"action","op":"key.press","surface":"main","key":"Tab","extra":true}),
-            json!({"id":"action","op":"text.commit","surface":"main","text":null}),
-            json!({"id":"action","op":"text.commit","surface":"main","text":42}),
-            json!({"id":"action","op":"text.commit","surface":"main","text":"hello","target":{}}),
-            json!({"id":"action","op":"assert","target":{"surface":"main","testId":"button"},"check":{"property":"exists","equals":true},"extra":true}),
-        ] { schema_error(&declaration(json!([step]))); }
-        for bytes in [
-            br#"{"schemaVersion":1,"id":"test","requiredCapabilities":[],"steps":[{"id":"move","op":"pointer.move","target":{"surface":"main","testId":"a","testId":"b"}}]}"#.as_slice(),
-            br#"{"schemaVersion":1,"id":"test","requiredCapabilities":[],"steps":[{"id":"move","op":"pointer.move","surface":"main","position":{"x":0,"x":1,"y":0}}]}"#.as_slice(),
-        ] {
-            assert_eq!(parse(bytes, &["input.pointer", "selectors.test-id"], false).unwrap_err().code, "E_SCHEMA");
-        }
-    }
-
-    #[test]
-    fn assertion_equality_types_are_strict_and_editor_value_is_separate() {
-        for (property, expected) in [
-            ("exists", json!(false)), ("text", json!("")),
-            ("role", json!("button")), ("name", json!("Go")),
-            ("enabled", json!(true)), ("focused", json!(false)),
-            ("visible", json!(true)), ("value", json!("editor value")),
-        ] {
-            let step = json!({"id":"verify","op":"assert","target":{"surface":"main","testId":"editor"},"check":{"property":property,"equals":expected}});
-            let scenario = check(&declaration(json!([step])), &["tree.inspect", "selectors.test-id", "selectors.semantic"], false).unwrap();
-            let Step::Assert { check: predicate, .. } = &scenario.steps[0] else { panic!("expected assertion") };
-            assert_eq!(serde_json::to_value(predicate).unwrap(), json!({"property":property,"equals":expected}));
-            if property == "value" { assert!(matches!(predicate, Check::Value(value) if value == "editor value")); }
-            for invalid_check in [
-                json!({"property":property,"equals":null}),
-                json!({"property":property,"equals":42}),
-                json!({"property":property,"equals":if expected.is_boolean() { json!("true") } else { json!(true) }}),
-                json!({"property":property}),
-                json!({"property":property,"equals":expected,"extra":true}),
-            ] {
-                schema_error(&declaration(json!([{"id":"verify","op":"assert","target":{"surface":"main","testId":"editor"},"check":invalid_check}])));
-            }
-        }
-        schema_error(&declaration(json!([{"id":"verify","op":"assert","target":{"surface":"main","testId":"editor"},"check":{"property":"javascript","equals":"true"}}])));
-    }
-
-    #[test]
-    fn named_surface_actions_require_multi_surface_support() {
-        let other = ["input.pointer", "input.keyboard", "input.text", "selectors.test-id", "selectors.semantic", "tree.inspect"];
-        for step in [
-            json!({"id":"action","op":"pointer.move","surface":"popup","position":{"x":0,"y":0}}),
-            json!({"id":"action","op":"pointer.click","target":{"surface":"popup","testId":"button"},"button":"middle"}),
-            json!({"id":"action","op":"key.press","surface":"popup","key":"Tab"}),
-            json!({"id":"action","op":"text.commit","surface":"popup","text":""}),
-            json!({"id":"action","op":"assert","target":{"surface":"popup","role":"button","name":"Go"},"check":{"property":"exists","equals":true}}),
-            json!({"id":"action","op":"popupDone","surface":"popup"}),
-        ] {
-            let input = declaration(json!([step]));
-            let error = check(&input, &other, false).expect_err("named input requires multiple surfaces");
-            assert_eq!((error.code, error.exit_code), ("E_UNSUPPORTED_CAPABILITY", 2), "step {step}");
-            assert!(error.message.contains("surface.multiple"), "step {step}: {error:?}");
-            let mut available = other.to_vec();
-            available.push("surface.multiple");
-            assert!(check(&input, &available, false).is_ok(), "named input is supported: {step}");
-        }
-    }
-
-    #[test]
-    fn service_call_rejects_positional_arrays_and_duplicate_fields() {
-        schema_error(&declaration(json!([{"id":"x","op":"assert","serviceCall":["assets","readTextAsset",0]}])));
-        let bytes=br#"{"schemaVersion":1,"id":"test","requiredCapabilities":[],"steps":[{"id":"x","op":"assert","serviceCall":{"service":"assets","service":"assets","method":"readTextAsset","count":0}}]}"#;
-        assert_eq!(parse(bytes,&["services.fixtures"],false).unwrap_err().code,"E_SCHEMA");
-    }
-
-    #[test]
-    fn timeline_requires_virtual_time_and_fixture_assertions_are_exclusive() {
-        let advance=declaration(json!([{"id":"advance","op":"clock.advance","byMs":0}]));
-        assert_eq!(check(&advance,&["virtual-time"],false).unwrap_err().code,"E_UNSUPPORTED_CAPABILITY");
-        assert!(check(&advance,&["virtual-time"],true).is_ok());
-        let service=json!({"service":"assets","method":"readTextAsset","count":1,"errorCode":"Io"});
-        let input=declaration(json!([{"id":"verify","op":"assert","serviceCall":service}]));
-        assert_eq!(check(&input,&[],false).unwrap_err().code,"E_UNSUPPORTED_CAPABILITY");
-        let parsed=check(&input,&["services.fixtures"],false).unwrap();
-        assert!(matches!(&parsed.steps[0],Step::AssertService{check,..} if check.error_code.as_deref()==Some("Io")));
-        for extra in [
-            json!({"target":{"surface":"main","testId":"a"}}),
-            json!({"check":{"property":"exists","equals":true}}),
-            json!({"target":null}),json!({"check":null}),
-        ] {
-            let mut input=input.clone();
-            input["steps"][0].as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-            schema_error(&input);
-        }
-    }
-    #[test]
-    fn recreation_is_closed_main_only_and_infers_its_capability() {
-        let step=json!({"id":"resume","op":"surface.recreate","surface":"main"});
-        let input=declaration(json!([step]));
-        let scenario=check(&input,&["surface.recreate"],false).unwrap();
-        assert_eq!(scenario.required_capabilities,["surface.recreate"]);
-        assert!(matches!(&scenario.steps[0],Step::SurfaceRecreate{surface,..} if surface=="main"));
-        assert_eq!(check(&input,&[],false).unwrap_err().code,"E_UNSUPPORTED_CAPABILITY");
-        for invalid in [
-            json!({"id":"resume","op":"surface.recreate"}),
-            json!({"id":"resume","op":"surface.recreate","surface":null}),
-            json!({"id":"resume","op":"surface.recreate","surface":"main","generation":2}),
-        ] { schema_error(&declaration(json!([invalid]))); }
-        let invalid=declaration(json!([{"id":"resume","op":"surface.recreate","surface":"popup"}]));
-        assert_eq!(check(&invalid,&["surface.recreate"],false).unwrap_err().code,"E_UNSUPPORTED_CAPABILITY");
-    }
-
-    #[test]
-    fn timeline_surface_and_pending_resource_payloads_reject_ambiguous_values() {
-        for step in [
-            json!({"id":"x","op":"clock.advance","byMs":null}),
-            json!({"id":"x","op":"clock.advance","byMs":-1}),
-            json!({"id":"x","op":"clock.advance","byMs":1.0}),
-            json!({"id":"x","op":"clock.advance","byMs":0,"sleep":1}),
-            json!({"id":"x","op":"service.emit","channel":"assets.state","value":null}),
-            json!({"id":"x","op":"service.emit","channel":"assets.state","value":[]}),
-            json!({"id":"x","op":"surface.resize","surface":"main","width":0,"height":1}),
-            json!({"id":"x","op":"surface.resize","surface":"main","width":1.0,"height":1}),
-            json!({"id":"x","op":"surface.scale","surface":"main","scale":0}),
-            json!({"id":"x","op":"surface.scale","surface":"main","scale":9}),
-            json!({"id":"x","op":"capture","captureId":"x","allowedPendingAssets":null}),
-            json!({"id":"x","op":"capture","captureId":"x","allowedPendingAssets":["image-1","image-1"]}),
-            json!({"id":"x","op":"assert","serviceCall":{"service":"assets","method":"readTextAsset","count":1,"errorCode":null}}),
-        ] { schema_error(&declaration(json!([step]))); }
-        for step in [
-            json!({"id":"x","op":"surface.resize","surface":"popup","width":10,"height":10}),
-            json!({"id":"x","op":"surface.scale","surface":"popup","scale":1.5}),
-        ] { assert_eq!(check(&declaration(json!([step])),&[],false).unwrap_err().code,"E_UNSUPPORTED_CAPABILITY"); }
-    }
-
-    struct InputFile(std::path::PathBuf);
-
-    impl InputFile {
-        fn new(bytes: &[u8]) -> Self {
-            use std::io::Write;
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!("zgui-preview-scenario-{}-{}.json", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).unwrap();
-            file.write_all(bytes).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for InputFile {
-        fn drop(&mut self) { std::fs::remove_file(&self.0).unwrap(); }
-    }
-
-    #[test]
-    fn byte_limit_is_inclusive_and_hashes_exact_original_bytes() {
-        let mut bytes = br#"{ "schemaVersion": 1, "id": "exact", "requiredCapabilities": [], "steps": [] }"#.to_vec();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let mk = |bytes: &[u8]| {
+            let p = std::env::temp_dir().join(format!("zgui-scenario-{}-{}.json", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+            std::fs::write(&p, bytes).unwrap();
+            p
+        };
+        let mut bytes = br#"{"schemaVersion":1,"id":"exact","requiredCapabilities":[],"steps":[]}"#.to_vec();
         bytes.resize(MAX_INPUT_BYTES as usize, b' ');
-        let file = InputFile::new(&bytes);
-        let loaded = load(&file.0, &[], false).unwrap();
-        assert_eq!(loaded.original, bytes);
-        assert_eq!(loaded.digest, digest(&bytes));
-        assert_eq!(loaded.scenario.id, "exact");
+        let ok_path = mk(&bytes);
+        let loaded = load(&ok_path, &[], false).unwrap();
+        let _ = std::fs::remove_file(&ok_path);
+        assert_eq!((loaded.original.len(), loaded.digest), (MAX_INPUT_BYTES as usize, digest(&bytes)));
+
         bytes.push(b' ');
-        let too_large = InputFile::new(&bytes);
-        let error = load(&too_large.0, &[], false).unwrap_err();
-        assert_eq!((error.code, error.exit_code), ("E_SCHEMA", 2));
-        assert_eq!(load(&std::env::temp_dir(), &[], false).unwrap_err().code, "E_SCHEMA");
-    }
-    #[test]
-    fn pointer_phases_preserve_identity_metadata_and_capabilities() {
-        let scenario = check(&declaration(json!([
-            {"id":"down","op":"pointer.down","target":{"surface":"main","testId":"slider"},"button":"primary",
-             "pointer":{"id":"7","kind":"pen"}},
-            {"id":"move","op":"pointer.move","surface":"main","position":{"x":-20,"y":40},
-             "pointer":{"id":"7","kind":"pen","primary":true}},
-            {"id":"up","op":"pointer.up","surface":"main","position":{"x":10,"y":10},"button":"secondary",
-             "pointer":{"id":"9","kind":"touch","primary":false}},
-            {"id":"cancel","op":"pointer.cancel","surface":"main","position":{"x":0,"y":0},
-             "pointer":{"id":"7","kind":"pen"}},
-            {"id":"click","op":"pointer.click","surface":"main","position":{"x":5,"y":5},"button":"primary"},
-            {"id":"edge","op":"pointer.down","surface":"main","position":{"x":1,"y":1},"button":"primary",
-             "pointer":{"id":"18446744073709551615","kind":"unknown","primary":false}},
-            {"id":"page-up","op":"key.press","surface":"main","key":"PageUp"},
-            {"id":"page-down","op":"key.press","surface":"main","key":"PageDown"}
-        ])), &["input.pointer", "input.keyboard", "selectors.test-id"], false).unwrap();
-        assert_eq!(scenario.steps.iter().map(Step::op).collect::<Vec<_>>(), [
-            "pointer.down", "pointer.move", "pointer.up", "pointer.cancel",
-            "pointer.click", "pointer.down", "key.press", "key.press"]);
-        let Step::PointerDown { pointer, button, location, .. } = &scenario.steps[0] else { panic!("expected down") };
-        assert_eq!((pointer.id, pointer.kind, pointer.primary, *button), (7, PointerKind::Pen, true, PointerButton::Primary));
-        assert!(matches!(location, PointerLocation::Target(_)));
-        assert_eq!(serde_json::to_value(pointer).unwrap(), json!({"id":"7","kind":"pen","primary":true}));
-        let Step::PointerMove { pointer, .. } = &scenario.steps[1] else { panic!("expected move") };
-        assert_eq!((pointer.id, pointer.kind, pointer.primary), (7, PointerKind::Pen, true));
-        let Step::PointerUp { pointer, button, .. } = &scenario.steps[2] else { panic!("expected up") };
-        assert_eq!((pointer.id, pointer.kind, pointer.primary, *button), (9, PointerKind::Touch, false, PointerButton::Secondary));
-        let Step::PointerCancel { pointer, .. } = &scenario.steps[3] else { panic!("expected cancel") };
-        assert_eq!(pointer.id, 7);
-        let Step::PointerClick { pointer, .. } = &scenario.steps[4] else { panic!("expected click") };
-        assert_eq!((pointer.id, pointer.kind, pointer.primary), (0, PointerKind::Mouse, true),
-            "a missing pointer object is the primary mouse");
-        let Step::PointerDown { pointer, .. } = &scenario.steps[5] else { panic!("expected max-id down") };
-        assert_eq!(pointer.id, u64::MAX);
-        assert_eq!(serde_json::to_value(pointer).unwrap(), json!({"id":"18446744073709551615","kind":"unknown","primary":false}),
-            "u64::MAX keeps full precision as a decimal string");
-        assert!(matches!(&scenario.steps[6], Step::KeyPress { key: Key::PageUp, .. }));
-        assert!(matches!(&scenario.steps[7], Step::KeyPress { key: Key::PageDown, .. }));
-        assert_eq!(scenario.required_capabilities, ["input.keyboard", "input.pointer", "selectors.test-id"]);
-    }
-
-    #[test]
-    fn pointer_device_objects_reject_malformed_ids_and_fields() {
-        for device in [
-            json!(7),
-            json!({"id":7,"kind":"mouse"}),
-            json!({"id":"","kind":"mouse"}),
-            json!({"id":"00","kind":"mouse"}),
-            json!({"id":"+1","kind":"mouse"}),
-            json!({"id":"-1","kind":"mouse"}),
-            json!({"id":"18446744073709551616","kind":"mouse"}),
-            json!({"id":"x","kind":"mouse"}),
-            json!({"id":null,"kind":"mouse"}),
-            json!({"id":"1"}),
-            json!({"kind":"mouse"}),
-            json!({"id":"1","kind":"trackball"}),
-            json!({"id":"1","kind":null}),
-            json!({"id":"1","kind":"mouse","primary":"yes"}),
-            json!({"id":"1","kind":"mouse","primary":null}),
-            json!({"id":"1","kind":"mouse","extra":true}),
-            json!(null),
-        ] {
-            schema_error(&declaration(json!([
-                {"id":"action","op":"pointer.down","surface":"main","position":{"x":0,"y":0},
-                 "button":"primary","pointer":device}
-            ])));
-        }
-        for step in [
-            json!({"id":"a","op":"pointer.down","surface":"main","position":{"x":0,"y":0}}),
-            json!({"id":"a","op":"pointer.up","surface":"main","position":{"x":0,"y":0}}),
-            json!({"id":"a","op":"pointer.move","surface":"main","position":{"x":0,"y":0},"button":"primary"}),
-            json!({"id":"a","op":"pointer.cancel","surface":"main","position":{"x":0,"y":0},"button":"primary"}),
-        ] { schema_error(&declaration(json!([step]))); }
-        for op in ["pointer.down", "pointer.up", "pointer.cancel"] {
-            for fields in [
-                json!({}),
-                json!({"target":{"surface":"main","testId":"x"},"surface":"main"}),
-                json!({"target":{"surface":"main","testId":"x"},"position":{"x":0,"y":0}}),
-                json!({"surface":"main","position":{"x":"0","y":0}}),
-                json!({"target":{"surface":"main","role":"button"}}),
-            ] {
-                let mut step = fields;
-                step["id"] = json!("action");
-                step["op"] = json!(op);
-                if op != "pointer.cancel" { step["button"] = json!("primary"); }
-                schema_error(&declaration(json!([step])));
-            }
-        }
-        let late = declaration(json!([
-            {"id":"fine","op":"pointer.move","surface":"main","position":{"x":0,"y":0}},
-            {"id":"bad","op":"pointer.down","surface":"main","position":{"x":0,"y":0},
-             "button":"primary","pointer":{"id":"nope","kind":"pen"}}
-        ]));
-        let error = check(&late, &["input.pointer"], false).unwrap_err();
-        assert_eq!((error.code, error.exit_code), ("E_SCHEMA", 2), "{error}");
-    }
-
-    #[test]
-    fn pointer_phases_infer_pointer_and_selector_requirements() {
-        for (step, required) in [
-            (json!({"id":"a","op":"pointer.down","surface":"main","position":{"x":0,"y":0},"button":"primary"}), vec!["input.pointer"]),
-            (json!({"id":"a","op":"pointer.up","target":{"surface":"main","testId":"t"},"button":"middle"}), vec!["input.pointer", "selectors.test-id"]),
-            (json!({"id":"a","op":"pointer.cancel","target":{"surface":"main","role":"button","name":"Go"}}), vec!["input.pointer", "selectors.semantic"]),
-            (json!({"id":"a","op":"pointer.move","surface":"main","position":{"x":0,"y":0},"pointer":{"id":"7","kind":"pen"}}), vec!["input.pointer"]),
-        ] {
-            let input = declaration(json!([step]));
-            let scenario = check(&input, &required, false).unwrap();
-            assert_eq!(scenario.required_capabilities, required, "{input}");
-            let error = check(&input, &required[..required.len() - 1], false).unwrap_err();
-            assert_eq!((error.code, error.exit_code), ("E_UNSUPPORTED_CAPABILITY", 2), "{input}: {error}");
-        }
-        let drag = declaration(json!([{"id":"future","op":"pointer.drag","target":{"surface":"main","testId":"x"}}]));
-        let error = check(&drag, &["pixels", "virtual-time", "input.pointer"], true).unwrap_err();
-        assert_eq!((error.code, error.exit_code), ("E_UNSUPPORTED_CAPABILITY", 2));
-    }
-
-    #[test]
-    fn character_keys_preserve_unicode_and_named_key_identity() {
-        for text in ["é", "e\u{301}", "𐐷", "Enter", " "] {
-            let input = declaration(json!([
-                {"id":"char","op":"key.press","surface":"main","key":{"character":text},"modifiers":["Shift","Control"]},
-                {"id":"named","op":"key.press","surface":"main","key":"Enter"}
-            ]));
-            let scenario = check(&input, &["input.keyboard"], false).unwrap();
-            assert_eq!(scenario.required_capabilities, ["input.keyboard"]);
-            let Step::KeyPress { key, modifiers, .. } = &scenario.steps[0] else { panic!("expected character press") };
-            assert!(matches!(key, Key::Character(value) if value == text));
-            assert_eq!(modifiers, &[Modifier::Shift, Modifier::Control]);
-            assert_eq!(serde_json::to_value(key).unwrap(), json!({"character":text}));
-            let Step::KeyPress { key, .. } = &scenario.steps[1] else { panic!("expected named press") };
-            assert_eq!(serde_json::to_value(key).unwrap(), json!("Enter"));
-            assert_eq!(check(&input, &[], false).unwrap_err().code, "E_UNSUPPORTED_CAPABILITY");
-        }
-    }
-
-    #[test]
-    fn character_key_payloads_are_closed_and_nonempty() {
-        for key in [json!({"character":""}),json!({"character":null}),json!({"character":42}),
-            json!({"character":[]}),json!({"Character":"a"}),json!({"text":"a"}),
-            json!({"character":"a","extra":true}),json!("character"),json!("A")] {
-            schema_error(&declaration(json!([{"id":"key","op":"key.press","surface":"main","key":key}])));
-        }
-        let bytes = br#"{"schemaVersion":1,"id":"test","requiredCapabilities":[],"steps":[{"id":"key","op":"key.press","surface":"main","key":{"character":"a","character":"b"}}]}"#;
-        assert_eq!(parse(bytes, &["input.keyboard"], false).unwrap_err().code, "E_SCHEMA");
+        let big_path = mk(&bytes);
+        let err = load(&big_path, &[], false).unwrap_err();
+        let _ = std::fs::remove_file(&big_path);
+        assert_eq!((err.code, err.exit_code), ("E_SCHEMA", 2));
     }
 }

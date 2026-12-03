@@ -35,7 +35,7 @@ mod overlay;
 mod surfaces;
 use crate::shell::Monitor;
 use overlay::OverlayHostState;
-use surfaces::ShellWindows;
+pub(crate) use surfaces::ShellWindows;
 
 /// The portion of a native document owned by one application session at a time.
 #[derive(Clone)]
@@ -912,10 +912,6 @@ impl SessionHost {
     /// Adopt a publication that arrived while no mount region existed.
     pub(crate) fn set_module(&mut self, module: SessionModule) {
         self.module = module;
-    }
-    #[cfg(test)]
-    pub(crate) fn region(&self, document: DocumentId) -> Option<&MountRegion> {
-        self.regions.get(&document)
     }
     pub(crate) fn region_documents(&self) -> impl Iterator<Item = DocumentId> + '_ {
         self.regions.keys().copied()

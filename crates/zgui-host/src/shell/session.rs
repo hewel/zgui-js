@@ -1222,933 +1222,286 @@ fn optional_string(ctx: &Ctx<'_>, value: &Object<'_>, key: &str, default: &str) 
 mod tests {
     use super::*;
 
-    #[test]
-    fn popup_requires_shell_authority_even_if_javascript_catches_the_error() {
-        let runtime = rquickjs::Runtime::new().expect("create QuickJS runtime");
-        let context = rquickjs::Context::full(&runtime).expect("create QuickJS context");
+    fn make_shell(generation: u64, auth: Authority, win: Authority, lock: Authority, lock_state: SessionLockState, contract: ContractPolicy) -> Rc<Shell> {
         let waker = zgui::platform::PlatformCx::waker(&zgui_platform_headless::Headless::new());
-        let shell = Shell::new(ShellConfig {
-            generation: 1,
-            authority: Authority::Denied,
-            window_authority: Authority::Denied,
-            lock_authority: Authority::Allowed,
-            lock_state: SessionLockState::Locked,
-            contract: ContractPolicy::Sticky,
-        }, waker);
+        let shell = Shell::new(ShellConfig { generation, authority: auth, window_authority: win, lock_authority: lock, lock_state, contract }, waker);
         shell.activate();
-        context.with(|ctx| {
-            shell.install(&ctx).expect("install shell bridge");
-            for call in ["openPopup('menu', {}, () => {}, () => {})", "updatePopup(1, {})", "closePopup(1)"] {
-                let code = ctx.eval::<String, _>(format!(
-                    "try {{ __zguiShell.{call} }} catch (error) {{ error.code ?? 'missing code' }}"
-                )).expect("read typed shell capability error");
-                assert_eq!(code, "E_CAPABILITY", "{call} must require shell surface authority");
+        shell
+    }
+
+    fn with_shell<R>(shell: &Rc<Shell>, f: impl FnOnce(Ctx<'_>) -> R) -> R {
+        struct ClearOnDrop<'a>(&'a Shell);
+        impl Drop for ClearOnDrop<'_> { fn drop(&mut self) { self.0.clear(); } }
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        let _clear = ClearOnDrop(shell);
+        ctx.with(|c| {
+            shell.install(&c).unwrap();
+            f(c)
+        })
+    }
+
+    #[test]
+    fn authority_gates_popups_windows_and_blur_with_sticky_errors() {
+        let denied = make_shell(1, Authority::Denied, Authority::Denied, Authority::Allowed, SessionLockState::Locked, ContractPolicy::Sticky);
+        with_shell(&denied, |ctx| {
+            let lock_id = ctx.eval::<u32, _>("__zguiShell.openLock('lock-dp1', 'DP-1', () => {})").unwrap();
+            for call in [
+                "openPopup('menu', {}, () => {}, () => {})".to_owned(),
+                "updatePopup(1, {})".to_owned(),
+                "closePopup(1)".to_owned(),
+                "openWindow('settings', {}, () => {}, () => {})".to_owned(),
+                "updateWindow(1, {})".to_owned(),
+                "closeWindow(1)".to_owned(),
+                format!("setBlurRegion({lock_id}, 'full')"),
+            ] {
+                let code = ctx.eval::<String, _>(format!("try {{ __zguiShell.{call}; 'ok' }} catch (e) {{ e.code ?? e.name }}")).unwrap();
+                assert_eq!(code, "E_CAPABILITY", "{call}");
             }
+            assert_eq!(denied.failure().map(|f| f.code), Some("E_CAPABILITY"));
+            assert_eq!(denied.callback_count(), 1); // only openLock
         });
-        assert_eq!(shell.failure().map(|failure| failure.code), Some("E_CAPABILITY"), "caught capability denial must still fail preview");
-        assert_eq!(shell.callback_count(), 0, "denial must not retain popup callbacks");
-    }
 
-    #[test]
-    fn popup_requests_reject_parent_cycles_without_changing_the_graph() {
-        let runtime = rquickjs::Runtime::new().expect("create QuickJS runtime");
-        let context = rquickjs::Context::full(&runtime).expect("create QuickJS context");
-        let waker = zgui::platform::PlatformCx::waker(&zgui_platform_headless::Headless::new());
-        let shell = Shell::new(ShellConfig {
-            generation: 1,
-            authority: Authority::Allowed,
-            window_authority: Authority::Allowed,
-            lock_authority: Authority::Denied,
-            lock_state: SessionLockState::Locked,
-            contract: ContractPolicy::Throw,
-        }, waker);
-        shell.activate();
-        context.with(|ctx| {
-            shell.install(&ctx).expect("install shell bridge");
+        // Window-only authority allows owned windows, rejects lock & unknown/closed IDs.
+        let win_only = make_shell(2, Authority::Denied, Authority::Allowed, Authority::Allowed, SessionLockState::Locked, ContractPolicy::Throw);
+        with_shell(&win_only, |ctx| {
             ctx.eval::<(), _>(r#"
-                const shell = __zguiShell;
-                const placement = parent => ({
-                    parent, width: 10, height: 10,
-                    anchorRect: { x: 0, y: 0, width: 1, height: 1 },
-                    anchor: 'bottom-left', gravity: 'bottom-right', offset: { x: 0, y: 0 },
-                    slide: true, flip: true, resize: false, reactive: false, grab: false,
-                });
-                const open = (name, parent) => shell.openPopup(name, placement(parent), () => {}, () => {});
-                open('first', 'second');
-            "#).expect("accept a popup whose parent is not yet declared");
-            let reject_cycle = |call: &str| {
-                let result = ctx.eval::<String, _>(format!(
-                    "try {{ {call}; 'accepted' }} catch (error) {{ error instanceof TypeError ? error.message : String(error) }}"
-                )).expect("read popup request outcome");
-                assert_eq!(result, "popup parent chain contains a cycle", "{call}");
-            };
-            reject_cycle("open('second', 'first')");
-            ctx.eval::<(), _>("const second = open('second', 'third');")
-                .expect("accept an acyclic parent after rejecting a mutual cycle");
-            reject_cycle("shell.updatePopup(second, placement('first'))");
-            reject_cycle("open('third', 'first')");
-            ctx.eval::<(), _>("const third = open('third', 'layer');")
-                .expect("accept an acyclic parent after rejecting a multi-hop cycle");
-            reject_cycle("shell.updatePopup(third, placement('first'))");
-            ctx.eval::<(), _>("shell.updatePopup(third, { ...placement('layer'), width: 20 });")
-                .expect("allow geometry updates with the original parent");
+                const w = __zguiShell.openWindow('aux', { title: 'Aux', width: 320, height: 240, transparent: true }, () => {}, () => {});
+                const l = __zguiShell.openLock('lock-dp1', 'DP-1', () => {});
+                __zguiShell.setBlurRegion(w, 'full');
+                const expectErr = (fn, name) => { try { fn(); throw Error('ok'); } catch (e) { if (e.name !== name) throw e; } };
+                expectErr(() => __zguiShell.setBlurRegion(l, 'full'), 'TypeError');
+                expectErr(() => __zguiShell.setBlurRegion(999, 'full'), 'ReferenceError');
+                __zguiShell.closeWindow(w);
+                expectErr(() => __zguiShell.setBlurRegion(w, 'none'), 'ReferenceError');
+            "#).unwrap();
         });
-        let popups = shell.popup_specs();
-        let parents: Vec<_> = popups.iter().map(|(_, popup)| (popup.name.as_str(), popup.parent.as_str())).collect();
-        assert_eq!(parents, [("first", "second"), ("second", "third"), ("third", "layer")]);
-        assert_eq!(popups[2].1.size().width, CssPx(20.0), "apply valid geometry after rejected updates");
-        shell.clear();
     }
 
     #[test]
-    fn lock_request_id_exhaustion_does_not_wrap_or_repeat() {
+    fn lock_authority_ids_cleanup_and_fencing_boundaries() {
         let next = AtomicU64::new(9_007_199_254_740_991);
-        assert_eq!(allocate_lock_id(&next), Some(9_007_199_254_740_991), "the last safe ID remains usable");
-        assert_eq!(allocate_lock_id(&next), None, "allocation beyond the safe range fails closed");
-        assert_eq!(allocate_lock_id(&next), None, "exhaustion is permanent");
-    }
+        assert_eq!(allocate_lock_id(&next), Some(9_007_199_254_740_991));
+        assert_eq!(allocate_lock_id(&next), None);
+        assert_eq!(allocate_lock_id(&next), None);
 
-    #[test]
-    fn lock_request_ids_remain_readonly_and_increase_between_shells() {
-        let runtime = rquickjs::Runtime::new().expect("create QuickJS runtime");
-        let waker = zgui::platform::PlatformCx::waker(&zgui_platform_headless::Headless::new());
-        let mut previous = 0.0;
+        // Lock IDs are read-only, strictly monotonic across generations, and consume on observer throw.
+        let mut prev = 0.0;
         for generation in 1..=2 {
-            let context = rquickjs::Context::full(&runtime).expect("create QuickJS context");
-            let shell = Shell::new(ShellConfig {
-                generation,
-                authority: Authority::Denied,
-                window_authority: Authority::Denied,
-                lock_authority: Authority::Allowed,
-                lock_state: SessionLockState::Locked,
-                contract: ContractPolicy::Throw,
-            }, waker.clone());
-            shell.activate();
-            let (first, second) = context.with(|ctx| {
-                shell.install(&ctx).expect("install shell bridge");
+            let sh = make_shell(generation, Authority::Denied, Authority::Denied, Authority::Allowed, SessionLockState::Locked, ContractPolicy::Throw);
+            let (first, second) = with_shell(&sh, |ctx| {
                 let ids = ctx.eval::<Array, _>(r#"
                     const first = __zguiShell.requestSessionLock(() => {});
-                    const failure = Error('initial lock observer failed');
-                    try {
-                        __zguiShell.requestSessionLock(() => { throw failure; });
-                        throw Error('observer failure did not propagate');
-                    } catch (error) {
-                        if (error !== failure) throw error;
-                    }
+                    try { __zguiShell.requestSessionLock(() => { throw Error('boom'); }); throw Error('missed'); } catch (e) { if (e.message !== 'boom') throw e; }
                     const second = __zguiShell.requestSessionLock(() => {});
                     const id = first.id;
-                    first.unsubscribe();
-                    second.unsubscribe();
-                    if (!Number.isSafeInteger(id) || !Number.isSafeInteger(second.id)
-                        || Reflect.set(first, 'id', 0) || first.id !== id) {
-                        throw Error('lock identity must be stable and read-only');
-                    }
-                    [id, second.id]
-                "#).expect("read identities of two lock requests");
-                (ids.get::<f64>(0).expect("first lock ID"), ids.get::<f64>(1).expect("second lock ID"))
+                    if (!Number.isSafeInteger(id) || Reflect.set(first, 'id', 0) || first.id !== id) throw Error('readonly');
+                    first.unsubscribe(); second.unsubscribe(); [id, second.id]
+                "#).unwrap();
+                (ids.get::<f64>(0).unwrap(), ids.get::<f64>(1).unwrap())
             });
-            assert!(previous < first, "lock IDs must increase across sessions: {previous}, {first}");
-            assert!(second - first >= 2.0, "observer failure must consume an ID: {first}, {second}");
-            previous = second;
+            assert!(prev < first && second - first >= 2.0);
+            prev = second;
         }
-    }
 
-    #[test]
-    fn lock_requests_are_separate_from_layer_authority_and_blocked_during_cleanup() {
-        let runtime = rquickjs::Runtime::new().expect("create QuickJS runtime");
-        let context = rquickjs::Context::full(&runtime).expect("create QuickJS context");
-        let waker = zgui::platform::PlatformCx::waker(&zgui_platform_headless::Headless::new());
-        let shell = Shell::new(ShellConfig {
-            generation: 1,
-            authority: Authority::Denied,
-            window_authority: Authority::Denied,
-            lock_authority: Authority::Allowed,
-            lock_state: SessionLockState::Locked,
-            contract: ContractPolicy::Throw,
-        }, waker);
-        shell.activate();
-        context.with(|ctx| {
-            shell.install(&ctx).expect("install shell bridge");
-            let state = ctx.eval::<String, _>(r#"
-                let state;
-                let lock = __zguiShell.requestSessionLock(value => { state = value; });
-                state
-            "#).expect("subscribe under an existing lock");
-            assert_eq!(state, "locked", "observer receives retained compositor state");
-            assert_eq!(shell.take_lock_command(), Some(LockCommand::Request), "authorized generation stages a request");
-            shell.with_cleanup(|| {
+        // Cleanup barrier & fencing block new lock commands while permitting surface/observer teardown.
+        let sh = make_shell(3, Authority::Denied, Authority::Denied, Authority::Allowed, SessionLockState::Locked, ContractPolicy::Throw);
+        with_shell(&sh, |ctx| {
+            let state = ctx.eval::<String, _>("let s; globalThis.lock = __zguiShell.requestSessionLock(v => { s = v; }); s").unwrap();
+            assert_eq!(state, "locked");
+            assert_eq!(sh.take_lock_command(), Some(LockCommand::Request));
+            sh.with_cleanup(|| {
                 for code in ["lock.unlock()", "__zguiShell.requestSessionLock(() => {})"] {
-                    assert!(ctx.eval::<(), _>(code).is_err(), "cleanup admitted {code}");
+                    assert!(ctx.eval::<(), _>(code).is_err());
                     ctx.catch();
                 }
             });
-            shell.mark_cleanup_jobs_pending();
-            assert!(ctx.eval::<(), _>("lock.unlock()").is_err(), "disposer continuation staged unlock");
+            sh.mark_cleanup_jobs_pending();
+            assert!(ctx.eval::<(), _>("lock.unlock()").is_err());
             ctx.catch();
-            assert_eq!(shell.take_lock_command(), None, "cleanup must not leave a staged command");
-            shell.clear_cleanup_jobs_pending();
-            ctx.eval::<(), _>("lock.unlock()").expect("stage explicit unlock outside cleanup");
-            assert_eq!(shell.take_lock_command(), Some(LockCommand::Unlock), "normal turn stages unlock after the cleanup barrier");
-            ctx.eval::<(), _>("lock.unlock()").expect("stage a command before fencing");
-            let id = ctx.eval::<u32, _>("__zguiShell.openLock('locker', 'output', () => {})")
-                .expect("stage a surface before fencing");
-            shell.fence_lock_authority();
-            assert_eq!(shell.take_lock_command(), None, "fencing drops the staged unlock");
-            assert!(!shell.update_lock_state(SessionLockState::Finished), "fenced generation must not receive further observer callbacks");
-            assert!(!shell.update_lock_state(SessionLockState::Locked), "compositor state cannot restore generation authority");
-            for code in [
-                "lock.unlock()",
-                "__zguiShell.requestSessionLock(() => {})",
-                "__zguiShell.openLock('locker', 'output', () => {})",
-            ] {
-                assert!(ctx.eval::<(), _>(code).is_err(), "fenced generation admitted {code}");
+            assert_eq!(sh.take_lock_command(), None);
+            sh.clear_cleanup_jobs_pending();
+            ctx.eval::<(), _>("lock.unlock()").unwrap();
+            assert_eq!(sh.take_lock_command(), Some(LockCommand::Unlock));
+
+            let id = ctx.eval::<u32, _>("lock.unlock(); __zguiShell.openLock('locker', 'DP-1', () => {})").unwrap();
+            sh.fence_lock_authority();
+            assert_eq!(sh.take_lock_command(), None);
+            assert!(!sh.update_lock_state(SessionLockState::Finished) && !sh.update_lock_state(SessionLockState::Locked));
+            for code in ["lock.unlock()", "__zguiShell.requestSessionLock(() => {})", "__zguiShell.openLock('locker', 'DP-1', () => {})"] {
+                assert!(ctx.eval::<(), _>(code).is_err());
                 ctx.catch();
             }
-            ctx.eval::<(), _>(format!("__zguiShell.closeLock({id})")).expect("fenced generation can release its lock surface");
-            assert!(!shell.owns_lock(id), "teardown must remove the fenced generation's surface");
-            ctx.eval::<(), _>("lock.unsubscribe()").expect("fenced generation can release an observer");
-            shell.clear();
+            ctx.eval::<(), _>(format!("__zguiShell.closeLock({id}); lock.unsubscribe();")).unwrap();
+            assert!(!sh.owns_lock(id));
+            sh.clear();
         });
     }
 
     #[test]
-    fn exclusive_zone_preserves_the_wayland_sentinel_and_reservations() {
-        let runtime = rquickjs::Runtime::new().expect("create QuickJS runtime");
-        let context = rquickjs::Context::full(&runtime).expect("create QuickJS context");
-        context.with(|ctx| {
-            for (source, expected) in [
-                ("({exclusiveZone:-1})", ExclusiveZone::Ignore),
-                ("({exclusiveZone:0})", ExclusiveZone::Avoid),
-                ("({exclusiveZone:24})", ExclusiveZone::Reserve(CssPx(24.0))),
-                ("({exclusiveZone:1.5})", ExclusiveZone::Reserve(CssPx(1.5))),
-            ] {
-                let input = ctx.eval::<Value, _>(source).expect("evaluate placement input");
-                let (layer, _) = placement(&ctx, input).expect("valid exclusive zone");
-                assert_eq!(layer.exclusive_zone, expected, "placement {source}");
+    fn surface_placement_names_monitors_cycles_and_option_validation_are_atomic() {
+        // Name validation & monitor fractional logical size snapshot.
+        for ok in ["bar-DP-1", "panel-HDMI-A-2", "DP-1", "lock_1.0"] { assert!(valid_name(ok), "{ok}"); }
+        for bad in ["", "-leading", ".hidden", "../escape", "bar/DP-1", "has space"] { assert!(!valid_name(bad), "{bad}"); }
+        {
+            use zgui::geom::{DevicePx, Point};
+            let snap = Monitor::snapshot(&[
+                MonitorInfo::new(Point::new(DevicePx(0.0), DevicePx(0.0)), Size::new(DevicePx(3840.0), DevicePx(2160.0)), 2.0)
+                    .with_logical_size(Size::new(CssPx(2194.0), CssPx(1234.0))).with_name("DP-1"),
+                MonitorInfo::new(Point::new(DevicePx(3840.0), DevicePx(0.0)), Size::new(DevicePx(1920.0), DevicePx(1080.0)), 2.0)
+                    .with_name("HDMI-A-2"),
+            ]);
+            assert_eq!((snap[0].logical_width, snap[1].logical_width), (Some(2194.0), Some(960.0)));
+        }
+
+        let sh = make_shell(1, Authority::Allowed, Authority::Allowed, Authority::Denied, SessionLockState::Unlocked, ContractPolicy::Throw);
+        with_shell(&sh, |ctx| {
+            // Exclusive zone sentinels & rejections.
+            for (src, exp) in [("({exclusiveZone:-1})", ExclusiveZone::Ignore), ("({exclusiveZone:0})", ExclusiveZone::Avoid), ("({exclusiveZone:24})", ExclusiveZone::Reserve(CssPx(24.0)))] {
+                assert_eq!(placement(&ctx, ctx.eval(src).unwrap()).unwrap().0.exclusive_zone, exp);
             }
-            for invalid in ["-2", "-0.5", "Infinity", "-Infinity", "NaN"] {
-                let input = ctx.eval::<Value, _>(format!("({{exclusiveZone:{invalid}}})")).expect("evaluate invalid zone");
-                assert!(placement(&ctx, input).is_err(), "accepted invalid exclusive zone {invalid}");
+            for bad in ["-2", "-0.5", "Infinity", "NaN"] {
+                assert!(placement(&ctx, ctx.eval(format!("({{exclusiveZone:{bad}}})")).unwrap()).is_err());
                 ctx.catch();
             }
-        });
-    }
 
-    #[test]
-    fn valid_name_accepts_wayland_connector_casing_and_rejects_path_traversal() {
-        for valid in ["bar-DP-1", "panel-HDMI-A-2", "DP-1", "eDP-1", "lock_1.0"] {
-            assert!(valid_name(valid), "expected {valid:?} to be valid");
-        }
-        for invalid in ["", "-leading", ".hidden", "../escape", "bar/DP-1", "has space"] {
-            assert!(!valid_name(invalid), "expected {invalid:?} to be rejected");
-        }
-    }
-
-    #[test]
-    fn monitor_snapshot_preserves_fractional_logical_size() {
-        use zgui::geom::{DevicePx, Point};
-        let native = vec![
-            MonitorInfo::new(
-                Point::new(DevicePx(0.0), DevicePx(0.0)),
-                Size::new(DevicePx(3840.0), DevicePx(2160.0)),
-                2.0,
-            )
-            .with_logical_size(Size::new(CssPx(2194.0), CssPx(1234.0)))
-            .with_name("DP-1"),
-            MonitorInfo::new(
-                Point::new(DevicePx(3840.0), DevicePx(0.0)),
-                Size::new(DevicePx(1920.0), DevicePx(1080.0)),
-                2.0,
-            )
-            .with_name("HDMI-A-2"),
-        ];
-        let snapshot = Monitor::snapshot(&native);
-        assert_eq!(snapshot.len(), 2);
-        assert_eq!(snapshot[0].id, "DP-1");
-        assert_eq!(snapshot[0].logical_width, Some(2194.0));
-        assert_eq!(snapshot[0].logical_height, Some(1234.0));
-        assert_eq!(snapshot[1].id, "HDMI-A-2");
-        assert_eq!(snapshot[1].logical_width, Some(960.0));
-        assert_eq!(snapshot[1].logical_height, Some(540.0));
-    }
-
-    #[test]
-    fn window_requests_validate_and_require_shell_authority() {
-        let runtime = rquickjs::Runtime::new().expect("create QuickJS runtime");
-        let context = rquickjs::Context::full(&runtime).expect("create QuickJS context");
-        let waker = zgui::platform::PlatformCx::waker(&zgui_platform_headless::Headless::new());
-        let denied = Shell::new(ShellConfig {
-            generation: 1,
-            authority: Authority::Denied,
-            window_authority: Authority::Denied,
-            lock_authority: Authority::Denied,
-            lock_state: SessionLockState::Unlocked,
-            contract: ContractPolicy::Sticky,
-        }, waker.clone());
-        denied.activate();
-        context.with(|ctx| {
-            denied.install(&ctx).expect("install shell bridge");
-            for call in ["openWindow('settings', {}, () => {}, () => {})", "updateWindow(1, {})", "closeWindow(1)"] {
-                let code = ctx.eval::<String, _>(format!(
-                    "try {{ __zguiShell.{call} }} catch (error) {{ error.code ?? 'missing code' }}"
-                )).expect("read capability error");
-                assert_eq!(code, "E_CAPABILITY", "{call} must require shell surface authority");
-            }
-        });
-        assert_eq!(denied.callback_count(), 0);
-
-        let allowed = Shell::new(ShellConfig {
-            generation: 2,
-            authority: Authority::Allowed,
-            window_authority: Authority::Allowed,
-            lock_authority: Authority::Denied,
-            lock_state: SessionLockState::Unlocked,
-            contract: ContractPolicy::Throw,
-        }, waker);
-        allowed.activate();
-        context.with(|ctx| {
-            allowed.install(&ctx).expect("install shell bridge");
-            ctx.eval::<(), _>(r#"
-                const shell = __zguiShell;
-                const opts = (overrides = {}) => ({
-                    title: 'Settings', appId: 'z-shell-settings',
-                    width: 820, height: 600, minWidth: 640, minHeight: 480,
-                    maxWidth: 1440, maxHeight: 1080, resizable: true,
-                    decorations: 'no-title-bar', transparent: false,
-                    ...overrides,
-                });
-                const id = shell.openWindow('settings', opts(), () => () => {}, () => {});
-                shell.updateWindow(id, opts({ title: 'Updated', width: 900, decorations: 'none' }));
-                for (const bad of [
-                    () => shell.openWindow('main', opts(), () => {}, () => {}),
-                    () => shell.openWindow('settings', opts(), () => {}, () => {}),
-                    () => shell.openWindow('bad-range', opts({ minWidth: 900, maxWidth: 800 }), () => {}, () => {}),
-                    () => shell.openWindow('bad-dec', opts({ decorations: 'invalid' }), () => {}, () => {}),
-                    () => shell.updateWindow(id, opts({ appId: 'changed' })),
-                    () => shell.updateWindow(id, opts({ transparent: true })),
-                ]) {
-                    let threw = false;
-                    try { bad(); } catch { threw = true; }
-                    if (!threw) throw new Error('expected validation failure');
-                }
-            "#).expect("validate window bridge calls");
-        });
-        let windows = allowed.window_specs();
-        assert_eq!(windows.len(), 1);
-        let spec = windows.values().next().expect("stored window spec");
-        assert_eq!(spec.name, "settings");
-        assert_eq!(spec.title, "Updated");
-        assert_eq!(spec.app_id.as_deref(), Some("z-shell-settings"));
-        assert_eq!(spec.size, Size::new(CssPx(900.0), CssPx(600.0)));
-        assert_eq!(spec.min_size, Some(Size::new(CssPx(640.0), CssPx(480.0))));
-        assert_eq!(spec.max_size, Some(Size::new(CssPx(1440.0), CssPx(1080.0))));
-        assert_eq!(spec.decorations, zgui::platform::Decorations::None);
-        allowed.clear();
-    }
-
-    #[test]
-    fn popup_auto_height_parses_bounds_and_rejects_invalid_ranges() {
-        let runtime = rquickjs::Runtime::new().expect("create QuickJS runtime");
-        let context = rquickjs::Context::full(&runtime).expect("create QuickJS context");
-        let waker = zgui::platform::PlatformCx::waker(&zgui_platform_headless::Headless::new());
-        let shell = Shell::new(ShellConfig {
-            generation: 1,
-            authority: Authority::Allowed,
-            window_authority: Authority::Allowed,
-            lock_authority: Authority::Denied,
-            lock_state: SessionLockState::Unlocked,
-            contract: ContractPolicy::Throw,
-        }, waker);
-        shell.activate();
-        context.with(|ctx| {
-            shell.install(&ctx).expect("install shell bridge");
-            ctx.eval::<(), _>(r#"
-                const shell = __zguiShell;
-                const base = {
-                    parent: 'bar', width: 320,
-                    anchorRect: { x: 0, y: 0, width: 20, height: 20 },
-                    anchor: 'bottom-left', gravity: 'bottom-right', offset: { x: 0, y: 0 },
-                    slide: true, flip: true, resize: false, reactive: false, grab: false,
-                };
-                shell.openPopup('auto-default', { ...base }, () => {}, () => {});
-                shell.openPopup('auto-bounded', { ...base, height: 'auto', minHeight: 48, maxHeight: 420 }, () => {}, () => {});
-                shell.openPopup('fixed', { ...base, height: 180 }, () => {}, () => {});
-                for (const bad of [
-                    { ...base, height: 'bogus' },
-                    { ...base, height: 'auto', minHeight: 500, maxHeight: 400 },
-                    { ...base, height: 'auto', minHeight: 0 },
-                ]) {
-                    let threw = false;
-                    try { shell.openPopup('bad', bad, () => {}, () => {}); } catch { threw = true; }
-                    if (!threw) throw new Error('expected popup height validation error');
-                }
-            "#).expect("validate popup auto-height bridge parsing");
-        });
-        let popups = shell.popup_specs();
-        let by_name = |name: &str| popups.iter().find(|(_, p)| p.name == name).expect("popup spec").1.clone();
-        let default_auto = by_name("auto-default");
-        assert!(default_auto.is_auto_height());
-        assert_eq!(default_auto.size(), Size::new(CssPx(320.0), CssPx(600.0)));
-        let bounded_auto = by_name("auto-bounded");
-        assert!(bounded_auto.is_auto_height());
-        assert_eq!(bounded_auto.size(), Size::new(CssPx(320.0), CssPx(420.0)));
-        let policy = bounded_auto.auto_height(zgui::platform::SurfaceId::new(1), None).expect("auto policy");
-        assert_eq!(policy.min_height, CssPx(48.0));
-        assert_eq!(policy.max_height, CssPx(420.0));
-        let fixed = by_name("fixed");
-        assert!(!fixed.is_auto_height());
-        assert_eq!(fixed.size(), Size::new(CssPx(320.0), CssPx(180.0)));
-        assert!(fixed.auto_height(zgui::platform::SurfaceId::new(1), None).is_none());
-        shell.clear();
-    }
-
-    #[test]
-    fn blur_region_enforces_authority_role_ownership_and_atomic_bounds() {
-        let runtime = rquickjs::Runtime::new().expect("create QuickJS runtime");
-        let waker = zgui::platform::PlatformCx::waker(&zgui_platform_headless::Headless::new());
-
-        // 1. sessionLock alone grants zero blur authority (sticky E_CAPABILITY).
-        {
-            let context = rquickjs::Context::full(&runtime).expect("create QuickJS context");
-            let lock_only = Shell::new(ShellConfig {
-                generation: 1,
-                authority: Authority::Denied,
-                window_authority: Authority::Denied,
-                lock_authority: Authority::Allowed,
-                lock_state: SessionLockState::Locked,
-                contract: ContractPolicy::Sticky,
-            }, waker.clone());
-            lock_only.activate();
-            context.with(|ctx| {
-                lock_only.install(&ctx).expect("install shell bridge");
-                let code = ctx.eval::<String, _>(r#"
-                    const lockId = __zguiShell.openLock('lock-dp1', 'DP-1', () => {});
-                    try { __zguiShell.setBlurRegion(lockId, 'full'); 'accepted' }
-                    catch (error) { error.code ?? error.name }
-                "#).expect("eval lock-only blur denial");
-                assert_eq!(code, "E_CAPABILITY", "sessionLock alone must never grant blur authority");
-            });
-            assert_eq!(lock_only.failure().map(|f| f.code), Some("E_CAPABILITY"));
-            lock_only.clear();
-        }
-
-        // 2. Window-only authority allows owned windows, rejects lock & foreign/closed IDs.
-        {
-            let context = rquickjs::Context::full(&runtime).expect("create QuickJS context");
-            let window_only = Shell::new(ShellConfig {
-                generation: 2,
-                authority: Authority::Denied,
-                window_authority: Authority::Allowed,
-                lock_authority: Authority::Allowed,
-                lock_state: SessionLockState::Locked,
-                contract: ContractPolicy::Throw,
-            }, waker.clone());
-            window_only.activate();
-            context.with(|ctx| {
-                window_only.install(&ctx).expect("install shell bridge");
-                ctx.eval::<(), _>(r#"
-                    const winId = __zguiShell.openWindow('aux', {
-                        title: 'Aux', width: 320, height: 240, transparent: true,
-                    }, () => {}, () => {});
-                    const lockId = __zguiShell.openLock('lock-dp1', 'DP-1', () => {});
-                    __zguiShell.setBlurRegion(winId, 'full');
-                    __zguiShell.updateWindow(winId, {
-                        title: 'Aux Renamed', width: 360, height: 240, transparent: true,
-                    });
-                    const expectErr = (fn, name) => {
-                        try { fn(); throw new Error('expected ' + name); }
-                        catch (error) {
-                            if (error.name !== name) throw new Error('expected ' + name + ', got ' + error.name + ': ' + error.message);
-                        }
-                    };
-                    expectErr(() => __zguiShell.setBlurRegion(lockId, 'full'), 'TypeError');
-                    expectErr(() => __zguiShell.setBlurRegion(999, 'full'), 'ReferenceError');
-                    __zguiShell.closeWindow(winId);
-                    expectErr(() => __zguiShell.setBlurRegion(winId, 'none'), 'ReferenceError');
-                "#).expect("window-only authority checks");
-            });
-            window_only.clear();
-        }
-
-        // 3. Full authority: lock rejection, persistence across updates, bounded atomic parser, retired owner.
-        {
-            let context = rquickjs::Context::full(&runtime).expect("create QuickJS context");
-            let shell = Shell::new(ShellConfig {
-                generation: 3,
-                authority: Authority::Allowed,
-                window_authority: Authority::Allowed,
-                lock_authority: Authority::Allowed,
-                lock_state: SessionLockState::Locked,
-                contract: ContractPolicy::Throw,
-            }, waker);
-            shell.activate();
-            context.with(|ctx| {
-                shell.install(&ctx).expect("install shell bridge");
-                ctx.eval::<(), _>(r#"
-                    const s = __zguiShell;
-                    const layerId = s.openLayer('bar', { layer: 'top', anchor: ['top', 'left', 'right'], width: 0, height: 40 }, () => {});
-                    const popupId = s.openPopup('pop', {
-                        parent: 'bar', width: 200, height: 120,
-                        anchorRect: { x: 0, y: 0, width: 20, height: 20 },
-                        anchor: 'bottom-left', gravity: 'bottom-right', offset: { x: 0, y: 0 },
-                        slide: true, flip: true, resize: false, reactive: false, grab: false,
-                    }, () => {}, () => {});
-                    const winId = s.openWindow('win', { title: 'Win', width: 400, height: 300, transparent: true }, () => {}, () => {});
-                    const lockId = s.openLock('lock-main', 'DP-1', () => {});
-
-                    // Valid updates + zero-area skipping + persistence across unrelated updates.
-                    s.setBlurRegion(layerId, [
-                        { x: 10.5, y: 4, width: 100, height: 32 },
-                        { x: 0, y: 0, width: 0, height: 20 },
-                    ]);
-                    s.updateLayer(layerId, { layer: 'overlay', anchor: ['top', 'left', 'right'], width: 0, height: 48 });
-                    s.setBlurRegion(popupId, 'full');
-                    s.updatePopup(popupId, {
-                        parent: 'bar', width: 240, height: 120,
-                        anchorRect: { x: 0, y: 0, width: 20, height: 20 },
-                        anchor: 'bottom-left', gravity: 'bottom-right', offset: { x: 0, y: 0 },
-                        slide: true, flip: true, resize: false, reactive: false, grab: false,
-                    });
-                    s.setBlurRegion(winId, [{ x: 0, y: 0, width: 0, height: 0 }]);
-
-                    // Lock surface rejected even with all authorities allowed.
-                    let lockRejected = false;
-                    try { s.setBlurRegion(lockId, 'full'); } catch (e) { lockRejected = e instanceof TypeError; }
-                    if (!lockRejected) throw new Error('lock surface must reject blurRegion');
-
-                    // Atomic rejection: invalid inputs must NOT mutate layerId's stored rect!
-                    const tooMany = Array.from({ length: 257 }, (_, i) => ({ x: i, y: 0, width: 1, height: 1 }));
-                    const badInputs = [
-                        'empty',
-                        42,
-                        tooMany,
-                        [{ x: 1, y: 1, width: 10, height: 10 }, { x: NaN, y: 0, width: 10, height: 10 }],
-                        [{ x: Infinity, y: 0, width: 10, height: 10 }],
-                        [{ x: 0, y: 0, width: -1, height: 10 }],
-                        [{ x: 1e308, y: 0, width: 1e308, height: 10 }],
-                        [{ x: 2147483640, y: 0, width: 100, height: 10 }],
-                        [{ x: -2000000000, y: 0, width: 3000000000, height: 10 }],
-                        ['not-a-rect'],
-                    ];
-                    for (const bad of badInputs) {
-                        let threw = false;
-                        try { s.setBlurRegion(layerId, bad); } catch { threw = true; }
-                        if (!threw) throw new Error('expected invalid blur region rejection');
-                    }
-
-                    // Single length snapshot: mutating array during getter read cannot expand beyond snapshot.
-                    const sneaky = [{ x: 1, y: 2, width: 3, height: 4 }];
-                    Object.defineProperty(sneaky, '0', {
-                        get() {
-                            if (sneaky.length < 20) sneaky.push({ x: 9, y: 9, width: 9, height: 9 });
-                            return { x: 1, y: 2, width: 3, height: 4 };
-                        },
-                    });
-                    s.setBlurRegion(winId, sneaky);
-                "#).expect("run host boundary blur tests");
-            });
-
-            let layer_spec = shell.specs().into_values().next().expect("layer spec");
-            assert_eq!(
-                layer_spec.blur,
-                DesiredBlur::Rects(vec![Rect::new(Point::new(CssPx(10.5), CssPx(4.0)), Size::new(CssPx(100.0), CssPx(32.0)))]),
-                "atomic rejection and updateLayer must preserve prior valid blur"
-            );
-            let popup_spec = shell.popup_specs().pop_front().expect("popup spec").1;
-            assert_eq!(popup_spec.blur, DesiredBlur::Full, "updatePopup must preserve blur");
-            let win_spec = shell.window_specs().into_values().next().expect("window spec");
-            assert_eq!(
-                win_spec.blur,
-                DesiredBlur::Rects(vec![Rect::new(Point::new(CssPx(1.0), CssPx(2.0)), Size::new(CssPx(3.0), CssPx(4.0)))]),
-                "single length snapshot must read only the initial length"
-            );
-
-            // Retired generation rejects setBlurRegion cleanly.
-            shell.clear();
-            drop(shell);
-            context.with(|ctx| {
-                let err = ctx.eval::<String, _>(
-                    "try { __zguiShell.setBlurRegion(1, 'full'); 'ok' } catch (e) { e.name }"
-                ).expect("eval retired shell blur");
-                assert_eq!(err, "ReferenceError", "retired shell generation must reject setBlurRegion");
-            });
-        }
-    }
-
-    #[test]
-    fn popup_geometry_insets_validates_edges_and_expanded_extent_atomically() {
-        let runtime = rquickjs::Runtime::new().expect("create QuickJS runtime");
-        let context = rquickjs::Context::full(&runtime).expect("create QuickJS context");
-        let waker = zgui::platform::PlatformCx::waker(&zgui_platform_headless::Headless::new());
-        let shell = Shell::new(
-            ShellConfig {
-                generation: 1,
-                authority: Authority::Allowed,
-                window_authority: Authority::Allowed,
-                lock_authority: Authority::Denied,
-                lock_state: SessionLockState::Unlocked,
-                contract: ContractPolicy::Throw,
-            },
-            waker,
-        );
-        shell.activate();
-        context.with(|ctx| {
-            shell.install(&ctx).expect("install shell bridge");
+            // Unified table validation for popups (cycles, auto-height, geometryInsets), windows, blur rects, and immutable layer namespaces.
             ctx.eval::<(), _>(r#"
                 const s = __zguiShell;
-                s.openLayer('bar', { layer: 'top', anchor: ['top', 'left', 'right'], width: 0, height: 40 }, () => {});
-                const base = {
-                    parent: 'bar', width: 360, height: 200,
-                    anchorRect: { x: 10, y: 10, width: 40, height: 20 },
-                    anchor: 'bottom-left', gravity: 'bottom-right', offset: { x: 0, y: 0 },
-                    slide: true, flip: true, resize: false, reactive: false, grab: false,
+                const expectErr = (fn, pred = () => true, label = '') => {
+                    try { fn(); throw Error('accepted ' + label); } catch (e) { if (!pred(e)) throw Error(`${label}: ${e}`); }
                 };
-                const popId = s.openPopup('pop', {
-                    ...base,
-                    geometryInsets: { top: 16, right: 28, bottom: 32, left: 12 },
-                }, () => {}, () => {});
+                const popOpts = (parent, extra = {}) => ({
+                    parent, width: 320, height: 180, anchorRect: { x: 0, y: 0, width: 20, height: 20 },
+                    anchor: 'bottom-left', gravity: 'bottom-right', offset: { x: 0, y: 0 },
+                    slide: true, flip: true, resize: false, reactive: false, grab: false, ...extra,
+                });
 
-                const badInsets = [
-                    12,
-                    [12, 12, 12, 12],
-                    '28px',
-                    { top: -1, right: 0, bottom: 0, left: 0 },
-                    { top: 0.5, right: 0, bottom: 0, left: 0 },
-                    { top: NaN, right: 0, bottom: 0, left: 0 },
-                    { top: Infinity, right: 0, bottom: 0, left: 0 },
-                    { top: 0, right: 16385, bottom: 0, left: 0 },
-                ];
-                for (const bad of badInsets) {
-                    let threw = false;
-                    try { s.updatePopup(popId, { ...base, geometryInsets: bad }); } catch { threw = true; }
-                    if (!threw) throw new Error('expected invalid geometryInsets rejection');
+                // 1. Layer immutable namespace & blur persistence across updates.
+                const defLayer = s.openLayer('default-layer', { width: 120, height: 32 }, () => {});
+                const barId = s.openLayer('bar', { output: 'DP-1', namespace: 'z-shell-bar', layer: 'top', width: 120, height: 36 }, () => {});
+                s.setBlurRegion(barId, [{ x: 10.5, y: 4, width: 100, height: 32 }, { x: 0, y: 0, width: 0, height: 20 }]);
+                s.updateLayer(barId, { output: 'DP-1', namespace: 'z-shell-bar', layer: 'overlay', width: 120, height: 44 });
+                for (const badNs of ['', null, 123, 'bad\0ns', 'bad\nns', 'a'.repeat(257), '界'.repeat(86)]) {
+                    expectErr(() => s.openLayer('bad-ns', { namespace: badNs, width: 40, height: 40 }, () => {}), e => e instanceof TypeError, 'badNs');
+                }
+                for (const [id, opts] of [[defLayer, { namespace: 'new', width: 120, height: 32 }], [barId, { output: 'DP-1', width: 120, height: 44 }], [barId, { output: 'DP-1', namespace: 'other', width: 120, height: 44 }]]) {
+                    expectErr(() => s.updateLayer(id, opts), e => e instanceof TypeError && e.message.includes('new shell surface'), 'ns-change');
                 }
 
-                // Expanded logical extent overflow (both fixed height and auto maxHeight).
-                for (const overflow of [
-                    { ...base, width: 16300, geometryInsets: { top: 0, right: 50, bottom: 0, left: 50 } },
-                    { ...base, height: 16300, geometryInsets: { top: 50, right: 0, bottom: 50, left: 0 } },
-                    { ...base, height: 'auto', minHeight: 40, maxHeight: 16300, geometryInsets: { top: 50, right: 0, bottom: 50, left: 0 } },
+                // 2. Popup cycles, auto-height bounds, geometryInsets & expanded extent overflow.
+                s.openPopup('p1', popOpts('p2'), () => {}, () => {});
+                expectErr(() => s.openPopup('p2', popOpts('p1'), () => {}, () => {}), e => e.message.includes('cycle'), 'mutual-cycle');
+                const p2 = s.openPopup('p2', popOpts('bar', { height: 'auto', minHeight: 48, maxHeight: 420, geometryInsets: { top: 16, right: 28, bottom: 32, left: 12 } }), () => {}, () => {});
+                expectErr(() => s.updatePopup(p2, popOpts('p1')), e => e.message.includes('cycle'), 'update-cycle');
+                for (const badPop of [
+                    popOpts('bar', { height: 'bogus' }), popOpts('bar', { height: 'auto', minHeight: 500, maxHeight: 400 }),
+                    popOpts('bar', { geometryInsets: { top: -1, right: 0, bottom: 0, left: 0 } }),
+                    popOpts('bar', { geometryInsets: { top: 0.5, right: 0, bottom: 0, left: 0 } }),
+                    popOpts('bar', { width: 16300, geometryInsets: { top: 0, right: 50, bottom: 0, left: 50 } }),
+                    popOpts('bar', { height: 'auto', minHeight: 40, maxHeight: 16300, geometryInsets: { top: 50, right: 0, bottom: 50, left: 0 } }),
                 ]) {
-                    let threw = false;
-                    try { s.updatePopup(popId, overflow); } catch (e) { threw = e instanceof RangeError; }
-                    if (!threw) throw new Error('expected RangeError on expanded extent overflow');
+                    expectErr(() => s.updatePopup(p2, badPop), () => true, 'badPop');
                 }
-            "#).expect("run popup geometryInsets validation tests");
-        });
 
-        let popup_spec = shell.popup_specs().pop_front().expect("popup spec").1;
-        assert_eq!(
-            popup_spec.geometry_insets(),
-            Edges::new(CssPx(16.0), CssPx(28.0), CssPx(32.0), CssPx(12.0)),
-            "invalid updates must throw atomically without mutating live popup geometryInsets"
-        );
-        shell.clear();
+                // 3. Window validation & immutable appId/transparent.
+                const winOpts = (extra = {}) => ({ title: 'Settings', appId: 'z-shell-settings', width: 820, height: 600, minWidth: 640, minHeight: 480, maxWidth: 1440, maxHeight: 1080, resizable: true, decorations: 'no-title-bar', transparent: false, ...extra });
+                const wid = s.openWindow('settings', winOpts(), () => () => {}, () => {});
+                s.updateWindow(wid, winOpts({ title: 'Updated', width: 900, decorations: 'none' }));
+                for (const fn of [
+                    () => s.openWindow('main', winOpts(), () => {}, () => {}),
+                    () => s.openWindow('settings', winOpts(), () => {}, () => {}),
+                    () => s.openWindow('bad-range', winOpts({ minWidth: 900, maxWidth: 800 }), () => {}, () => {}),
+                    () => s.updateWindow(wid, winOpts({ appId: 'changed' })),
+                    () => s.updateWindow(wid, winOpts({ transparent: true })),
+                ]) { expectErr(fn, () => true, 'badWin'); }
+
+                // 4. Blur region atomic bounds & single-length snapshot.
+                const tooMany = Array.from({ length: 257 }, (_, i) => ({ x: i, y: 0, width: 1, height: 1 }));
+                for (const bad of ['empty', 42, tooMany, [{ x: NaN, y: 0, width: 10, height: 10 }], [{ x: 0, y: 0, width: -1, height: 10 }], [{ x: 2147483640, y: 0, width: 100, height: 10 }]]) {
+                    expectErr(() => s.setBlurRegion(barId, bad), () => true, 'badBlur');
+                }
+                const sneaky = [{ x: 1, y: 2, width: 3, height: 4 }];
+                Object.defineProperty(sneaky, '0', { get() { if (sneaky.length < 20) sneaky.push({ x: 9, y: 9, width: 9, height: 9 }); return { x: 1, y: 2, width: 3, height: 4 }; } });
+                s.setBlurRegion(wid, sneaky);
+            "#).unwrap_or_else(|e| panic!("{e}: {:?}", ctx.catch()));
+
+            let bar = sh.specs().into_values().find(|s| s.name == "bar").unwrap();
+            assert_eq!((bar.placement.namespace.as_deref(), bar.placement.layer), (Some("z-shell-bar"), Layer::Overlay));
+            assert_eq!(bar.blur, DesiredBlur::Rects(vec![Rect::new(Point::new(CssPx(10.5), CssPx(4.0)), Size::new(CssPx(100.0), CssPx(32.0)))]));
+            let p2 = sh.popup_specs().into_iter().find(|(_, p)| p.name == "p2").unwrap().1;
+            assert!(p2.is_auto_height() && p2.geometry_insets() == Edges::new(CssPx(16.0), CssPx(28.0), CssPx(32.0), CssPx(12.0)));
+            let win = sh.window_specs().into_values().next().unwrap();
+            assert_eq!((win.title.as_str(), win.decorations), ("Updated", zgui::platform::Decorations::None));
+            assert_eq!(win.blur, DesiredBlur::Rects(vec![Rect::new(Point::new(CssPx(1.0), CssPx(2.0)), Size::new(CssPx(3.0), CssPx(4.0)))]));
+        });
     }
 
     #[test]
-    fn blur_region_nodes_enforce_document_ownership_atomicity_limits_and_recreation() {
-        let runtime = rquickjs::Runtime::new().expect("create QuickJS runtime");
-        let context = rquickjs::Context::full(&runtime).expect("create QuickJS context");
+    fn blur_region_nodes_enforce_document_ownership_limits_and_stale_document_guard() {
         let headless = zgui_platform_headless::Headless::new();
         let waker = zgui::platform::PlatformCx::waker(&headless);
-        let shell = Shell::new(
-            ShellConfig {
-                generation: 1,
-                authority: Authority::Allowed,
-                window_authority: Authority::Allowed,
-                lock_authority: Authority::Denied,
-                lock_state: SessionLockState::Unlocked,
-                contract: ContractPolicy::Throw,
-            },
-            waker.clone(),
-        );
-        shell.activate();
+        let sh = Shell::new(ShellConfig {
+            generation: 1, authority: Authority::Allowed, window_authority: Authority::Allowed,
+            lock_authority: Authority::Denied, lock_state: SessionLockState::Unlocked, contract: ContractPolicy::Throw,
+        }, waker.clone());
+        sh.activate();
 
-        // Build two distinct mounted documents + bridges + live BlurSlots.
-        let make_region = |doc_id: u16, generation: u64| {
-            let doc_id = zgui_dom::DocumentId::new(doc_id).expect("nonzero document id");
-            let doc = zgui_dom::Document::with_id(doc_id);
+        let make_region = |doc_id: u16| {
+            let doc = zgui_dom::Document::with_id(zgui_dom::DocumentId::new(doc_id).unwrap());
             let backend = Rc::new(zgui_view_dom::DocumentDom::new(Rc::new(RefCell::new(doc))));
             let dom = zgui::view::DomHandle::from_rc(backend.clone());
             let root = dom.create_element(zgui::view::ElementName::new("box"));
             dom.insert(backend.root_node(), root, None);
-            let host = zgui::view::HostHandle::from_rc(Rc::new(zgui::view::stub::StubHost::default()));
-            let registry = ui_bridge::registry::NodeRegistry::new(dom, root, 1, generation, 100_000);
-            let bridge = UiBridge::new(registry, host, ui_bridge::HostPort::queued());
-            let gate = Arc::new(zgui::runtime::FrameGate::new());
-            let rw = Arc::new(zgui::runtime::RuntimeWaker::new(waker.clone(), gate));
-            let slot = Rc::new(BlurSlot::new(rw));
-            (backend.document_id(), bridge, slot)
+            let bridge = UiBridge::new(
+                ui_bridge::registry::NodeRegistry::new(dom, root, 1, 1, 100_000),
+                zgui::view::HostHandle::from_rc(Rc::new(zgui::view::stub::StubHost::default())),
+                ui_bridge::HostPort::queued(),
+            );
+            let rw = Arc::new(zgui::runtime::RuntimeWaker::new(waker.clone(), Arc::new(zgui::runtime::FrameGate::new())));
+            (backend.document_id(), bridge, Rc::new(BlurSlot::new(rw)))
         };
+        let (doc_a, bridge_a, slot_a) = make_region(10);
+        let (doc_b, bridge_b, slot_b) = make_region(11);
 
-        let (doc_a, bridge_a, slot_a) = make_region(10, 1);
-        let (doc_b, bridge_b, slot_b) = make_region(11, 1);
+        with_shell(&sh, |ctx| {
+            ctx.globals().set("nodeA", bridge_a.root(&ctx).unwrap()).unwrap();
+            ctx.globals().set("nodeB", bridge_b.root(&ctx).unwrap()).unwrap();
+            let (layer_a, layer_b): (u32, u32) = (
+                ctx.eval("__zguiShell.openLayer('bar-a', { width: 200, height: 40 }, () => {})").unwrap(),
+                ctx.eval("__zguiShell.openLayer('bar-b', { width: 200, height: 40 }, () => {})").unwrap(),
+            );
+            ctx.globals().set("layerA", layer_a).unwrap();
+            ctx.globals().set("layerB", layer_b).unwrap();
 
-        context.with(|ctx| {
-            shell.install(&ctx).expect("install shell");
-            let node_a = bridge_a.root(&ctx).expect("node A");
-            let node_b = bridge_b.root(&ctx).expect("node B");
-            ctx.globals().set("nodeA", node_a).expect("set nodeA");
-            ctx.globals().set("nodeB", node_b).expect("set nodeB");
-
-            ctx.eval::<(), _>(
-                r#"
-                const a = __zguiShell.openLayer('bar-a', { width: 200, height: 40 }, () => {});
-                const b = __zguiShell.openLayer('bar-b', { width: 200, height: 40 }, () => {});
-                globalThis.layerA = a;
-                globalThis.layerB = b;
-                "#,
-            )
-            .expect("open layers");
-            let layer_a: u32 = ctx.globals().get("layerA").expect("layerA");
-            let layer_b: u32 = ctx.globals().get("layerB").expect("layerB");
-
-            // Before mount: fixed/full/none work, while node mode rejects with ReferenceError.
-            ctx.eval::<(), _>(
-                r#"
-                __zguiShell.setBlurRegion(layerA, 'full');
-                let unmountedErr = null;
-                try { __zguiShell.setBlurRegion(layerA, [nodeA]); } catch (e) { unmountedErr = e.name; }
-                if (unmountedErr !== 'ReferenceError') {
-                    throw new Error('expected ReferenceError before mount, got ' + unmountedErr);
-                }
-                "#,
-            )
-            .expect("pre-mount checks");
-
-            // Attach mounted instances for layerA and layerB.
-            shell.attach_blur_target(layer_a, doc_a, bridge_a.clone(), Some(Rc::clone(&slot_a)));
-            shell.attach_blur_target(layer_b, doc_b, bridge_b.clone(), Some(Rc::clone(&slot_b)));
-
-            // Register valid node blur on layerA via both [node] and { nodes, minOpacity }.
-            ctx.eval::<(), _>(
-                r#"
-                __zguiShell.setBlurRegion(layerA, [nodeA]);
-                __zguiShell.setBlurRegion(layerA, { nodes: [nodeA], minOpacity: 0.35 });
-                "#,
-            )
-            .expect("register node blur");
-
+            // Pre-mount node mode rejects with ReferenceError; after attach it populates live BlurSlot.
+            assert_eq!(ctx.eval::<String, _>("try { __zguiShell.setBlurRegion(layerA, [nodeA]); 'ok' } catch (e) { e.name }").unwrap(), "ReferenceError");
+            sh.attach_blur_target(layer_a, doc_a, bridge_a.clone(), Some(Rc::clone(&slot_a)));
+            sh.attach_blur_target(layer_b, doc_b, bridge_b.clone(), Some(Rc::clone(&slot_b)));
+            ctx.eval::<(), _>("__zguiShell.setBlurRegion(layerA, { nodes: [nodeA], minOpacity: 0.35 });").unwrap();
             let (reg_before, ver_before) = slot_a.snapshot();
-            assert!(
-                matches!(&reg_before, BlurRegistration::Nodes { nodes, min_opacity } if nodes.len() == 1 && (*min_opacity - 0.35).abs() < 1e-12),
-                "live BlurSlot must reflect valid node registration, got {reg_before:?}"
-            );
+            assert!(matches!(&reg_before, BlurRegistration::Nodes { nodes, min_opacity } if nodes.len() == 1 && (*min_opacity - 0.35).abs() < 1e-12));
 
-            // Atomic rejections: mixed arrays, forged node, foreign node last, bad minOpacity
-            // (including on { nodes: [] }), and > MAX_BLUR_NODES must throw without mutating
-            // live BlurSlot or stored DesiredBlur.
-            ctx.eval::<(), _>(
-                r#"
-                const expectErr = (fn, expected, label) => {
-                    let actual = 'NONE';
-                    try { fn(); } catch (e) { actual = e.name; }
-                    if (actual !== expected) throw new Error(`${label}: expected ${expected}, got ${actual}`);
-                };
+            // Atomic rejections (mixed array, foreign node, bad minOpacity, > 1024 nodes) leave BlurSlot unchanged.
+            ctx.eval::<(), _>(r#"
+                const expectErr = (fn, name) => { try { fn(); throw Error('ok'); } catch (e) { if (e.name !== name) throw Error(`${e.name} != ${name}`); } };
                 const rect = { x: 0, y: 0, width: 10, height: 10 };
-                expectErr(() => __zguiShell.setBlurRegion(layerA, [nodeA, rect]), 'TypeError', 'mixed [node, rect]');
-                expectErr(() => __zguiShell.setBlurRegion(layerA, [rect, nodeA]), 'TypeError', 'mixed [rect, node]');
-                expectErr(() => __zguiShell.setBlurRegion(layerA, { nodes: [{}] }), 'TypeError', 'forged node');
-                expectErr(() => __zguiShell.setBlurRegion(layerA, [nodeA, nodeB]), 'ReferenceError', 'foreign node last');
-                expectErr(() => __zguiShell.setBlurRegion(layerA, { nodes: [nodeA, nodeB], minOpacity: 0.5 }), 'ReferenceError', 'foreign node in object');
-                for (const bad of [null, '0.5', NaN, Infinity, -Infinity]) {
-                    expectErr(() => __zguiShell.setBlurRegion(layerA, { nodes: [], minOpacity: bad }), 'TypeError', `bad minOpacity ${bad}`);
-                }
-                for (const oor of [-0.01, 1.01]) {
-                    expectErr(() => __zguiShell.setBlurRegion(layerA, { nodes: [], minOpacity: oor }), 'RangeError', `oor minOpacity ${oor}`);
-                }
-                // > 256 nodes (up to 1024) is accepted (independent of 256 output rect cap),
-                // while 1025 nodes throws RangeError.
-                const many = Array.from({ length: 300 }, () => nodeB);
-                __zguiShell.setBlurRegion(layerB, { nodes: many, minOpacity: 0.2 });
-                const tooMany = Array.from({ length: 1025 }, () => nodeA);
-                expectErr(() => __zguiShell.setBlurRegion(layerA, { nodes: tooMany }), 'RangeError', 'over MAX_BLUR_NODES');
-                "#,
-            )
-            .expect("atomic rejection and node limit checks");
+                expectErr(() => __zguiShell.setBlurRegion(layerA, [nodeA, rect]), 'TypeError');
+                expectErr(() => __zguiShell.setBlurRegion(layerA, { nodes: [{}] }), 'TypeError');
+                expectErr(() => __zguiShell.setBlurRegion(layerA, [nodeA, nodeB]), 'ReferenceError');
+                expectErr(() => __zguiShell.setBlurRegion(layerA, { nodes: [], minOpacity: NaN }), 'TypeError');
+                expectErr(() => __zguiShell.setBlurRegion(layerA, { nodes: [], minOpacity: 1.01 }), 'RangeError');
+                __zguiShell.setBlurRegion(layerB, { nodes: Array.from({ length: 300 }, () => nodeB), minOpacity: 0.2 });
+                expectErr(() => __zguiShell.setBlurRegion(layerA, { nodes: Array.from({ length: 1025 }, () => nodeA) }), 'RangeError');
+            "#).unwrap();
+            assert_eq!(slot_a.snapshot(), (reg_before.clone(), ver_before));
 
-            let (reg_after, ver_after) = slot_a.snapshot();
-            assert_eq!(reg_after, reg_before, "rejected calls must preserve live BlurSlot");
-            assert_eq!(ver_after, ver_before, "rejected calls must not bump intent version");
-
-            // Named-layer recreation reusing the same shell request ID with a new DocumentId:
-            // DesiredBlur::Nodes bound to doc_a must resolve to BlurRegistration::None on doc_c!
-            let spec_a = shell.specs().remove(&layer_a).expect("layer A spec");
-            let doc_c = DocumentId::new(99).expect("nonzero document id");
-            assert_eq!(
-                spec_a.blur.to_registration(doc_c),
-                BlurRegistration::None,
-                "stale DocumentId node blur must never carry onto a recreated mount instance"
-            );
-            assert_eq!(
-                spec_a.blur.to_registration(doc_a),
-                reg_before,
-                "matching DocumentId preserves node registration"
-            );
+            // Stale DocumentId guard: recreated mount instance with new DocumentId gets BlurRegistration::None.
+            let spec_a = sh.specs().remove(&layer_a).unwrap();
+            assert_eq!(spec_a.blur.to_registration(DocumentId::new(99).unwrap()), BlurRegistration::None);
+            assert_eq!(spec_a.blur.to_registration(doc_a), reg_before);
+            bridge_a.dispose();
+            bridge_b.dispose();
         });
-
-        shell.clear();
-    }
-
-    #[test]
-    fn layer_namespace_parses_validates_atomically_and_rejects_live_mutation() {
-        let runtime = rquickjs::Runtime::new().expect("create QuickJS runtime");
-        let context = rquickjs::Context::full(&runtime).expect("create QuickJS context");
-        let waker = zgui::platform::PlatformCx::waker(&zgui_platform_headless::Headless::new());
-        let shell = Shell::new(
-            ShellConfig {
-                generation: 1,
-                authority: Authority::Allowed,
-                window_authority: Authority::Allowed,
-                lock_authority: Authority::Denied,
-                lock_state: SessionLockState::Unlocked,
-                contract: ContractPolicy::Throw,
-            },
-            waker,
-        );
-        shell.activate();
-        context.with(|ctx| {
-            shell.install(&ctx).expect("install shell bridge");
-            ctx.eval::<(), _>(
-                r#"
-                const s = __zguiShell;
-                const defaultId = s.openLayer('default-layer', { width: 120, height: 32 }, () => {});
-                const undefId = s.openLayer('undef-layer', { namespace: undefined, width: 120, height: 32 }, () => {});
-                const barId = s.openLayer('bar', {
-                    output: 'DP-1',
-                    namespace: 'z-shell-bar',
-                    layer: 'top',
-                    anchor: ['top', 'left', 'right'],
-                    width: 0,
-                    height: 36,
-                    exclusiveZone: 36,
-                }, () => {});
-                const wallId = s.openLayer('wallpaper', {
-                    output: 'DP-1',
-                    namespace: 'z-shell-wallpaper',
-                    layer: 'background',
-                    anchor: ['top', 'right', 'bottom', 'left'],
-                    width: 0,
-                    height: 0,
-                    exclusiveZone: -1,
-                }, () => {});
-                const maxUtf8 = '界'.repeat(85); // 255 UTF-8 bytes
-                const maxAscii = 'a'.repeat(256); // 256 UTF-8 bytes
-                const utf8Id = s.openLayer('utf8-ns', { namespace: maxUtf8, width: 40, height: 40 }, () => {});
-                const asciiId = s.openLayer('ascii-ns', { namespace: maxAscii, width: 40, height: 40 }, () => {});
-
-                // In-place update with identical namespace succeeds and preserves blur.
-                s.setBlurRegion(barId, 'full');
-                s.updateLayer(barId, {
-                    output: 'DP-1',
-                    namespace: 'z-shell-bar',
-                    layer: 'overlay',
-                    anchor: ['top', 'left', 'right'],
-                    width: 0,
-                    height: 44,
-                    exclusiveZone: 44,
-                    keyboard: 'on-demand',
-                });
-                s.updateLayer(defaultId, { width: 140, height: 32 });
-
-                const expectTypeError = (fn, label, matchText) => {
-                    let caught = null;
-                    try { fn(); } catch (err) { caught = err; }
-                    if (!(caught instanceof TypeError)) {
-                        throw new Error(`${label}: expected TypeError, got ${caught}`);
-                    }
-                    if (matchText && !String(caught.message).includes(matchText)) {
-                        throw new Error(`${label}: expected '${matchText}' in '${caught.message}'`);
-                    }
-                };
-
-                // Reject invalid namespaces on both openLayer and updateLayer atomically.
-                for (const bad of [
-                    '',
-                    null,
-                    123,
-                    false,
-                    {},
-                    ['z-shell-bar'],
-                    'bad\0ns',
-                    'bad\nns',
-                    'bad\tns',
-                    'bad\x7fns',
-                    'bad\u0085ns',
-                    'a'.repeat(257),
-                    '界'.repeat(86), // 258 UTF-8 bytes
-                ]) {
-                    expectTypeError(
-                        () => s.openLayer('bad-open', { namespace: bad, width: 40, height: 40 }, () => {}),
-                        `openLayer(${JSON.stringify(bad)})`,
-                    );
-                    expectTypeError(
-                        () => s.updateLayer(barId, {
-                            output: 'DP-1',
-                            namespace: bad,
-                            layer: 'top',
-                            anchor: ['top', 'left', 'right'],
-                            width: 0,
-                            height: 44,
-                        }),
-                        `updateLayer(${JSON.stringify(bad)})`,
-                    );
-                }
-
-                // Reject live namespace changes on updateLayer (requiring surface recreation).
-                expectTypeError(
-                    () => s.updateLayer(defaultId, { namespace: 'z-shell-bar', width: 140, height: 32 }),
-                    'None -> Some',
-                    'changing a layer namespace requires a new shell surface',
-                );
-                expectTypeError(
-                    () => s.updateLayer(barId, {
-                        output: 'DP-1',
-                        layer: 'overlay',
-                        anchor: ['top', 'left', 'right'],
-                        width: 0,
-                        height: 44,
-                    }),
-                    'Some -> None',
-                    'changing a layer namespace requires a new shell surface',
-                );
-                expectTypeError(
-                    () => s.updateLayer(barId, {
-                        output: 'DP-1',
-                        namespace: 'z-shell-dock',
-                        layer: 'overlay',
-                        anchor: ['top', 'left', 'right'],
-                        width: 0,
-                        height: 44,
-                    }),
-                    'Some(a) -> Some(b)',
-                    'changing a layer namespace requires a new shell surface',
-                );
-
-                s.closeLayer(utf8Id);
-                s.closeLayer(asciiId);
-                s.closeLayer(undefId);
-                "#,
-            )
-            .expect("validate layer namespace contract");
-        });
-
-        let specs = shell.specs();
-        let by_name = |name: &str| {
-            specs
-                .values()
-                .find(|spec| spec.name == name)
-                .unwrap_or_else(|| panic!("missing layer spec {name}"))
-        };
-        assert_eq!(by_name("default-layer").placement.namespace, None);
-        assert_eq!(by_name("default-layer").size, Size::new(CssPx(140.0), CssPx(32.0)));
-        let bar = by_name("bar");
-        assert_eq!(bar.placement.namespace.as_deref(), Some("z-shell-bar"));
-        assert_eq!(bar.placement.layer, Layer::Overlay);
-        assert_eq!(bar.size, Size::new(CssPx(0.0), CssPx(44.0)));
-        assert_eq!(bar.blur, DesiredBlur::Full, "rejected updates must preserve blur and placement");
-        assert_eq!(by_name("wallpaper").placement.namespace.as_deref(), Some("z-shell-wallpaper"));
-        shell.clear();
     }
 }

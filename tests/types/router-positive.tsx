@@ -60,20 +60,20 @@ const routes = [
 ] as const satisfies readonly RouteDefinition[];
 
 type AppPaths = RoutePaths<typeof routes>;
+type AssertTrue<T extends true> = T;
 type AssertEqual<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 
-export type InferredPathsCheck = AssertEqual<
-  AppPaths,
-  "/" | "/docs/:docId" | "/settings/:section" | "/*"
+export type InferredPathsCheck = AssertTrue<
+  AssertEqual<AppPaths, "/" | "/docs/:docId" | "/settings/:section" | "/*">
 >;
-export type DocParamsCheck = AssertEqual<
-  ExtractRouteParams<"/docs/:docId">,
-  { readonly docId: string }
+export type DocParamsCheck = AssertTrue<
+  AssertEqual<ExtractRouteParams<"/docs/:docId">, { readonly docId: string }>
 >;
-export type WildcardParamsCheck = AssertEqual<ExtractRouteParams<"/*">, { readonly "*": string }>;
-export type StaticParamsCheck = AssertEqual<
-  ExtractRouteParams<"/">,
-  Readonly<Record<string, never>>
+export type WildcardParamsCheck = AssertTrue<
+  AssertEqual<ExtractRouteParams<"/*">, { readonly "*": string }>
+>;
+export type StaticParamsCheck = AssertTrue<
+  AssertEqual<ExtractRouteParams<"/">, Readonly<Record<string, never>>>
 >;
 
 const router: Router<AppPaths> = createRouter(routes, { initialPath: "/" });

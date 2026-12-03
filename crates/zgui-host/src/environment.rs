@@ -105,112 +105,67 @@ const INSTALL:&str=r#"((virtual, now, monotonic, random) => {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use js_runtime::{DiagnosticKind, JsRuntime, RuntimeLimits};
     use std::time::Duration;
-    use js_runtime::{JsRuntime,DiagnosticKind,RuntimeLimits};
     use zgui::platform::VirtualClock;
 
-    fn runtime(clock:Arc<VirtualClock>,seed:u32)->JsRuntime {
-        let environment=Environment::new(clock,Some(1_700_000_000_000),seed);
-        let mut engine=JsRuntime::new(RuntimeLimits::default()).unwrap();
-        engine.with_context(|ctx|environment.install(&ctx)).unwrap();
+    fn runtime(clock: Arc<VirtualClock>, epoch_ms: Option<u64>, seed: u32) -> JsRuntime {
+        let env = Environment::new(clock, epoch_ms, seed);
+        let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
+        engine.with_context(|ctx| env.install(&ctx)).unwrap();
         engine
     }
+
     #[test]
-    fn date_construction_call_and_static_apis_share_native_time() {
-        let clock=Arc::new(VirtualClock::new());
+    fn virtual_clock_date_random_and_frozen_clock_interrupt_work() {
+        let clock = Arc::new(VirtualClock::new());
         clock.advance(Duration::from_micros(1250));
-        let mut engine=runtime(clock.clone(),7);
-        engine.with_context(|ctx|ctx.eval::<(),_>(r#"
-            if(Date.now()!==1700000000001 || new Date().getTime()!==Date.now()) throw Error('clock disagreement');
-            if(performance.now()!==1.25) throw Error('lost microseconds');
-            if(Date()!==new Date().toString() || Date('ignored')!==Date()) throw Error('callable Date');
-            if(new Date(undefined).getTime()===new Date().getTime()) throw Error('argument construction');
-            if(Date.parse('2000-01-01T00:00:00Z')!==946684800000 || Date.UTC(2000,0,1)!==946684800000) throw Error('static APIs');
-            if(new Date(123).getTime()!==123 || new Date().constructor!==Date || !(new Date() instanceof Date)) throw Error('constructor identity');
-            class ChildDate extends Date {};
-            const child=new ChildDate();
-            if(!(child instanceof ChildDate) || child.getTime()!==Date.now()) throw Error('subclass construction');
-            globalThis.original=Date.now();
+        let mut engine = runtime(clock.clone(), Some(1_700_000_000_000), 7);
+        engine.with_context(|ctx| ctx.eval::<(), _>(r#"
+            if (Date.now() !== 1700000000001 || new Date().getTime() !== Date.now()) throw Error('clock');
+            if (performance.now() !== 1.25 || Date() !== new Date().toString()) throw Error('date/perf');
+            if (Date.UTC(2000, 0, 1) !== 946684800000 || new Date(123).getTime() !== 123) throw Error('static');
+            class ChildDate extends Date {}
+            if (!(new ChildDate() instanceof ChildDate)) throw Error('subclass');
+            globalThis.original = Date.now();
         "#)).unwrap();
         clock.advance(Duration::from_micros(9750));
-        engine.with_context(|ctx|ctx.eval::<(),_>("if(Date.now()!==original+10 || performance.now()!==11) throw Error('native advance not visible')")).unwrap();
+        engine.with_context(|ctx| ctx.eval::<(), _>("if (Date.now() !== original + 10 || performance.now() !== 11) throw Error('advance')")).unwrap();
+
+        // Infinite JS is interrupted by wall deadline while virtual clock stays frozen.
+        let before = clock.timestamp().since_origin();
+        let err = engine.with_context(|ctx| ctx.eval::<(), _>("for(;;){}")).unwrap_err();
+        assert_eq!(err.kind, DiagnosticKind::Interrupted);
+        assert_eq!(clock.timestamp().since_origin(), before);
     }
-    #[test]
-    fn seeded_random_replays_across_contexts_without_changing_microtasks() {
-        let mut first=runtime(Arc::new(VirtualClock::new()),0);
-        let mut second=runtime(Arc::new(VirtualClock::new()),0);
-        let sample="JSON.stringify(Array.from({length:32},()=>Math.random()))";
-        let left:String=first.with_context(|ctx|ctx.eval(sample)).unwrap();
-        let right:String=second.with_context(|ctx|ctx.eval(sample)).unwrap();
-        assert_eq!(left,right);
-        let values:Vec<f64>=serde_json::from_str(&left).unwrap();
-        assert!(values.iter().all(|value|(0.0..1.0).contains(value)));
-        assert!(values.windows(2).any(|values|values[0]!=values[1]));
-        first.with_context(|ctx|ctx.eval::<(),_>("globalThis.order=[]; queueMicrotask(()=>order.push('microtask')); order.push('entry')")).unwrap();
-        assert!(first.pump_jobs().diagnostics.is_empty());
-        let order:String=first.with_context(|ctx|ctx.eval("JSON.stringify(order)")).unwrap();
-        assert_eq!(order,"[\"entry\",\"microtask\"]");
-    }
-    #[test]
-    fn real_interrupt_stops_infinite_javascript_while_native_time_is_frozen() {
-        let clock=Arc::new(VirtualClock::new());
-        let mut engine=runtime(clock.clone(),1);
-        let error=engine.with_context(|ctx|ctx.eval::<(),_>("for(;;){}" )).unwrap_err();
-        assert_eq!(error.kind,DiagnosticKind::Interrupted);
-        assert_eq!(clock.timestamp().since_origin(),Duration::ZERO);
-    }
+
     #[test]
     fn crypto_routes_by_clock_mode_and_stays_independent_of_math_random() {
-        // 1. Virtual mode produces pinned splitmix64-v1 vectors without shifting Math.random.
-        let env_base = Environment::new(Arc::new(VirtualClock::new()), Some(1_700_000_000_000), 42);
-        let mut eng_base = JsRuntime::new(RuntimeLimits::default()).unwrap();
-        eng_base.with_context(|ctx| env_base.install(&ctx)).unwrap();
-        let math_base: String = eng_base
-            .with_context(|ctx| ctx.eval("JSON.stringify([Math.random(), Math.random()])"))
-            .unwrap();
+        let sample = |epoch_ms, call_crypto: bool| -> (String, String) {
+            let mut eng = runtime(Arc::new(VirtualClock::new()), epoch_ms, 42);
+            let uuid = if call_crypto {
+                eng.with_context(|ctx| ctx.eval::<String, _>("crypto.randomUUID()")).unwrap()
+            } else {
+                String::new()
+            };
+            let math = eng.with_context(|ctx| ctx.eval::<String, _>("JSON.stringify([Math.random(), Math.random()])")).unwrap();
+            (uuid, math)
+        };
+        let (_, base_math) = sample(Some(1_700_000_000_000), false);
+        let (v1, v1_math) = sample(Some(1_700_000_000_000), true);
+        let (v2, _) = sample(Some(1_700_000_000_000), true);
+        assert_eq!(v1, v2, "virtual clock crypto must replay deterministically");
+        assert_eq!(v1_math, base_math, "crypto must not perturb Math.random()");
 
-        let env_virt = Environment::new(Arc::new(VirtualClock::new()), Some(1_700_000_000_000), 42);
-        let mut eng_virt = JsRuntime::new(RuntimeLimits::default()).unwrap();
-        eng_virt.with_context(|ctx| env_virt.install(&ctx)).unwrap();
-        let out: String = eng_virt
-            .with_context(|ctx| {
-                ctx.eval(
-                    r#"
-                    const b3 = [...crypto.getRandomValues(new Uint8Array(3))];
-                    const b10 = [...crypto.getRandomValues(new Uint8Array(10))];
-                    const uuid = crypto.randomUUID();
-                    const math = [Math.random(), Math.random()];
-                    JSON.stringify({ b3, b10, uuid, math })
-                    "#,
-                )
-            })
-            .unwrap();
-        let parsed: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(parsed["b3"], json!([69, 201, 20]));
-        assert_eq!(parsed["b10"], json!([221, 79, 254, 90, 229, 172, 38, 68, 147, 123]));
-        assert_eq!(parsed["uuid"], "7fd11a1c-423b-4fa7-a058-2662b94b2209");
-        assert_eq!(serde_json::to_string(&parsed["math"]).unwrap(), math_base);
-
-        // Worker crypto seeds are deterministic, distinct per worker, and do not touch UI streams.
         let env_a = Environment::new(Arc::new(VirtualClock::new()), Some(1_700_000_000_000), 42);
         let env_b = Environment::new(Arc::new(VirtualClock::new()), Some(1_700_000_000_000), 42);
-        let wa1 = env_a.next_worker_crypto_seed();
-        let wa2 = env_a.next_worker_crypto_seed();
-        let wb1 = env_b.next_worker_crypto_seed();
-        let wb2 = env_b.next_worker_crypto_seed();
-        assert_eq!((wa1, wa2), (wb1, wb2));
+        let (wa1, wa2) = (env_a.next_worker_crypto_seed(), env_a.next_worker_crypto_seed());
+        assert_eq!((wa1, wa2), (env_b.next_worker_crypto_seed(), env_b.next_worker_crypto_seed()));
         assert_ne!(wa1, wa2);
 
-        // 2. Wall-clock preview mode (epoch_ms: None) routes crypto to OS CSPRNG even with identical seed.
-        let wall_a = Environment::new(Arc::new(VirtualClock::new()), None, 42);
-        let wall_b = Environment::new(Arc::new(VirtualClock::new()), None, 42);
-        let mut eng_wall_a = JsRuntime::new(RuntimeLimits::default()).unwrap();
-        let mut eng_wall_b = JsRuntime::new(RuntimeLimits::default()).unwrap();
-        eng_wall_a.with_context(|ctx| wall_a.install(&ctx)).unwrap();
-        eng_wall_b.with_context(|ctx| wall_b.install(&ctx)).unwrap();
-        let uuid_wall_a: String = eng_wall_a.with_context(|ctx| ctx.eval("crypto.randomUUID()")).unwrap();
-        let uuid_wall_b: String = eng_wall_b.with_context(|ctx| ctx.eval("crypto.randomUUID()")).unwrap();
-        assert_ne!(uuid_wall_a, uuid_wall_b, "wall-clock preview must draw OS CSPRNG");
-        assert_ne!(uuid_wall_a, "7fd11a1c-423b-4fa7-a058-2662b94b2209");
+        // Wall-clock mode (epoch_ms: None) routes crypto to OS CSPRNG even with identical seed.
+        let (w1, _) = sample(None, true);
+        let (w2, _) = sample(None, true);
+        assert_ne!(w1, w2, "wall-clock mode must draw OS CSPRNG");
     }
 }

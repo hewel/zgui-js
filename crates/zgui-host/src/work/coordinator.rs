@@ -150,11 +150,6 @@ impl ImageLedger {
         self.socket_encoded.set(PoolUsage::default());
         self.socket_raw.set(PoolUsage::default());
     }
-
-    #[cfg(test)]
-    pub(super) fn direct_total_bytes(&self) -> usize {
-        self.direct.get().total_bytes()
-    }
 }
 
 /// Linear guard passed to request settlement; refunds any unconsumed reservation on drop.

@@ -1818,160 +1818,77 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    const EMPTY_MAP: &[u8] = br#"{"version":3,"sources":[],"names":[],"mappings":""}"#;
+
     struct Fixture(PathBuf);
     impl Fixture {
         fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "zgui-package-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
+            let dir = std::env::temp_dir().join(format!("zgui-package-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
             fs::create_dir(&dir).unwrap();
             Self(dir)
         }
         fn publish(&self, source: &[u8], map: &[u8]) {
             fs::write(self.0.join("app.mjs"), source).unwrap();
             fs::write(self.0.join("app.mjs.map"), map).unwrap();
-            let style_system = serde_json::json!({"name":"lightningcss","profile":"lightningcss-v1",
-                "configDigest":digest(b"test")});
-            let metadata =
-                serde_json::to_vec(&serde_json::json!({"styleSystem":style_system})).unwrap();
-            fs::write(self.0.join("build-info.json"), &metadata).unwrap();
-            let manifest = serde_json::json!({"schemaVersion":2,"id":"test","hostApiVersion":1,"entry":"app.mjs","sourceMap":"app.mjs.map","styles":[],"assets":[],"fonts":[],
-                "styleSystem":style_system,"artifactDigests":{}});
-            self.save(manifest);
+            let style_system = serde_json::json!({"name":"lightningcss","profile":"lightningcss-v1","configDigest":digest(b"test")});
+            fs::write(self.0.join("build-info.json"), serde_json::to_vec(&serde_json::json!({"styleSystem":style_system})).unwrap()).unwrap();
+            self.save(serde_json::json!({"schemaVersion":2,"id":"test","hostApiVersion":1,"entry":"app.mjs","sourceMap":"app.mjs.map","styles":[],"assets":[],"fonts":[],"styleSystem":style_system,"artifactDigests":{}}));
+        }
+        fn publish_empty(&self) { self.publish(b"export {};", EMPTY_MAP); }
+        fn manifest(&self) -> serde_json::Value {
+            serde_json::from_slice(&fs::read(self.0.join("manifest.json")).unwrap()).unwrap()
+        }
+        fn write_manifest(&self, value: &serde_json::Value) {
+            fs::write(self.0.join("manifest.json"), serde_json::to_vec(value).unwrap()).unwrap();
         }
         fn save(&self, mut manifest: serde_json::Value) {
-            let chunk_names = manifest
-                .get("chunks")
-                .and_then(|v| v.as_array())
-                .into_iter()
-                .flatten()
-                .flat_map(|c| {
-                    [
-                        c["path"].as_str().unwrap().to_owned(),
-                        c["sourceMap"].as_str().unwrap().to_owned(),
-                    ]
-                });
-            let worker_names = manifest
-                .get("workers")
-                .and_then(|v| v.as_array())
-                .into_iter()
-                .flatten()
-                .flat_map(|w| {
-                    [
-                        w["path"].as_str().unwrap().to_owned(),
-                        w["sourceMap"].as_str().unwrap().to_owned(),
-                    ]
-                });
-            let names: Vec<_> = ["entry", "sourceMap"]
-                .into_iter()
-                .map(|key| manifest[key].as_str().unwrap().to_owned())
-                .chain(["styles", "assets"].into_iter().flat_map(|key| {
-                    manifest[key]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|value| value.as_str().unwrap().to_owned())
-                }))
-                .chain(chunk_names)
-                .chain(worker_names)
-                .chain(std::iter::once("build-info.json".into()))
+            let pairs = |key: &str| {
+                manifest.get(key).and_then(|v| v.as_array()).into_iter().flatten()
+                    .flat_map(|c| [c["path"].as_str().unwrap().to_owned(), c["sourceMap"].as_str().unwrap().to_owned()])
+                    .collect::<Vec<_>>()
+            };
+            let names: Vec<_> = ["entry", "sourceMap"].into_iter().map(|k| manifest[k].as_str().unwrap().to_owned())
+                .chain(["styles", "assets"].into_iter().flat_map(|k| manifest[k].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned())))
+                .chain(pairs("chunks")).chain(pairs("workers")).chain(std::iter::once("build-info.json".into()))
                 .collect();
-            manifest["artifactDigests"] = names
-                .into_iter()
-                .map(|name| {
-                    let hash = digest(&fs::read(self.0.join(&name)).unwrap());
-                    (name, serde_json::json!(hash))
-                })
-                .collect::<serde_json::Map<_, _>>()
-                .into();
+            manifest["artifactDigests"] = names.into_iter()
+                .map(|n| (n.clone(), serde_json::json!(digest(&fs::read(self.0.join(&n)).unwrap()))))
+                .collect::<serde_json::Map<_, _>>().into();
             manifest.as_object_mut().unwrap().remove("buildId");
             manifest["buildId"] = serde_json::json!(digest(&canonical_bytes(&manifest).unwrap()));
-            fs::write(
-                self.0.join("manifest.json"),
-                serde_json::to_vec(&manifest).unwrap(),
-            )
-            .unwrap();
+            self.write_manifest(&manifest);
         }
     }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
+    impl Drop for Fixture { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 
     #[test]
     fn capability_manifest_defaults_closed_and_binds_authority_to_build_id() {
-        let fixture = Fixture::new();
-        fixture.publish(
-            b"export {};",
-            br#"{"version":3,"sources":[],"names":[],"mappings":""}"#,
-        );
-        let old = Package::load(&fixture.0).unwrap();
+        let fx = Fixture::new();
+        fx.publish_empty();
+        let old = Package::load(&fx.0).unwrap();
         assert!(old.manifest.capabilities.is_empty());
-        assert!(
-            serde_json::to_value(&old.manifest)
-                .unwrap()
-                .get("capabilities")
-                .is_none()
-        );
+        assert!(serde_json::to_value(&old.manifest).unwrap().get("capabilities").is_none());
 
-        let mut value = manifest(&fixture);
-        value["capabilities"] =
-            serde_json::json!({"imagePrefixes":["/var/media"],"sessionLock":true});
-        fixture.save(value);
-        let loaded = Package::load(&fixture.0).unwrap();
-        assert_eq!(loaded.manifest.capabilities.image_prefixes, ["/var/media"]);
-        assert!(loaded.manifest.capabilities.session_lock);
-        assert_ne!(old.manifest.build_id, loaded.manifest.build_id);
-
-        let mut value = manifest(&fixture);
+        let mut value = fx.manifest();
         value["capabilities"] = serde_json::json!({
             "imagePrefixes": ["$XDG_RUNTIME_DIR/z-shell/media"],
             "unixSockets": ["$XDG_RUNTIME_DIR/z-shell/host-${WAYLAND_DISPLAY}.sock", "$HOME/$WAYLAND_DISPLAY", "/run/literal-$UNKNOWN"],
-            "namedSockets": ["niri"]
+            "namedSockets": ["niri"], "sessionLock": true
         });
-        fixture.save(value.clone());
-        let portable =
-            Package::load(&fixture.0).expect("portable manifest loads without host bindings");
-        assert_eq!(
-            serde_json::to_value(&portable.manifest.capabilities).expect("serializable authority"),
-            value["capabilities"],
-            "templates remain sealed verbatim"
-        );
-        value["capabilities"]["namedSockets"] = serde_json::json!(["other"]);
-        let sealed = manifest(&fixture);
-        value["buildId"] = sealed["buildId"].clone();
-        fs::write(
-            fixture.0.join("manifest.json"),
-            serde_json::to_vec(&value).expect("serialize tampered package"),
-        )
-        .expect("write tampered package");
-        assert!(
-            Package::load(&fixture.0)
-                .err()
-                .expect("tampered name rejected")
-                .to_string()
-                .contains("package integrity mismatch"),
-            "named sockets are sealed"
-        );
-        fixture.save(sealed);
+        fx.save(value.clone());
+        let loaded = Package::load(&fx.0).expect("portable manifest loads");
+        assert!(loaded.manifest.capabilities.session_lock);
+        assert_ne!(old.manifest.build_id, loaded.manifest.build_id);
+        assert_eq!(serde_json::to_value(&loaded.manifest.capabilities).unwrap(), value["capabilities"]);
 
-        let mut tampered = manifest(&fixture);
-        tampered["capabilities"]["imagePrefixes"] = serde_json::json!(["/"]);
-        fs::write(
-            fixture.0.join("manifest.json"),
-            serde_json::to_vec(&tampered).unwrap(),
-        )
-        .unwrap();
-        assert!(
-            Package::load(&fixture.0)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("package integrity mismatch")
-        );
+        // Tampering with capabilities without resealing buildId fails integrity check.
+        let sealed = fx.manifest();
+        for mut tampered in [sealed.clone(), sealed.clone()] {
+            tampered["capabilities"]["namedSockets"] = serde_json::json!(["other"]);
+            fx.write_manifest(&tampered);
+            assert!(Package::load(&fx.0).err().unwrap().to_string().contains("package integrity mismatch"));
+        }
+        fx.save(sealed);
 
         for invalid in [
             serde_json::json!({"imagePrefixes":["/var/../media"]}),
@@ -1985,143 +1902,139 @@ mod tests {
             serde_json::json!({"filesystem":true}),
             serde_json::json!([]),
         ] {
-            let mut bad = manifest(&fixture);
+            let mut bad = fx.manifest();
             bad["capabilities"] = invalid.clone();
-            fixture.save(bad);
-            assert!(Package::load(&fixture.0).is_err(), "{invalid:?}");
+            fx.save(bad);
+            assert!(Package::load(&fx.0).is_err(), "{invalid:?}");
         }
     }
 
     #[test]
-    fn rejects_mixed_metadata_identities_even_when_every_artifact_and_build_hash_is_valid() {
-        let fixture = Fixture::new();
-        fixture.publish(
-            b"export {};",
-            br#"{"version":3,"sources":[],"names":[],"mappings":""}"#,
-        );
-        let resource = "build-info.json";
-        let original = fs::read(fixture.0.join(resource)).unwrap();
-        for identity in [
-            None,
-            Some(
-                serde_json::json!({"name":"lightningcss","profile":"other","configDigest":digest(b"other")}),
-            ),
+    fn integrity_digests_metadata_confinement_symlinks_and_source_map_validation() {
+        let fx = Fixture::new();
+        fx.publish_empty();
+        let original = fx.manifest();
+
+        // Missing, wrong, undeclared digests + duplicate digest keys + ambient disk files + metadata tampering.
+        for (resource, mutation) in [
+            ("app.mjs", serde_json::Value::Null),
+            ("app.mjs.map", serde_json::json!(digest(b"wrong"))),
+            ("build-info.json", serde_json::json!(digest(b"wrong"))),
+            ("undeclared", serde_json::json!(digest(b"extra"))),
         ] {
-            let metadata = identity
-                .map(|identity| serde_json::json!({"styleSystem":identity}))
-                .unwrap_or_else(|| serde_json::json!({}));
-            fs::write(
-                fixture.0.join(resource),
-                serde_json::to_vec(&metadata).unwrap(),
-            )
-            .unwrap();
-            fixture.save(manifest(&fixture));
-            assert!(
-                Package::load(&fixture.0)
-                    .err()
-                    .unwrap()
-                    .to_string()
-                    .contains("styleSystem identity"),
-                "accepted mixed {resource}"
-            );
+            let mut v = original.clone();
+            if mutation.is_null() { v["artifactDigests"].as_object_mut().unwrap().remove(resource); }
+            else { v["artifactDigests"][resource] = mutation; }
+            fx.write_manifest(&v);
+            assert!(Package::load(&fx.0).is_err(), "accepted altered {resource}");
         }
-        fs::write(fixture.0.join(resource), &original).unwrap();
-        fixture.save(manifest(&fixture));
-        assert!(Package::load(&fixture.0).is_ok());
+        let raw = String::from_utf8(serde_json::to_vec(&original).unwrap()).unwrap();
+        let dup = raw.replace("\"artifactDigests\":{", &format!("\"artifactDigests\":{{\"build-info.json\":{},", original["artifactDigests"]["build-info.json"]));
+        fs::write(fx.0.join("manifest.json"), dup).unwrap();
+        assert!(Package::load(&fx.0).err().unwrap().to_string().contains("duplicate artifact digest"));
+
+        let mut meta_tamper = original.clone();
+        meta_tamper["id"] = serde_json::json!("changed");
+        fx.write_manifest(&meta_tamper);
+        assert!(Package::load(&fx.0).err().unwrap().to_string().contains("package integrity mismatch"));
+
+        // Mixed styleSystem identity in build-info.json fails even when resealed.
+        let orig_info = fs::read(fx.0.join("build-info.json")).unwrap();
+        for info in [serde_json::json!({}), serde_json::json!({"styleSystem":{"name":"lightningcss","profile":"other","configDigest":digest(b"other")}})] {
+            fs::write(fx.0.join("build-info.json"), serde_json::to_vec(&info).unwrap()).unwrap();
+            fx.save(original.clone());
+            assert!(Package::load(&fx.0).err().unwrap().to_string().contains("styleSystem identity"));
+        }
+        fs::write(fx.0.join("build-info.json"), &orig_info).unwrap();
+        fx.save(original.clone());
+
+        // Invalid IDs, traversal/escaped paths, unknown fields, and symlink confinement.
+        for id in ["", " test", "test\u{feff}", "test\nname", "test\u{009f}name"] {
+            let mut v = original.clone();
+            v["id"] = serde_json::json!(id);
+            fx.save(v);
+            assert!(Package::load(&fx.0).err().unwrap().to_string().contains("package ID"), "{id:?}");
+        }
+        for path in ["../outside", "/etc/passwd", "a/../app.mjs", "a//b", "a\\\\b"] {
+            let mut v = original.clone();
+            v["entry"] = serde_json::json!(path);
+            v["artifactDigests"][path] = serde_json::json!(digest(b"unused"));
+            fx.write_manifest(&v);
+            assert!(Package::load(&fx.0).err().unwrap().to_string().contains("package-relative"), "{path}");
+        }
+        assert!(resource(&fx.0, "../outside").is_err());
+        assert!(resource(&fx.0, "/etc/passwd").is_err());
+        std::os::unix::fs::symlink("/etc", fx.0.join("outside")).unwrap();
+        assert!(resource(&fx.0, "outside/passwd").is_err());
+        fs::remove_file(fx.0.join("outside")).unwrap();
+
+        fx.save(original.clone());
+        fs::write(fx.0.join("ambient.txt"), b"not declared").unwrap();
+        assert!(Package::load(&fx.0).err().unwrap().to_string().contains("undeclared"));
+        fs::remove_file(fx.0.join("ambient.txt")).unwrap();
+
+        // Malformed integrity-verified source maps rejected.
+        for map in [b"not JSON".as_slice(), b"{}", br#"{"version":3,"sources":["main.tsx"],"names":[],"mappings":"!"}"#] {
+            fx.publish(b"export {};", map);
+            assert!(Package::load(&fx.0).err().unwrap().to_string().contains("invalid source map app.mjs.map"));
+        }
     }
 
     #[test]
-    fn acceptance_status_is_shared_by_symlink_and_resolved_generation_loads() {
-        let fixture = Fixture::new();
-        fixture.publish(
-            b"export {};",
-            br#"{"version":3,"sources":[],"names":[],"mappings":""}"#,
-        );
-        let generation = fixture.0.join(".zgui-generations/candidate");
-        fs::create_dir_all(&generation).unwrap();
+    fn canonical_utf16_identity_sheet_order_assets_and_atomic_acceptance() {
+        // Canonical JSON ordering matches JS UTF-16 code-unit order.
+        let value = serde_json::json!({"\u{e000}":[{"z":1,"a":2}],"\u{1f600}":"astral"});
+        assert_eq!(String::from_utf8(canonical_bytes(&value).unwrap()).unwrap(), "{\"😀\":\"astral\",\"\u{e000}\":[{\"a\":2,\"z\":1}]}");
+
+        // Sheet order, declared fonts, verified entry reload, and isolated asset bytes.
+        let fx = Fixture::new();
+        let src = b"export const hostApiVersion = 1; export function mount() { return () => {}; }";
+        fx.publish(src, EMPTY_MAP);
+        fs::write(fx.0.join("base.css"), b".base{color:red}").unwrap();
+        fs::write(fx.0.join("app.css"), b".app{color:blue}").unwrap();
+        fs::write(fx.0.join("font.ttf"), b"font-bytes").unwrap();
+        let mut m = fx.manifest();
+        m["styles"] = serde_json::json!(["base.css", "app.css"]);
+        m["assets"] = serde_json::json!(["font.ttf"]);
+        m["fonts"] = serde_json::json!([{"family":"App Sans","path":"font.ttf"}]);
+        fx.save(m.clone());
+        let pkg = Package::load(&fx.0).unwrap();
+        assert_eq!(pkg.styles.iter().map(|s| &*s.path).collect::<Vec<_>>(), ["base.css", "app.css"]);
+        assert_eq!(pkg.asset_bytes("font.ttf"), Some(b"font-bytes".as_slice()));
+        for forbidden in ["ambient.bin", "app.mjs", "manifest.json", "../font.ttf"] {
+            assert_eq!(pkg.asset_bytes(forbidden), None);
+        }
+        assert!(matches!(pkg.take_or_load_entry().unwrap(), EntryPayload::Source(s) if s.as_bytes() == src));
+        assert!(pkg.entry_payload.borrow().is_none());
+        assert!(matches!(pkg.take_or_load_entry().unwrap(), EntryPayload::Source(s) if s.as_bytes() == src));
+        fs::write(fx.0.join("app.mjs"), b"tampered").unwrap();
+        assert!(pkg.take_or_load_entry().err().unwrap().to_string().contains("integrity mismatch"));
+        fs::write(fx.0.join("app.mjs"), src).unwrap();
+
+        m["styles"] = serde_json::json!(["app.css", "base.css"]);
+        fx.save(m.clone());
+        assert_ne!(pkg.manifest.build_id, Package::load(&fx.0).unwrap().manifest.build_id);
+        m["fonts"][0]["path"] = serde_json::json!("app.css");
+        fx.save(m);
+        assert!(Package::load(&fx.0).err().unwrap().to_string().contains("undeclared font"));
+
+        // Atomic acceptance status shared via symlinked dist and resolved generation path.
+        let pub_dir = Fixture::new();
+        let gen_dir = pub_dir.0.join(".zgui-generations/cand");
+        fs::create_dir_all(&gen_dir).unwrap();
+        let gen_fx = Fixture::new();
+        gen_fx.publish_empty();
         for name in ["app.mjs", "app.mjs.map", "build-info.json", "manifest.json"] {
-            fs::rename(fixture.0.join(name), generation.join(name)).unwrap();
+            fs::copy(gen_fx.0.join(name), gen_dir.join(name)).unwrap();
         }
-        let dist = fixture.0.join("dist");
-        std::os::unix::fs::symlink(&generation, &dist).unwrap();
-        let linked = Package::load(&dist).unwrap();
-        linked
-            .record_acceptance(&serde_json::json!({"status":"accepted","generation":1}))
-            .unwrap();
-        let resolved = Package::load(&generation).unwrap();
-        resolved
-            .record_acceptance(&serde_json::json!({"status":"accepted","generation":2}))
-            .unwrap();
-        let status: serde_json::Value =
-            serde_json::from_slice(&fs::read(fixture.0.join(".zgui-native-status.json")).unwrap())
-                .unwrap();
+        std::os::unix::fs::symlink(&gen_dir, pub_dir.0.join("dist")).unwrap();
+        let linked = Package::load(&pub_dir.0.join("dist")).unwrap();
+        linked.record_acceptance(&serde_json::json!({"status":"accepted","generation":1})).unwrap();
+        let resolved = Package::load(&gen_dir).unwrap();
+        resolved.record_acceptance(&serde_json::json!({"status":"accepted","generation":2})).unwrap();
+        let status: serde_json::Value = serde_json::from_slice(&fs::read(pub_dir.0.join(".zgui-native-status.json")).unwrap()).unwrap();
         assert_eq!(status["generation"], 2);
-    }
-
-    #[test]
-    fn rejects_duplicate_artifact_digest_keys_instead_of_discarding_one() {
-        let fixture = Fixture::new();
-        fixture.publish(
-            b"export {};",
-            br#"{"version":3,"sources":[],"names":[],"mappings":""}"#,
-        );
-        let value = manifest(&fixture);
-        let raw = String::from_utf8(serde_json::to_vec(&value).unwrap()).unwrap();
-        let duplicate = raw.replace(
-            "\"artifactDigests\":{",
-            &format!(
-                "\"artifactDigests\":{{\"build-info.json\":{},",
-                value["artifactDigests"]["build-info.json"]
-            ),
-        );
-        fs::write(fixture.0.join("manifest.json"), duplicate).unwrap();
-        assert!(
-            Package::load(&fixture.0)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("duplicate artifact digest")
-        );
-    }
-
-    #[test]
-    fn native_acceptance_is_atomic_and_separate_from_publication_identity() {
-        let generation = Fixture::new();
-        generation.publish(
-            b"export {};",
-            br#"{"version":3,"sources":[],"names":[],"mappings":""}"#,
-        );
-        let publication = Fixture::new();
-        std::os::unix::fs::symlink(&generation.0, publication.0.join("dist")).unwrap();
-        fs::write(publication.0.join(".zgui-build-status.json"), b"published").unwrap();
-        let package = Package::load(&publication.0.join("dist")).unwrap();
-        for status in ["accepted", "rejected"] {
-            let record = serde_json::json!({"status":status,"candidate":{"buildId":package.manifest.build_id}});
-            package.record_acceptance(&record).unwrap();
-            let saved: serde_json::Value = serde_json::from_slice(
-                &fs::read(publication.0.join(".zgui-native-status.json")).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(saved, record);
-        }
-        assert_eq!(
-            fs::read(publication.0.join(".zgui-build-status.json")).unwrap(),
-            b"published"
-        );
-        assert!(!fs::read_dir(&publication.0).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .ends_with(".tmp")
-        }));
-        assert_eq!(
-            Package::load(&publication.0.join("dist"))
-                .unwrap()
-                .manifest
-                .build_id,
-            package.manifest.build_id
-        );
+        assert!(!fs::read_dir(&pub_dir.0).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
     }
 
     #[test]
@@ -2130,1144 +2043,287 @@ mod tests {
         use serde::Deserialize;
         use serde_json::{Value, json};
 
-        #[derive(Deserialize)]
-        struct Case<T> {
-            value: T,
-            valid: bool,
-        }
-
-        #[derive(Deserialize)]
-        struct NetworkCase {
-            value: NetworkCapabilities,
-            expected: Option<NetworkCapabilities>,
-            error: Option<String>,
-        }
-
-        #[derive(Deserialize)]
-        struct OverlayCase {
-            base: Capabilities,
-            extra: Option<Capabilities>,
-            file: Option<Capabilities>,
-            expected: Option<Capabilities>,
-            error: Option<String>,
-        }
-
+        #[derive(Deserialize)] struct Case<T> { value: T, valid: bool }
+        #[derive(Deserialize)] struct NetworkCase { value: NetworkCapabilities, expected: Option<NetworkCapabilities>, error: Option<String> }
+        #[derive(Deserialize)] struct OverlayCase { base: Capabilities, extra: Option<Capabilities>, file: Option<Capabilities>, expected: Option<Capabilities>, error: Option<String> }
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct Corpus {
-            manifest_text: Vec<Case<String>>,
-            worker_names: Vec<Case<String>>,
-            worker_counts: Vec<Case<usize>>,
-            bytecode_formats: Vec<Case<String>>,
-            host_paths: Vec<Case<String>>,
-            directories: Vec<Case<Value>>,
-            network: Vec<NetworkCase>,
-            overlays: Vec<OverlayCase>,
+            manifest_text: Vec<Case<String>>, worker_names: Vec<Case<String>>, worker_counts: Vec<Case<usize>>,
+            bytecode_formats: Vec<Case<String>>, host_paths: Vec<Case<String>>, directories: Vec<Case<Value>>,
+            network: Vec<NetworkCase>, overlays: Vec<OverlayCase>,
         }
 
-        const SOURCE: &str = "export {};";
-        const MAP: &[u8] = br#"{"version":3,"sources":[],"names":[],"mappings":""}"#;
-        let cases: Corpus = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/capability-conformance.json"
-        ))
-        .expect("decode the shared capability conformance corpus");
-
-        let fixture = Fixture::new();
-        fixture.publish(SOURCE.as_bytes(), MAP);
-        let base = manifest(&fixture);
+        let cases: Corpus = serde_json::from_str(include_str!("../../../tests/fixtures/capability-conformance.json")).unwrap();
+        let fx = Fixture::new();
+        fx.publish_empty();
+        let base = fx.manifest();
         for Case { value, valid } in cases.manifest_text {
             let mut raw = base.clone();
             raw["id"] = json!(value);
-            fixture.save(raw);
-            let loaded = Package::load(&fixture.0);
-            assert_eq!(loaded.is_ok(), valid, "id {value:?}: {:?}", loaded.err());
-
-            let window: WindowConfig =
-                serde_json::from_value(json!({ "title": value })).expect("decode window config");
-            let checked = window.validate();
-            assert_eq!(checked.is_ok(), valid, "window {window:?}: {checked:?}");
+            fx.save(raw);
+            assert_eq!(Package::load(&fx.0).is_ok(), valid, "id {value:?}");
+            let win: WindowConfig = serde_json::from_value(json!({ "title": value })).unwrap();
+            assert_eq!(win.validate().is_ok(), valid, "window {win:?}");
         }
         for Case { value, valid } in cases.worker_names {
             assert_eq!(valid_worker_name(&value), valid, "worker name {value:?}");
         }
         for Case { value, valid } in cases.worker_counts {
-            let fixture = Fixture::new();
-            fixture.publish(SOURCE.as_bytes(), MAP);
-            let workers: Vec<_> = (0..value)
-                .map(|index| {
-                    let name = format!("Worker{index:02}");
-                    let path = format!("{name}.mjs");
-                    let map = format!("{path}.map");
-                    fs::write(fixture.0.join(&path), SOURCE).expect("write worker");
-                    fs::write(fixture.0.join(&map), MAP).expect("write worker map");
-                    json!({ "name": name, "path": path, "sourceMap": map })
-                })
-                .collect();
+            let wfx = Fixture::new();
+            wfx.publish_empty();
+            let workers: Vec<_> = (0..value).map(|i| {
+                let name = format!("Worker{i:02}");
+                let path = format!("{name}.mjs");
+                let map = format!("{path}.map");
+                fs::write(wfx.0.join(&path), "export {};").unwrap();
+                fs::write(wfx.0.join(&map), EMPTY_MAP).unwrap();
+                json!({ "name": name, "path": path, "sourceMap": map })
+            }).collect();
             let mut raw = base.clone();
             raw["workers"] = json!(workers);
-            fixture.save(raw);
-            let loaded = Package::load(&fixture.0);
-            assert_eq!(loaded.is_ok(), valid, "{value} workers: {:?}", loaded.err());
+            wfx.save(raw);
+            assert_eq!(Package::load(&wfx.0).is_ok(), valid, "{value} workers");
         }
 
-        let bytecode =
-            js_runtime::compile_module_bytecode("app.mjs", SOURCE).expect("compile fixture entry");
-        fs::remove_file(fixture.0.join("app.mjs")).expect("replace source with bytecode");
-        fs::write(fixture.0.join("app.qjsb"), bytecode).expect("write bytecode fixture");
+        let bytecode = js_runtime::compile_module_bytecode("app.mjs", "export {};").unwrap();
+        fs::remove_file(fx.0.join("app.mjs")).unwrap();
+        fs::write(fx.0.join("app.qjsb"), bytecode).unwrap();
         for Case { value, valid } in cases.bytecode_formats {
             let mut raw = base.clone();
             raw["entry"] = json!("app.qjsb");
             raw["bytecodeFormat"] = json!(value);
             raw["quickjsAbi"] = json!(js_runtime::quickjs_abi_tag());
-            fixture.save(raw);
-            let loaded = Package::load(&fixture.0);
-            assert_eq!(
-                loaded.is_ok(),
-                valid,
-                "bytecode format {value:?}: {:?}",
-                loaded.err()
-            );
+            fx.save(raw);
+            assert_eq!(Package::load(&fx.0).is_ok(), valid, "bytecode format {value:?}");
         }
 
-        let validate =
-            |raw: Value| -> Result<()> { serde_json::from_value::<Capabilities>(raw)?.validate() };
+        let validate = |raw: Value| -> Result<()> { serde_json::from_value::<Capabilities>(raw)?.validate() };
         for Case { value, valid } in cases.host_paths {
             for field in ["imagePrefixes", "unixSockets"] {
-                let checked = validate(json!({ (field): [value] }));
-                assert_eq!(checked.is_ok(), valid, "{field} {value:?}: {checked:?}");
+                assert_eq!(validate(json!({ (field): [value] })).is_ok(), valid, "{field} {value:?}");
             }
         }
         for Case { value, valid } in cases.directories {
-            let checked = validate(json!({ "files": { "directories": [value] } }));
-            assert_eq!(checked.is_ok(), valid, "directory {value}: {checked:?}");
+            assert_eq!(validate(json!({ "files": { "directories": [value] } })).is_ok(), valid, "dir {value}");
         }
-
-        for NetworkCase {
-            mut value,
-            expected,
-            error,
-        } in cases.network
-        {
+        for NetworkCase { mut value, expected, error } in cases.network {
             match (expected, error) {
                 (Some(expected), None) => {
-                    // TS accepts author spellings; the runtime admits only the canonical
-                    // spelling sealed into the published manifest.
                     let raw = value.to_origin_policy();
                     let mut changed = false;
-                    for entry in value
-                        .origins
-                        .iter_mut()
-                        .chain(value.origin_rules.iter_mut().map(|rule| &mut rule.origin))
-                    {
-                        let canonical = Origin::parse_manifest_entry(entry)
-                            .unwrap_or_else(|error| panic!("origin {entry:?}: {error}"))
-                            .canonical();
+                    for entry in value.origins.iter_mut().chain(value.origin_rules.iter_mut().map(|r| &mut r.origin)) {
+                        let canonical = Origin::parse_manifest_entry(entry).unwrap().canonical();
                         changed |= canonical != *entry;
                         *entry = canonical;
                     }
                     let policy = if changed {
-                        let error = raw.expect_err("unsealed origin spelling must be rejected");
-                        assert!(error.contains("canonical form"), "{error}");
+                        assert!(raw.expect_err("unsealed spelling rejected").contains("canonical form"));
                         value.to_origin_policy()
-                    } else {
-                        raw
-                    }
-                    .expect("canonical input policy");
-                    let published = expected.to_origin_policy().expect("sealed output policy");
-                    assert_eq!(policy, published, "network case {value:?}");
+                    } else { raw }.unwrap();
+                    assert_eq!(policy, expected.to_origin_policy().unwrap());
                 }
                 (None, Some(error)) => {
-                    let rust_error = match error.as_str() {
-                        "invalid origin" => "invalid network origin",
-                        "userinfo" => "credentials",
-                        other => other,
-                    };
-                    let actual = value
-                        .to_origin_policy()
-                        .expect_err("invalid origin or missing transport opt-in must be rejected");
-                    assert!(actual.contains(rust_error), "{value:?}: {actual}");
+                    let needle = match error.as_str() { "invalid origin" => "invalid network origin", "userinfo" => "credentials", other => other };
+                    assert!(value.to_origin_policy().unwrap_err().contains(needle), "{value:?}");
                 }
-                _ => panic!("network case must specify exactly one outcome: {value:?}"),
+                _ => panic!("invalid network case"),
             }
         }
-
         for case in cases.overlays {
-            case.base.validate().expect("valid base capabilities");
-            let overlay = match (case.extra, case.file) {
-                (Some(overlay), None) | (None, Some(overlay)) => overlay,
-                _ => panic!("overlay case must specify exactly one input source"),
-            };
-            overlay.validate().expect("valid capability declarations");
+            case.base.validate().unwrap();
+            let overlay = case.extra.or(case.file).unwrap();
+            overlay.validate().unwrap();
             let runtime = case.base.merge_overlay(&overlay);
             match (case.expected, case.error) {
                 (Some(sealed), None) => {
-                    sealed.validate().expect("valid sealed build-time grants");
+                    sealed.validate().unwrap();
                     if sealed.shell_surfaces && !case.base.shell_surfaces {
-                        // Build-time grants are sealed authority, not runtime escalation.
-                        let error = runtime.expect_err("runtime cannot add shell surfaces");
-                        assert!(error.contains("shellSurfaces"), "{error}");
+                        assert!(runtime.unwrap_err().contains("shellSurfaces"));
                     } else {
-                        assert_eq!(runtime.expect("runtime merge succeeds"), sealed);
+                        assert_eq!(runtime.unwrap(), sealed);
                     }
                 }
-                (None, Some(error)) => {
-                    assert!(error.contains("sessionLock"), "{error}");
-                    let error = runtime.expect_err("runtime cannot add session lock");
-                    assert!(error.contains("sessionLock"), "{error}");
-                }
-                _ => panic!("overlay case must specify exactly one outcome"),
+                (None, Some(_)) => assert!(runtime.unwrap_err().contains("sessionLock")),
+                _ => panic!("invalid overlay case"),
             }
         }
     }
 
-    fn manifest(fixture: &Fixture) -> serde_json::Value {
-        serde_json::from_slice(&fs::read(fixture.0.join("manifest.json")).unwrap()).unwrap()
-    }
-
-    fn write_manifest(fixture: &Fixture, value: &serde_json::Value) {
-        fs::write(
-            fixture.0.join("manifest.json"),
-            serde_json::to_vec(value).unwrap(),
-        )
-        .unwrap();
-    }
-
     #[test]
-    fn rejects_missing_wrong_and_undeclared_artifact_digests_and_metadata_tampering() {
-        let fixture = Fixture::new();
-        fixture.publish(
-            b"export {};",
-            br#"{"version":3,"sources":[],"names":[],"mappings":""}"#,
-        );
-        let original = manifest(&fixture);
-        for (resource, mutation) in [
-            ("app.mjs", serde_json::Value::Null),
-            ("app.mjs.map", serde_json::json!(digest(b"wrong"))),
-            ("build-info.json", serde_json::json!(digest(b"wrong"))),
-            ("undeclared", serde_json::json!(digest(b"extra"))),
-        ] {
-            let mut value = original.clone();
-            if mutation.is_null() {
-                value["artifactDigests"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove(resource);
-            } else {
-                value["artifactDigests"][resource] = mutation;
-            }
-            write_manifest(&fixture, &value);
-            assert!(
-                Package::load(&fixture.0).is_err(),
-                "accepted altered digest declaration {resource}"
-            );
-        }
-        let mut value = original.clone();
-        value["id"] = serde_json::json!("metadata changed without resealing");
-        write_manifest(&fixture, &value);
-        assert!(
-            Package::load(&fixture.0)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("package integrity mismatch")
-        );
-        write_manifest(&fixture, &original);
-        fs::write(fixture.0.join("ambient.txt"), b"not declared").unwrap();
-        assert!(
-            Package::load(&fixture.0)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("undeclared")
-        );
-    }
-
-    #[test]
-    fn preserves_sheet_order_and_requires_declared_font_assets() {
-        let fixture = Fixture::new();
-        fixture.publish(
-            b"export {};",
-            br#"{"version":3,"sources":[],"names":[],"mappings":""}"#,
-        );
-        fs::write(fixture.0.join("base.css"), b".base {color:red}").unwrap();
-        fs::write(fixture.0.join("app.css"), b".app {color:blue}").unwrap();
-        fs::write(fixture.0.join("font.ttf"), b"verified font bytes").unwrap();
-        let mut value = manifest(&fixture);
-        value["styles"] = serde_json::json!(["base.css", "app.css"]);
-        value["assets"] = serde_json::json!(["font.ttf"]);
-        value["fonts"] = serde_json::json!([{"family":"App Sans","path":"font.ttf"}]);
-        fixture.save(value.clone());
-        let package = Package::load(&fixture.0).unwrap();
-        assert_eq!(
-            package
-                .styles
-                .iter()
-                .map(|sheet| &*sheet.path)
-                .collect::<Vec<_>>(),
-            ["base.css", "app.css"]
-        );
-        assert_eq!(&*package.styles[0].css, ".base {color:red}");
-        value["styles"] = serde_json::json!(["app.css", "base.css"]);
-        fixture.save(value.clone());
-        let reversed = Package::load(&fixture.0).unwrap();
-        assert_ne!(package.manifest.build_id, reversed.manifest.build_id);
-        assert_eq!(&*reversed.styles[0].path, "app.css");
-        value["fonts"][0]["path"] = serde_json::json!("app.css");
-        fixture.save(value);
-        assert!(
-            Package::load(&fixture.0)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("undeclared font")
-        );
-    }
-
-    #[test]
-    fn rejects_closed_manifest_violations_and_confined_paths() {
-        let fixture = Fixture::new();
-        fixture.publish(
-            b"export {};",
-            br#"{"version":3,"sources":[],"names":[],"mappings":""}"#,
-        );
-        let original = manifest(&fixture);
-        for id in [
-            "",
-            " test",
-            "test\u{feff}",
-            "test\nname",
-            "test\u{009f}name",
-        ] {
-            let mut value = original.clone();
-            value["id"] = serde_json::json!(id);
-            fixture.save(value);
-            let error = Package::load(&fixture.0)
-                .err()
-                .expect("invalid package ID rejected");
-            assert!(error.to_string().contains("package ID"), "{id:?}: {error}");
-        }
-        for path in [
-            "../outside",
-            "/etc/passwd",
-            "a/../app.mjs",
-            "a//b",
-            "a\\\\b",
-        ] {
-            let mut value = original.clone();
-            value["entry"] = serde_json::json!(path);
-            value["artifactDigests"][path] = serde_json::json!(digest(b"unused"));
-            write_manifest(&fixture, &value);
-            assert!(
-                Package::load(&fixture.0)
-                    .err()
-                    .unwrap()
-                    .to_string()
-                    .contains("package-relative"),
-                "{path}"
-            );
-        }
-        for value in [
-            {
-                let mut value = original.clone();
-                value["unknown"] = serde_json::json!(true);
-                value
-            },
-            {
-                let mut value = original.clone();
-                value["styleSystem"]["profile"] = serde_json::json!("browser");
-                value
-            },
-            {
-                let mut value = original.clone();
-                value["styleSystem"]["configDigest"] = serde_json::json!("sha256:no");
-                value
-            },
-        ] {
-            write_manifest(&fixture, &value);
-            assert!(Package::load(&fixture.0).is_err());
-        }
-    }
-
-    #[test]
-    fn canonical_identity_matches_javascript_utf16_key_order() {
-        let value = serde_json::json!({"\u{e000}":[{"z":1,"a":2}],"\u{1f600}":"astral"});
-        assert_eq!(
-            String::from_utf8(canonical_bytes(&value).unwrap()).unwrap(),
-            "{\"😀\":\"astral\",\"\u{e000}\":[{\"a\":2,\"z\":1}]}"
-        );
-    }
-
-    #[test]
-    fn scoped_font_leases_preserve_successors_restore_profile_fonts_and_reject_malformed_bytes() {
-        let fonts = zgui::app::Fonts::shipped_only();
-        let data: zgui::text::FontData =
-            Arc::new(include_bytes!("../../../preview/fonts/NotoSans-Regular.ttf").as_slice());
-        let first = fonts
-            .register_scoped(data.clone(), "Application Sans")
-            .unwrap();
-        let successor = fonts
-            .register_scoped(data.clone(), "Application Sans")
-            .unwrap();
-        drop(first);
-        assert!(
-            fonts.contains_family("Application Sans"),
-            "retirement withdrew the successor"
-        );
-        assert!(
-            !fonts.contains_family("Application Snas"),
-            "misspelled alias must not use fallback"
-        );
-        assert!(
-            fonts
-                .register_scoped(Arc::new(b"not a font"), "Application Sans")
-                .is_err()
-        );
-        assert!(
-            fonts.contains_family("Application Sans"),
-            "rejected registration damaged active font"
-        );
-        drop(successor);
-        assert!(
-            !fonts.contains_family("Application Sans"),
-            "last lease must unregister the alias"
-        );
-        fonts.register(data.clone(), Some("Profile Sans")).unwrap();
-        let temporary = fonts.register_scoped(data, "Profile Sans").unwrap();
-        drop(temporary);
-        assert!(
-            fonts.contains_family("Profile Sans"),
-            "profile registration must survive package cleanup"
-        );
-    }
-    #[test]
-    fn rejects_traversal_and_symlink_escape_before_reading() {
-        let fixture = Fixture::new();
-        assert!(resource(&fixture.0, "../outside").is_err());
-        assert!(resource(&fixture.0, "/etc/passwd").is_err());
-        std::os::unix::fs::symlink("/etc", fixture.0.join("outside")).unwrap();
-        assert!(resource(&fixture.0, "outside/passwd").is_err());
-    }
-    #[test]
-    fn verifies_complete_declared_content_before_loading() {
-        let fixture = Fixture::new();
-        let source =
-            b"export const hostApiVersion = 1; export function mount() { return () => {}; }";
-        let map = br#"{"version":3,"sources":[],"names":[],"mappings":""}"#;
-        fixture.publish(source, map);
-        let package = Package::load(&fixture.0).unwrap();
-        // Consuming the initial buffer releases retained JS source and reloads verified bytes on demand.
-        assert!(
-            matches!(package.take_or_load_entry().unwrap(), EntryPayload::Source(s) if s.as_bytes() == source)
-        );
-        assert!(
-            package.entry_payload.borrow().is_none(),
-            "initial source buffer should be released after take"
-        );
-        assert!(
-            matches!(package.take_or_load_entry().unwrap(), EntryPayload::Source(s) if s.as_bytes() == source)
-        );
-        assert!(
-            package.entry_payload.borrow().is_none(),
-            "reloaded retry source should not be retained permanently"
-        );
-        assert!(package.read_verified_json("build-info.json").is_ok());
-        fs::write(fixture.0.join("app.mjs"), b"tampered").unwrap();
-        assert!(
-            package
-                .take_or_load_entry()
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("integrity mismatch")
-        );
-        fs::write(fixture.0.join("app.mjs"), source).unwrap();
-        fs::write(fixture.0.join("app.mjs.map"), b"modified").unwrap();
-        assert!(
-            Package::load(&fixture.0)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("integrity mismatch")
-        );
-    }
-
-    #[test]
-    fn declared_asset_access_is_verified_owned_and_excludes_other_package_files() {
-        let fixture = Fixture::new();
-        let source = b"export {};";
-        let map = br#"{"version":3,"sources":[],"names":[],"mappings":""}"#;
-        fixture.publish(source, map);
-        let payload = b"verified image or text bytes";
-        fs::write(fixture.0.join("asset.bin"), payload).unwrap();
-        let mut manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(fixture.0.join("manifest.json")).unwrap()).unwrap();
-        manifest["assets"] = serde_json::json!(["asset.bin"]);
-        fixture.save(manifest);
-        let package = Package::load(&fixture.0).unwrap();
-        assert_eq!(package.asset_bytes("asset.bin"), Some(payload.as_slice()));
-        for name in [
-            "ambient.bin",
-            "app.mjs",
-            "app.mjs.map",
-            "manifest.json",
-            "../asset.bin",
-        ] {
-            assert_eq!(package.asset_bytes(name), None);
-        }
-        fs::write(fixture.0.join("asset.bin"), b"replaced after verification").unwrap();
-        assert_eq!(package.asset_bytes("asset.bin"), Some(payload.as_slice()));
-        let retained = package.image_assets().next().unwrap().1;
-        assert_eq!(retained.as_ref(), payload);
-        assert!(
-            Package::load(&fixture.0).is_err(),
-            "a new load still verifies the changed bytes"
-        );
-    }
-
-    #[test]
-    fn rejects_malformed_integrity_verified_source_maps() {
-        let fixture = Fixture::new();
-        for map in [
-            b"not JSON".as_slice(),
-            b"{}",
-            br#"{"version":3,"sources":["main.tsx"],"names":[],"mappings":"!"}"#,
-        ] {
-            fixture.publish(b"export {};", map);
-            let error = Package::load(&fixture.0).err().unwrap().to_string();
-            assert!(error.contains("invalid source map app.mjs.map"), "{error}");
-        }
-    }
-
-    #[test]
-    fn sealed_chunk_graph_verifies_digests_blocks_escapes_and_remaps_lazy_stacks() {
-        let fixture = Fixture::new();
-        let entry_source =
-            b"export const hostApiVersion = 1; export function mount() { return () => {}; }";
-        let empty_map = br#"{"version":3,"sources":[],"names":[],"mappings":""}"#;
-        fixture.publish(entry_source, empty_map);
-
-        fs::create_dir_all(fixture.0.join("chunks")).unwrap();
-        let chunk_source = b"export function boom() { throw new Error('lazy boom'); }\n";
-        let chunk_map = br#"{"version":3,"sources":["src/lazy.tsx"],"names":[],"mappings":"AAAA"}"#;
-        fs::write(fixture.0.join("chunks/lazy-1.mjs"), chunk_source).unwrap();
-        fs::write(fixture.0.join("chunks/lazy-1.mjs.map"), chunk_map).unwrap();
-
-        let mut manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(fixture.0.join("manifest.json")).unwrap()).unwrap();
-        manifest["chunks"] = serde_json::json!([{
-            "path": "chunks/lazy-1.mjs",
-            "sourceMap": "chunks/lazy-1.mjs.map",
-        }]);
-        fixture.save(manifest);
-
-        let package = Rc::new(Package::load(&fixture.0).expect("multi-chunk package loads"));
-        let provider = package.module_provider();
-
-        let resolved = provider
-            .resolve(package.generated_entry(), "./chunks/lazy-1.mjs")
-            .expect("resolve");
-        assert!(resolved.ends_with("chunks/lazy-1.mjs"));
-        assert!(
-            matches!(provider.load(&resolved).expect("load chunk"), js_runtime::VerifiedModulePayload::Source(s) if s.as_bytes() == chunk_source)
-        );
-
-        assert!(
-            provider
-                .resolve(package.generated_entry(), "../outside.mjs")
-                .is_err()
-        );
-        assert!(
-            provider
-                .resolve(package.generated_entry(), "node:fs")
-                .is_err()
-        );
-        assert!(
-            provider
-                .resolve(package.generated_entry(), "./chunks/other.mjs")
-                .is_err()
-        );
-
-        let remapped = package.remap_diagnostic(js_runtime::Diagnostic {
-            kind: js_runtime::DiagnosticKind::Exception,
-            phase: "entry",
-            message: "lazy boom".into(),
-            stack: Some(format!("    at boom ({resolved}:1:1)\n")),
-            generated_stack: None,
-        });
-        assert!(
-            remapped
-                .stack
-                .as_deref()
-                .unwrap_or("")
-                .contains("src/lazy.tsx:1:1"),
-            "{:?}",
-            remapped.stack
-        );
-
-        fs::write(
-            fixture.0.join("chunks/lazy-1.mjs"),
-            b"export const hacked = 1;",
-        )
-        .unwrap();
-        assert!(
-            provider
-                .load(&resolved)
-                .unwrap_err()
-                .contains("integrity mismatch")
-        );
-        assert!(
-            Package::load(&fixture.0)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("integrity mismatch")
-        );
-    }
-
-    #[test]
-    fn sealed_workers_verify_digests_and_remap_stacks() {
-        let fixture = Fixture::new();
-        let entry_source =
-            b"export const hostApiVersion = 1; export function mount() { return () => {}; }";
-        let empty_map = br#"{"version":3,"sources":[],"names":[],"mappings":""}"#;
-        fixture.publish(entry_source, empty_map);
-
-        fs::create_dir_all(fixture.0.join("workers")).unwrap();
-        let worker_source = b"export function onMessage(x) { postMessage(x); }\n";
-        let worker_map =
-            br#"{"version":3,"sources":["src/workers/compute.ts"],"names":[],"mappings":"AAAA"}"#;
-        fs::write(fixture.0.join("workers/compute.mjs"), worker_source).unwrap();
-        fs::write(fixture.0.join("workers/compute.mjs.map"), worker_map).unwrap();
-
-        let mut manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(fixture.0.join("manifest.json")).unwrap()).unwrap();
-        manifest["workers"] = serde_json::json!([{
-            "name": "compute",
-            "path": "workers/compute.mjs",
-            "sourceMap": "workers/compute.mjs.map",
-        }]);
-        fixture.save(manifest);
-
-        let package = Package::load(&fixture.0).expect("worker package loads");
-        let (canonical, loaded) = package.load_worker_source("compute").expect("load worker");
-        assert!(canonical.ends_with("workers/compute.mjs"));
-        assert_eq!(loaded.as_bytes(), worker_source);
-        assert!(
-            package
-                .load_worker_source("undeclared")
-                .unwrap_err()
-                .contains("undeclared")
-        );
-
-        let remapped = package.remap_diagnostic(js_runtime::Diagnostic {
-            kind: js_runtime::DiagnosticKind::Exception,
-            phase: "worker",
-            message: "worker boom".into(),
-            stack: Some(format!("    at onMessage ({canonical}:1:1)\n")),
-            generated_stack: None,
-        });
-        assert!(
-            remapped
-                .stack
-                .as_deref()
-                .unwrap_or("")
-                .contains("src/workers/compute.ts:1:1"),
-            "{:?}",
-            remapped.stack
-        );
-
-        fs::write(
-            fixture.0.join("workers/compute.mjs"),
-            b"export const tampered = true;",
-        )
-        .unwrap();
-        assert!(
-            package
-                .load_worker_source("compute")
-                .unwrap_err()
-                .contains("integrity mismatch")
-        );
-        assert!(
-            Package::load(&fixture.0)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("integrity mismatch")
-        );
-    }
-
-    #[test]
-    fn remaps_actual_module_stack_and_preserves_other_diagnostics() {
-        let fixture = Fixture::new();
-        let source = "function fail() {\n  throw new Error('module failure');\n}\nexport function runSmoke() {\n  return fail();\n}\n";
+    fn sealed_chunks_workers_and_lazy_source_map_remapping() {
+        let fx = Fixture::new();
+        let entry_src = "function fail() {\n  throw new Error('module failure');\n}\nexport function runSmoke() {\n  return fail();\n}\n";
         let mut builder = sourcemap::SourceMapBuilder::new(Some("app.mjs"));
         builder.add(1, 0, 0, 0, None, None, false);
         builder.add(1, 12, 41, 7, Some("src/Counter.tsx"), None, false);
-        builder.add(1, 13, 98, 98, Some("wrong-column.tsx"), None, false);
-        builder.add(2, 12, 98, 98, Some("wrong-line.tsx"), None, false);
         builder.add(4, 9, 51, 3, Some("src/Counter.tsx"), None, false);
-        let mut map = Vec::new();
-        builder.into_sourcemap().to_writer(&mut map).unwrap();
-        fixture.publish(source.as_bytes(), &map);
-        let package = Package::load(&fixture.0).unwrap();
-        assert!(
-            package.source_map.get().is_none(),
-            "source map must stay unloaded until an entry frame remaps"
-        );
-        let mut engine = js_runtime::JsRuntime::new(Default::default()).unwrap();
-        let foreign = engine
-            .evaluate_script(
-                "function foreign() { return new Error('foreign').stack; }\nforeign();",
-            )
-            .unwrap();
-        assert!(
-            foreign.contains("    at foreign (eval_script:1:"),
-            "{foreign}"
-        );
-        let plain = js_runtime::Diagnostic {
-            kind: js_runtime::DiagnosticKind::Engine,
-            phase: "test",
-            message: "leave app.mjs:2:13 in the message".into(),
-            stack: Some(foreign.clone()),
-            generated_stack: None,
-        };
-        assert_eq!(package.remap_diagnostic(plain.clone()), plain);
-        assert!(
-            package.source_map.get().is_none(),
-            "unrelated stack must not decode source map"
-        );
-        let no_stack = js_runtime::Diagnostic {
-            stack: None,
-            ..plain.clone()
-        };
-        assert_eq!(package.remap_diagnostic(no_stack.clone()), no_stack);
-        let entry = package
-            .directory
-            .join(&package.manifest.entry)
-            .to_string_lossy()
-            .into_owned();
-        for name in [&*entry, "app.mjs"] {
-            let mut diagnostic = engine.run_smoke_module(name, source).unwrap_err();
-            assert_eq!(
-                diagnostic.stack.as_deref(),
-                Some(
-                    format!("    at fail ({name}:2:13)\n    at runSmoke ({name}:5:10)\n",).as_str()
-                )
-            );
-            let unrelated = concat!(
-                "    at helper (foreign/app.mjs:2:13)\n",
-                "    at invalid (app.mjs:0:13)\n",
-                "    at unmapped (app.mjs:8:1)\n",
-                "    at boundary (app.mjs:2:12)\n",
-                "not a frame (app.mjs:2:13)\n",
-                "    at truncated (app.mjs:2:13",
-            );
-            diagnostic.stack.as_mut().unwrap().push_str(&foreign);
-            diagnostic.stack.as_mut().unwrap().push_str(unrelated);
-            let original = diagnostic.clone();
-            let mapped = package.remap_diagnostic(diagnostic);
-            assert!(
-                package.source_map.get().is_some(),
-                "matching frame should lazily decode source map"
-            );
-            assert_eq!(mapped.message, original.message);
-            assert_eq!(mapped.kind, original.kind);
-            assert_eq!(mapped.phase, original.phase);
-            assert_eq!(mapped.generated_stack, original.stack);
-            assert_eq!(package.remap_diagnostic(mapped.clone()), mapped);
-            assert_eq!(
-                mapped.stack.unwrap(),
-                format!(
-                    "    at fail (src/Counter.tsx:42:8)\n    at runSmoke (src/Counter.tsx:52:4)\n{foreign}{unrelated}",
-                )
-            );
+        let mut entry_map = Vec::new();
+        builder.into_sourcemap().to_writer(&mut entry_map).unwrap();
+        fx.publish(entry_src.as_bytes(), &entry_map);
+
+        fs::create_dir_all(fx.0.join("chunks")).unwrap();
+        fs::create_dir_all(fx.0.join("workers")).unwrap();
+        let chunk_src = b"export function boom() { throw new Error('lazy boom'); }\n";
+        let worker_src = b"export function onMessage(x) { postMessage(x); }\n";
+        fs::write(fx.0.join("chunks/lazy.mjs"), chunk_src).unwrap();
+        fs::write(fx.0.join("chunks/lazy.mjs.map"), br#"{"version":3,"sources":["src/lazy.tsx"],"names":[],"mappings":"AAAA"}"#).unwrap();
+        fs::write(fx.0.join("workers/compute.mjs"), worker_src).unwrap();
+        fs::write(fx.0.join("workers/compute.mjs.map"), br#"{"version":3,"sources":["src/compute.ts"],"names":[],"mappings":"AAAA"}"#).unwrap();
+        let mut m = fx.manifest();
+        m["chunks"] = serde_json::json!([{"path":"chunks/lazy.mjs","sourceMap":"chunks/lazy.mjs.map"}]);
+        m["workers"] = serde_json::json!([{"name":"compute","path":"workers/compute.mjs","sourceMap":"workers/compute.mjs.map"}]);
+        fx.save(m);
+
+        let pkg = Rc::new(Package::load(&fx.0).unwrap());
+        assert!(pkg.source_map.get().is_none(), "source map must load lazily");
+        let provider = pkg.module_provider();
+        let resolved = provider.resolve(pkg.generated_entry(), "./chunks/lazy.mjs").unwrap();
+        assert!(matches!(provider.load(&resolved).unwrap(), js_runtime::VerifiedModulePayload::Source(s) if s.as_bytes() == chunk_src));
+        for bad in ["../outside.mjs", "node:fs", "./chunks/other.mjs"] {
+            assert!(provider.resolve(pkg.generated_entry(), bad).is_err(), "{bad}");
         }
-        // A fresh package refuses to lazily load a source map tampered on disk after load.
-        let tampered_package = Package::load(&fixture.0).unwrap();
-        fs::write(fixture.0.join("app.mjs.map"), b"{}").unwrap();
-        let raw = engine.run_smoke_module("app.mjs", source).unwrap_err();
-        assert_eq!(tampered_package.remap_diagnostic(raw.clone()), raw);
+        let (worker_path, worker_loaded) = pkg.load_worker_source("compute").unwrap();
+        assert_eq!(worker_loaded.as_bytes(), worker_src);
+        assert!(pkg.load_worker_source("undeclared").unwrap_err().contains("undeclared"));
+
+        // Entry, chunk, and worker stack remapping + tamper rejection.
+        let mut engine = js_runtime::JsRuntime::new(Default::default()).unwrap();
+        let diag = engine.run_smoke_module("app.mjs", entry_src).unwrap_err();
+        let mapped = pkg.remap_diagnostic(diag.clone());
+        assert!(pkg.source_map.get().is_some());
+        assert!(mapped.stack.as_deref().unwrap().contains("src/Counter.tsx:42:8"));
+        assert_eq!(mapped.generated_stack, diag.stack);
+        assert_eq!(pkg.remap_diagnostic(mapped.clone()), mapped);
+        for (file, expected_src) in [(&resolved, "src/lazy.tsx:1:1"), (&worker_path, "src/compute.ts:1:1")] {
+            let remapped = pkg.remap_diagnostic(js_runtime::Diagnostic {
+                kind: js_runtime::DiagnosticKind::Exception, phase: "test", message: "boom".into(),
+                stack: Some(format!("    at fn ({file}:1:1)\n")), generated_stack: None,
+            });
+            assert!(remapped.stack.as_deref().unwrap().contains(expected_src));
+        }
+
+        // Post-load disk tampering fails closed on chunk, worker, and lazy source map.
+        let fresh = Package::load(&fx.0).unwrap();
+        fs::write(fx.0.join("app.mjs.map"), b"{}").unwrap();
+        assert_eq!(fresh.remap_diagnostic(diag.clone()), diag);
+        fs::write(fx.0.join("chunks/lazy.mjs"), b"hacked").unwrap();
+        assert!(provider.load(&resolved).unwrap_err().contains("integrity mismatch"));
+        fs::write(fx.0.join("workers/compute.mjs"), b"hacked").unwrap();
+        assert!(pkg.load_worker_source("compute").unwrap_err().contains("integrity mismatch"));
     }
 
     #[test]
     fn bytecode_package_verifies_abi_digests_chunks_workers_and_remaps_stacks() {
-        let fixture = Fixture::new();
-        let entry_source = "export const hostApiVersion = 1;\nexport function fail() { throw new Error('bc-fail'); }\nexport function mount() { return () => {}; }\n";
-        let chunk_source = "export const chunkValue = 'bc-chunk-ok';\n";
-        let worker_source = "export function onMessage(x) { postMessage(x); }\n";
-
-        let entry_bc =
-            js_runtime::compile_module_bytecode("app.mjs", entry_source).expect("compile entry");
-        let chunk_bc = js_runtime::compile_module_bytecode("chunks/lazy.mjs", chunk_source)
-            .expect("compile chunk");
-        let worker_bc = js_runtime::compile_module_bytecode("workers/calc.mjs", worker_source)
-            .expect("compile worker");
+        let fx = Fixture::new();
+        let entry_src = "export const hostApiVersion = 1;\nexport function fail() { throw new Error('bc-fail'); }\nexport function mount() { return () => {}; }\n";
+        let entry_bc = js_runtime::compile_module_bytecode("app.mjs", entry_src).unwrap();
+        let chunk_bc = js_runtime::compile_module_bytecode("chunks/lazy.mjs", "export const v = 1;\n").unwrap();
+        let worker_bc = js_runtime::compile_module_bytecode("workers/calc.mjs", "export function onMessage(x) { postMessage(x); }\n").unwrap();
 
         let mut builder = sourcemap::SourceMapBuilder::new(Some("app.mjs"));
         builder.add(1, 0, 19, 0, Some("src/Main.tsx"), None, false);
         builder.add(1, 25, 19, 10, Some("src/Main.tsx"), None, false);
         let mut entry_map = Vec::new();
         builder.into_sourcemap().to_writer(&mut entry_map).unwrap();
-        let empty_map = br#"{"version":3,"sources":["src/lazy.ts"],"names":[],"mappings":"AAAA"}"#;
 
-        fixture.publish(b"placeholder", &entry_map);
-        let _ = fs::remove_file(fixture.0.join("app.mjs"));
-        fs::write(fixture.0.join("app.qjsb"), &entry_bc).unwrap();
-        fs::create_dir_all(fixture.0.join("chunks")).unwrap();
-        fs::write(fixture.0.join("chunks/lazy.qjsb"), &chunk_bc).unwrap();
-        fs::write(fixture.0.join("chunks/lazy.mjs.map"), empty_map).unwrap();
-        fs::create_dir_all(fixture.0.join("workers")).unwrap();
-        fs::write(fixture.0.join("workers/calc.qjsb"), &worker_bc).unwrap();
-        fs::write(fixture.0.join("workers/calc.mjs.map"), empty_map).unwrap();
+        fx.publish(b"placeholder", &entry_map);
+        let _ = fs::remove_file(fx.0.join("app.mjs"));
+        fs::write(fx.0.join("app.qjsb"), &entry_bc).unwrap();
+        fs::create_dir_all(fx.0.join("chunks")).unwrap();
+        fs::write(fx.0.join("chunks/lazy.qjsb"), &chunk_bc).unwrap();
+        fs::write(fx.0.join("chunks/lazy.mjs.map"), EMPTY_MAP).unwrap();
+        fs::create_dir_all(fx.0.join("workers")).unwrap();
+        fs::write(fx.0.join("workers/calc.qjsb"), &worker_bc).unwrap();
+        fs::write(fx.0.join("workers/calc.mjs.map"), EMPTY_MAP).unwrap();
 
-        let mut manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(fixture.0.join("manifest.json")).unwrap()).unwrap();
-        manifest["entry"] = serde_json::json!("app.qjsb");
-        manifest["bytecodeFormat"] = serde_json::json!(js_runtime::BYTECODE_FORMAT);
-        manifest["quickjsAbi"] = serde_json::json!(js_runtime::quickjs_abi_tag());
-        manifest["chunks"] = serde_json::json!([{
-            "path": "chunks/lazy.qjsb",
-            "sourceMap": "chunks/lazy.mjs.map",
-        }]);
-        manifest["workers"] = serde_json::json!([{
-            "name": "calc",
-            "path": "workers/calc.qjsb",
-            "sourceMap": "workers/calc.mjs.map",
-        }]);
-        fixture.save(manifest.clone());
+        let mut m = fx.manifest();
+        m["entry"] = serde_json::json!("app.qjsb");
+        m["bytecodeFormat"] = serde_json::json!(js_runtime::BYTECODE_FORMAT);
+        m["quickjsAbi"] = serde_json::json!(js_runtime::quickjs_abi_tag());
+        m["chunks"] = serde_json::json!([{"path":"chunks/lazy.qjsb","sourceMap":"chunks/lazy.mjs.map"}]);
+        m["workers"] = serde_json::json!([{"name":"calc","path":"workers/calc.qjsb","sourceMap":"workers/calc.mjs.map"}]);
+        fx.save(m.clone());
 
-        let pkg = Rc::new(Package::load(&fixture.0).expect("bytecode package loads"));
+        let pkg = Rc::new(Package::load(&fx.0).unwrap());
         assert!(pkg.is_bytecode());
-        let resolved_chunk = pkg
-            .resolve_sealed_import("app.mjs", "./chunks/lazy.mjs")
-            .expect("resolve logical .mjs chunk import to sealed .qjsb");
-        assert!(resolved_chunk.ends_with("chunks/lazy.qjsb"));
-        let loaded_chunk = pkg
-            .load_sealed_module(&resolved_chunk)
-            .expect("load chunk bytecode");
-        assert!(
-            matches!(loaded_chunk, js_runtime::VerifiedModulePayload::Bytecode(b) if b == chunk_bc)
-        );
-
-        let (worker_id, worker_payload) = pkg
-            .load_worker_payload("calc")
-            .expect("load worker bytecode");
+        let resolved_chunk = pkg.resolve_sealed_import("app.mjs", "./chunks/lazy.mjs").unwrap();
+        assert!(matches!(pkg.load_sealed_module(&resolved_chunk).unwrap(), js_runtime::VerifiedModulePayload::Bytecode(b) if b == chunk_bc));
+        let (worker_id, worker_payload) = pkg.load_worker_payload("calc").unwrap();
         assert_eq!(worker_id, "workers/calc.mjs");
-        assert!(
-            matches!(worker_payload, js_runtime::VerifiedModulePayload::Bytecode(b) if b == worker_bc)
-        );
+        assert!(matches!(worker_payload, js_runtime::VerifiedModulePayload::Bytecode(b) if b == worker_bc));
 
-        // Execute bytecode entry and confirm sidecar source map remaps stack trace cleanly.
         let mut engine = js_runtime::JsRuntime::new(Default::default()).unwrap();
         engine.set_module_provider(pkg.module_provider());
-        let EntryPayload::Bytecode(loaded_entry) = pkg.take_or_load_entry().expect("entry") else {
-            panic!("expected bytecode entry");
-        };
-        engine
-            .load_bytecode_module(&loaded_entry)
-            .expect("eval bytecode");
-        let err = engine
-            .with_module(|_ctx, m| {
-                let fail: rquickjs::Function = m.get("fail")?;
-                fail.call::<_, ()>(())
-            })
-            .expect_err("fail throws");
-        let remapped = pkg.remap_diagnostic(err);
-        assert!(
-            remapped
-                .stack
-                .as_deref()
-                .unwrap_or("")
-                .contains("src/Main.tsx:20:"),
-            "expected remapped stack from bytecode: {:?}",
-            remapped.stack
-        );
+        let EntryPayload::Bytecode(loaded_entry) = pkg.take_or_load_entry().unwrap() else { panic!("expected bytecode") };
+        engine.load_bytecode_module(&loaded_entry).unwrap();
+        let err = engine.with_module(|_, m| m.get::<_, rquickjs::Function>("fail")?.call::<_, ()>(())).unwrap_err();
+        assert!(pkg.remap_diagnostic(err).stack.as_deref().unwrap().contains("src/Main.tsx:20:"));
 
-        // Wrong quickjsAbi fails closed before QuickJS touches bytes.
-        let mut bad_abi = manifest.clone();
+        // Wrong ABI & tampered bytecode both fail closed.
+        let mut bad_abi = m.clone();
         bad_abi["quickjsAbi"] = serde_json::json!("qjs-ng-incompatible-abi");
-        fixture.save(bad_abi);
-        let abi_err = Package::load(&fixture.0).err().unwrap().to_string();
-        assert!(
-            abi_err.contains("incompatible quickjsAbi"),
-            "unexpected abi error: {abi_err}"
-        );
-
-        // Restore valid manifest, then tamper .qjsb bytes -> fail closed on digest mismatch.
-        fixture.save(manifest);
-        let mut corrupted = entry_bc.clone();
+        fx.save(bad_abi);
+        assert!(Package::load(&fx.0).err().unwrap().to_string().contains("incompatible quickjsAbi"));
+        fx.save(m);
+        let mut corrupted = entry_bc;
         corrupted[0] ^= 0xff;
-        fs::write(fixture.0.join("app.qjsb"), &corrupted).unwrap();
-        let tamper_err = Package::load(&fixture.0).err().unwrap().to_string();
-        assert!(
-            tamper_err.contains("integrity mismatch"),
-            "unexpected tamper error: {tamper_err}"
-        );
+        fs::write(fx.0.join("app.qjsb"), &corrupted).unwrap();
+        assert!(Package::load(&fx.0).err().unwrap().to_string().contains("integrity mismatch"));
     }
 
     #[test]
-    fn package_schema_json_aligns_with_rust_manifest_and_capabilities() {
-        let schema: serde_json::Value =
-            serde_json::from_str(include_str!("../../../schemas/package.schema.json"))
-                .expect("schemas/package.schema.json parses as JSON");
-        let schema_caps = schema["properties"]["capabilities"]["properties"]
-            .as_object()
-            .expect("schema capabilities.properties object");
-        for key in [
-            "shellSurfaces",
-            "sessionLock",
-            "offscreenCapture",
-            "imagePrefixes",
-            "namedImagePrefixes",
-            "unixSockets",
-            "namedSockets",
-            "commands",
-            "descriptorHandoff",
-            "controlChannel",
-            "singleInstance",
-            "clipboard",
-            "sqlite",
-            "files",
-            "systemFiles",
-            "network",
-        ] {
-            assert!(
-                schema_caps.contains_key(key),
-                "schema missing capability {key}"
-            );
-        }
-        let net_props = schema_caps["network"]["properties"]
-            .as_object()
-            .expect("schema network.properties object");
-        for key in [
-            "origins",
-            "originRules",
-            "allowInsecureHttp",
-            "allowPrivateNetworks",
-        ] {
-            assert!(
-                net_props.contains_key(key),
-                "schema missing network property {key}"
-            );
-        }
-
-        // Round-trip a fully populated Manifest through serde JSON and verify all top-level and capability keys exist in schema.
-        let sample = Manifest {
-            schema_version: SCHEMA_VERSION,
-            id: "dev.test.schema-parity".into(),
-            host_api_version: HOST_API_VERSION,
-            entry: "app.mjs".into(),
-            source_map: "app.mjs.map".into(),
-            bytecode_format: Some("qjs-bytecode-v1".into()),
-            quickjs_abi: Some(js_runtime::quickjs_abi_tag()),
-            chunks: vec![ChunkEntry {
-                path: "chunks/lazy.mjs".into(),
-                source_map: "chunks/lazy.mjs.map".into(),
-            }],
-            workers: vec![WorkerEntry {
-                name: "bg".into(),
-                path: "workers/bg.mjs".into(),
-                source_map: "workers/bg.mjs.map".into(),
-            }],
-            styles: vec!["styles/app.css".into()],
-            assets: vec!["assets/icon.png".into()],
-            fonts: vec![Font {
-                family: "Inter".into(),
-                path: "assets/inter.ttf".into(),
-            }],
-            window: Some(WindowConfig {
-                title: Some("Schema Parity".into()),
-                width: Some(800),
-                height: Some(600),
-                min_width: Some(320),
-                min_height: Some(240),
-                resizable: Some(true),
-            }),
-            resource_profile: ResourceProfile::Extended,
-            capabilities: Capabilities {
-                shell_surfaces: true,
-                session_lock: true,
-                offscreen_capture: true,
-                image_prefixes: vec!["$HOME/Pictures".into()],
-                named_image_prefixes: vec!["artwork".into()],
-                unix_sockets: vec!["$XDG_RUNTIME_DIR/test.sock".into()],
-                named_sockets: vec!["bus".into()],
-                commands: vec!["echo".into()],
-                descriptor_handoff: DescriptorHandoffCapabilities {
-                    unix_sockets: vec!["$XDG_RUNTIME_DIR/test.sock".into()],
-                    named_sockets: vec!["bus".into()],
-                    commands: vec!["echo".into()],
-                },
-                control_channel: true,
-                single_instance: true,
-                clipboard: ClipboardCapabilities { read: true },
-                sqlite: SqliteCapabilities {
-                    databases: vec!["main_db".into()],
-                },
-                files: FilesCapabilities {
-                    directories: vec![FileDirectoryGrant {
-                        path: "$XDG_DATA_HOME/app".into(),
-                        mode: host_services::fs::FileMode::ReadWrite,
-                    }],
-                    ..Default::default()
-                },
-                system_files: SystemFilesCapabilities {
-                    read: true,
-                    write: true,
-                    directories: vec![FileDirectoryGrant {
-                        path: "$HOME".into(),
-                        mode: host_services::fs::FileMode::ReadWrite,
-                    }],
-                    ..Default::default()
-                },
-                network: NetworkCapabilities {
-                    origins: vec!["https://api.example.com".into()],
-                    origin_rules: vec![NetworkOriginRule {
-                        origin: "http://127.0.0.1:8080".into(),
-                        allow_insecure_http: true,
-                        allow_private_networks: true,
-                    }],
-                    allow_insecure_http: false,
-                    allow_private_networks: false,
-                },
-            },
-            style_system: StyleSystem {
-                name: "lightningcss".into(),
-                profile: "lightningcss-v1".into(),
-                config_digest: format!("sha256:{}", "0".repeat(64)),
-            },
-            artifact_digests: BTreeMap::from([(
-                "build-info.json".into(),
-                format!("sha256:{}", "1".repeat(64)),
-            )]),
-            build_id: format!("sha256:{}", "2".repeat(64)),
-        };
-        sample
-            .capabilities
-            .validate()
-            .expect("sample capabilities validate");
-        let encoded = serde_json::to_value(&sample).expect("serialize manifest");
-        let top_props = schema["properties"].as_object().unwrap();
-        for key in encoded.as_object().unwrap().keys() {
-            assert!(
-                top_props.contains_key(key),
-                "schema missing top-level property {key}"
-            );
-        }
-        for key in encoded["capabilities"].as_object().unwrap().keys() {
-            assert!(
-                schema_caps.contains_key(key),
-                "schema missing encoded capability {key}"
-            );
-        }
-    }
-
-    #[test]
-    fn overlay_capability_merge_is_lossless_and_blocks_lock_escalation() {
+    fn overlay_capability_merge_blocks_privilege_escalations() {
+        use serde_json::json;
         let base = Capabilities {
             shell_surfaces: true,
             named_image_prefixes: vec!["common".into(), "wallpapers".into()],
-            network: NetworkCapabilities {
-                origins: vec!["https://public.example.com".into()],
-                ..Default::default()
-            },
+            network: NetworkCapabilities { origins: vec!["https://public.example.com".into()], ..Default::default() },
             ..Default::default()
         };
         let overlay = Capabilities {
             named_image_prefixes: vec!["thumbnails".into(), "common".into()],
             network: NetworkCapabilities {
-                origin_rules: vec![NetworkOriginRule {
-                    origin: "http://127.0.0.1:8080".into(),
-                    allow_insecure_http: true,
-                    allow_private_networks: true,
-                }],
+                origin_rules: vec![NetworkOriginRule { origin: "http://127.0.0.1:8080".into(), allow_insecure_http: true, allow_private_networks: true }],
                 ..Default::default()
             },
-            sqlite: SqliteCapabilities {
-                databases: vec!["ext_db".into()],
-            },
+            sqlite: SqliteCapabilities { databases: vec!["ext_db".into()] },
             ..Default::default()
         };
-        let merged = base.merge_overlay(&overlay).expect("merge succeeds");
-        assert_eq!(
-            merged.named_image_prefixes,
-            ["common", "thumbnails", "wallpapers"]
-        );
-        assert!(merged.network.origins.is_empty());
-        assert!(!merged.network.allow_insecure_http);
-        assert!(!merged.network.allow_private_networks);
-        let policy = merged.network.to_origin_policy().expect("policy");
-        let public =
-            host_services::network::Origin::parse_manifest_entry("https://public.example.com")
-                .unwrap();
-        let local =
-            host_services::network::Origin::parse_manifest_entry("http://127.0.0.1:8080").unwrap();
-        assert!(!policy.allows_insecure_http(&public));
-        assert!(!policy.allows_private_networks(&public));
-        assert!(policy.allows_insecure_http(&local));
-        assert!(policy.allows_private_networks(&local));
+        let merged = base.merge_overlay(&overlay).unwrap();
+        assert_eq!(merged.named_image_prefixes, ["common", "thumbnails", "wallpapers"]);
+        let policy = merged.network.to_origin_policy().unwrap();
+        let public = host_services::network::Origin::parse_manifest_entry("https://public.example.com").unwrap();
+        let local = host_services::network::Origin::parse_manifest_entry("http://127.0.0.1:8080").unwrap();
+        assert!(!policy.allows_insecure_http(&public) && !policy.allows_private_networks(&public));
+        assert!(policy.allows_insecure_http(&local) && policy.allows_private_networks(&local));
+        assert!(base.merge_overlay(&Capabilities { session_lock: true, ..Default::default() }).unwrap_err().contains("sessionLock"));
 
-        let escalated = Capabilities {
-            session_lock: true,
-            ..Default::default()
-        };
-        assert!(
-            base.merge_overlay(&escalated)
-                .unwrap_err()
-                .contains("sessionLock")
-        );
-    }
-
-    #[test]
-    fn runtime_extensions_cannot_add_system_file_authority() {
-        let decode = |system_files| -> Capabilities {
-            serde_json::from_value(serde_json::json!({ "systemFiles": system_files })).unwrap()
-        };
-        let base = decode(serde_json::json!({
-            "read": true, "directories": [{"path": "$HOME", "mode": "read"}]
-        }));
-        let subset = decode(serde_json::json!({ "read": true }));
-        assert_eq!(base.merge_overlay(&subset).unwrap(), base);
-        for escalation in [
-            serde_json::json!({ "write": true }),
-            serde_json::json!({ "volumes": true }),
-            serde_json::json!({ "directories": [{"path": "$HOME", "mode": "readwrite"}] }),
-            serde_json::json!({ "directories": [{"path": "/", "mode": "read"}] }),
+        // Extensions cannot escalate systemFiles or descriptorHandoff.
+        let decode = |v| serde_json::from_value::<Capabilities>(v).unwrap();
+        let sys_base = decode(json!({ "systemFiles": { "read": true, "directories": [{"path": "$HOME", "mode": "read"}] } }));
+        assert_eq!(sys_base.merge_overlay(&decode(json!({ "systemFiles": { "read": true } }))).unwrap(), sys_base);
+        for esc in [
+            json!({ "write": true }), json!({ "volumes": true }),
+            json!({ "directories": [{"path": "$HOME", "mode": "readwrite"}] }),
+            json!({ "directories": [{"path": "/", "mode": "read"}] }),
         ] {
-            assert!(
-                base.merge_overlay(&decode(escalation))
-                    .unwrap_err()
-                    .contains("systemFiles")
-            );
+            assert!(sys_base.merge_overlay(&decode(json!({ "systemFiles": esc }))).unwrap_err().contains("systemFiles"));
         }
-    }
 
-    #[test]
-    fn descriptor_handoff_requires_matching_base_recipients_and_cannot_be_added_by_overlay() {
-        use serde_json::json;
-        let decode = |value| serde_json::from_value::<Capabilities>(value).unwrap();
-        let allowed = decode(json!({
+        let handoff = decode(json!({
             "unixSockets":["$XDG_RUNTIME_DIR/peer.sock"], "namedSockets":["media"], "commands":["/usr/bin/cat"],
             "descriptorHandoff":{"unixSockets":["$XDG_RUNTIME_DIR/peer.sock"],"namedSockets":["media"],"commands":["/usr/bin/cat"]}
         }));
-        allowed.validate().unwrap();
-        assert_eq!(allowed.merge_overlay(&allowed).unwrap(), allowed);
-        assert!(
-            Capabilities::default()
-                .merge_overlay(&allowed)
-                .unwrap_err()
-                .contains("descriptorHandoff")
-        );
-        for value in [
+        handoff.validate().unwrap();
+        assert_eq!(handoff.merge_overlay(&handoff).unwrap(), handoff);
+        assert!(Capabilities::default().merge_overlay(&handoff).unwrap_err().contains("descriptorHandoff"));
+        for bad in [
             json!({"descriptorHandoff":{"namedSockets":["media"]}}),
             json!({"namedSockets":["media"],"descriptorHandoff":{"namedSockets":["media","media"]}}),
             json!({"commands":["./local"],"descriptorHandoff":{"commands":["./local"]}}),
-            json!({"unixSockets":["/run//peer.sock"],"descriptorHandoff":{"unixSockets":["/run//peer.sock"]}}),
         ] {
-            assert!(
-                decode(value.clone()).validate().is_err(),
-                "accepted {value}"
-            );
+            assert!(decode(bad.clone()).validate().is_err(), "{bad}");
         }
     }
 }

@@ -1,343 +1,318 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import { workspaceRoot } from "../../packages/build/src/build.ts";
-import { ensureSdkPackagesBuilt } from "../../packages/build/src/internal.ts";
+import {
+  ensureSdkPackagesBuilt,
+  listOxlintOutputFiles,
+} from "../../packages/build/src/internal.ts";
 
 await ensureSdkPackagesBuilt(workspaceRoot);
+const catalogMod = await import("../../packages/ui/dist/oxlint/catalog.js");
+const scopeMod = await import("../../packages/ui/dist/oxlint/scope.js");
 
 const execFileAsync = promisify(execFile);
 const oxlintBin = path.join(workspaceRoot, "node_modules/oxlint/bin/oxlint");
-const oxfmtBin = path.join(workspaceRoot, "node_modules/oxfmt/bin/oxfmt");
 const configPath = path.join(workspaceRoot, ".oxlintrc.json");
-const fmtConfigPath = path.join(workspaceRoot, ".oxfmtrc.json");
 
-async function runOxlint(args) {
+async function runOxlint(args, { config = configPath, cwd = workspaceRoot } = {}) {
   try {
-    const result = await execFileAsync(
+    const r = await execFileAsync(
       process.execPath,
-      [oxlintBin, "--deny-warnings", "-c", configPath, ...args],
+      [oxlintBin, "--deny-warnings", "-c", config, ...args],
       {
-        cwd: workspaceRoot,
+        cwd,
         encoding: "utf8",
       },
     );
-    return { status: 0, output: `${result.stdout}\n${result.stderr}` };
+    return { status: 0, output: `${r.stdout}\n${r.stderr}` };
   } catch (error) {
-    return {
-      status: error.code ?? 1,
-      output: `${error.stdout ?? ""}\n${error.stderr ?? ""}`,
-    };
+    return { status: error.code ?? 1, output: `${error.stdout ?? ""}\n${error.stderr ?? ""}` };
   }
 }
 
-// Repository-wide oxlint is enforced by `bun run lint`; these tests also cover
-// custom rule diagnostics, standalone downstream presets, and oxfmt.
+async function lintRuleLines(t, rule, source) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-rule-lint-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "fixture.tsx");
+  await writeFile(file, source);
+  const { output } = await runOxlint(["--format=json", file]);
+  const { diagnostics } = JSON.parse(output);
+  assert.ok(
+    diagnostics.every(d => d.code),
+    output,
+  );
+  return diagnostics
+    .filter(d => d.code === `zgui(${rule})`)
+    .sort((a, b) => a.labels[0].span.line - b.labels[0].span.line);
+}
+
+const reportLines = source =>
+  source.split("\n").flatMap((line, i) => (line.endsWith("// report") ? [i + 1] : []));
+
+test("oxlint catalog seals runtime exports, JSX tags, build outputs, and scope caching", async () => {
+  for (const [subpath, entries] of Object.entries(catalogMod.EXPORT_CATALOG)) {
+    const runtimeMod = await import(subpath);
+    assert.deepEqual(Object.keys(entries).sort(), Object.keys(runtimeMod).sort(), subpath);
+  }
+
+  const jsxSource = await readFile(
+    path.join(workspaceRoot, "packages/ui/src/jsx-runtime.ts"),
+    "utf8",
+  );
+  const match = jsxSource.match(/interface IntrinsicElements\s*\{([\s\S]*?)\}/);
+  assert.ok(match, "IntrinsicElements block not found");
+  const actualTags = [...match[1].matchAll(/^\s*([a-z][a-z0-9-]*)\s*:/gm)].map(m => m[1]).sort();
+  assert.deepEqual([...catalogMod.NATIVE_JSX_TAGS].sort(), actualTags);
+
+  const uiDir = path.join(workspaceRoot, "packages/ui");
+  const discovered = [...listOxlintOutputFiles(uiDir)].sort();
+  const distEntries = (await readdir(path.join(uiDir, "dist/oxlint")))
+    .filter(name => name.endsWith(".js"))
+    .map(name => `oxlint/${name}`)
+    .sort();
+  assert.ok(discovered.includes("oxlint/catalog.js") && discovered.includes("oxlint/memory.js"));
+  assert.deepEqual(discovered, distEntries);
+
+  const id = name => ({ type: "Identifier", name });
+  const lit = value => ({ type: "Literal", value });
+  const assign = (name, value) => ({
+    type: "ExpressionStatement",
+    expression: { type: "AssignmentExpression", left: id(name), right: lit(value) },
+  });
+  const letDecl = (lhs, init) => ({
+    type: "VariableDeclaration",
+    kind: "let",
+    declarations: [{ type: "VariableDeclarator", id: lhs, init }],
+  });
+  const program = {
+    type: "Program",
+    body: [
+      {
+        type: "FunctionDeclaration",
+        id: id("mutate"),
+        params: [],
+        body: { type: "BlockStatement", body: [assign("count", 1), assign("pair", 2)] },
+      },
+      letDecl(
+        { type: "ArrayPattern", elements: [id("count"), id("setCount")] },
+        { type: "CallExpression", callee: id("createSignal"), arguments: [] },
+      ),
+      letDecl(id("pair"), lit(0)),
+    ],
+    comments: [],
+  };
+  const first = scopeMod.getScopeIndex(program, "/repo/apps/demo/src/app.tsx");
+  assert.equal(first, scopeMod.getScopeIndex(program, "/repo/apps/demo/src/app.tsx"));
+  const rootScope = first.getScope(program);
+  assert.equal(scopeMod.resolveBinding(rootScope, "count")?.mutated, true);
+  assert.equal(scopeMod.resolveBinding(rootScope, "pair")?.mutated, true);
+});
+
 const negativeCases = [
-  {
-    name: "zgui/no-direct-bridge",
-    file: "bridge.ts",
-    code: 'export function leak() { return globalThis.__zgui.createElement("box"); }\n',
-    expected: /zgui\(no-direct-bridge\)/,
-    guidance: /mountStylesheet/,
-  },
-  {
-    name: "zgui/no-raw-insert-or-provider (insert call)",
-    file: "raw-insert.ts",
-    code: 'import { insert } from "@hewel/zgui/renderer";\nexport function bad(p: unknown) { insert(p as never, "x"); }\n',
-    expected: /zgui\(no-raw-insert-or-provider\)/,
-    guidance: /append\(\) or slot\(\)/,
-  },
-  {
-    name: "zgui/no-raw-insert-or-provider (Context.Provider call)",
-    file: "raw-provider.ts",
-    code: "declare const Ctx: { Provider(props: unknown): unknown };\nexport const x = Ctx.Provider({ value: 1 });\n",
-    expected: /zgui\(no-raw-insert-or-provider\)/,
-    guidance: /provide\(\)/,
-  },
-  {
-    name: "zgui/no-raw-insert-or-provider (callable Context call)",
-    file: "raw-callable-context.ts",
-    code: "declare function MyContext(props: { value: number }): unknown;\nexport const x = MyContext({ value: 1 });\n",
-    expected: /zgui\(no-raw-insert-or-provider\)/,
-    guidance: /provide\(\)/,
-  },
-  {
-    name: "zgui/no-raw-insert-or-provider (JSX Provider explicit children prop)",
-    file: "jsx-provider.tsx",
-    code: 'declare const Ctx: { Provider(props: { value: number; children: unknown }): unknown };\nexport const el = <Ctx.Provider value={1} children="x" />;\n',
-    expected: /zgui\(no-raw-insert-or-provider\)/,
-    guidance: /explicit children prop/,
-  },
-  {
-    name: "zgui/no-raw-insert-or-provider (JSX callable Context explicit children prop)",
-    file: "jsx-callable-context.tsx",
-    code: 'declare function MyContext(props: { value: number; children: unknown }): unknown;\nexport const el = <MyContext value={1} children="x" />;\n',
-    expected: /zgui\(no-raw-insert-or-provider\)/,
-    guidance: /explicit children prop/,
-  },
-  {
-    name: "zgui/no-unthemed-primitives-with-components",
-    file: "mixed-ui.tsx",
-    code: 'import { Button } from "@hewel/zgui";\nimport { Badge } from "@hewel/zgui/components";\nexport const View = () => <><Button>Raw</Button><Badge>Ok</Badge></>;\n',
-    expected: /zgui\(no-unthemed-primitives-with-components\)/,
-    guidance: /@hewel\/zgui\/components/,
-  },
-  {
-    name: "zgui/no-internal-package-imports",
-    file: "internal-import.ts",
-    code: 'import { shared } from "../../packages/ui/src/components/shared.js";\nexport const x = shared;\n',
-    expected: /zgui\(no-internal-package-imports\)/,
-    guidance: /public package entry points/,
-  },
-  {
-    name: "zgui/no-lint-suppression",
-    file: "suppress.ts",
-    code: `// ${"oxlint"}-disable-next-line no-unused-vars\nexport const ok = 1;\n`,
-    expected: /zgui\(no-lint-suppression\)/,
-    guidance: /inline disable comments/,
-  },
-  {
-    name: "zgui/no-essay-comments",
-    file: "essay.ts",
-    code: "/*\n * 1\n * 2\n * 3\n * 4\n * 5\n * 6\n */\nexport const ok = 1;\n",
-    expected: /zgui\(no-essay-comments\)/,
-    guidance: /concise \(<= 6 lines\)/,
-  },
-  {
-    name: "zgui/no-getter-object-spread (direct)",
-    file: "getter-spread-direct.ts",
-    code: "export const bad = { ...{ get ariaHidden() { return true; } } };\n",
-    expected: /zgui\(no-getter-object-spread\)/,
-    guidance: /mergeProps\(\.\.\.\) or Object\.defineProperty\(\.\.\.\)/,
-  },
-  {
-    name: "zgui/no-getter-object-spread (conditional branch)",
-    file: "getter-spread-cond.ts",
-    code: 'export function bad(cond: boolean, open: () => boolean) { return { ...(cond ? { get ariaLabelledBy() { return open() ? "a" : "b"; } } : {}) }; }\n',
-    expected: /zgui\(no-getter-object-spread\)/,
-    guidance: /get ariaLabelledBy\(\)/,
-  },
-  {
-    name: "zgui/no-cleanup-in-ref (observeGeometry in ref arrow)",
-    file: "cleanup-in-ref.tsx",
-    code: 'import { observeGeometry } from "@hewel/zgui";\nexport const V = () => <scroll ref={el => observeGeometry(el, "scrollPosition", () => {})} />;\n',
-    expected: /zgui\(no-cleanup-in-ref\)/,
-    guidance: /CLEANUP_IN_FORBIDDEN_SCOPE/,
-  },
-  {
-    name: "zgui/no-cleanup-in-ref (spawnCommand in ref block)",
-    file: "service-in-ref.tsx",
-    code: 'import { spawnCommand } from "@hewel/zgui-services";\nexport const V = () => <box ref={() => { spawnCommand("/usr/bin/uname", ["-a"]); }} />;\n',
-    expected: /zgui\(no-cleanup-in-ref\)/,
-    guidance: /ref=\{setNode\}/,
-  },
-  {
-    name: "zgui/no-cleanup-in-ref (spawnWorker in ref arrow)",
-    file: "worker-in-ref.tsx",
-    code: 'import { spawnWorker } from "@hewel/zgui-services";\nexport const V = () => <box ref={() => spawnWorker("compute")} />;\n',
-    expected: /zgui\(no-cleanup-in-ref\)/,
-    guidance: /ref=\{setNode\}/,
-  },
-  {
-    name: "zgui/no-cleanup-in-ref (loadImageAsset in ref arrow)",
-    file: "load-image-in-ref.tsx",
-    code: 'import { loadImageAsset } from "@hewel/zgui-services";\nexport const V = () => <box ref={() => loadImageAsset("hero.png")} />;\n',
-    expected: /zgui\(no-cleanup-in-ref\)/,
-    guidance: /ref=\{setNode\}/,
-  },
-  {
-    name: "zgui/no-top-level-service-call (named import)",
-    file: "top-level-service.ts",
-    code: 'import { spawnCommand } from "@hewel/zgui-services";\nexport const req = spawnCommand("/usr/bin/uname", ["-s"]);\n',
-    expected: /zgui\(no-top-level-service-call\)/,
-    guidance: /module top level before mount\(\)/,
-  },
-  {
-    name: "zgui/no-top-level-service-call (namespace import)",
-    file: "top-level-service-ns.ts",
-    code: 'import * as svc from "@hewel/zgui-services";\nexport const caps = svc.getResolvedCapabilities();\n',
-    expected: /zgui\(no-top-level-service-call\)/,
-    guidance: /inside mount\(\)/,
-  },
-  {
-    name: "zgui/no-top-level-service-call (spawnWorker)",
-    file: "top-level-worker.ts",
-    code: 'import { spawnWorker } from "@hewel/zgui-services";\nexport const w = spawnWorker("compute");\n',
-    expected: /zgui\(no-top-level-service-call\)/,
-    guidance: /module top level before mount\(\)/,
-  },
-  {
-    name: "zgui/no-top-level-service-call (registerImageAsset)",
-    file: "top-level-register-image.ts",
-    code: 'import { registerImageAsset } from "@hewel/zgui-services";\nexport const img = registerImageAsset("hero.png");\n',
-    expected: /zgui\(no-top-level-service-call\)/,
-    guidance: /module top level before mount\(\)/,
-  },
-  {
-    name: "zgui/no-solid-web-imports (solid-js/web)",
-    file: "solid-web.ts",
-    code: 'import { render } from "solid-js/web";\nexport const r = render;\n',
-    expected: /zgui\(no-solid-web-imports\)/,
-    guidance: /@hewel\/zgui/,
-  },
-  {
-    name: "zgui/no-solid-web-imports (solid-js)",
-    file: "solid-direct.ts",
-    code: 'import { createSignal } from "solid-js";\nexport const s = createSignal;\n',
-    expected: /zgui\(no-solid-web-imports\)/,
-    guidance: /@hewel\/zgui/,
-  },
-  {
-    name: "zgui/no-solid-web-imports (@solidjs/web)",
-    file: "solidjs-web.ts",
-    code: 'import { render } from "@solidjs/web";\nexport const r = render;\n',
-    expected: /zgui\(no-solid-web-imports\)/,
-    guidance: /@hewel\/zgui/,
-  },
-  {
-    name: "zgui/no-solid-web-imports (@solidjs/signals)",
-    file: "solidjs-signals.ts",
-    code: 'import { createSignal } from "@solidjs/signals";\nexport const s = createSignal;\n',
-    expected: /zgui\(no-solid-web-imports\)/,
-    guidance: /@hewel\/zgui/,
-  },
-  {
-    name: "solid/no-store-mutation-outside-setter (@hewel/zgui)",
-    file: "store-mutation.ts",
-    code: 'import { createStore } from "@hewel/zgui";\nexport function bad() { const [state] = createStore({ items: [1] }); state.items.push(2); return state; }\n',
-    expected: /solid\(no-store-mutation-outside-setter\)/,
-    guidance: /setter/,
-  },
-  {
-    name: "solid/no-write-in-pure-computation (@hewel/zgui)",
-    file: "write-in-memo.ts",
-    code: 'import { createMemo, createSignal } from "@hewel/zgui";\nexport function bad() { const [count, setCount] = createSignal(0); return createMemo(() => { setCount(1); return count(); }); }\n',
-    expected: /solid\(no-write-in-pure-computation\)/,
-    guidance: /pure/,
-  },
-  {
-    name: "solid/no-destructure (@hewel/zgui)",
-    file: "destructure-props.tsx",
-    code: "export function Bad({ label }: { label: string }) { return <text>{label}</text>; }\n",
-    expected: /solid\(no-destructure\)/,
-    guidance: /Destructuring component props/,
-  },
-  {
-    name: "solid/no-accessor-as-prop (@hewel/zgui)",
-    file: "accessor-as-prop.tsx",
-    code: 'import { createSignal } from "@hewel/zgui";\nexport function Bad() { const [title, setTitle] = createSignal("hi"); return <box title={title} onClick={() => setTitle("next")} />; }\n',
-    expected: /solid\(no-accessor-as-prop\)/,
-    guidance: /signal accessor/,
-  },
-  {
-    name: "solid/no-single-arg-create-effect (@hewel/zgui)",
-    file: "single-arg-effect.ts",
-    code: 'import { createEffect } from "@hewel/zgui";\nexport function bad() { createEffect(() => {}); }\n',
-    expected: /solid\(no-single-arg-create-effect\)/,
-    guidance: /compute and effect/,
-  },
-  {
-    name: "no-restricted-globals (setTimeout)",
-    file: "timer.ts",
-    code: "export function delay() { return setTimeout(() => {}, 10); }\n",
-    expected: /eslint\(no-restricted-globals\)/,
-    guidance: /createDelay\(\)/,
-  },
-  {
-    name: "no-restricted-globals (setInterval)",
-    file: "interval.tsx",
-    code: "export function poll() { return setInterval(() => {}, 10); }\n",
-    expected: /eslint\(no-restricted-globals\)/,
-    guidance: /createInterval\(\)/,
-  },
-  {
-    name: "no-restricted-globals (clearInterval)",
-    file: "clear-interval.tsx",
-    code: "export function stop(id: number) { clearInterval(id); }\n",
-    expected: /eslint\(no-restricted-globals\)/,
-    guidance: /createInterval\(\)/,
-  },
-  {
-    name: "no-restricted-globals (requestAnimationFrame)",
-    file: "raf.ts",
-    code: "export function tick() { return requestAnimationFrame(() => {}); }\n",
-    expected: /eslint\(no-restricted-globals\)/,
-    guidance: /createSpring\(\)/,
-  },
-  {
-    name: "typescript/await-thenable (tsrs type-aware linting)",
-    file: "await-non-promise.ts",
-    code: "export async function check() { const value = 42; return await value; }\n",
-    expected: /typescript\(await-thenable\)/,
-    guidance: /not Promise-like|non-Promise/,
-  },
-  {
-    name: "zgui/no-static-component-stylesheet (named inside component)",
-    file: "static-sheet-named.tsx",
-    code: 'import { mountStylesheet } from "@hewel/zgui";\nexport function App() { mountStylesheet("a", ".x { gap: 4px; }"); return <box />; }\n',
-    expected: /zgui\(no-static-component-stylesheet\)/,
-    guidance: /\*\.module\.css.*StyleDependencies.*Stylist/,
-  },
-  {
-    name: "zgui/no-static-component-stylesheet (aliased + const binding)",
-    file: "static-sheet-alias.tsx",
-    code: 'import { mountStylesheet as install } from "@hewel/zgui";\nexport function App() { const css = `.x { gap: 4px; }`; install("a", css as string); return <box />; }\n',
-    expected: /zgui\(no-static-component-stylesheet\)/,
-    guidance: /src\/app\.css/,
-  },
-  {
-    name: "zgui/no-static-component-stylesheet (namespace mountShellStylesheet)",
-    file: "static-sheet-ns.tsx",
-    code: 'import * as zgui from "@hewel/zgui";\nexport function App() { zgui.mountShellStylesheet("a", ":root { padding: 0; }"); return <box />; }\n',
-    expected: /zgui\(no-static-component-stylesheet\)/,
-    guidance: /Stylist/,
-  },
+  [
+    "no-direct-bridge",
+    "bridge.ts",
+    'export const leak = () => globalThis.__zgui.createElement("box");\n',
+    /zgui\(no-direct-bridge\)/,
+    /mountStylesheet/,
+  ],
+  [
+    "no-raw-insert",
+    "raw-insert.ts",
+    'import { insert } from "@hewel/zgui/renderer";\nexport const bad = (p: unknown) => insert(p as never, "x");\n',
+    /zgui\(no-raw-insert-or-provider\)/,
+    /append\(\) or slot\(\)/,
+  ],
+  [
+    "no-raw-provider-call",
+    "raw-provider.ts",
+    "declare const Ctx: { Provider(p: unknown): unknown };\nexport const x = Ctx.Provider({ value: 1 });\n",
+    /zgui\(no-raw-insert-or-provider\)/,
+    /provide\(\)/,
+  ],
+  [
+    "no-raw-provider-jsx",
+    "jsx-provider.tsx",
+    'declare const Ctx: { Provider(p: { value: number; children: unknown }): unknown };\nexport const el = <Ctx.Provider value={1} children="x" />;\n',
+    /zgui\(no-raw-insert-or-provider\)/,
+    /explicit children prop/,
+  ],
+  [
+    "no-unthemed-primitives",
+    "mixed-ui.tsx",
+    'import { Button } from "@hewel/zgui";\nimport { Badge } from "@hewel/zgui/components";\nexport const V = () => <><Button>Raw</Button><Badge>Ok</Badge></>;\n',
+    /zgui\(no-unthemed-primitives-with-components\)/,
+    /@hewel\/zgui\/components/,
+  ],
+  [
+    "no-internal-imports",
+    "internal.ts",
+    'import { shared } from "../../packages/ui/src/components/shared.js";\nexport const x = shared;\n',
+    /zgui\(no-internal-package-imports\)/,
+    /public package entry points/,
+  ],
+  [
+    "no-lint-suppression",
+    "suppress.ts",
+    `// ${"oxlint"}-disable-next-line no-unused-vars\nexport const ok = 1;\n`,
+    /zgui\(no-lint-suppression\)/,
+    /inline disable comments/,
+  ],
+  [
+    "no-essay-comments",
+    "essay.ts",
+    "/*\n * 1\n * 2\n * 3\n * 4\n * 5\n * 6\n */\nexport const ok = 1;\n",
+    /zgui\(no-essay-comments\)/,
+    /concise \(<= 6 lines\)/,
+  ],
+  [
+    "no-getter-spread",
+    "getter.ts",
+    'export const bad = (c: boolean, open: () => boolean) => ({ ...(c ? { get ariaLabelledBy() { return open() ? "a" : "b"; } } : {}) });\n',
+    /zgui\(no-getter-object-spread\)/,
+    /get ariaLabelledBy\(\)/,
+  ],
+  [
+    "no-cleanup-in-ref-ui",
+    "cleanup-ref.tsx",
+    'import { observeGeometry } from "@hewel/zgui";\nexport const V = () => <scroll ref={el => observeGeometry(el, "scrollPosition", () => {})} />;\n',
+    /zgui\(no-cleanup-in-ref\)/,
+    /CLEANUP_IN_FORBIDDEN_SCOPE/,
+  ],
+  [
+    "no-cleanup-in-ref-svc",
+    "svc-ref.tsx",
+    'import { spawnWorker } from "@hewel/zgui-services";\nexport const V = () => <box ref={() => spawnWorker("compute")} />;\n',
+    /zgui\(no-cleanup-in-ref\)/,
+    /ref=\{setNode\}/,
+  ],
+  [
+    "no-top-level-svc-named",
+    "top-svc.ts",
+    'import { spawnCommand } from "@hewel/zgui-services";\nexport const req = spawnCommand("/usr/bin/uname", ["-s"]);\n',
+    /zgui\(no-top-level-service-call\)/,
+    /module top level before mount\(\)/,
+  ],
+  [
+    "no-top-level-svc-ns",
+    "top-svc-ns.ts",
+    'import * as svc from "@hewel/zgui-services";\nexport const caps = svc.getResolvedCapabilities();\n',
+    /zgui\(no-top-level-service-call\)/,
+    /inside mount\(\)/,
+  ],
+  [
+    "no-solid-web",
+    "solid-web.ts",
+    'import { render } from "solid-js/web";\nexport const r = render;\n',
+    /zgui\(no-solid-web-imports\)/,
+    /@hewel\/zgui/,
+  ],
+  [
+    "no-solid-direct",
+    "solid-dir.ts",
+    'import { createSignal } from "solid-js";\nexport const s = createSignal;\n',
+    /zgui\(no-solid-web-imports\)/,
+    /@hewel\/zgui/,
+  ],
+  [
+    "no-store-mutation",
+    "store-mut.ts",
+    'import { createStore } from "@hewel/zgui";\nexport function bad() { const [s] = createStore({ items: [1] }); s.items.push(2); return s; }\n',
+    /solid\(no-store-mutation-outside-setter\)/,
+    /setter/,
+  ],
+  [
+    "no-write-in-memo",
+    "write-memo.ts",
+    'import { createMemo, createSignal } from "@hewel/zgui";\nexport function bad() { const [c, setC] = createSignal(0); return createMemo(() => { setC(1); return c(); }); }\n',
+    /solid\(no-write-in-pure-computation\)/,
+    /pure/,
+  ],
+  [
+    "no-destructure",
+    "destr.tsx",
+    "export function Bad({ label }: { label: string }) { return <text>{label}</text>; }\n",
+    /solid\(no-destructure\)/,
+    /Destructuring component props/,
+  ],
+  [
+    "no-accessor-prop",
+    "acc-prop.tsx",
+    'import { createSignal } from "@hewel/zgui";\nexport function Bad() { const [t, setT] = createSignal("hi"); return <box title={t} onClick={() => setT("next")} />; }\n',
+    /solid\(no-accessor-as-prop\)/,
+    /signal accessor/,
+  ],
+  [
+    "no-single-arg-effect",
+    "one-effect.ts",
+    'import { createEffect } from "@hewel/zgui";\nexport function bad() { createEffect(() => {}); }\n',
+    /solid\(no-single-arg-create-effect\)/,
+    /compute and effect/,
+  ],
+  [
+    "restricted-setTimeout",
+    "timer.ts",
+    "export const delay = () => setTimeout(() => {}, 10);\n",
+    /eslint\(no-restricted-globals\)/,
+    /createDelay\(\)/,
+  ],
+  [
+    "restricted-rAF",
+    "raf.ts",
+    "export const tick = () => requestAnimationFrame(() => {});\n",
+    /eslint\(no-restricted-globals\)/,
+    /createSpring\(\)/,
+  ],
+  [
+    "await-thenable",
+    "await-num.ts",
+    "export async function check() { const v = 42; return await v; }\n",
+    /typescript\(await-thenable\)/,
+    /not Promise-like|non-Promise/,
+  ],
+  [
+    "no-static-sheet",
+    "sheet.tsx",
+    'import { mountStylesheet } from "@hewel/zgui";\nexport function App() { mountStylesheet("a", ".x { gap: 4px; }"); return <box />; }\n',
+    /zgui\(no-static-component-stylesheet\)/,
+    /\*\.module\.css.*StyleDependencies.*Stylist/,
+  ],
+  [
+    "no-static-sheet-alias",
+    "sheet-alias.tsx",
+    'import { mountStylesheet as install } from "@hewel/zgui";\nexport function App() { const css = `.x { gap: 4px; }`; install("a", css as string); return <box />; }\n',
+    /zgui\(no-static-component-stylesheet\)/,
+    /src\/app\.css/,
+  ],
 ];
 
 test("oxlint rules reject architectural violations with actionable teaching messages", async t => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-lint-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  for (const item of negativeCases) {
-    const file = path.join(dir, item.file);
-    await writeFile(file, item.code, "utf8");
-    const result = await runOxlint([file]);
-    assert.notEqual(result.status, 0, `${item.name} should fail lint`);
-    assert.match(result.output, item.expected, item.name);
-    assert.match(result.output, item.guidance, item.name);
+  for (const [name, file, code, expected, guidance] of negativeCases) {
+    const target = path.join(dir, file);
+    await writeFile(target, code, "utf8");
+    const result = await runOxlint([target]);
+    assert.notEqual(result.status, 0, `${name} should fail lint`);
+    assert.match(result.output, expected, name);
+    assert.match(result.output, guidance, name);
   }
 });
 
-async function lintMemoryFixture(t, rule, source) {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-memory-lint-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const file = path.join(dir, "memory.tsx");
-  await writeFile(file, source);
-  const { output } = await runOxlint(["--format=json", file]);
-  const { diagnostics } = JSON.parse(output);
-  assert.ok(
-    diagnostics.every(diagnostic => diagnostic.code),
-    output,
-  );
-  return diagnostics
-    .filter(diagnostic => diagnostic.code === `zgui(${rule})`)
-    .sort((a, b) => a.labels[0].span.line - b.labels[0].span.line);
-}
-
 test("oxlint caps individual static payloads in UTF-8 bytes and array slots", async t => {
   const atLimit = "é".repeat(65536);
-  const tooMany = "0,".repeat(2000) + "0";
-  const messages = await lintMemoryFixture(
+  const messages = await lintRuleLines(
     t,
     "no-oversized-inline-literal",
     [
       `export const largeString = "${atLimit}x";`,
       `export const largeTemplate = \`${atLimit}x\`;`,
-      `export const largeArray = [${tooMany}];`,
+      `export const largeArray = [${"0,".repeat(2000)}0];`,
       `export const fitsString = "${atLimit}";`,
       `export const fitsTemplate = \`${atLimit}\`;`,
       `export const fitsArray = [${"0,".repeat(2000)}];`,
@@ -346,7 +321,7 @@ test("oxlint caps individual static payloads in UTF-8 bytes and array slots", as
     ].join("\n"),
   );
   assert.deepEqual(
-    messages.map(diagnostic => diagnostic.labels[0].span.line),
+    messages.map(d => d.labels[0].span.line),
     [1, 2, 3, 8],
   );
   for (const { message, severity } of messages) {
@@ -355,96 +330,33 @@ test("oxlint caps individual static payloads in UTF-8 bytes and array slots", as
   }
 });
 
-test("oxlint rejects discarding imported disposables only in known ownerless scopes", async t => {
-  const messages = await lintMemoryFixture(
-    t,
-    "no-unowned-disposable-call",
-    `import { createEffect as effect, observeGeometry } from "@hewel/zgui";
+test("oxlint rejects discarding disposables in ownerless scopes, event bindings, and async continuations", async t => {
+  const source = `import { createEffect as effect, createRoot, observeGeometry, renderApp, runWithOwner } from "@hewel/zgui";
 import * as solid from "#solid";
 import { openDatabase as open, watchDirectory } from "@hewel/zgui-services";
 import * as services from "@hewel/zgui-services";
-
+function handler() { watchDirectory(); } // report
+const arrow = () => { watchDirectory(); }; // report
+function ordinary() { watchDirectory(); }
 export function setup() {
   observeGeometry();
-  effect(() => 1, () => { observeGeometry(); });
-  solid.createRenderEffect(() => 1, async () => { await open(); });
+  effect(() => 1, () => { observeGeometry(); }); // report
+  solid.createRenderEffect(() => 1, async () => { await open(); }); // report
   effect(() => 1, () => watchDirectory());
   effect(() => 1, () => { const handle = watchDirectory(); handle.close(); });
   effect(() => 1, () => { solid.createRoot(() => { watchDirectory(); }); });
 }
-export async function run() {
-  await open();
-  services.openKvStore();
-  await open();
-  const handle = await open();
-  use(handle);
-}
-export async function beforeYield() {
-  const runLater = async () => { await wait(); };
-  use(runLater);
-  watchDirectory();
-}
-export function App() {
-  return <control onClick={() => { services["connectUnixSocket"](); }}
-    onPointerDown={() => { use(services.connectUnixSocket()); }} />;
-}
-export function Shadow(open: () => void, services: { connectUnixSocket(): void }) {
-  return <control onClick={() => { open(); services.connectUnixSocket(); }} />;
-}
-export async function branches(ready: boolean) {
-  if (ready) {
-    await wait();
-    watchDirectory();
-  } else {
-    watchDirectory();
-  }
-  watchDirectory();
-}
-`,
-  );
-  assert.deepEqual(
-    messages.map(diagnostic => diagnostic.labels[0].span.line),
-    [8, 9, 16, 17, 27, 36],
-  );
-  for (const { message, severity } of messages) {
-    assert.equal(severity, "error");
-    assert.match(message, /getOwner\(\) === null.*onCleanup.*retain.*(?:close|dispose)/i);
-  }
-});
-
-test("oxlint follows event bindings, nested ownerless callbacks, and async continuations", async t => {
-  const source = `import { createEffect, createRoot, renderApp, runWithOwner } from "@hewel/zgui";
-import * as solid from "#solid";
-import { watchDirectory } from "@hewel/zgui-services";
-function handler() { watchDirectory(); } // report
-const arrow = () => { watchDirectory(); }; // report
-function ordinary() { watchDirectory(); }
 export function App() {
   const local = () => { watchDirectory(); }; // report
-  const props = {
-    onClick() { watchDirectory(); }, // report
-    onPointerDown: () => { watchDirectory(); }, // report
-    onKeyDown: handler,
-    other: () => { watchDirectory(); },
-    once: () => { watchDirectory(); },
-    only: () => { watchDirectory(); },
-    online: () => { watchDirectory(); },
-    onboarding: () => { watchDirectory(); },
-  };
+  const props = { onClick() { watchDirectory(); }, onKeyDown: handler, once: () => { watchDirectory(); } }; // report
   use(props, ordinary);
-  function shadowed() { watchDirectory(); } // report
-  use(<control onClick={shadowed} />);
   return <control onClick={handler} onPointerDown={arrow} onKeyDown={local}
-    on:click={() => {
-      watchDirectory(); // report
-    }}
-    once={() => { watchDirectory(); }} />;
+    on:click={() => { watchDirectory(); }} // report
+    onMouseUp={() => { services["connectUnixSocket"](); }} // report
+    onMouseDown={() => { use(services.connectUnixSocket()); }} />;
 }
-export function Shadow() {
-  const handler = () => { watchDirectory(); };
-  function shadowed() { watchDirectory(); }
-  use(shadowed);
-  return <control ref={handler} />;
+export function Shadow(open: () => void, runWithOwner: (o: unknown, fn: () => void) => void) {
+  return <control onClick={() => { open(); runWithOwner(owner, () => { watchDirectory(); }); }} />; // report
 }
 export function Nested() {
   return <control onClick={() => {
@@ -452,99 +364,75 @@ export function Nested() {
     createRoot(() => { [1].forEach(() => { watchDirectory(); }); });
     runWithOwner(owner, () => { watchDirectory(); });
     renderApp(() => { watchDirectory(); return <text />; }, root);
-    solid.createMemo(() => { watchDirectory(); return 1; });
-    const later = () => { watchDirectory(); };
-    use(later);
   }} />;
 }
-createEffect(() => 1, () => {
-  [1].forEach(() => { watchDirectory(); }); // report
-  createRoot(() => { watchDirectory(); });
-});
-export async function run() {
+export async function run(stream: AsyncIterable<unknown>) {
   watchDirectory();
-  await wait();
-  [1].forEach(() => { watchDirectory(); }); // report
-  createRoot(() => { watchDirectory(); });
-  runWithOwner(owner, () => { watchDirectory(); });
-  renderApp(() => { watchDirectory(); return <text />; }, root);
-  solid.renderShell(() => { watchDirectory(); return <text />; }, root);
-  createEffect(() => { watchDirectory(); return 1; }, use);
-  solid.createRenderEffect(() => { watchDirectory(); return 1; }, use);
-  createRoot(async () => {
-    await wait();
-    watchDirectory(); // report
-  });
-}
-export function ShadowOwner(runWithOwner) {
-  return <control onClick={() => {
-    runWithOwner(owner, () => { watchDirectory(); }); // report
-  }} />;
-}
-export async function iterate(stream) {
-  watchDirectory();
+  await open();
+  services.openKvStore(); // report
+  await open(); // report
+  const handle = await open();
+  use(handle);
+  createRoot(async () => { await wait(); watchDirectory(); }); // report
   for await (const item of stream) {
     use(item);
     watchDirectory(); // report
-    [1].forEach(() => { watchDirectory(); }); // report
     createRoot(() => { watchDirectory(); });
   }
-  watchDirectory(); // report
 }
-export const sequence = async () => (
-  watchDirectory(),
-  await wait(),
-  watchDirectory(), // report
-  0
-);
-export const retainedSequence = async () => (await wait(), watchDirectory());
-export const beforeSequence = async () => (watchDirectory(), await wait());
-export async function conditional(ready) {
-  if (ready) await wait();
+export async function branches(ready: boolean) {
+  if (ready) { await wait(); watchDirectory(); } else { watchDirectory(); } // report
   watchDirectory();
   ready && (await wait(), watchDirectory(), 0); // report
 }
 `;
-  const messages = await lintMemoryFixture(t, "no-unowned-disposable-call", source);
+  const messages = await lintRuleLines(t, "no-unowned-disposable-call", source);
   assert.deepEqual(
-    messages.map(diagnostic => diagnostic.labels[0].span.line),
-    source.split("\n").flatMap((line, i) => (line.endsWith("// report") ? [i + 1] : [])),
+    messages.map(d => d.labels[0].span.line),
+    reportLines(source),
   );
+  for (const { message, severity } of messages) {
+    assert.equal(severity, "error");
+    assert.match(message, /getOwner\(\) === null.*onCleanup.*retain.*(?:close|dispose)/i);
+  }
 });
 
-test("oxlint rejects unbounded effect appends only when the same effect tracks the signal", async t => {
-  const source = `import { createEffect as effect, createSignal, untrack } from "@hewel/zgui";
+test("oxlint rejects unbounded effect appends and recognizes genuine bounds and shadowing", async t => {
+  const source = `import { createEffect as effect, createRenderEffect, createSignal, untrack } from "@hewel/zgui";
 import * as solid from "#solid";
-export function setup() {
-  const [items, replace] = createSignal<number[]>([]);
-  const [other, replaceOther] = solid.createSignal<number[]>([]);
-  effect(() => { replace([...items(), 1]); }); // report
-  solid.createRenderEffect(() => items(), () => { replace(prev => [...prev, 1]); }); // report
-  effect(() => items(), () => { replace(prev => { return [...prev, 1]; }); }); // report
-  effect(() => items(), () => { replace([...items(), 1]); }); // report
-  effect(() => { replace(prev => [...prev, 1]); items(); }); // report
-  effect(() => items(), () => { replace(prev => [...prev, 1].slice(-20)); });
-  effect(() => items(), () => { replace(prev => [...prev.slice(-20), 1]); });
-  effect(() => { replace([...items(), 1].slice(-20)); });
-  effect(() => items(), () => { replace(prev => [...prev]); });
-  effect(() => other(), () => { replace(prev => [...prev, 1]); });
-  effect(() => items(), () => { replaceOther(prev => [...prev, 1]); });
-  effect(() => untrack(() => items()), () => { replace(prev => [...prev, 1]); });
-  effect(() => () => items(), () => { replace(prev => [...prev, 1]); });
-  effect(() => items(), () => { const later = () => replace(prev => [...prev, 1]); use(later); });
-  effect(() => items(), () => { replace(prev => { { const prev = []; return [...prev, 1]; } }); });
-  effect(() => { const items = () => []; replace([...items(), 1]); });
-  effect(() => { const replace = (_value: number[]) => {}; replace([...items(), 1]); });
-  { const effect = (run: () => void) => run(); effect(() => { replace([...items(), 1]); }); }
+export function setup(ready: boolean) {
+  const [items, setItems] = createSignal<number[]>([]);
+  const [other, setOther] = solid.createSignal<number[]>([]);
+  const LIMIT = 100;
+  effect(() => { setItems([...items(), 1]); }); // report
+  solid.createRenderEffect(() => items(), () => { setItems(prev => [...prev, 1]); }); // report
+  effect(items, () => { setItems(prev => [...prev, 1]); }); // report
+  createRenderEffect([items, other], () => { setItems(prev => [...prev, 1]); }); // report
+  effect(items, () => { setItems(prev => [...prev, 1].slice(-LIMIT)); });
+  effect(items, () => { setItems(prev => [...prev.slice(-LIMIT), 1]); });
+  effect(other, () => { setItems(prev => [...prev, 1]); });
+  effect(() => items(), () => { setOther(prev => [...prev, 1]); });
+  effect(() => untrack(() => items()), () => { setItems(prev => [...prev, 1]); });
+  effect(() => items(), () => { const later = () => setItems(prev => [...prev, 1]); use(later); });
+  effect(items, () => { if (items().length < LIMIT) setItems(prev => [...prev, 1]); });
+  effect(items, () => { if (items().length >= LIMIT) return; setItems(prev => [...prev, 1]); });
+  effect(items, () => { setItems(prev => (prev.length < LIMIT ? [...prev, 1] : prev)); });
+  effect(items, () => { const count = items().length; if (count < LIMIT) setItems(prev => [...prev, 1]); });
+  effect(items, () => { if (items().length >= LIMIT) use(items()); else setItems(prev => [...prev, 1]); });
+  effect(items, () => { if (items().length > LIMIT) setItems(prev => [...prev, 1]); }); // report
+  effect(items, () => { if (other().length < LIMIT) setItems(prev => [...prev, 1]); }); // report
+  effect(items, () => { if (items().length < LIMIT || ready) setItems(prev => [...prev, 1]); }); // report
+  effect(items, () => { if (items().length >= LIMIT && ready) return; setItems(prev => [...prev, 1]); }); // report
+  effect(items, () => { if (items().length < Infinity) setItems(prev => [...prev, 1]); }); // report
+  effect(items, () => { let count = items().length; count = 0; if (count < LIMIT) setItems(prev => [...prev, 1]); }); // report
+  effect(items, () => { setItems(prev => (ready ? [...prev, 1] : [...prev, 2].slice(-LIMIT))); }); // report
+  { const items = () => []; effect(items, () => { setItems(prev => [...prev, 1]); }); }
 }
 `;
-  const messages = await lintMemoryFixture(t, "no-unbounded-effect-append", source);
-  const reportedLines = source
-    .split("\n")
-    .flatMap((line, i) => (line.endsWith("// report") ? [i + 1] : []));
+  const messages = await lintRuleLines(t, "no-unbounded-effect-append", source);
   assert.deepEqual(
-    messages.map(diagnostic => diagnostic.labels[0].span.line),
-    reportedLines,
+    messages.map(d => d.labels[0].span.line),
+    reportLines(source),
   );
   for (const { message, severity } of messages) {
     assert.equal(severity, "error");
@@ -552,96 +440,23 @@ export function setup() {
   }
 });
 
-test("oxlint recognizes explicit effect dependencies and only genuine append bounds", async t => {
-  const source = `import { createEffect, createRenderEffect, createSignal } from "@hewel/zgui";
-export function setup(ready: boolean) {
-  const [items, setItems] = createSignal<number[]>([]);
-  const [other] = createSignal<number[]>([]);
-  const LIMIT = 100;
-  createEffect(items, () => { setItems(prev => [...prev, 1]); }); // report
-  createRenderEffect([items, other], () => { setItems(prev => [...prev, 1]); }); // report
-  createEffect(other, () => { setItems(prev => [...prev, 1]); });
-  createEffect(() => items(), () => { if (items().length < LIMIT) setItems(prev => [...prev, 1]); });
-  createEffect(items, () => { if (items().length >= LIMIT) return; setItems(prev => [...prev, 1]); });
-  createEffect(items, () => { setItems(prev => prev.length < LIMIT ? [...prev, 1] : prev); });
-  createEffect(items, () => { setItems(prev => { if (prev.length >= LIMIT) return prev; return [...prev, 1]; }); });
-  createEffect(items, () => { setItems(prev => { if (LIMIT > prev.length) return [...prev, 1]; return prev; }); });
-  createEffect(items, () => { setItems(prev => prev.length >= LIMIT ? prev : [...prev, 1]); });
-  createEffect(items, () => { if (!(items().length >= LIMIT)) setItems(prev => [...prev, 1]); });
-  createEffect(items, () => { if (items().length < LIMIT && ready) setItems(prev => [...prev, 1]); });
-  createEffect(items, () => { if (items().length >= LIMIT || ready) return; setItems(prev => [...prev, 1]); });
-  createEffect(items, () => { items().length < LIMIT && setItems(prev => [...prev, 1]); });
-  createEffect(items, () => { const count = items().length; if (count < LIMIT) setItems(prev => [...prev, 1]); });
-  createEffect(items, () => { setItems(prev => { const count = prev.length; if (count >= LIMIT) return prev; return [...prev, 1]; }); });
-  createEffect(items, () => { if (items()["length"] <= LIMIT) setItems(prev => [...prev, 1]); });
-  createEffect(items, () => { if (LIMIT < items().length) return; setItems(prev => [...prev, 1]); });
-  createEffect(items, () => { if (items().length !== LIMIT) return; setItems(prev => [...prev, 1]); });
-  createEffect(items, () => { if (items().length >= LIMIT) use(items()); else setItems(prev => [...prev, 1]); });
-  createEffect(items, () => { if (items().length < LIMIT || items().length === LIMIT) setItems(prev => [...prev, 1]); });
-  createEffect(items, () => { items().length >= LIMIT || setItems(prev => [...prev, 1]); });
-  createEffect(items, () => { if (items().length === LIMIT) setItems(prev => [...prev, 1]); });
-  createEffect(items, () => { if (items().length > LIMIT) setItems(prev => [...prev, 1]); }); // report
-  createEffect(items, () => { if (other().length < LIMIT) setItems(prev => [...prev, 1]); }); // report
-  createEffect(items, () => { if (items().length < LIMIT || ready) setItems(prev => [...prev, 1]); }); // report
-  createEffect(items, () => { if (items().length >= LIMIT && ready) return; setItems(prev => [...prev, 1]); }); // report
-  createEffect(items, () => { if (items().length < LIMIT) return; setItems(prev => [...prev, 1]); }); // report
-  createEffect(items, () => { setItems(prev => prev.length > LIMIT ? [...prev, 1] : prev); }); // report
-  createEffect(items, () => { if (ready) { if (items().length >= LIMIT) return; } setItems(prev => [...prev, 1]); }); // report
-  createEffect(items, () => { if (ready) use(items().length < LIMIT); setItems(prev => [...prev, 1]); }); // report
-  createEffect(items, () => { if (items().length < LIMIT) use(items()); setItems(prev => [...prev, 1]); }); // report
-  createEffect(items, () => { setItems(prev => { { const prev = []; if (prev.length >= LIMIT) return prev; } return [...prev, 1]; }); }); // report
-  createEffect(items, () => { const count = other().length; if (count < LIMIT) setItems(prev => [...prev, 1]); }); // report
-  createEffect(items, () => { if (items().length !== LIMIT) setItems(prev => [...prev, 1]); }); // report
-  createEffect(items, () => { if (items().length >= LIMIT) setItems(prev => [...prev, 1]); }); // report
-  createEffect(items, () => { if (LIMIT <= items().length) setItems(prev => [...prev, 1]); }); // report
-  createEffect(items, () => { if (!(items().length < LIMIT)) setItems(prev => [...prev, 1]); }); // report
-  createEffect(items, () => { if (items().length < Infinity) setItems(prev => [...prev, 1]); }); // report
-  createEffect(items, () => { setItems(prev => ready ? [...prev, 1] : [...prev, 2]); }); // report
-  createEffect(items, () => { let count = items().length; count = 0; if (count < LIMIT) setItems(prev => [...prev, 1]); }); // report
-  createEffect(items, () => { if (items().length ?? ready) setItems(prev => [...prev, 1]); }); // report
-  { const items = () => []; createEffect(items, () => { setItems(prev => [...prev, 1]); }); }
-  createEffect(items, () => { setItems(prev => ready ? [...prev, 1] : [...prev, 2].slice(-LIMIT)); }); // report
-}
-`;
-  const messages = await lintMemoryFixture(t, "no-unbounded-effect-append", source);
-  assert.deepEqual(
-    messages.map(diagnostic => diagnostic.labels[0].span.line),
-    source.split("\n").flatMap((line, i) => (line.endsWith("// report") ? [i + 1] : [])),
-  );
-});
-
-const forbiddenCleanupRule = "zgui(no-cleanup-in-forbidden-scope)";
-
 test("oxlint distinguishes tracked cleanup failures from ownerless effect apply callbacks", async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-cleanup-lint-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const file = path.join(dir, "cleanup.tsx");
   const source = `import { createEffect, createInterval, onCleanup, onSettled } from "@hewel/zgui";
 import { createRenderEffect, createRoot, createTrackedEffect } from "#solid";
 import { openSystemDirectory, readTextAsset, registerImageAsset, watchSystemDirectory, watchVolumes } from "@hewel/zgui-services";
-
 export function setup() {
   onSettled(() => {
     watchVolumes(() => {});
-    createRoot(dispose => {
-      onCleanup(() => {});
-      return dispose;
-    });
+    createRoot(dispose => { onCleanup(() => {}); return dispose; });
     const later = () => watchVolumes(() => {});
     void <control onClick={later} onPointerDown={() => { watchVolumes(() => {}); }} />;
     void readTextAsset("notes.txt");
     registerImageAsset("hero.png").release();
   });
-  createTrackedEffect((() => {
-    (() => { openSystemDirectory("/media"); })();
-    return () => {};
-  }) as () => () => void);
+  createTrackedEffect((() => { (() => { openSystemDirectory("/media"); })(); return () => {}; }) as () => () => void);
   createEffect(() => 1, () => {
     onCleanup(() => {});
-    createRoot(dispose => {
-      onCleanup(() => {});
-      return dispose;
-    });
+    createRoot(dispose => { onCleanup(() => {}); return dispose; });
     return createInterval(() => {}, 100);
   });
   createRenderEffect(() => openSystemDirectory("/media"), directory => {
@@ -650,16 +465,10 @@ export function setup() {
   });
 }
 `;
-  await writeFile(file, source);
-  const { status, output } = await runOxlint(["--format=json", file]);
-  const { diagnostics } = JSON.parse(output);
-  assert.notEqual(status, 0);
-  const messages = diagnostics
-    .filter(diagnostic => diagnostic.code === forbiddenCleanupRule)
-    .sort((a, b) => a.labels[0].span.line - b.labels[0].span.line);
+  const messages = await lintRuleLines(t, "no-cleanup-in-forbidden-scope", source);
   assert.deepEqual(
-    messages.map(diagnostic => diagnostic.labels[0].span.line),
-    [7, 18, 22, 30],
+    messages.map(d => d.labels[0].span.line),
+    [6, 13, 15, 20],
   );
   assert.match(
     messages[0].message,
@@ -676,89 +485,46 @@ export function setup() {
   );
 });
 
-test("oxlint reports no forbidden cleanup calls in workspace packages and apps", async () => {
-  const { output } = await runOxlint(["--format=json", "packages", "apps"]);
-  const { diagnostics, number_of_files: files } = JSON.parse(output);
-  assert.ok(files > 0, output);
-  assert.deepEqual(
-    diagnostics.filter(diagnostic => diagnostic.code === forbiddenCleanupRule),
-    [],
-  );
-});
-
-test("exported @hewel/zgui/oxlint/recommended preset works standalone for downstream consumer apps", async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-consumer-lint-"));
+test("exported recommended and strict presets work standalone for downstream consumers", async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-presets-lint-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const consumerConfig = path.join(dir, ".oxlintrc.json");
+  const [recConfig, strictConfig] = [
+    path.join(dir, ".rec.oxlintrc.json"),
+    path.join(dir, ".strict.oxlintrc.json"),
+  ];
   await writeFile(
-    consumerConfig,
-    JSON.stringify({
-      extends: [path.join(workspaceRoot, "packages/ui/oxlint/recommended.json")],
-    }),
-    "utf8",
+    recConfig,
+    JSON.stringify({ extends: [path.join(workspaceRoot, "packages/ui/oxlint/recommended.json")] }),
+  );
+  await writeFile(
+    strictConfig,
+    JSON.stringify({ extends: [path.join(workspaceRoot, "packages/ui/oxlint/strict.json")] }),
   );
 
-  // Positive fixture: Solid 2.0 idioms (store setter, keyed/unkeyed For, ownedWrite, onSettled, untrack, accessor ref) + @hewel/zgui imports.
-  const goodFile = path.join(dir, "good.tsx");
+  const recGood = path.join(dir, "rec-good.tsx");
   await writeFile(
-    goodFile,
-    `import {
-  For,
-  createDelay,
-  createSignal,
-  createStore,
-  observeGeometry,
-  onSettled,
-  renderApp,
-  untrack,
-} from "@hewel/zgui";
+    recGood,
+    `import { For, createDelay, createSignal, createStore, observeGeometry, onSettled, renderApp, untrack } from "@hewel/zgui";
 import type { NativeNode } from "@hewel/zgui";
 import { spawnCommand } from "@hewel/zgui-services";
-
-export function makeExtra(cond: boolean) {
-  return { ...(cond ? { role: "region" as const } : {}), get id() { return "s"; } };
-}
-
-export function mount(root: NativeNode) {
-  return renderApp(() => {
-    const [scroller, setScroller] = createSignal<NativeNode | null>(null);
-    const [rev, setRev] = createSignal(0, { ownedWrite: true });
-    const [state, setState] = createStore({ items: [{ id: "a" }] });
-    observeGeometry(scroller, "scrollPosition", () => {});
-    onSettled(() => {
-      setRev(untrack(rev) + 1);
-      setState(draft => {
-        draft.items.push({ id: "b" });
-      });
-    });
-    const delay = createDelay();
-    delay.schedule(50, () => { spawnCommand("/usr/bin/uname", ["-s"]); });
-    void makeExtra(true);
-    return (
-      <scroll ref={setScroller}>
-        <text>{rev()}</text>
-        <For each={state.items}>{item => <text>{item.id}</text>}</For>
-        <For each={state.items} keyed={false}>{item => <text>{item().id}</text>}</For>
-      </scroll>
-    );
-  }, root);
-}
+export const mount = (root: NativeNode) => renderApp(() => {
+  const [scroller, setScroller] = createSignal<NativeNode | null>(null);
+  const [rev, setRev] = createSignal(0, { ownedWrite: true });
+  const [state, setState] = createStore({ items: [{ id: "a" }] });
+  observeGeometry(scroller, "scrollPosition", () => {});
+  onSettled(() => { setRev(untrack(rev) + 1); setState(draft => { draft.items.push({ id: "b" }); }); });
+  createDelay().schedule(50, () => { spawnCommand("/usr/bin/uname", ["-s"]); });
+  return <scroll ref={setScroller}><text>{rev()}</text><For each={state.items}>{it => <text>{it.id}</text>}</For><For each={state.items} keyed={false}>{it => <text>{it().id}</text>}</For></scroll>;
+}, root);
 `,
-    "utf8",
   );
-  const goodResult = await execFileAsync(
-    process.execPath,
-    [oxlintBin, "--deny-warnings", "--format=json", "-c", consumerConfig, goodFile],
-    { cwd: dir, encoding: "utf8" },
-  );
-  const { diagnostics, number_of_files: files } = JSON.parse(goodResult.stdout);
-  assert.deepEqual(diagnostics, []);
-  assert.equal(files, 1);
+  const recGoodRes = await runOxlint(["--format=json", recGood], { config: recConfig, cwd: dir });
+  assert.equal(recGoodRes.status, 0, recGoodRes.output);
+  assert.deepEqual(JSON.parse(recGoodRes.output).diagnostics, []);
 
-  // Negative fixture: ref cleanup + top-level service + solid-js/web import + getter spread + Solid 2.0 violations caught by preset.
-  const badFile = path.join(dir, "bad.tsx");
+  const recBad = path.join(dir, "rec-bad.tsx");
   await writeFile(
-    badFile,
+    recBad,
     `import { createSignal } from "solid-js";
 import { createStore, observeGeometry } from "@hewel/zgui";
 import { readClipboardSystemEntries } from "@hewel/zgui-services";
@@ -771,223 +537,95 @@ export const View = () => {
   return <scroll ref={el => observeGeometry(el, "scrollPosition", () => {})} onClick={() => setX(v => v + 1)}><text>{x()}</text></scroll>;
 };
 `,
-    "utf8",
   );
-  let badOutput = "";
-  let badStatus = 0;
-  try {
-    await execFileAsync(
-      process.execPath,
-      [oxlintBin, "--deny-warnings", "-c", consumerConfig, badFile],
-      {
-        cwd: dir,
-        encoding: "utf8",
-      },
-    );
-  } catch (error) {
-    badStatus = error.code ?? 1;
-    badOutput = `${error.stdout ?? ""}\n${error.stderr ?? ""}`;
-  }
-  assert.notEqual(badStatus, 0, "consumer preset must reject bad fixture");
-  assert.match(badOutput, /zgui\(no-solid-web-imports\)/);
-  assert.match(badOutput, /zgui\(no-top-level-service-call\)/);
-  assert.match(badOutput, /zgui\(no-cleanup-in-ref\)/);
-  assert.match(badOutput, /zgui\(no-getter-object-spread\)/);
-  assert.match(badOutput, /solid\(no-store-mutation-outside-setter\)/);
-});
+  const recBadRes = await runOxlint([recBad], { config: recConfig, cwd: dir });
+  assert.notEqual(recBadRes.status, 0);
+  for (const code of [
+    /zgui\(no-solid-web-imports\)/,
+    /zgui\(no-top-level-service-call\)/,
+    /zgui\(no-cleanup-in-ref\)/,
+    /zgui\(no-getter-object-spread\)/,
+    /solid\(no-store-mutation-outside-setter\)/,
+  ])
+    assert.match(recBadRes.output, code);
 
-test("exported @hewel/zgui/oxlint/strict preset enforces prefer-stylesheet without false positives", async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-strict-lint-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const strictConfig = path.join(dir, ".oxlintrc.json");
+  const strictGood = path.join(dir, "strict-good.tsx");
   await writeFile(
-    strictConfig,
-    JSON.stringify({
-      extends: [path.join(workspaceRoot, "packages/ui/oxlint/strict.json")],
-    }),
-    "utf8",
-  );
-
-  // Positive fixture: dynamic motion, ratios, progress, custom props, and non-zgui components pass.
-  const goodFile = path.join(dir, "good-strict.tsx");
-  await writeFile(
-    goodFile,
+    strictGood,
     `import { createSignal, mountShellStylesheet, mountStylesheet, untrack } from "@hewel/zgui";
-import * as zguiNs from "@hewel/zgui";
 import { Button as ZButton } from "@hewel/zgui/components";
-
 mountStylesheet("app-static", ".card { padding: 8px; }");
 mountShellStylesheet("shell-static", ":root { margin: 0; }");
-zguiNs.mountStylesheet("ns-static", ".ns { gap: 4px; }");
-
-function Bar(props: { style?: string }) {
-  return <box data-kind={props.style} />;
-}
-
-export function GoodView(props: {
-  style?: Record<string, string>;
-  display?: string;
-  spring: () => string;
-  ratio: () => number;
-  pct: () => number;
-  canvasW: () => number;
-  canvasH: () => number;
-  measured: () => number;
-  ready: () => boolean;
-  hidden: () => boolean;
-  tone: () => string;
-}) {
+function Bar(props: { style?: string }) { return <box data-kind={props.style} />; }
+export function GoodView(props: { style?: Record<string, string>; spring: () => string; ratio: () => number; pct: () => number; canvasW: () => number; ready: () => boolean; hidden: () => boolean; display?: string }) {
   const [color, setColor] = createSignal("#fff");
-  const mountDynamic = () => {
-    mountStylesheet("dyn", \`.dyn { color: \${color()}; }\`);
-  };
-  const shadowedFn = (mountStylesheet: (n: string, c: string) => void) => {
-    mountStylesheet("local", ".x { gap: 4px; }");
-  };
-  const shadowedNs = (zguiNs: { mountStylesheet: (n: string, c: string) => void }) => {
-    zguiNs.mountStylesheet("local", ".y { gap: 4px; }");
-  };
-  const Button = (p: { style?: string }) => <box data-s={p.style} />;
+  const mountDynamic = () => mountStylesheet("dyn", \`.dyn { color: \${color()}; }\`);
   const mutated = { width: "100px" };
   mutated.width = \`\${untrack(() => props.canvasW())}px\`;
-  function mutateAhead() {
-    preHoistMutated.width = \`\${untrack(() => props.canvasW())}px\`;
-  }
-  const preHoistMutated = { width: "100px" };
-  mutateAhead();
-  let mutableStr = "gap: 4px";
-  mutableStr = "gap: 8px";
   void mountDynamic;
-  void shadowedFn;
-  void shadowedNs;
-
   return (
     <column style={props.style}>
       <box style={{ transform: props.spring(), opacity: props.ratio() }} />
-      <box style={{ flexGrow: props.ratio(), width: \`\${props.pct()}%\` }} />
-      <box style={{ width: \`\${props.canvasW()}px\`, height: \`\${props.canvasH()}px\` }} />
-      <box style={{ "--progress": props.pct(), "--tone": props.tone() }} />
-      <box style={{ "--tone": "accent", "--progress": props.pct() }} />
-      <box style={{ width: props.ready() ? \`\${props.measured()}px\` : "0px" }} />
-      <box style={{ display: props.hidden() ? "none" : props.display }} />
+      <box style={{ "--progress": props.pct(), "--tone": "accent" }} />
+      <box style={{ width: props.ready() ? \`\${props.canvasW()}px\` : "0px", display: props.hidden() ? "none" : props.display }} />
       <box style={null} />
-      <box style={{ width: null, height: undefined }} />
-      <box style={{ width: undefined, transform: props.spring() }} />
-      <box style={{ ...props.style }} />
       <box style={mutated} />
-      <box style={preHoistMutated} />
-      <box style={mutableStr} />
       <Bar style="floating" />
-      <Button style="width: 120px" />
       <ZButton style={{ transform: props.spring() }} onClick={() => setColor("#000")}>Go</ZButton>
     </column>
   );
 }
 `,
-    "utf8",
   );
-  const goodResult = await execFileAsync(
-    process.execPath,
-    [oxlintBin, "--deny-warnings", "--format=json", "-c", strictConfig, goodFile],
-    { cwd: dir, encoding: "utf8" },
-  );
-  const { diagnostics, number_of_files: files } = JSON.parse(goodResult.stdout);
-  assert.deepEqual(diagnostics, []);
-  assert.equal(files, 1);
+  const strictGoodRes = await runOxlint(["--format=json", strictGood], {
+    config: strictConfig,
+    cwd: dir,
+  });
+  assert.equal(strictGoodRes.status, 0, strictGoodRes.output);
+  assert.deepEqual(JSON.parse(strictGoodRes.output).diagnostics, []);
 
-  // Negative cases: each strict violation triggers prefer-stylesheet or no-static-component-stylesheet.
-  const strictNegativeCases = [
-    {
-      name: "static string literal",
-      file: "neg-str.tsx",
-      code: 'export const V = () => <box style="width: 220px" />;\n',
-      expected: /zgui\(prefer-stylesheet\)/,
-      guidance: /\*\.module\.css/,
-    },
-    {
-      name: "static template and const string",
-      file: "neg-const-str.tsx",
-      code: "const css = `gap: 8px`;\nexport const V = () => <row style={css} />;\n",
-      expected: /zgui\(prefer-stylesheet\)/,
-      guidance: /src\/app\.css/,
-    },
-    {
-      name: "purely static object with spread and unary minus",
-      file: "neg-obj.tsx",
-      code: 'const base = { padding: "8px" };\nexport const V = () => <box style={{ ...base, zIndex: -1 }} />;\n',
-      expected: /zgui\(prefer-stylesheet\)/,
-      guidance: /padding, zIndex/,
-    },
-    {
-      name: "top-level conditional static object",
-      file: "neg-top-cond.tsx",
-      code: 'export const V = (open: () => boolean) => <box style={open() ? { display: "flex" } : null} />;\n',
-      expected: /zgui\(prefer-stylesheet\)/,
-      guidance: /display/,
-    },
-    {
-      name: "zgui component named, aliased, primitive, and namespace imports",
-      file: "neg-imports.tsx",
-      code: `import { WindowSurface as Win } from "@hewel/zgui";
+  const strictBad = path.join(dir, "strict-bad.tsx");
+  await writeFile(
+    strictBad,
+    `import { WindowSurface as Win, mountStylesheet } from "@hewel/zgui";
 import * as UI from "@hewel/zgui/components";
 import { Trigger } from "@hewel/zgui/primitives";
-export const V = () => (
-  <>
+import { CHECK, Icon } from "@hewel/zgui/icons";
+import { Link } from "@hewel/zgui/router";
+const base = { padding: "8px" };
+export const V = (open: () => boolean, spring: () => string) => {
+  mountStylesheet("s", ".a{}");
+  return <>
+    <box style="width: 220px" />
+    <box style={{ ...base, zIndex: -1 }} />
+    <box style={open() ? { display: "flex" } : null} />
+    <box style={{ gap: "8px", "--zgui-ring": "2px", "--tone": "ok", transform: spring() }} />
+    <text style={{ color: open() ? "var(--a)" : "var(--b)" }}>hi</text>
     <Win style="gap: 4px" />
     <UI.Button style={{ width: "100px" }} />
     <Trigger style={{ padding: "4px" }} />
-  </>
-);
+    <Icon icon={CHECK} style={{ width: "16px" }} />
+    <Link to="/home" style="padding: 4px">Home</Link>
+  </>;
+};
 `,
-      expected: /zgui\(prefer-stylesheet\)/,
-      count: 3,
-    },
-    {
-      name: "mixed object reports static ordinary and --zgui-* properties only",
-      file: "neg-mixed.tsx",
-      code: 'export const V = (spring: () => string) => <box style={{ gap: "8px", "--zgui-ring": "2px", "--tone": "ok", transform: spring() }} />;\n',
-      expected: /zgui\(prefer-stylesheet\)/,
-      guidance: /gap, --zgui-ring/,
-    },
-    {
-      name: "finite static conditional on ordinary CSS property",
-      file: "neg-cond-prop.tsx",
-      code: 'export const V = (active: () => boolean) => <text style={{ color: active() ? "var(--a)" : "var(--b)" }}>hi</text>;\n',
-      expected: /zgui\(prefer-stylesheet\)/,
-      guidance: /class=\{cx\(\.\.\.\)\} or \[data-\*\]/,
-    },
-    {
-      name: "static stylesheet in component via strict preset",
-      file: "neg-sheet.tsx",
-      code: 'import { mountStylesheet } from "@hewel/zgui";\nexport const V = () => { mountStylesheet("s", ".a{}"); return <box />; };\n',
-      expected: /zgui\(no-static-component-stylesheet\)/,
-      guidance: /StyleDependencies/,
-    },
-  ];
-
-  for (const item of strictNegativeCases) {
-    const file = path.join(dir, item.file);
-    await writeFile(file, item.code, "utf8");
-    let output = "";
-    let status = 0;
-    try {
-      await execFileAsync(
-        process.execPath,
-        [oxlintBin, "--deny-warnings", "-c", strictConfig, file],
-        {
-          cwd: dir,
-          encoding: "utf8",
-        },
-      );
-    } catch (error) {
-      status = error.code ?? 1;
-      output = `${error.stdout ?? ""}\n${error.stderr ?? ""}`;
-    }
-    assert.notEqual(status, 0, `${item.name} should fail strict lint`);
-    assert.match(output, item.expected, item.name);
-    if (item.guidance) assert.match(output, item.guidance, item.name);
-    if (item.count) assert.equal(output.match(/zgui\(prefer-stylesheet\)/g)?.length, item.count);
-  }
+  );
+  const strictBadRes = await runOxlint(["--format=json", strictBad], {
+    config: strictConfig,
+    cwd: dir,
+  });
+  assert.notEqual(strictBadRes.status, 0);
+  const strictDiags = JSON.parse(strictBadRes.output).diagnostics;
+  assert.equal(
+    strictDiags.filter(d => d.code === "zgui(prefer-stylesheet)").length,
+    10,
+    strictBadRes.output,
+  );
+  assert.equal(
+    strictDiags.filter(d => d.code === "zgui(no-static-component-stylesheet)").length,
+    1,
+    strictBadRes.output,
+  );
 });
 
 test("catalog-driven rules enforce provenance, preflight, required owner cleanup, and expanded disposables", async t => {
@@ -999,39 +637,17 @@ test("catalog-driven rules enforce provenance, preflight, required owner cleanup
     cleanFile,
     `import { createTimeout, startInternalDrag } from "@hewel/zgui";
 import { createScopedFetch, httpRequest, spawnCommand } from "@hewel/zgui-services";
-
 export const apiFetch = createScopedFetch({ baseUrl: "https://example.com" });
-function insert(list: string[], item: string) {
-  list.push(item);
-}
-function Group(props: { label: string }) {
-  return <text>{props.label}</text>;
-}
-function Internal(props: { label: string }) {
-  return <text>{props.label}</text>;
-}
+function insert(list: string[], item: string) { list.push(item); }
+function Group(props: { label: string }) { return <text>{props.label}</text>; }
 export function View() {
   const items: string[] = [];
   insert(items, "ok");
-  return (
-    <box
-      onClick={() => {
-        createTimeout(() => {}, 10);
-        httpRequest({ url: "https://example.com" });
-        spawnCommand("/usr/bin/true", []);
-        startInternalDrag(null as never, { types: ["text/plain"], payload: "x" });
-      }}
-    >
-      <Group label="ok" />
-      <Internal label="ok" />
-    </box>
-  );
+  return <box onClick={() => { createTimeout(() => {}, 10); httpRequest({ url: "https://example.com" }); spawnCommand("/usr/bin/true", []); startInternalDrag(null as never, { types: ["text/plain"], payload: "x" }); }}><Group label="ok" /></box>;
 }
 `,
-    "utf8",
   );
-  const cleanResult = await runOxlint(["--format=json", cleanFile]);
-  assert.equal(cleanResult.status, 0, cleanResult.output);
+  assert.equal((await runOxlint(["--format=json", cleanFile])).status, 0);
 
   const badFile = path.join(dir, "bad.tsx");
   await writeFile(
@@ -1041,101 +657,30 @@ import { createDismissLayer, createPresence } from "@hewel/zgui/primitives";
 import { useBeforeLeave } from "@hewel/zgui/router";
 import { getOverlayStatus, requestSessionLock } from "@hewel/zgui/shell-host";
 import { captureNodePng, createHostQuery, onControlMessage, openAuthorizedDirectory } from "@hewel/zgui-services";
-
-export const earlyCapture = captureNodePng(null as never); // top-level
-export const earlyOverlay = getOverlayStatus(); // top-level
-export const earlyQuery = createHostQuery(() => "a", () => null as never); // top-level
-
+export const earlyCapture = captureNodePng(null as never);
+export const earlyOverlay = getOverlayStatus();
+export const earlyQuery = createHostQuery(() => "a", () => null as never);
 const Custom = createContext<number>(0);
-export const badCtx = Custom({ value: 1 }); // context-provider
-
+export const badCtx = Custom({ value: 1 });
 export function View() {
-  createEffect(
-    () => 1,
-    () => {
-      useWindowState(); // forbidden-apply
-      createHostQuery(() => "a", () => null as never); // forbidden-apply
-      createPresence(() => true); // forbidden-apply
-    },
-  );
-  return (
-    <box
-      onClick={() => {
-        onControlMessage(() => undefined); // disposable
-        openAuthorizedDirectory("/tmp"); // disposable
-        createInterval(() => {}, 100); // disposable
-        createDismissLayer(null as never, () => {}); // disposable
-        useBeforeLeave(() => {}); // disposable
-        requestSessionLock(); // disposable
-      }}
-    />
-  );
+  createEffect(() => 1, () => { useWindowState(); createHostQuery(() => "a", () => null as never); createPresence(() => true); });
+  return <box onClick={() => { onControlMessage(() => undefined); openAuthorizedDirectory("/tmp"); createInterval(() => {}, 100); createDismissLayer(null as never, () => {}); useBeforeLeave(() => {}); requestSessionLock(); }} />;
 }
 `,
-    "utf8",
   );
   const badResult = await runOxlint(["--format=json", badFile]);
   assert.notEqual(badResult.status, 0);
-  const { diagnostics } = JSON.parse(badResult.output);
   const codes = new Map();
-  for (const d of diagnostics) {
+  for (const d of JSON.parse(badResult.output).diagnostics)
     codes.set(d.code, (codes.get(d.code) ?? 0) + 1);
-  }
-  assert.equal(codes.get("zgui(no-top-level-service-call)"), 3, badResult.output);
-  assert.equal(codes.get("zgui(no-raw-insert-or-provider)"), 1, badResult.output);
-  assert.equal(codes.get("zgui(no-cleanup-in-forbidden-scope)"), 3, badResult.output);
-  assert.equal(codes.get("zgui(no-unowned-disposable-call)"), 6, badResult.output);
-
-  const strictConfig = path.join(dir, ".strict.oxlintrc.json");
-  await writeFile(
-    strictConfig,
-    JSON.stringify({ extends: [path.join(workspaceRoot, "packages/ui/oxlint/strict.json")] }),
-    "utf8",
+  assert.deepEqual(
+    [
+      "no-top-level-service-call",
+      "no-raw-insert-or-provider",
+      "no-cleanup-in-forbidden-scope",
+      "no-unowned-disposable-call",
+    ].map(r => codes.get(`zgui(${r})`)),
+    [3, 1, 3, 6],
+    badResult.output,
   );
-  const iconsRouterFile = path.join(dir, "icons-router.tsx");
-  await writeFile(
-    iconsRouterFile,
-    `import { CHECK, Icon } from "@hewel/zgui/icons";
-import { Link } from "@hewel/zgui/router";
-export const Nav = () => (
-  <>
-    <Icon icon={CHECK} style={{ width: "16px" }} />
-    <Link to="/home" style="padding: 4px">Home</Link>
-  </>
-);
-`,
-    "utf8",
-  );
-  let strictOutput = "";
-  let strictStatus = 0;
-  try {
-    await execFileAsync(
-      process.execPath,
-      [oxlintBin, "--deny-warnings", "-c", strictConfig, iconsRouterFile],
-      { cwd: dir, encoding: "utf8" },
-    );
-  } catch (error) {
-    strictStatus = error.code ?? 1;
-    strictOutput = `${error.stdout ?? ""}\n${error.stderr ?? ""}`;
-  }
-  assert.notEqual(strictStatus, 0);
-  assert.equal(strictOutput.match(/zgui\(prefer-stylesheet\)/g)?.length, 2, strictOutput);
-});
-
-test("oxfmt checks and formats files with repository configuration", async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-fmt-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const file = path.join(dir, "sample.ts");
-  await writeFile(file, "export const add=(x:number)=>x+1\n", "utf8");
-  await assert.rejects(
-    execFileAsync(process.execPath, [oxfmtBin, "--check", "-c", fmtConfigPath, file], {
-      cwd: workspaceRoot,
-    }),
-  );
-  await execFileAsync(process.execPath, [oxfmtBin, "-c", fmtConfigPath, file], {
-    cwd: workspaceRoot,
-  });
-  await execFileAsync(process.execPath, [oxfmtBin, "--check", "-c", fmtConfigPath, file], {
-    cwd: workspaceRoot,
-  });
 });

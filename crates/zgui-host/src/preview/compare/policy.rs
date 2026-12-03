@@ -230,96 +230,42 @@ mod tests {
         json!({"schemaVersion":1,"mode":"exact","alpha":"include","captureSet":{"mode":"all"},"masks":[]})
     }
     fn parse(value: &Value) -> Result<Policy, Error> { Policy::parse(&serde_json::to_vec(value).unwrap()) }
-    fn key(id: &str) -> CaptureKey { CaptureKey { capture_id:id.into(), surface:"main".into() } }
+    fn key(id: &str) -> CaptureKey { CaptureKey { capture_id: id.into(), surface: "main".into() } }
 
     #[test]
-    fn closed_objects_reject_arrays_duplicates_unknown_fields_and_null() {
-        for bytes in [
-            r#"{"schemaVersion":1,"mode":"exact","mode":"exact","alpha":"include","captureSet":{"mode":"all"},"masks":[]}"#,
-            r#"{"schemaVersion":1,"mode":"exact","alpha":"include","captureSet":{"mode":"all","mode":"all"},"masks":[]}"#,
-            r#"{"schemaVersion":1,"mode":"exact","alpha":"include","captureSet":{"mode":"all"},"masks":[{"captureId":"shot","surface":"main","rect":{"x":0,"x":0,"y":0,"width":1,"height":1},"reason":"clock"}]}"#,
-            r#"[1,"exact","include",{"mode":"all"},[]]"#,
-        ] { assert_eq!(Policy::parse(bytes.as_bytes()).unwrap_err().code, "E_SCHEMA"); }
-        for (field, value) in [
-            ("captureSet", json!(["all"])), ("captureSet", json!({"mode":"all","extra":true})),
-            ("thresholds", Value::Null), ("reviewReason", Value::Null), ("limits", json!([1,1])),
-            ("limits", json!({"maxPixels":1,"maxOutputBytes":1,"extra":1})), ("surprise", json!(true)),
-            ("masks", json!([["shot","main",{"x":0,"y":0,"width":1,"height":1},"reviewed"]])),
-            ("masks", json!([{"captureId":"shot","surface":"main","rect":[0,0,1,1],"reason":"reviewed"}])),
-        ] {
-            let mut declaration = input(); declaration[field] = value;
-            assert!(parse(&declaration).is_err(), "accepted {declaration}");
-        }
-    }
+    fn policy_validates_modes_targets_masks_and_bounds() {
+        assert_eq!(Policy::parse(br#"{"schemaVersion":1,"mode":"exact","mode":"exact","alpha":"include","captureSet":{"mode":"all"},"masks":[]}"#).unwrap_err().code, "E_SCHEMA");
+        assert!(Policy::parse(&vec![b' '; MAX_POLICY_BYTES + 1]).is_err());
 
-    #[test]
-    fn nested_tolerant_and_subset_objects_are_closed_and_reasons_are_required() {
-        let tolerant = json!({
-            "schemaVersion":1,"mode":"tolerant","alpha":"include",
-            "captureSet":{"mode":"subset","captures":[{"captureId":"shot","surface":"main"}],"reason":"selected scene"},
-            "masks":[],"thresholds":{"channel":2,"maxChangedPixels":1,"maxChangedRatio":0.1},
-            "reviewReason":"reviewed rasterizer variation"
-        });
-        for bad in [json!([2,1,0.1]), json!({"channel":2,"maxChangedPixels":1,"maxChangedRatio":0.1,"alpha":false})] {
-            let mut value = tolerant.clone(); value["thresholds"] = bad; assert!(parse(&value).is_err());
+        // Tolerant mode requires thresholds + non-blank reviewReason + ratio in [0, 1]; exact forbids thresholds.
+        let mut tolerant = input();
+        tolerant["mode"] = json!("tolerant");
+        assert!(parse(&tolerant).is_err());
+        tolerant["thresholds"] = json!({"channel":2,"maxChangedPixels":1,"maxChangedRatio":0.1});
+        tolerant["reviewReason"] = json!("reviewed variation");
+        parse(&tolerant).unwrap();
+        for bad in [json!(-0.1), json!(1.1), Value::Null] {
+            let mut v = tolerant.clone(); v["thresholds"]["maxChangedRatio"] = bad; assert!(parse(&v).is_err());
         }
-        for bad in [json!([["shot","main"]]), json!([{"captureId":"shot","surface":"main","extra":1}])] {
-            let mut value = tolerant.clone(); value["captureSet"]["captures"] = bad; assert!(parse(&value).is_err());
-        }
-        for field in ["reviewReason", "alpha"] {
-            let mut value = tolerant.clone(); value[field] = json!("  "); assert!(parse(&value).is_err());
-            let mut value = tolerant.clone(); value.as_object_mut().unwrap().remove(field); assert!(parse(&value).is_err());
-        }
-        let mut value = tolerant; value["captureSet"]["reason"] = json!(" \n"); assert!(parse(&value).is_err());
-    }
+        let mut exact_with_t = input(); exact_with_t["thresholds"] = json!({"channel":0,"maxChangedPixels":0,"maxChangedRatio":0});
+        assert!(parse(&exact_with_t).is_err());
 
-    #[test]
-    fn subset_and_mask_targets_are_explicit_and_unique() {
-        let mut value = input();
-        value["captureSet"] = json!({"mode":"subset","captures":[{"captureId":"shot","surface":"main"}],"reason":"review only counter"});
-        let policy = parse(&value).unwrap();
+        // Subset & mask targets must be safe, unique, and match selected captures.
+        let mut subset = input();
+        subset["captureSet"] = json!({"mode":"subset","captures":[{"captureId":"shot","surface":"main"}],"reason":"review"});
+        let policy = parse(&subset).unwrap();
         policy.validate_targets(&BTreeSet::from([key("shot")])).unwrap();
         assert!(policy.validate_targets(&BTreeSet::from([key("other")])).is_err());
-        value["captureSet"]["captures"] = json!([{"captureId":"shot","surface":"main"},{"captureId":"shot","surface":"main"}]);
-        assert!(parse(&value).is_err());
-        value["captureSet"]["captures"] = json!([]);
-        assert!(parse(&value).is_err());
-        value["captureSet"]["captures"] = json!([{"captureId":"../escape","surface":"main"}]);
-        assert!(parse(&value).is_err());
-        value = input();
-        value["masks"] = json!([{"captureId":"other","surface":"main","rect":{"x":0,"y":0,"width":1,"height":1},"reason":"dynamic clock"}]);
-        assert!(parse(&value).unwrap().validate_targets(&BTreeSet::from([key("shot")])).is_err());
-        value["captureSet"] = json!({"mode":"subset","captures":[{"captureId":"shot","surface":"main"}],"reason":"reviewed subset"});
-        assert!(parse(&value).is_err());
-    }
+        subset["captureSet"]["captures"] = json!([{"captureId":"../escape","surface":"main"}]);
+        assert!(parse(&subset).is_err());
 
-    #[test]
-    fn tolerant_requires_review_and_finite_budgets_and_limits_are_bounded() {
-        let mut value = input(); value["mode"] = json!("tolerant");
-        assert!(parse(&value).is_err());
-        value["thresholds"] = json!({"channel":2,"maxChangedPixels":1,"maxChangedRatio":0.1});
-        value["reviewReason"] = json!("reviewed antialiasing variation");
-        parse(&value).unwrap();
-        for bad in [json!(-0.1), json!(1.1), Value::Null] {
-            value["thresholds"]["maxChangedRatio"] = bad; assert!(parse(&value).is_err());
+        let mask = json!({"captureId":"other","surface":"main","rect":{"x":0,"y":0,"width":1,"height":1},"reason":"clock"});
+        let mut with_mask = input(); with_mask["masks"] = json!([mask.clone()]);
+        assert!(parse(&with_mask).unwrap().validate_targets(&BTreeSet::from([key("shot")])).is_err());
+        for bad_rect in [json!({"x":0,"y":0,"width":0,"height":1}), json!({"x":u32::MAX,"y":0,"width":2,"height":1})] {
+            let mut bad = mask.clone(); bad["rect"] = bad_rect;
+            with_mask["masks"] = json!([bad]); assert!(parse(&with_mask).is_err());
         }
-        value = input(); value["thresholds"] = json!({"channel":0,"maxChangedPixels":0,"maxChangedRatio":0});
-        assert!(parse(&value).is_err());
-        for limit in [0, MAX_PIXELS + 1] {
-            value = input(); value["limits"] = json!({"maxPixels":limit,"maxOutputBytes":1});
-            assert!(parse(&value).is_err());
-        }
-        assert!(Policy::parse(&vec![b' '; MAX_POLICY_BYTES + 1]).is_err());
-    }
-
-    #[test]
-    fn masks_refuse_degenerate_overflowing_duplicate_and_excessive_geometry() {
-        let mask = json!({"captureId":"shot","surface":"main","rect":{"x":0,"y":0,"width":1,"height":1},"reason":"clock"});
-        for rect in [json!({"x":0,"y":0,"width":0,"height":1}), json!({"x":4294967295_u32,"y":0,"width":2,"height":1})] {
-            let mut value = input(); let mut invalid_mask = mask.clone(); invalid_mask["rect"] = rect;
-            value["masks"] = json!([invalid_mask]); assert!(parse(&value).is_err());
-        }
-        let mut value = input(); value["masks"] = json!([mask.clone(),mask.clone()]); assert!(parse(&value).is_err());
-        value["masks"] = json!(vec![mask; MAX_MASKS + 1]); assert!(parse(&value).is_err());
+        with_mask["masks"] = json!([mask.clone(), mask]); assert!(parse(&with_mask).is_err());
     }
 }

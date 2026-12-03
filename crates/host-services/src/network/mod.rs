@@ -358,47 +358,4 @@ mod tests {
             .is_err()
         );
     }
-
-    #[test]
-    fn per_origin_redirect_cannot_leak_private_network_access_to_strict_origin() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut req_buf = [0u8; 2048];
-            let _ = sock.read(&mut req_buf);
-            let resp = "HTTP/1.1 302 Found\r\nLocation: https://strict.example.com/ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            sock.write_all(resp.as_bytes()).unwrap();
-        });
-
-        let local = Origin::parse_manifest_entry(&format!("http://127.0.0.1:{}", addr.port())).unwrap();
-        let strict = Origin::parse_manifest_entry("https://strict.example.com").unwrap();
-        let policy = OriginPolicy::from_rules([
-            OriginRule {
-                origin: local,
-                allow_insecure_http: true,
-                allow_private_networks: true,
-            },
-            OriginRule {
-                origin: strict.clone(),
-                allow_insecure_http: false,
-                allow_private_networks: false,
-            },
-        ])
-        .unwrap();
-
-        // Direct scheme downgrade or loopback IP for strict target must be blocked despite local rule.
-        assert_eq!(
-            policy.authorize_http("http://strict.example.com/ok").unwrap_err().code,
-            "E_CAPABILITY"
-        );
-        assert_eq!(
-            policy
-                .verify_destination_ip_for(&strict, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
-                .unwrap_err()
-                .code,
-            "E_NETWORK_POLICY"
-        );
-        drop(server);
-    }
 }

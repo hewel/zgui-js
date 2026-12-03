@@ -229,7 +229,8 @@ mod tests {
     use zgui_dom::Document;
     use zgui_view_dom::DocumentDom;
 
-    fn make_region() -> (Rc<DocumentDom>, Rc<StubHost>, MountRegion, NodeId) {
+    #[test]
+    fn dev_banner_preserves_healthy_tree_roles_and_dismisses_cleanly() {
         let backend = Rc::new(DocumentDom::new(Rc::new(RefCell::new(Document::new()))));
         let dom = DomHandle::from_rc(backend.clone());
         let root = dom.create_element(ElementName::new("column"));
@@ -239,66 +240,32 @@ mod tests {
         dom.insert(root, app_child, None);
         let host = Rc::new(StubHost::default());
         let region = MountRegion {
-            document: backend.document_id(),
-            root,
-            dom,
-            host: HostHandle::from_rc(host.clone()),
-            fonts: zgui::app::Fonts::shipped_only(),
-            root_anchor: Rc::new(Cell::new(root)),
+            document: backend.document_id(), root, dom, host: HostHandle::from_rc(host.clone()),
+            fonts: zgui::app::Fonts::shipped_only(), root_anchor: Rc::new(Cell::new(root)),
         };
-        (backend, host, region, app_child)
-    }
 
-    #[test]
-    fn dev_banner_preserves_healthy_tree_dismisses_on_click_and_cleans_up() {
-        let (backend, host, region, app_child) = make_region();
-        let banner = DevBanner::new(region.clone(), BannerSeverity::Error, "Build failed", "src/main.tsx(4,1): TS2322");
-        assert!(banner.is_visible());
-        assert!(host.stylesheet(SHEET_NAME).is_some());
-        // Healthy app root remains untouched.
+        let banner = DevBanner::new(region.clone(), BannerSeverity::Error, "Build failed", "TS2322");
+        assert!(banner.is_visible() && host.stylesheet(SHEET_NAME).is_some());
         assert_eq!(backend.children(region.root), [app_child]);
         let tree = banner.slot.tree.get().unwrap();
         assert_eq!(backend.semantics(tree).unwrap().role, Role::Alert);
-        assert!(backend.text_content(tree).contains("Build failed"));
-        assert!(backend.text_content(tree).contains("TS2322"));
-        assert_eq!(backend.handler_count(), 1);
+        assert!(backend.text_content(tree).contains("Build failed") && backend.text_content(tree).contains("TS2322"));
 
-        // Click the Dismiss button.
-        let header = backend.children(tree)[0];
-        let button = backend.children(header)[1];
+        let button = backend.children(backend.children(tree)[0])[1];
         let listener_id = {
             let doc = backend.document();
             let key = doc.store().key_of(backend.index_of(button));
             doc.store().columns().listeners.get(key).unwrap().iter().next().unwrap().id
         };
-        let handler = backend.handler(listener_id).unwrap();
         let payload = Payload::Pointer(PointerEvent::mouse(Point::new(CssPx(1.0), CssPx(1.0))));
         let control = EventControl::new();
         let mut commands = DiscardCommands;
-        let mut event = EventCx::new(
-            EventKind::Click,
-            button,
-            button,
-            Phase::Target,
-            Modifiers::NONE,
-            Timestamp::ORIGIN,
-            &payload,
-            &control,
-            &mut commands,
-        );
-        handler(&mut event);
-
-        assert!(!banner.is_visible());
-        assert!(host.stylesheet(SHEET_NAME).is_none());
-        assert_eq!(backend.handler_count(), 0);
+        let mut event = EventCx::new(EventKind::Click, button, button, Phase::Target, Modifiers::NONE, Timestamp::ORIGIN, &payload, &control, &mut commands);
+        backend.handler(listener_id).unwrap()(&mut event);
+        assert!(!banner.is_visible() && host.stylesheet(SHEET_NAME).is_none() && backend.handler_count() == 0);
         assert_eq!(backend.children(region.root), [app_child]);
-    }
 
-    #[test]
-    fn warning_banner_is_announced_as_status() {
-        let (backend, _, region, _) = make_region();
-        let banner = DevBanner::new(region, BannerSeverity::Warning, "Low memory", "75% used");
-        let tree = banner.slot.tree.get().unwrap();
-        assert_eq!(backend.semantics(tree).unwrap().role, Role::Status);
+        let warn = DevBanner::new(region, BannerSeverity::Warning, "Low memory", "75% used");
+        assert_eq!(backend.semantics(warn.slot.tree.get().unwrap()).unwrap().role, Role::Status);
     }
 }

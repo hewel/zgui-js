@@ -1,90 +1,20 @@
 use super::*;
+use crate::test_package::{Fixture, channel_waker};
 use js_runtime::{Diagnostic, JsRuntime, RuntimeLimits};
-use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::PathBuf,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc::{self, Receiver},
-    },
-};
+use std::sync::{atomic::Ordering, mpsc::Receiver};
 use zgui::view::stub::StubHost;
 
 mod wave41;
 
 const DEADLINE: Duration = Duration::from_secs(5);
-static NEXT_PACKAGE: AtomicU64 = AtomicU64::new(0);
+const EMPTY_APP: &str = "export const hostApiVersion = 1; export function mount() { return () => {}; }";
 
-struct Assets(PathBuf);
-
-impl Assets {
-    fn new() -> Self {
-        let directory = std::env::temp_dir().join(format!(
-            "zgui-work-tests-{}-{}",
-            std::process::id(),
-            NEXT_PACKAGE.fetch_add(1, Ordering::Relaxed),
-        ));
-        fs::create_dir(&directory).unwrap();
-        let style_system = serde_json::json!({"name":"lightningcss","profile":"lightningcss-v1",
-            "configDigest":format!("sha256:{:x}", Sha256::digest(b"work-tests"))});
-        let metadata =
-            serde_json::to_vec(&serde_json::json!({"styleSystem":style_system})).unwrap();
-        let files = BTreeMap::from([
-            (
-                "app.mjs",
-                b"export const hostApiVersion = 1; export function mount() { return () => {}; }"
-                    .as_slice(),
-            ),
-            (
-                "app.mjs.map",
-                br#"{"version":3,"sources":[],"names":[],"mappings":""}"#.as_slice(),
-            ),
-            ("invalid.txt", &[0xff][..]),
-            ("text.txt", "owned asset: héllo\n".as_bytes()),
-            ("build-info.json", metadata.as_slice()),
-        ]);
-        let mut digests = BTreeMap::new();
-        for (name, bytes) in files {
-            fs::write(directory.join(name), bytes).unwrap();
-            digests.insert(name, format!("sha256:{:x}", Sha256::digest(bytes)));
-        }
-        let mut manifest = serde_json::json!({
-            "schemaVersion": 2, "id": "work-tests", "hostApiVersion": 1,
-            "entry": "app.mjs", "sourceMap": "app.mjs.map", "styles": [],
-            "assets": ["text.txt", "invalid.txt"], "fonts": [],
-            "artifactDigests": digests, "styleSystem": style_system,
-        });
-        manifest["buildId"] = serde_json::json!(format!(
-            "sha256:{:x}",
-            Sha256::digest(serde_json::to_vec(&manifest).unwrap())
-        ));
-        fs::write(
-            directory.join("manifest.json"),
-            serde_json::to_vec(&manifest).unwrap(),
-        )
-        .unwrap();
-        Self(directory)
-    }
-
-    fn package(&self) -> Rc<Package> {
-        Rc::new(Package::load(&self.0).unwrap())
-    }
-}
-
-impl Drop for Assets {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.0).unwrap();
-    }
-}
-
-struct ChannelWaker(mpsc::Sender<WakeReason>);
-
-impl Waker for ChannelWaker {
-    fn wake(&self, reason: WakeReason) {
-        let _ = self.0.send(reason);
-    }
+fn work_assets() -> Fixture {
+    Fixture::with_assets(
+        EMPTY_APP,
+        &[],
+        &[("text.txt", "owned asset: héllo\n".as_bytes()), ("invalid.txt", &[0xff])],
+    )
 }
 
 // StubHost only supplies registration IDs. These tests explicitly model native
@@ -112,21 +42,11 @@ impl Session {
 
     fn from_work(session: WorkSession) -> Self {
         let host = Rc::new(StubHost::default());
-        let (sender, wakes) = mpsc::channel();
-        let work = Work::new(
-            session,
-            HostHandle::from_rc(host.clone()),
-            SurfaceId::new(7),
-            Arc::new(ChannelWaker(sender)),
-        );
+        let (waker, wakes) = channel_waker();
+        let work = Work::new(session, HostHandle::from_rc(host.clone()), SurfaceId::new(7), waker);
         let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
         engine.with_context(|ctx| work.install(&ctx)).unwrap();
-        Self {
-            work,
-            engine,
-            host,
-            wakes,
-        }
+        Self { work, engine, host, wakes }
     }
 
     fn script(&mut self, source: &str) -> String {
@@ -216,7 +136,7 @@ impl Drop for Session {
 
 #[test]
 fn preflight_rejects_timer_frame_and_request_without_retaining_roots() {
-    let assets = Assets::new();
+    let assets = work_assets();
     let mut session = Session::new(assets.package(), 1);
     let token = session.root_token();
     assert_eq!(session.script(r#"
@@ -247,7 +167,7 @@ fn preflight_rejects_timer_frame_and_request_without_retaining_roots() {
 
 #[test]
 fn first_frame_callback_cancels_later_native_fired_callback_in_ready_batch() {
-    let assets = Assets::new();
+    let assets = work_assets();
     let mut session = Session::new(assets.package(), 2);
     session.work.mounted();
     session.script(
@@ -283,7 +203,7 @@ fn first_frame_callback_cancels_later_native_fired_callback_in_ready_batch() {
 
 #[test]
 fn successful_and_throwing_one_shots_release_callback_roots() {
-    let assets = Assets::new();
+    let assets = work_assets();
     let mut session = Session::new(assets.package(), 3);
     session.work.mounting();
     for (schedule, arguments, throws) in [
@@ -339,7 +259,7 @@ fn successful_and_throwing_one_shots_release_callback_roots() {
 
 #[test]
 fn cancellation_wins_after_worker_success_but_before_owner_delivery() {
-    let assets = Assets::new();
+    let assets = work_assets();
     let mut session = Session::new(assets.package(), 4);
     session.work.mounted();
     session.script(
@@ -363,7 +283,7 @@ fn cancellation_wins_after_worker_success_but_before_owner_delivery() {
 
 #[test]
 fn stale_generation_and_duplicate_completions_cannot_settle_a_new_request() {
-    let assets = Assets::new();
+    let assets = work_assets();
     let mut retired = Session::new(assets.package(), 5);
     retired.work.mounted();
     retired.script("globalThis.old = __zguiServices.readTextAsset('text.txt'); 'requested'");
@@ -423,7 +343,7 @@ fn stale_generation_and_duplicate_completions_cannot_settle_a_new_request() {
 
 #[test]
 fn real_executor_success_and_error_settle_promises_and_release_resolver_roots() {
-    let assets = Assets::new();
+    let assets = work_assets();
     let mut session = Session::new(assets.package(), 7);
     session.work.mounted();
     session.script(r#"
@@ -455,7 +375,7 @@ fn real_executor_success_and_error_settle_promises_and_release_resolver_roots() 
 
 #[test]
 fn stopping_rejects_new_work_but_existing_cancellation_is_idempotent() {
-    let assets = Assets::new();
+    let assets = work_assets();
     let mut session = Session::new(assets.package(), 8);
     session.work.mounted();
     session.script(
@@ -503,7 +423,7 @@ fn stopping_rejects_new_work_but_existing_cancellation_is_idempotent() {
 
 #[test]
 fn console_formatting_never_calls_object_getters_or_coercion_hooks() {
-    let assets = Assets::new();
+    let assets = work_assets();
     let mut session = Session::new(assets.package(), 9);
     assert_eq!(session.script(r#"
         let hits = 0;
@@ -538,7 +458,7 @@ fn console_formatting_never_calls_object_getters_or_coercion_hooks() {
 
 #[test]
 fn console_formatting_surfaces_own_error_message_and_stack_without_calling_getters() {
-    let assets = Assets::new();
+    let assets = work_assets();
     let mut session = Session::new(assets.package(), 9);
     let getter_ref = &session.work;
     let formatted_plain = session
@@ -592,7 +512,7 @@ fn console_formatting_surfaces_own_error_message_and_stack_without_calling_gette
 
 #[test]
 fn set_interval_rearms_single_in_flight_supports_cross_cancellation_and_abort_timeout() {
-    let assets = Assets::new();
+    let assets = work_assets();
     let mut session = Session::new(assets.package(), 10);
 
     // Preflight rejects setInterval and AbortSignal.timeout with TypeError without retaining roots.

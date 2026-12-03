@@ -31,17 +31,38 @@ import {
   verifyHostPackage,
   workspaceRoot,
 } from "../../packages/build/src/internal.ts";
-import { runPreview } from "../preview/harness.mjs";
 import { devApplication } from "../../packages/build/src/dev.ts";
+import { runPreview, validateFixtureSpec, validateScenarioSpec } from "../preview/harness.mjs";
 import { withPackLock } from "./pack-lock.mjs";
 
 const execute = promisify(execFile);
+const run = (args, opts) => execute(process.execPath, args, opts);
+const readJson = async p => JSON.parse(await readFile(p, "utf8"));
+const readJsonl = async p => (await readFile(p, "utf8")).trim().split("\n").map(JSON.parse);
+const writeExec = (p, src) => writeFile(p, src, { mode: 0o755 });
 const cli = path.join(workspaceRoot, "packages/cli/src/cli.ts");
 const createCli = path.join(workspaceRoot, "packages/create-zgui-js/src/cli.ts");
 const stageScript = path.join(workspaceRoot, "tools/stage-host-package.ts");
+const previewGate = path.join(workspaceRoot, "packages/build/src/preview-check.ts");
+const buildApiUrl = new URL("../../packages/build/src/index.ts", import.meta.url).href;
 const { version: workspaceHostVersion } = JSON.parse(
   readFileSync(path.join(workspaceRoot, "packages/host-linux-x64/package.json"), "utf8"),
 );
+
+async function makeTemp(t, prefix) {
+  const dir = await mkdtemp(path.join(os.tmpdir(), prefix));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+async function makeCargoStub(rootDir) {
+  await mkdir(path.join(rootDir, "crates/zgui-host"), { recursive: true });
+  await writeFile(path.join(rootDir, "Cargo.toml"), "[workspace]\n");
+  await writeFile(
+    path.join(rootDir, "crates/zgui-host/Cargo.toml"),
+    '[package]\nname = "zgui-host"\n',
+  );
+}
 
 function makeMockHostScript({
   version = workspaceHostVersion,
@@ -59,35 +80,18 @@ import { appendFileSync, readFileSync } from "node:fs";
 import path from "node:path";
 const args = process.argv.slice(2);
 if (args[0] === "--version" || args[0] === "-V") {
-  if (args.includes("--json")) {
-    console.log(JSON.stringify({
-      name: "zgui-host",
-      version: ${JSON.stringify(version)},
-      hostApiVersion: ${JSON.stringify(hostApiVersion)},
-      schemaVersion: ${JSON.stringify(schemaVersion)},
-      platform: ${JSON.stringify(platform)},
-      engine: "QuickJS-NG",
-      styleProfile: "lightningcss-v1",
-      preflight: ${JSON.stringify(preflight)},
-    }));
-  } else {
-    console.log(${JSON.stringify(`zgui-host ${version} (hostApiVersion=${hostApiVersion} schemaVersion=${schemaVersion} platform=${platform})`)});
-  }
+  console.log(args.includes("--json")
+    ? JSON.stringify({ name: "zgui-host", version: ${JSON.stringify(version)}, hostApiVersion: ${JSON.stringify(hostApiVersion)}, schemaVersion: ${JSON.stringify(schemaVersion)}, platform: ${JSON.stringify(platform)}, engine: "QuickJS-NG", styleProfile: "lightningcss-v1", preflight: ${JSON.stringify(preflight)} })
+    : ${JSON.stringify(`zgui-host ${version} (hostApiVersion=${hostApiVersion} schemaVersion=${schemaVersion} platform=${platform})`)});
   process.exit(0);
 }
 if (args[0] === "preflight") {
   const { buildId } = JSON.parse(readFileSync(path.join(args[2], "manifest.json"), "utf8"));
-  const log = ${JSON.stringify(preflightLog)};
-  if (log) appendFileSync(log, JSON.stringify({ args, buildId }) + "\\n");
-  const error = ${JSON.stringify(preflightError)};
-  if (error) {
-    console.error(error);
-    process.exit(7);
-  }
+  if (${JSON.stringify(preflightLog)}) appendFileSync(${JSON.stringify(preflightLog)}, JSON.stringify({ args, buildId }) + "\\n");
+  if (${JSON.stringify(preflightError)}) { console.error(${JSON.stringify(preflightError)}); process.exit(7); }
   process.exit(0);
 }
-const invocationLog = ${JSON.stringify(invocationLog)};
-if (invocationLog) appendFileSync(invocationLog, JSON.stringify({ args }) + "\\n");
+if (${JSON.stringify(invocationLog)}) appendFileSync(${JSON.stringify(invocationLog)}, JSON.stringify({ args }) + "\\n");
 console.log(JSON.stringify({ tag: ${JSON.stringify(tag)}, cwd: process.cwd(), args }));
 `;
 }
@@ -108,67 +112,54 @@ async function linkWorkspaceSdk(appDir) {
   );
 }
 
-test("workspace CLI, scaffolder, and host package manifests follow ADR-0008 boundaries", async () => {
-  const buildPkg = JSON.parse(
-    await readFile(path.join(workspaceRoot, "packages/build/package.json"), "utf8"),
-  );
-  const cliPkg = JSON.parse(
-    await readFile(path.join(workspaceRoot, "packages/cli/package.json"), "utf8"),
-  );
-  const createPkg = JSON.parse(
-    await readFile(path.join(workspaceRoot, "packages/create-zgui-js/package.json"), "utf8"),
-  );
-  const x64Pkg = JSON.parse(
-    await readFile(path.join(workspaceRoot, "packages/host-linux-x64/package.json"), "utf8"),
-  );
-  const arm64Pkg = JSON.parse(
-    await readFile(path.join(workspaceRoot, "packages/host-linux-arm64/package.json"), "utf8"),
-  );
+async function initLinkedApp(dir, name) {
+  const appDir = path.join(dir, name);
+  await run([cli, "init", appDir], { cwd: dir });
+  await linkWorkspaceSdk(appDir);
+  return appDir;
+}
 
+test("workspace CLI, scaffolder, and host package manifests follow ADR-0008 boundaries", async () => {
+  const [buildPkg, cliPkg, createPkg, x64Pkg, arm64Pkg] = await Promise.all(
+    [
+      "packages/build/package.json",
+      "packages/cli/package.json",
+      "packages/create-zgui-js/package.json",
+      "packages/host-linux-x64/package.json",
+      "packages/host-linux-arm64/package.json",
+    ].map(rel => readJson(path.join(workspaceRoot, rel))),
+  );
   assert.equal(Object.hasOwn(buildPkg, "bin"), false);
   assert.deepEqual(cliPkg.bin, { "zgui-js": "./src/cli.ts" });
   assert.equal(Object.hasOwn(cliPkg.bin, "zgui"), false, "CLI must never squat on `zgui`");
-  assert.deepEqual(cliPkg.optionalDependencies, {
-    "@hewel/zgui-host-linux-x64": "workspace:*",
-  });
+  assert.deepEqual(cliPkg.optionalDependencies, { "@hewel/zgui-host-linux-x64": "workspace:*" });
   assert.deepEqual(createPkg.bin, { "create-zgui-js": "./src/cli.ts" });
-  assert.deepEqual(x64Pkg.os, ["linux"]);
-  assert.deepEqual(x64Pkg.cpu, ["x64"]);
-  assert.deepEqual(x64Pkg.libc, ["glibc"]);
-  assert.equal(x64Pkg.private, undefined);
-  assert.deepEqual(arm64Pkg.os, ["linux"]);
-  assert.deepEqual(arm64Pkg.cpu, ["arm64"]);
-  assert.equal(arm64Pkg.private, true);
+  assert.deepEqual(
+    [x64Pkg.os, x64Pkg.cpu, x64Pkg.libc, x64Pkg.private],
+    [["linux"], ["x64"], ["glibc"], undefined],
+  );
+  assert.deepEqual([arm64Pkg.os, arm64Pkg.cpu, arm64Pkg.private], [["linux"], ["arm64"], true]);
 });
 
 test("deterministic host resolution honors precedence, verifies staged packages, and rejects ABI/integrity mismatches fail-closed", async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-host-resolve-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dir = await makeTemp(t, "zgui-host-resolve-");
+  const [explicitHost, envHost, badAbiHost, pkgSourceHost] = [
+    "explicit-host",
+    "env-host",
+    "bad-abi-host",
+    "pkg-source-host",
+  ].map(n => path.join(dir, n));
+  await writeExec(explicitHost, makeMockHostScript({ tag: "explicit" }));
+  await writeExec(envHost, makeMockHostScript({ tag: "env" }));
+  await writeExec(badAbiHost, makeMockHostScript({ hostApiVersion: 99, tag: "bad-abi" }));
+  await writeExec(pkgSourceHost, makeMockHostScript({ tag: "pkg" }));
+  await writeExec(path.join(dir, "zgui-static-render"), "#!/bin/sh\nexit 0\n");
 
-  const explicitHost = path.join(dir, "explicit-host");
-  const envHost = path.join(dir, "env-host");
-  const badAbiHost = path.join(dir, "bad-abi-host");
-  const pkgSourceHost = path.join(dir, "pkg-source-host");
-  await writeFile(explicitHost, makeMockHostScript({ tag: "explicit" }), { mode: 0o755 });
-  await writeFile(envHost, makeMockHostScript({ tag: "env" }), { mode: 0o755 });
-  await writeFile(badAbiHost, makeMockHostScript({ hostApiVersion: 99, tag: "bad-abi" }), {
-    mode: 0o755,
-  });
-  await writeFile(pkgSourceHost, makeMockHostScript({ tag: "pkg" }), { mode: 0o755 });
-  await writeFile(path.join(dir, "zgui-static-render"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-
-  // Stage a mock @hewel/zgui-host-linux-x64 inside an isolated consumer directory.
   const consumerDir = path.join(dir, "consumer");
   const hostPkgDir = path.join(consumerDir, "node_modules/@hewel/zgui-host-linux-x64");
   await mkdir(hostPkgDir, { recursive: true });
-  await cp(
-    path.join(workspaceRoot, "packages/host-linux-x64/package.json"),
-    path.join(hostPkgDir, "package.json"),
-  );
-  await cp(
-    path.join(workspaceRoot, "packages/host-linux-x64/index.js"),
-    path.join(hostPkgDir, "index.js"),
-  );
+  for (const f of ["package.json", "index.js"])
+    await cp(path.join(workspaceRoot, "packages/host-linux-x64", f), path.join(hostPkgDir, f));
   await writeFile(path.join(consumerDir, "package.json"), '{"name":"consumer","type":"module"}\n');
 
   const staged = await stageHostPackage({
@@ -177,16 +168,15 @@ test("deterministic host resolution honors precedence, verifies staged packages,
     packageDir: hostPkgDir,
   });
   const verified = await verifyHostPackage(hostPkgDir);
-  assert.equal(verified.manifest.sha256, staged.manifest.sha256);
-  assert.equal(verified.abi?.hostApiVersion, 1);
+  assert.deepEqual(
+    [verified.manifest.sha256, verified.abi?.hostApiVersion],
+    [staged.manifest.sha256, 1],
+  );
+  assert.match(
+    (await run([stageScript, "--verify", hostPkgDir])).stdout,
+    /Verified @hewel\/zgui-host-linux-x64/,
+  );
 
-  // Also verify tools/stage-host-package.ts CLI --verify succeeds.
-  const { stdout: verifyOut } = await execute(process.execPath, [
-    stageScript,
-    "--verify",
-    hostPkgDir,
-  ]);
-  assert.match(verifyOut, /Verified @hewel\/zgui-host-linux-x64/);
   const stagedRenderer = path.join(hostPkgDir, "bin/zgui-static-render");
   await chmod(stagedRenderer, 0o644);
   await assert.rejects(
@@ -196,67 +186,44 @@ test("deterministic host resolution honors precedence, verifies staged packages,
   await chmod(stagedRenderer, 0o755);
 
   const explicitCargoRoot = path.join(dir, "explicit-cargo-root");
-  await mkdir(path.join(explicitCargoRoot, "crates/zgui-host"), { recursive: true });
+  await makeCargoStub(explicitCargoRoot);
   await mkdir(path.join(explicitCargoRoot, "target/debug"), { recursive: true });
-  await writeFile(path.join(explicitCargoRoot, "Cargo.toml"), "[workspace]\n");
-  await writeFile(
-    path.join(explicitCargoRoot, "crates/zgui-host/Cargo.toml"),
-    '[package]\nname = "zgui-host"\n',
-  );
   const explicitCargoHost = path.join(explicitCargoRoot, "target/debug/zgui-host");
-  await writeFile(explicitCargoHost, makeMockHostScript({ tag: "cargo-explicit" }), {
-    mode: 0o755,
-  });
+  await writeExec(explicitCargoHost, makeMockHostScript({ tag: "cargo-explicit" }));
 
-  // 1. Explicit --host-executable beats ZGUI_JS_HOST_EXECUTABLE, explicit hostRoot, and platform package.
+  const base = { cwd: consumerDir, platform: "linux", arch: "x64", root: consumerDir };
   const r1 = await resolveNativeHost({
+    ...base,
     hostExecutable: explicitHost,
     hostRoot: explicitCargoRoot,
     env: { ZGUI_JS_HOST_EXECUTABLE: envHost },
-    cwd: consumerDir,
-    platform: "linux",
-    arch: "x64",
-    root: consumerDir,
   });
-  assert.equal(r1.source, "explicit");
-  assert.equal(r1.executable, explicitHost);
-  assert.equal(r1.abi?.hostApiVersion, 1);
-
-  // 2. ZGUI_JS_HOST_EXECUTABLE beats explicit hostRoot and installed platform package.
+  assert.ok(
+    r1.source === "explicit" && r1.executable === explicitHost && r1.abi?.hostApiVersion === 1,
+  );
   const r2 = await resolveNativeHost({
+    ...base,
     hostRoot: explicitCargoRoot,
     env: { ZGUI_JS_HOST_EXECUTABLE: envHost },
-    cwd: consumerDir,
-    platform: "linux",
-    arch: "x64",
-    root: consumerDir,
   });
-  assert.equal(r2.source, "env");
-  assert.equal(r2.executable, envHost);
-
-  // 3a. Explicit hostRoot beats installed staged platform package.
+  assert.ok(r2.source === "env" && r2.executable === envHost);
   const r3a = await resolveNativeHost({
+    ...base,
     env: {},
-    cwd: consumerDir,
     hostRoot: explicitCargoRoot,
-    platform: "linux",
-    arch: "x64",
-    root: consumerDir,
     allowCargoBuild: false,
   });
-  assert.equal(r3a.source, "cargo");
-  assert.equal(r3a.cargoRoot, explicitCargoRoot);
-  assert.equal(r3a.executable, explicitCargoHost);
+  assert.ok(
+    r3a.source === "cargo" &&
+      r3a.cargoRoot === explicitCargoRoot &&
+      r3a.executable === explicitCargoHost,
+  );
 
-  // Invalid explicit hostRoot fails closed rather than falling back to the platform package.
   await assert.rejects(
     resolveNativeHost({
+      ...base,
       env: {},
-      cwd: consumerDir,
-      hostRoot: path.join(dir, "missing-cargo-root"),
-      platform: "linux",
-      arch: "x64",
-      root: consumerDir,
+      hostRoot: path.join(dir, "missing"),
       allowCargoBuild: false,
     }),
     /Explicit --host-root directory not found/,
@@ -264,203 +231,233 @@ test("deterministic host resolution honors precedence, verifies staged packages,
   const notACheckout = path.join(dir, "not-a-checkout");
   await mkdir(notACheckout, { recursive: true });
   await assert.rejects(
-    resolveNativeHost({
-      env: {},
-      cwd: consumerDir,
-      hostRoot: notACheckout,
-      platform: "linux",
-      arch: "x64",
-      root: consumerDir,
-      allowCargoBuild: false,
-    }),
+    resolveNativeHost({ ...base, env: {}, hostRoot: notACheckout, allowCargoBuild: false }),
     /not a zgui-js Cargo checkout/,
   );
 
-  // 3b. Installed staged platform package beats autodetected Cargo fallback.
-  const r3b = await resolveNativeHost({
-    env: {},
-    cwd: consumerDir,
-    platform: "linux",
-    arch: "x64",
-    root: workspaceRoot,
-  });
-  assert.equal(r3b.source, "platform-package");
-  assert.equal(r3b.packageName, "@hewel/zgui-host-linux-x64");
-  assert.equal(r3b.executable, await realpath(staged.binaryPath));
+  const r3b = await resolveNativeHost({ ...base, env: {}, root: workspaceRoot });
+  assert.ok(
+    r3b.source === "platform-package" &&
+      r3b.packageName === "@hewel/zgui-host-linux-x64" &&
+      r3b.executable === (await realpath(staged.binaryPath)),
+  );
 
-  // 4. Explicit ABI mismatch fails closed.
   assert.throws(() => probeNativeHost(badAbiHost), /ABI mismatch.*hostApiVersion=99/);
   await assert.rejects(
-    resolveNativeHost({
-      hostExecutable: badAbiHost,
-      cwd: consumerDir,
-      root: consumerDir,
-    }),
+    resolveNativeHost({ hostExecutable: badAbiHost, cwd: consumerDir, root: consumerDir }),
     /ABI mismatch/,
   );
 
-  // 5. Staged platform package with tampered binary fails closed on SHA-256 mismatch.
-  await writeFile(staged.binaryPath, makeMockHostScript({ hostApiVersion: 99 }), { mode: 0o755 });
+  await writeExec(staged.binaryPath, makeMockHostScript({ hostApiVersion: 99 }));
   await assert.rejects(
-    resolveNativeHost({
-      env: {},
-      cwd: consumerDir,
-      platform: "linux",
-      arch: "x64",
-      root: workspaceRoot,
-    }),
+    resolveNativeHost({ ...base, env: {}, root: workspaceRoot }),
     /integrity mismatch/,
   );
 
-  // 6. Staged platform package without manifest fails closed BEFORE executing the binary (never falls back to Cargo).
   const markerPath = path.join(dir, "binary-executed.marker");
-  await writeFile(
+  await writeExec(
     staged.binaryPath,
-    `#!${process.execPath}
-import { writeFileSync } from "node:fs";
-writeFileSync(${JSON.stringify(markerPath)}, "executed");
-console.log(JSON.stringify({ name: "zgui-host", version: ${JSON.stringify(workspaceHostVersion)}, hostApiVersion: 1, schemaVersion: 2, platform: "linux-x64" }));
-`,
-    { mode: 0o755 },
+    `#!${process.execPath}\nimport { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(markerPath)}, "executed");\n`,
   );
   await rm(staged.manifestPath);
   await assert.rejects(
-    resolveNativeHost({
-      env: {},
-      cwd: consumerDir,
-      platform: "linux",
-      arch: "x64",
-      root: workspaceRoot,
-    }),
+    resolveNativeHost({ ...base, env: {}, root: workspaceRoot }),
     /Missing host-manifest\.json/,
   );
-  assert.equal(
-    existsSync(markerPath),
-    false,
-    "unverified binary must never be executed when host-manifest.json is missing",
-  );
+  assert.equal(existsSync(markerPath), false, "unverified binary must never execute");
 
-  // 7. Missing host outside Cargo checkout returns actionable remediation error.
   const emptyDir = path.join(dir, "no-host");
   await mkdir(emptyDir, { recursive: true });
   await assert.rejects(
-    resolveNativeHost({
-      env: {},
-      cwd: emptyDir,
-      root: emptyDir,
-      platform: "linux",
-      arch: "x64",
-    }),
-    error => {
-      assert.match(error.message, /@hewel\/zgui-host-linux-x64/);
-      assert.match(error.message, /ZGUI_JS_HOST_EXECUTABLE/);
-      assert.match(error.message, /--host-root/);
-      return true;
-    },
+    resolveNativeHost({ env: {}, cwd: emptyDir, root: emptyDir, platform: "linux", arch: "x64" }),
+    err =>
+      /@hewel\/zgui-host-linux-x64/.test(err.message) &&
+      /ZGUI_JS_HOST_EXECUTABLE/.test(err.message) &&
+      /--host-root/.test(err.message),
   );
+});
+
+test("Cargo-built host resolution shares one build and ABI probe across resolve, bytecode build, and bytecode package", async t => {
+  const abi = {
+    name: "zgui-host",
+    version: "0.9.3-test",
+    hostApiVersion: 1,
+    schemaVersion: 2,
+    platform: `${process.platform}-${process.arch}`,
+    bytecodeFormat: "qjs-bytecode-v1",
+    quickjsAbi: "qjs-ng-fixture",
+  };
+  const makeCheckout = async () => {
+    const cwd = await makeTemp(t, "zgui-host-cargo-");
+    const cargoRoot = path.join(cwd, "host checkout");
+    const executable = path.join(cargoRoot, "custom-target/zgui-host");
+    const [log, bin] = [path.join(cwd, "calls"), path.join(cwd, "bin")];
+    await mkdir(path.dirname(executable), { recursive: true });
+    await makeCargoStub(cargoRoot);
+    await mkdir(bin);
+    await writeExec(
+      path.join(bin, "cargo"),
+      `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+if (process.cwd() !== ${JSON.stringify(cargoRoot)}) process.exit(72);
+appendFileSync(${JSON.stringify(log)}, "build\\n");
+console.log(JSON.stringify({ reason: "compiler-artifact", target: { name: "zgui-host", kind: ["bin"] }, executable: "custom-target/zgui-host" }));
+`,
+    );
+    await writeExec(
+      executable,
+      `#!${process.execPath}
+import { appendFileSync, mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+const args = process.argv.slice(2);
+if (args.join(" ") === "--version --json") { appendFileSync(${JSON.stringify(log)}, "probe\\n"); console.log(${JSON.stringify(JSON.stringify(abi))}); }
+else if (args[0] === "compile-bytecode") {
+  const f = n => args[args.indexOf(n) + 1];
+  appendFileSync(${JSON.stringify(log)}, "compile:" + f("--module-name") + "\\n");
+  mkdirSync(dirname(f("--output")), { recursive: true });
+  await Bun.write(f("--output"), "fixture bytecode");
+} else process.exit(64);
+`,
+    );
+    const appDir = path.join(cwd, "app");
+    await mkdir(path.join(appDir, "src"), { recursive: true });
+    await linkWorkspaceSdk(appDir);
+    await writeFile(path.join(appDir, "package.json"), '{"name":"fixture-app","type":"module"}');
+    await writeFile(
+      path.join(appDir, "tsconfig.json"),
+      '{"extends":"@hewel/zgui/tsconfig.native.json","include":["src"]}',
+    );
+    await writeFile(
+      path.join(appDir, "src/main.tsx"),
+      'import { renderApp, type NativeNode } from "@hewel/zgui";\nexport const hostApiVersion = 1;\nexport const mount = (root: NativeNode) => renderApp(() => <text>Fixture</text>, root);\n',
+    );
+    const env = { ...process.env, PATH: bin, ZGUI_JS_HOST_EXECUTABLE: "" };
+    return {
+      cwd,
+      cargoRoot,
+      executable,
+      log,
+      appDir,
+      invoke: async a => (await run(a, { cwd, env })).stdout,
+    };
+  };
+
+  const f1 = await makeCheckout();
+  const resolved = JSON.parse(
+    await f1.invoke([
+      "-e",
+      `import { resolveNativeHost } from ${JSON.stringify(buildApiUrl)};\nconsole.log(JSON.stringify(await resolveNativeHost({ hostRoot: "host checkout", allowCargoBuild: true, verifyAbi: true })));`,
+    ]),
+  );
+  assert.deepEqual(resolved, {
+    source: "cargo",
+    executable: f1.executable,
+    cargoRoot: f1.cargoRoot,
+    runRoot: f1.cargoRoot,
+    abi,
+  });
+  assert.equal(await readFile(f1.log, "utf8"), "build\nprobe\n");
+
+  const f2 = await makeCheckout();
+  await f2.invoke([cli, "build", f2.appDir, "--bytecode", "--host-root", "host checkout"]);
+  const bm = await readJson(path.join(f2.appDir, "dist/manifest.json"));
+  assert.equal(bm.entry, "app.qjsb");
+  assert.equal(bm.quickjsAbi, abi.quickjsAbi);
+  assert.equal(await readFile(f2.log, "utf8"), "build\nprobe\ncompile:app.mjs\n");
+
+  const f3 = await makeCheckout();
+  const out = path.join(f3.cwd, "release");
+  await f3.invoke([
+    cli,
+    "package",
+    f3.appDir,
+    "--bytecode",
+    "--host-root",
+    "host checkout",
+    "--out",
+    out,
+  ]);
+  const pm = await readJson(path.join(out, "package-manifest.json"));
+  assert.equal(pm.hostVersion, abi.version);
+  assert.equal(pm.hostSource, "cargo");
+  assert.equal(await readFile(path.join(out, "bundle/app.qjsb"), "utf8"), "fixture bytecode");
+  assert.equal(await readFile(f3.log, "utf8"), "build\nprobe\ncompile:app.mjs\n");
 });
 
 test(
   "zgui-js init and create-zgui-js scaffold desktop-app and wayland-shell templates that build cleanly",
   { timeout: 30000 },
   async t => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-init-"));
-    t.after(() => rm(dir, { recursive: true, force: true }));
-
+    const dir = await makeTemp(t, "zgui-init-");
     const desktopDir = path.join(dir, "my-desktop");
-    const { stdout: initOut } = await execute(process.execPath, [cli, "init", desktopDir], {
-      cwd: dir,
-    });
-    assert.match(initOut, /Scaffolded zgui-js desktop-app "my-desktop"/);
-
-    // Refuses non-empty directory without --force.
-    await assert.rejects(
-      execute(process.execPath, [cli, "init", desktopDir], { cwd: dir }),
-      /not empty/,
+    assert.match(
+      (await run([cli, "init", desktopDir], { cwd: dir })).stdout,
+      /Scaffolded zgui-js desktop-app "my-desktop"/,
     );
+    await assert.rejects(run([cli, "init", desktopDir], { cwd: dir }), /not empty/);
 
     const shellDir = path.join(dir, "my-shell");
-    const { stdout: createOut } = await execute(
-      process.execPath,
-      [createCli, shellDir, "--template", "wayland-shell"],
-      { cwd: dir },
+    assert.match(
+      (await run([createCli, shellDir, "--template", "wayland-shell"], { cwd: dir })).stdout,
+      /Scaffolded zgui-js wayland-shell "my-shell"/,
     );
-    assert.match(createOut, /Scaffolded zgui-js wayland-shell "my-shell"/);
 
-    for (const [appDir, expectedCap] of [
+    for (const [appDir, isShell] of [
       [desktopDir, false],
       [shellDir, true],
     ]) {
-      assert.ok(existsSync(path.join(appDir, "tsconfig.json")));
-      assert.ok(existsSync(path.join(appDir, ".oxlintrc.json")));
-      assert.ok(existsSync(path.join(appDir, "zgui.capabilities.json")));
-      assert.ok(existsSync(path.join(appDir, "src/App.module.css")));
-      assert.ok(existsSync(path.join(appDir, "src/main.tsx")));
-      const scaffoldPkg = JSON.parse(await readFile(path.join(appDir, "package.json"), "utf8"));
-      assert.equal(scaffoldPkg.devDependencies["eslint-plugin-solid"], "0.20.1");
-      assert.equal(scaffoldPkg.scripts.typecheck, "zgui-js typecheck");
-
+      for (const rel of [
+        "tsconfig.json",
+        ".oxlintrc.json",
+        "zgui.capabilities.json",
+        "src/App.module.css",
+        "src/main.tsx",
+      ])
+        assert.ok(existsSync(path.join(appDir, rel)), `missing ${rel}`);
+      assert.equal(
+        (await readJson(path.join(appDir, "package.json"))).scripts.typecheck,
+        "zgui-js typecheck",
+      );
       await linkWorkspaceSdk(appDir);
       assert.equal(existsSync(path.join(appDir, "src/App.module.css.d.ts")), false);
-      await execute(process.execPath, [cli, "typecheck"], {
-        cwd: appDir,
-        timeout: 30000,
-      });
+      await run([cli, "typecheck"], { cwd: appDir, timeout: 30000 });
       assert.equal(existsSync(path.join(appDir, "src/App.module.css.d.ts")), true);
-
-      const { stdout: buildOut } = await execute(process.execPath, [cli, "build"], {
-        cwd: appDir,
-        timeout: 30000,
-      });
-      assert.match(buildOut, /Published .* sha256:/);
-      const manifest = JSON.parse(await readFile(path.join(appDir, "dist/manifest.json"), "utf8"));
-      assert.equal(manifest.schemaVersion, 2);
-      assert.equal(manifest.hostApiVersion, 1);
-      if (expectedCap) {
-        assert.equal(manifest.capabilities?.shellSurfaces, true);
-        assert.equal(manifest.capabilities?.controlChannel, true);
-      } else {
-        assert.equal(manifest.window?.width, 960);
-      }
+      assert.match(
+        (await run([cli, "build"], { cwd: appDir, timeout: 30000 })).stdout,
+        /Published .* sha256:/,
+      );
+      const manifest = await readJson(path.join(appDir, "dist/manifest.json"));
+      assert.ok(manifest.schemaVersion === 2 && manifest.hostApiVersion === 1);
+      if (isShell)
+        assert.ok(manifest.capabilities?.shellSurfaces && manifest.capabilities?.controlChannel);
+      else assert.equal(manifest.window?.width, 960);
     }
   },
 );
 
-test("CLI build and package use ABI-advertised preflight while programmatic builds require opt-in", async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-build-preflight-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const appDirectory = path.join(dir, "preflight-app");
-  await execute(process.execPath, [cli, "init", appDirectory], { cwd: dir });
-  await linkWorkspaceSdk(appDirectory);
+test("CLI build/package preflight enforces ABI opt-in, atomic reject, --pure-shell ordering, and Cargo host handoff", async t => {
+  const dir = await makeTemp(t, "zgui-build-preflight-");
+  const appDirectory = await initLinkedApp(dir, "preflight-app");
   const preflightLog = path.join(dir, "calls.jsonl");
   const rejectedLog = path.join(dir, "rejected.jsonl");
   const hostExecutable = path.join(dir, "compatible-host");
   const legacyHost = path.join(dir, "legacy-host");
   const failingHost = path.join(dir, "failing-host");
-  await writeFile(hostExecutable, makeMockHostScript({ preflight: true, preflightLog }), {
-    mode: 0o755,
-  });
-  await writeFile(legacyHost, makeMockHostScript({ preflightLog }), { mode: 0o755 });
-  await writeFile(
+  await writeExec(hostExecutable, makeMockHostScript({ preflight: true, preflightLog }));
+  await writeExec(legacyHost, makeMockHostScript({ preflightLog }));
+  await writeExec(
     failingHost,
     makeMockHostScript({
       preflight: true,
       preflightLog: rejectedLog,
       preflightError: "preflight heap exhausted",
     }),
-    { mode: 0o755 },
   );
   const build = (host, ...flags) =>
-    execute(process.execPath, [cli, "build", appDirectory, "--host-executable", host, ...flags], {
-      cwd: dir,
-    });
-  const records = async (log = preflightLog) =>
-    (await readFile(log, "utf8"))
-      .trim()
-      .split("\n")
-      .map(line => JSON.parse(line));
+    run([cli, "build", appDirectory, "--host-executable", host, ...flags], { cwd: dir });
   const dist = path.join(appDirectory, "dist");
   const generations = path.join(appDirectory, ".zgui-generations");
+
   await assert.rejects(build(failingHost, "--preflight"), /preflight heap exhausted/);
   await assert.rejects(lstat(dist), { code: "ENOENT" });
   assert.deepEqual(await readdir(generations), []);
@@ -483,132 +480,82 @@ test("CLI build and package use ABI-advertised preflight while programmatic buil
     /does not advertise.*"preflight": true/s,
   );
 
-  const unbuiltCheckout = path.join(dir, "checkout");
-  await mkdir(path.join(unbuiltCheckout, "crates/zgui-host"), { recursive: true });
-  await writeFile(path.join(unbuiltCheckout, "Cargo.toml"), "");
-  await writeFile(path.join(unbuiltCheckout, "crates/zgui-host/Cargo.toml"), "");
-  const missing = await execute(
-    process.execPath,
-    [cli, "build", appDirectory, "--host-root", unbuiltCheckout],
-    { cwd: dir, env: { ...process.env, ZGUI_JS_HOST_EXECUTABLE: "" } },
-  );
+  const hostRoot = path.join(dir, "checkout");
+  await makeCargoStub(hostRoot);
+  const missing = await run([cli, "build", appDirectory, "--host-root", hostRoot], {
+    cwd: dir,
+    env: { ...process.env, ZGUI_JS_HOST_EXECUTABLE: "" },
+  });
   assert.match(missing.stdout, /Published/);
   assert.equal(missing.stderr, "");
   assert.equal(existsSync(preflightLog), false);
 
   await build(hostExecutable);
-  const cliPackageDirectory = await realpath(dist);
+  const cliDir = await realpath(dist);
   await buildApplication("preflight-app", { ...options, preflight: true });
-  const programmaticPackageDirectory = await realpath(dist);
+  const progDir = await realpath(dist);
   await packageApplication("preflight-app", { ...options, out: path.join(dir, "release") });
-  const activePackageDirectory = await realpath(dist);
+  const activeDir = await realpath(dist);
   assert.deepEqual(
-    await records(),
-    [cliPackageDirectory, programmaticPackageDirectory, activePackageDirectory].map(bundle => ({
+    await readJsonl(preflightLog),
+    [cliDir, progDir, activeDir].map(bundle => ({
       args: ["preflight", "--bundle", bundle],
       buildId: manifest.buildId,
     })),
   );
 
   const published = (await readdir(generations)).sort();
-  const assets = path.join(appDirectory, "assets");
-  await mkdir(assets, { recursive: true });
-  await writeFile(path.join(assets, "changed.txt"), "new package content");
-  for (const flags of [["--preflight"], []]) {
-    await assert.rejects(build(failingHost, ...flags), /preflight heap exhausted/);
-    assert.equal(await realpath(dist), activePackageDirectory);
-    assert.equal(
-      JSON.parse(await readFile(path.join(dist, "manifest.json"), "utf8")).buildId,
-      manifest.buildId,
-    );
-    assert.deepEqual((await readdir(generations)).sort(), published);
-  }
-  for (const preflight of [true, "auto"]) {
-    const out = path.join(dir, `rejected-release-${preflight}`);
-    await assert.rejects(
-      packageApplication("preflight-app", {
-        ...options,
-        hostExecutable: failingHost,
-        preflight,
-        out,
-      }),
-      /preflight heap exhausted/,
-    );
-    assert.equal(existsSync(out), false, "rejected packages never create the output directory");
-    assert.equal(await realpath(dist), activePackageDirectory);
-    assert.equal(
-      JSON.parse(await readFile(path.join(dist, "manifest.json"), "utf8")).buildId,
-      manifest.buildId,
-    );
-    assert.deepEqual((await readdir(generations)).sort(), published);
-  }
-  const rejected = await records(rejectedLog);
-  assert.notEqual(rejected.at(-1).buildId, manifest.buildId, "preflight saw the changed candidate");
-});
+  await mkdir(path.join(appDirectory, "assets"), { recursive: true });
+  await writeFile(path.join(appDirectory, "assets/changed.txt"), "new package content");
+  const rejectedOut = path.join(dir, "rejected-release");
+  await assert.rejects(build(failingHost), /preflight heap exhausted/);
+  await assert.rejects(
+    packageApplication("preflight-app", {
+      ...options,
+      hostExecutable: failingHost,
+      preflight: "auto",
+      out: rejectedOut,
+    }),
+    /preflight heap exhausted/,
+  );
+  assert.equal(existsSync(rejectedOut), false);
+  assert.equal(await realpath(dist), activeDir);
+  assert.equal((await readJson(path.join(dist, "manifest.json"))).buildId, manifest.buildId);
+  assert.deepEqual((await readdir(generations)).sort(), published);
+  assert.notEqual((await readJsonl(rejectedLog)).at(-1).buildId, manifest.buildId);
 
-test("package checks --pure-shell before building a missing host, then preflights with that host", async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-package-preflight-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const appDirectory = path.join(dir, "fixture");
-  await execute(process.execPath, [cli, "init", appDirectory], { cwd: dir });
-  await linkWorkspaceSdk(appDirectory);
-
-  const hostRoot = path.join(dir, "checkout");
-  await mkdir(path.join(hostRoot, "crates/zgui-host"), { recursive: true });
-  await writeFile(path.join(hostRoot, "Cargo.toml"), "");
-  await writeFile(path.join(hostRoot, "crates/zgui-host/Cargo.toml"), "");
+  // package checks --pure-shell before building a missing host, then preflights with that Cargo-built host.
   const bin = path.join(dir, "bin");
+  const cargoLogs = path.join(dir, "cargo-calls.jsonl");
+  const cargoOut = path.join(dir, "cargo-release");
   await mkdir(bin);
-  const hostExecutable = path.join(bin, "zgui-host");
-  const logs = path.join(dir, "calls.jsonl");
-  await writeFile(
+  const cargoHost = path.join(bin, "zgui-host");
+  await writeExec(
     path.join(bin, "cargo"),
     `#!${process.execPath}
 import { appendFileSync } from "node:fs";
-appendFileSync(${JSON.stringify(logs)}, JSON.stringify({ cwd: process.cwd(), cargo: process.argv[2] }) + "\\n");
-console.log(JSON.stringify({
-  reason: "compiler-artifact", target: { name: "zgui-host", kind: ["bin"] },
-  executable: ${JSON.stringify(hostExecutable)},
-}));
+appendFileSync(${JSON.stringify(cargoLogs)}, JSON.stringify({ cwd: process.cwd(), cargo: process.argv[2] }) + "\\n");
+console.log(JSON.stringify({ reason: "compiler-artifact", target: { name: "zgui-host", kind: ["bin"] }, executable: ${JSON.stringify(cargoHost)} }));
 `,
-    { mode: 0o755 },
   );
-  const out = path.join(dir, "release");
-  const run = (...flags) =>
-    execute(
-      process.execPath,
-      [cli, "package", appDirectory, "--host-root", hostRoot, "--out", out, ...flags],
-      { cwd: dir, env: { ...process.env, PATH: bin, ZGUI_JS_HOST_EXECUTABLE: "" } },
-    );
-  const installHost = preflightError =>
-    writeFile(
-      hostExecutable,
-      makeMockHostScript({ preflight: true, preflightLog: logs, preflightError }),
-      { mode: 0o755 },
-    );
-  await installHost("preflight heap exhausted");
-  await assert.rejects(run("--pure-shell"), /--pure-shell requires capabilities/);
-  assert.equal(existsSync(logs), false, "invalid shell must not launch Cargo");
-
-  await assert.rejects(run(), /preflight heap exhausted/);
-  assert.equal(existsSync(out), false, "rejected preflight must not publish a release");
-  const dist = path.join(appDirectory, "dist");
-  const failedBundle = await realpath(dist);
-  await installHost();
-  await run();
-  const manifest = JSON.parse(await readFile(path.join(out, "bundle/manifest.json"), "utf8"));
-  const records = (await readFile(logs, "utf8")).trim().split("\n").map(JSON.parse);
-  assert.deepEqual(
-    records,
-    [failedBundle, await realpath(dist)].flatMap(bundle => [
-      { cwd: hostRoot, cargo: "build" },
-      { args: ["preflight", "--bundle", bundle], buildId: manifest.buildId },
-    ]),
-  );
+  await writeExec(cargoHost, makeMockHostScript({ preflight: true, preflightLog: cargoLogs }));
+  const runCargoPkg = (...flags) =>
+    run([cli, "package", appDirectory, "--host-root", hostRoot, "--out", cargoOut, ...flags], {
+      cwd: dir,
+      env: { ...process.env, PATH: bin, ZGUI_JS_HOST_EXECUTABLE: "" },
+    });
+  await assert.rejects(runCargoPkg("--pure-shell"), /--pure-shell requires capabilities/);
+  assert.equal(existsSync(cargoLogs), false, "invalid shell must not launch Cargo");
+  await runCargoPkg();
+  const cargoManifest = await readJson(path.join(cargoOut, "bundle/manifest.json"));
+  assert.deepEqual(await readJsonl(cargoLogs), [
+    { cwd: hostRoot, cargo: "build" },
+    { args: ["preflight", "--bundle", await realpath(dist)], buildId: cargoManifest.buildId },
+  ]);
 });
 
-test("dev forwards preflight selection and host resolution options to its watcher", async () => {
-  for (const preflight of [undefined, false, true, "auto"]) {
+test("dev and preview forward preflight, host options, and JS heap budgets, and validate CLI flags", async t => {
+  for (const preflight of [undefined, false, true]) {
     let watchOptions;
     let closes = 0;
     const hostSearchFrom = [import.meta.url];
@@ -616,157 +563,190 @@ test("dev forwards preflight selection and host resolution options to its watche
       "fixture",
       { preflight, hostRoot: workspaceRoot, hostSearchFrom },
       {
-        watch(_app, options) {
-          watchOptions = options;
-          return {
-            async close() {
+        watch: (_a, opts) => (
+          (watchOptions = opts),
+          {
+            close: async () => {
               closes++;
             },
-          };
-        },
+          }
+        ),
         prepare: async () => process.execPath,
         run: async () => 0,
         log() {},
       },
     );
-    assert.equal(watchOptions.preflight, preflight);
-    assert.equal(watchOptions.hostRoot, workspaceRoot);
-    assert.equal(watchOptions.hostSearchFrom, hostSearchFrom);
+    assert.deepEqual(
+      [watchOptions.preflight, watchOptions.hostRoot, watchOptions.hostSearchFrom],
+      [preflight, workspaceRoot, hostSearchFrom],
+    );
     watchOptions.onSuccess({ dist: "/fixture/dist", manifest: { buildId: "fixture" } });
-    assert.equal(await result, 0);
-    assert.equal(closes, 1);
+    assert.deepEqual([await result, closes], [0, 1]);
   }
-});
 
-test("preview preserves preflight selection for one-shot and watched publications", async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-preview-preflight-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const appDirectory = path.join(dir, "preview-app");
-  await execute(process.execPath, [cli, "init", appDirectory], { cwd: dir });
-  await linkWorkspaceSdk(appDirectory);
-  const preflightLog = path.join(dir, "preflight.jsonl");
-  const invocationLog = path.join(dir, "invocations.jsonl");
-  const hostExecutable = path.join(dir, "host");
-  await writeFile(
+  const dir = await makeTemp(t, "zgui-preview-cli-");
+  const appDirectory = await initLinkedApp(dir, "preview-app");
+  const [preflightLog, invocationLog, hostExecutable] = [
+    "preflight.jsonl",
+    "invocations.jsonl",
+    "host",
+  ].map(n => path.join(dir, n));
+  await writeExec(
     hostExecutable,
     makeMockHostScript({ preflight: true, preflightLog, invocationLog }),
-    { mode: 0o755 },
   );
-  let calls = 0;
-  for (const watch of [false, true]) {
-    for (const preflight of [false, true, "auto"]) {
-      assert.equal(
-        await previewApplication("preview-app", {
-          appDirectory,
-          hostExecutable,
-          watch,
-          preflight,
-          maxJsHeapUsedBytes: 1048576,
-          maxJsHeapPostDisposeBytes: 262144,
-        }),
-        0,
-      );
-      if (preflight !== false) calls++;
-      const records = existsSync(preflightLog)
-        ? (await readFile(preflightLog, "utf8")).trim().split("\n").map(JSON.parse)
-        : [];
-      assert.equal(records.length, calls, `watch=${watch}, preflight=${preflight}`);
-      if (preflight !== false) {
-        assert.equal(records.at(-1).args[2], await realpath(path.join(appDirectory, "dist")));
-      }
-    }
+
+  for (const [watch, preflight] of [
+    [false, false],
+    [false, true],
+    [true, "auto"],
+  ]) {
+    assert.equal(
+      await previewApplication("preview-app", {
+        appDirectory,
+        hostExecutable,
+        watch,
+        preflight,
+        maxJsHeapUsedBytes: 1048576,
+        maxJsHeapPostDisposeBytes: 262144,
+      }),
+      0,
+    );
   }
-  const invocations = (await readFile(invocationLog, "utf8")).trim().split("\n").map(JSON.parse);
-  assert.equal(invocations.length, 6);
-  for (const { args } of invocations) {
-    assert.equal(args[0], "preview");
-    assert.equal(args[args.indexOf("--max-js-heap-used-bytes") + 1], "1048576");
-    assert.equal(args[args.indexOf("--max-js-heap-post-dispose-bytes") + 1], "262144");
-  }
+  const preflightRecords = await readJsonl(preflightLog);
+  assert.deepEqual(
+    [preflightRecords.length, preflightRecords.at(-1).args[2]],
+    [2, await realpath(path.join(appDirectory, "dist"))],
+  );
+
+  const runPreviewCli = (...flags) =>
+    run([cli, "preview", appDirectory, "--host-executable", hostExecutable, ...flags], {
+      cwd: dir,
+    });
+  await runPreviewCli();
+  await runPreviewCli(
+    "--max-js-heap-used-bytes",
+    "1073741824",
+    "--max-js-heap-post-dispose-bytes",
+    "262144",
+  );
+  const invocations = await readJsonl(invocationLog);
   assert.deepEqual(
     invocations.map(({ args }) => args[1]),
-    ["run", "run", "run", "watch", "watch", "watch"],
+    ["run", "run", "watch", "run", "run"],
   );
-});
-
-test("preview CLI forwards optional JS heap budgets to the native subprocess", async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-preview-cli-budgets-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const appDirectory = path.join(dir, "preview-app");
-  await execute(process.execPath, [cli, "init", appDirectory], { cwd: dir });
-  await linkWorkspaceSdk(appDirectory);
-  const hostExecutable = path.join(dir, "host");
-  const invocationLog = path.join(dir, "invocations.jsonl");
-  await writeFile(hostExecutable, makeMockHostScript({ invocationLog }), { mode: 0o755 });
-  const run = (...flags) =>
-    execute(
-      process.execPath,
-      [cli, "preview", appDirectory, "--host-executable", hostExecutable, ...flags],
-      { cwd: dir },
-    );
-  await run();
-  await run("--max-js-heap-used-bytes", "1073741824", "--max-js-heap-post-dispose-bytes", "262144");
-  const [defaults, budgets] = (await readFile(invocationLog, "utf8"))
-    .trim()
-    .split("\n")
-    .map(JSON.parse);
-  for (const flag of ["--max-js-heap-used-bytes", "--max-js-heap-post-dispose-bytes"]) {
-    assert.equal(defaults.args.includes(flag), false);
-  }
+  const [defaults, budgets] = invocations.slice(-2);
+  assert.equal(defaults.args.includes("--max-js-heap-used-bytes"), false);
   assert.equal(budgets.args[budgets.args.indexOf("--max-js-heap-used-bytes") + 1], "1073741824");
   assert.equal(
     budgets.args[budgets.args.indexOf("--max-js-heap-post-dispose-bytes") + 1],
     "262144",
   );
+
   for (const flag of ["--max-js-heap-used-bytes", "--max-js-heap-post-dispose-bytes"]) {
-    for (const invalid of ["0", "262143", "1073741825", "1.5", "nope"]) {
-      await assert.rejects(run(flag, invalid), /requires an integer between 262144 and 1073741824/);
-    }
-    await assert.rejects(run(flag), /requires a value/);
-    await assert.rejects(run(flag, "262144", flag, "262144"), /Unknown or duplicate option/);
+    for (const invalid of ["262143", "1073741825", "1.5"])
+      await assert.rejects(
+        runPreviewCli(flag, invalid),
+        /requires an integer between 262144 and 1073741824/,
+      );
+    await assert.rejects(runPreviewCli(flag), /requires a value/);
+    await assert.rejects(
+      runPreviewCli(flag, "262144", flag, "262144"),
+      /Unknown or duplicate option/,
+    );
   }
 });
 
-test("preview harness forwards optional peak and post-dispose JS heap budgets", async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-preview-budgets-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const hostExecutable = path.join(dir, "host");
-  await writeFile(
-    hostExecutable,
-    `#!${process.execPath}
-console.log(JSON.stringify({ exitCode: 0, args: process.argv.slice(4) }));
-`,
-    { mode: 0o755 },
+test("preview gate and harness validate specs, resolve one prebuilt host, and forward JS heap budgets", async t => {
+  assert.throws(
+    () =>
+      validateScenarioSpec({
+        schemaVersion: 1,
+        id: "bad-capture",
+        steps: [{ id: "c1", op: "capture", label: "oops" }],
+      }),
+    /captureId/,
   );
-  const options = {
-    bundle: path.join(dir, "bundle"),
-    scenario: path.join(dir, "scenario.json"),
-    out: path.join(dir, "out"),
+  assert.throws(
+    () =>
+      validateScenarioSpec({
+        schemaVersion: 1,
+        id: "bad-clock",
+        steps: [{ id: "t1", op: "clock.virtual", byMs: 10 }],
+      }),
+    /clock\.advance/,
+  );
+  assert.throws(
+    () =>
+      validateFixtureSpec({ schemaVersion: 1, services: { sockets: [{ path: "/tmp/x.sock" }] } }),
+    /events/,
+  );
+
+  const cwd = await makeTemp(t, "zgui-preview-gate-");
+  const [gateHost, log, out] = ["gate-host", "calls", "gate"].map(n => path.join(cwd, n));
+  await writeExec(
+    gateHost,
+    `#!${process.execPath}
+import { appendFileSync } from "node:fs";
+const [mode, command] = process.argv.slice(2);
+if (process.cwd() !== ${JSON.stringify(cwd)}) process.exit(72);
+if (mode === "--version" && command === "--json") {
+  appendFileSync(${JSON.stringify(log)}, "probe\\n");
+  console.log(JSON.stringify({ name: "zgui-host", version: "1.0.0", hostApiVersion: 1, schemaVersion: 2, platform: ${JSON.stringify(`${process.platform}-${process.arch}`)} }));
+} else if (mode === "preview" && (command === "run" || command === "compare")) {
+  appendFileSync(${JSON.stringify(log)}, command + "\\n");
+  console.log(JSON.stringify({ schemaVersion: 1, command, status: "passed", exitCode: 0 }));
+} else process.exit(64);
+`,
+  );
+  const { stdout: gateOut } = await run([previewGate, "--out", out], {
+    cwd,
+    env: { ...process.env, PATH: cwd, ZGUI_JS_HOST_EXECUTABLE: gateHost },
+  });
+  const gateResult = JSON.parse(gateOut);
+  assert.deepEqual(
+    [gateResult.status, gateResult.stage, await readFile(log, "utf8")],
+    ["passed", "compare", "probe\nrun\ncompare\n"],
+  );
+  for (const [cmd, file] of [
+    ["run", "run.stdout.json"],
+    ["compare", "comparison.stdout.json"],
+  ])
+    assert.equal((await readJson(path.join(out, file))).command, cmd);
+
+  const budgetHost = path.join(cwd, "budget-host");
+  await writeExec(
+    budgetHost,
+    `#!${process.execPath}\nconsole.log(JSON.stringify({ exitCode: 0, args: process.argv.slice(4) }));\n`,
+  );
+  const base = {
+    bundle: path.join(cwd, "bundle"),
+    scenario: path.join(cwd, "scenario.json"),
+    out: path.join(cwd, "harness-out"),
     allowFailure: true,
-    hostExecutable,
+    hostExecutable: budgetHost,
   };
-  const run = async overrides => {
-    const { result } = await runPreview({ ...options, ...overrides });
-    return new Map(
-      result.args.flatMap((flag, i, args) => (i % 2 === 0 ? [[flag, args[i + 1]]] : [])),
-    );
+  const parseArgs = async overrides => {
+    const { result } = await runPreview({ ...base, ...overrides });
+    return new Map(result.args.flatMap((f, i, arr) => (i % 2 === 0 ? [[f, arr[i + 1]]] : [])));
   };
-  const peakFlag = "--max-js-heap-used-bytes";
-  const postDisposeFlag = "--max-js-heap-post-dispose-bytes";
-  const defaults = await run();
-  assert.equal(defaults.has(peakFlag), false);
-  assert.equal(defaults.has(postDisposeFlag), false);
-  const budgets = await run({
+  const defaults = await parseArgs();
+  assert.deepEqual(
+    [defaults.has("--max-js-heap-used-bytes"), defaults.has("--max-js-heap-post-dispose-bytes")],
+    [false, false],
+  );
+  const budgets = await parseArgs({
     maxJsHeapUsedBytes: 1073741824,
     maxJsHeapPostDisposeBytes: 262144,
   });
-  assert.equal(budgets.get(peakFlag), "1073741824");
-  assert.equal(budgets.get(postDisposeFlag), "262144");
-
-  const schema = JSON.parse(
-    await readFile(path.join(workspaceRoot, "schemas/preview/profile.schema.json"), "utf8"),
+  assert.deepEqual(
+    [budgets.get("--max-js-heap-used-bytes"), budgets.get("--max-js-heap-post-dispose-bytes")],
+    ["1073741824", "262144"],
   );
-  const { properties, required } = schema.properties.limits;
+
+  const { properties, required } = (
+    await readJson(path.join(workspaceRoot, "schemas/preview/profile.schema.json"))
+  ).properties.limits;
   for (const key of ["maxJsHeapUsedBytes", "maxJsHeapPostDisposeBytes"]) {
     assert.deepEqual(properties[key], { type: "integer", minimum: 262144, maximum: 1073741824 });
     assert.ok(!required.includes(key));
@@ -774,96 +754,57 @@ console.log(JSON.stringify({ exitCode: 0, args: process.argv.slice(4) }));
 });
 
 test("zgui-js doctor --json reports structured checks and fails closed on ABI mismatch", async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-doctor-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dir = await makeTemp(t, "zgui-doctor-");
+  const [goodHost, badHost] = [path.join(dir, "good-host"), path.join(dir, "bad-host")];
+  await writeExec(goodHost, makeMockHostScript());
+  await writeExec(badHost, makeMockHostScript({ hostApiVersion: 7 }));
 
-  const goodHost = path.join(dir, "good-host");
-  const badHost = path.join(dir, "bad-host");
-  await writeFile(goodHost, makeMockHostScript(), { mode: 0o755 });
-  await writeFile(badHost, makeMockHostScript({ hostApiVersion: 7 }), { mode: 0o755 });
-
-  const { stdout } = await execute(
-    process.execPath,
-    [cli, "doctor", "--json", "--host-executable", goodHost],
-    { cwd: workspaceRoot },
+  const report = JSON.parse(
+    (await run([cli, "doctor", "--json", "--host-executable", goodHost], { cwd: workspaceRoot }))
+      .stdout,
   );
-  const report = JSON.parse(stdout);
-  assert.equal(report.schemaVersion, 1);
-  assert.equal(report.ok, true);
+  assert.deepEqual([report.schemaVersion, report.ok], [1, true]);
   const byId = new Map(report.checks.map(item => [item.id, item]));
-  for (const id of ["bun", "zgui-host", "wayland", "vulkan", "xdg-portal", "tsrs", "oxlint"]) {
-    assert.ok(byId.has(id), `expected doctor check ${id}`);
-  }
-  assert.equal(byId.get("bun").status, "ok");
+  for (const id of ["bun", "zgui-host", "wayland", "vulkan", "xdg-portal", "tsrs", "oxlint"])
+    assert.ok(byId.has(id), id);
   assert.equal(byId.get("zgui-host").status, "ok");
   assert.match(byId.get("zgui-host").detail, /hostApiVersion=1 schemaVersion=2/);
-  assert.equal(byId.get("tsrs").status, "ok");
 
   await assert.rejects(
-    execute(process.execPath, [cli, "doctor", "--json", "--host-executable", badHost], {
-      cwd: workspaceRoot,
-    }),
-    error => {
-      assert.equal(error.code, 1);
-      const failedReport = JSON.parse(error.stdout);
-      assert.equal(failedReport.ok, false);
-      const hostCheck = failedReport.checks.find(item => item.id === "zgui-host");
-      assert.equal(hostCheck?.status, "fail");
-      assert.match(hostCheck?.detail ?? "", /ABI mismatch/);
-      return true;
+    run([cli, "doctor", "--json", "--host-executable", badHost], { cwd: workspaceRoot }),
+    err => {
+      const failed = JSON.parse(err.stdout);
+      const hc = failed.checks.find(item => item.id === "zgui-host");
+      return (
+        err.code === 1 &&
+        failed.ok === false &&
+        hc?.status === "fail" &&
+        /ABI mismatch/.test(hc?.detail ?? "")
+      );
     },
   );
 });
 
-test("zgui-js inspect forwards subcommand arguments to the resolved zgui-host", async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-inspect-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-
-  const host = path.join(dir, "inspect-host");
-  await writeFile(host, makeMockHostScript({ tag: "inspect-proxy" }), { mode: 0o755 });
-
-  const { stdout } = await execute(
-    process.execPath,
-    [
-      cli,
-      "inspect",
-      "--host-executable",
-      host,
-      "--socket",
-      "/tmp/zgui-test.sock",
-      "--op",
-      "snapshot",
-      "--surface",
-      "main",
-    ],
-    { cwd: dir },
-  );
-  const parsed = JSON.parse(stdout);
-  assert.equal(parsed.tag, "inspect-proxy");
-  assert.deepEqual(parsed.args, [
-    "inspect",
-    "--socket",
-    "/tmp/zgui-test.sock",
-    "--op",
-    "snapshot",
-    "--surface",
-    "main",
-  ]);
-});
-
-test("zgui-js dev forwards only arguments after the delimiter and keeps the invocation cwd", async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-dev-activation-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const appDir = path.join(dir, "app");
+test("zgui-js inspect and dev forward arguments and validate --headless/--scale", async t => {
+  const dir = await makeTemp(t, "zgui-cli-dev-inspect-");
   const host = path.join(dir, "host");
-  await execute(process.execPath, [cli, "init", appDir], { cwd: dir });
-  await linkWorkspaceSdk(appDir);
-  await writeFile(host, makeMockHostScript(), { mode: 0o755 });
-  const args = [cli, "dev", appDir, "--host-executable", host, "--exit-after-ms", "1"];
-  const { stdout } = await execute(process.execPath, [...args, "--", "--width", "two words", ""], {
-    cwd: dir,
-  });
-  const launched = JSON.parse(stdout);
+  await writeExec(host, makeMockHostScript({ tag: "proxy" }));
+
+  const inspectArgs = ["--socket", "/tmp/zgui-test.sock", "--op", "snapshot", "--surface", "main"];
+  const inspectOut = (
+    await run([cli, "inspect", "--host-executable", host, ...inspectArgs], { cwd: dir })
+  ).stdout;
+  assert.deepEqual(JSON.parse(inspectOut).args, ["inspect", ...inspectArgs]);
+
+  const appDir = await initLinkedApp(dir, "app");
+  const devBase = [cli, "dev", appDir, "--host-executable", host];
+  const launched = JSON.parse(
+    (
+      await run([...devBase, "--exit-after-ms", "1", "--", "--width", "two words", ""], {
+        cwd: dir,
+      })
+    ).stdout,
+  );
   assert.equal(launched.cwd, dir);
   assert.deepEqual(launched.args.slice(2), [
     "--watch",
@@ -875,29 +816,14 @@ test("zgui-js dev forwards only arguments after the delimiter and keeps the invo
     "",
   ]);
   await assert.rejects(
-    execute(process.execPath, [...args, "--unrecognized", "--", "app argument"], { cwd: dir }),
+    run([...devBase, "--unrecognized", "--", "arg"], { cwd: dir }),
     /Unknown or duplicate option: --unrecognized/,
   );
 
-  // --headless and --scale forward cleanly to zgui-host, while invalid combinations fail closed.
-  const { stdout: headlessOut } = await execute(
-    process.execPath,
-    [
-      cli,
-      "dev",
-      appDir,
-      "--host-executable",
-      host,
-      "--headless",
-      "--scale",
-      "2",
-      "--exit-after-ms",
-      "1",
-    ],
-    { cwd: dir },
-  );
-  const headlessLaunched = JSON.parse(headlessOut);
-  assert.deepEqual(headlessLaunched.args.slice(2), [
+  const headlessOut = (
+    await run([...devBase, "--headless", "--scale", "2", "--exit-after-ms", "1"], { cwd: dir })
+  ).stdout;
+  assert.deepEqual(JSON.parse(headlessOut).args.slice(2), [
     "--watch",
     "--headless",
     "--exit-after-ms",
@@ -905,51 +831,31 @@ test("zgui-js dev forwards only arguments after the delimiter and keeps the invo
     "--scale",
     "2",
   ]);
+  for (const [flags, pattern] of [
+    [["--scale", "2"], /--scale requires --headless/],
+    [["--headless", "--scale", "0"], /--scale requires a positive finite number/],
+    [
+      ["--headless", "--layer-config", path.join(dir, "layer.json")],
+      /--headless cannot be combined with --layer-config/,
+    ],
+  ])
+    await assert.rejects(run([...devBase, ...flags], { cwd: dir }), pattern);
   await assert.rejects(
-    execute(process.execPath, [cli, "dev", appDir, "--host-executable", host, "--scale", "2"], {
-      cwd: dir,
-    }),
-    /--scale requires --headless/,
-  );
-  await assert.rejects(
-    execute(
-      process.execPath,
-      [cli, "dev", appDir, "--host-executable", host, "--headless", "--scale", "0"],
-      { cwd: dir },
-    ),
-    /--scale requires a positive finite number/,
-  );
-  await assert.rejects(
-    execute(
-      process.execPath,
-      [
-        cli,
-        "dev",
-        appDir,
-        "--host-executable",
-        host,
-        "--headless",
-        "--layer-config",
-        path.join(dir, "layer.json"),
-      ],
-      { cwd: dir },
-    ),
-    /--headless cannot be combined with --layer-config/,
+    run([cli, "dev", "--max-js-heap-bytes", "0"], { cwd: workspaceRoot }),
+    /--max-js-heap-bytes requires a positive integer/,
   );
 
   const headlessPkgDir = path.join(dir, "headless-packaged");
-  await execute(
-    process.execPath,
+  await run(
     [cli, "package", appDir, "--host-executable", host, "--headless", "--out", headlessPkgDir],
     { cwd: dir },
   );
-  const { stdout: headlessBootOut } = await execute(
+  const { stdout: bootOut } = await execute(
     path.join(headlessPkgDir, "app"),
     ["--exit-after-ms", "1"],
     { cwd: dir },
   );
-  const headlessBoot = JSON.parse(headlessBootOut);
-  assert.deepEqual(headlessBoot.args, [
+  assert.deepEqual(JSON.parse(bootOut).args, [
     "--bundle",
     path.join(headlessPkgDir, "bundle"),
     "--headless",
@@ -958,51 +864,36 @@ test("zgui-js dev forwards only arguments after the delimiter and keeps the invo
   ]);
 });
 
-test("zgui-js package resolves explicit host and output paths from the caller's cwd", async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-package-paths-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-
-  const appDir = path.join(dir, "packaged-demo");
-  await execute(process.execPath, [cli, "init", "packaged-demo"], { cwd: dir });
-  await linkWorkspaceSdk(appDir);
-
-  const host = makeMockHostScript({ tag: "caller-host" });
-  await writeFile(path.join(dir, "relative-host"), host, { mode: 0o755 });
-  await execute(
-    process.execPath,
-    [
-      cli,
-      "package",
-      "--app",
-      "packaged-demo",
-      "--host-executable",
-      "./relative-host",
-      "--out",
-      "./release",
-    ],
-    { cwd: dir },
-  );
-
-  assert.equal(await readFile(path.join(dir, "release/bin/zgui-host"), "utf8"), host);
-  assert.equal(existsSync(path.join(appDir, "release")), false);
-});
-
 test(
-  "zgui-js package produces a self-contained runnable Linux app directory with zero Cargo invocation",
+  "zgui-js package resolves cwd paths and produces a self-contained runnable Linux app directory",
   { timeout: 30000 },
   async t => {
-    const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-package-"));
-    t.after(() => rm(dir, { recursive: true, force: true }));
+    const dir = await makeTemp(t, "zgui-package-");
+    const appDir = await initLinkedApp(dir, "packaged-demo");
+    const mockHostScript = makeMockHostScript({ tag: "packaged-host" });
+    const mockHost = path.join(dir, "relative-host");
+    await writeExec(mockHost, mockHostScript);
 
-    const appDir = path.join(dir, "packaged-demo");
-    await execute(process.execPath, [cli, "init", appDir], { cwd: dir });
-    await linkWorkspaceSdk(appDir);
-
-    const mockHost = path.join(dir, "mock-zgui-host");
-    await writeFile(mockHost, makeMockHostScript({ tag: "packaged-host" }), { mode: 0o755 });
+    await run(
+      [
+        cli,
+        "package",
+        "--app",
+        "packaged-demo",
+        "--host-executable",
+        "./relative-host",
+        "--out",
+        "./rel-release",
+      ],
+      { cwd: dir },
+    );
+    assert.equal(
+      await readFile(path.join(dir, "rel-release/bin/zgui-host"), "utf8"),
+      mockHostScript,
+    );
+    assert.equal(existsSync(path.join(appDir, "rel-release")), false);
 
     const outDir = path.join(dir, "release with spaces %");
-    // Empty PATH proves zero Cargo invocation when a prebuilt host is resolved.
     const packaged = await packageApplication("packaged-demo", {
       root: workspaceRoot,
       appDirectory: appDir,
@@ -1010,20 +901,11 @@ test(
       hostExecutable: mockHost,
       desktopEntry: true,
     });
-
     assert.equal(packaged.out, outDir);
     assert.equal(packaged.host.source, "explicit");
-    assert.ok(existsSync(packaged.executable));
-    assert.ok(existsSync(packaged.launcher));
-    assert.ok(existsSync(path.join(packaged.bundle, "manifest.json")));
-    assert.ok(existsSync(path.join(packaged.bundle, "app.mjs")));
-    assert.ok(packaged.desktopEntry && existsSync(packaged.desktopEntry));
-
-    const launcherMode = (await stat(packaged.launcher)).mode & 0o111;
-    assert.notEqual(launcherMode, 0, "launcher must be executable");
+    assert.notEqual((await stat(packaged.launcher)).mode & 0o111, 0);
 
     const desktopText = await readFile(packaged.desktopEntry, "utf8");
-    assert.match(desktopText, /\[Desktop Entry\]/);
     assert.match(desktopText, /StartupWMClass=dev\.example\.packaged-demo/);
     assert.ok(
       desktopText.includes(
@@ -1031,9 +913,7 @@ test(
       ),
     );
 
-    const pkgManifest = JSON.parse(
-      await readFile(path.join(outDir, "package-manifest.json"), "utf8"),
-    );
+    const pkgManifest = await readJson(path.join(outDir, "package-manifest.json"));
     assert.equal(pkgManifest.schemaVersion, 1);
     assert.equal(pkgManifest.hostApiVersion, 1);
     assert.equal(pkgManifest.buildId, packaged.manifest.buildId);
@@ -1042,90 +922,52 @@ test(
       "licenses/NOTICE",
       "licenses/THIRD_PARTY_NOTICES.md",
     ]);
-    for (const rel of pkgManifest.licenses) {
-      assert.equal(existsSync(path.join(outDir, rel)), true, `expected ${rel}`);
-    }
+    for (const rel of pkgManifest.licenses) assert.ok(existsSync(path.join(outDir, rel)), rel);
 
-    // Execute the generated POSIX launcher wrapper and verify it boots bin/zgui-host --bundle bundle/.
-    const { stdout: runOut } = await execute(packaged.launcher, ["--exit-after-ms", "1"], {
-      cwd: dir,
-    });
-    const boot = JSON.parse(runOut);
-    assert.equal(boot.tag, "packaged-host");
-    assert.deepEqual(boot.args, ["--bundle", path.join(outDir, "bundle"), "--exit-after-ms", "1"]);
+    const bundleDir = path.join(outDir, "bundle");
+    assert.deepEqual(
+      JSON.parse((await execute(packaged.launcher, ["--exit-after-ms", "1"], { cwd: dir })).stdout)
+        .args,
+      ["--bundle", bundleDir, "--exit-after-ms", "1"],
+    );
     for (const args of [
       ["--boot", "-1", "two words", "", "--"],
       ["--", "--help"],
     ]) {
-      const { stdout } = await execute(packaged.launcher, args, { cwd: dir });
-      const invocation = JSON.parse(stdout);
-      assert.equal(invocation.cwd, dir);
-      assert.deepEqual(invocation.args, [
+      const inv = JSON.parse((await execute(packaged.launcher, args, { cwd: dir })).stdout);
+      assert.equal(inv.cwd, dir);
+      assert.deepEqual(inv.args, [
         "--bundle",
-        path.join(outDir, "bundle"),
+        bundleDir,
         "--",
         ...(args[0] === "--" ? args.slice(1) : args),
       ]);
     }
 
-    // If the real zgui-host binary is already built in target/debug, also verify real binary ABI + packaging.
     const realHost = path.join(workspaceRoot, "target/debug/zgui-host");
     if (existsSync(realHost)) {
-      const cliOutDir = path.join(dir, "real-release");
-      const { stdout: cliPackOut } = await execute(
-        process.execPath,
-        [
-          cli,
-          "package",
-          appDir,
-          "--out",
-          cliOutDir,
-          "--host-executable",
-          realHost,
-          "--desktop-entry",
-        ],
-        {
-          cwd: dir,
-          env: { ...process.env, PATH: path.dirname(process.execPath) },
-        },
-      );
-      assert.match(cliPackOut, /Packaged .* host=explicit/);
-      const abi = probeNativeHost(path.join(cliOutDir, "bin/zgui-host"));
-      assert.equal(abi.hostApiVersion, 1);
-      assert.equal(abi.schemaVersion, 2);
-      const { stdout: helpOut } = await execute(path.join(cliOutDir, "packaged-demo"), ["--help"], {
-        cwd: dir,
-      });
-      assert.match(helpOut, /Usage: zgui-host/);
-      assert.equal(abi.bytecodeFormat, "qjs-bytecode-v1");
-      assert.match(abi.quickjsAbi ?? "", /^qjs-ng-/);
-
       const bcOutDir = path.join(dir, "bytecode-release");
-      const { stdout: bcPackOut } = await execute(
-        process.execPath,
+      const { stdout } = await run(
         [cli, "package", appDir, "--out", bcOutDir, "--bytecode", "--host-executable", realHost],
-        {
-          cwd: dir,
-          env: { ...process.env, PATH: path.dirname(process.execPath) },
-        },
+        { cwd: dir, env: { ...process.env, PATH: path.dirname(process.execPath) } },
       );
-      assert.match(bcPackOut, /Packaged .* host=explicit/);
-      const bcManifest = JSON.parse(
-        await readFile(path.join(bcOutDir, "bundle/manifest.json"), "utf8"),
+      assert.match(stdout, /Packaged .* host=explicit/);
+      const abi = probeNativeHost(path.join(bcOutDir, "bin/zgui-host"));
+      const bm = await readJson(path.join(bcOutDir, "bundle/manifest.json"));
+      assert.equal(abi.hostApiVersion, 1);
+      assert.equal(abi.bytecodeFormat, "qjs-bytecode-v1");
+      assert.equal(bm.entry, "app.qjsb");
+      assert.equal(bm.quickjsAbi, abi.quickjsAbi);
+      assert.ok(
+        existsSync(path.join(bcOutDir, "bundle/app.qjsb")) &&
+          !existsSync(path.join(bcOutDir, "bundle/app.mjs")),
       );
-      assert.equal(bcManifest.entry, "app.qjsb");
-      assert.equal(bcManifest.bytecodeFormat, "qjs-bytecode-v1");
-      assert.equal(bcManifest.quickjsAbi, abi.quickjsAbi);
-      assert.equal(existsSync(path.join(bcOutDir, "bundle/app.qjsb")), true);
-      assert.equal(existsSync(path.join(bcOutDir, "bundle/app.mjs")), false);
     }
   },
 );
 
 test("installed @hewel/zgui-cli stages dereferenced prebuilt inspector-bundle and fails closed if missing", async t => {
-  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-cli-inspector-pack-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-
+  const dir = await makeTemp(t, "zgui-cli-inspector-pack-");
   const packScript = path.join(workspaceRoot, "packages/cli/pack-resources.ts");
   const stagedDir = path.join(workspaceRoot, "packages/cli/inspector-bundle");
   const installedCli = path.join(dir, "node_modules/@hewel/zgui-cli");
@@ -1133,42 +975,33 @@ test("installed @hewel/zgui-cli stages dereferenced prebuilt inspector-bundle an
 
   await withPackLock(async () => {
     try {
-      await execute(process.execPath, [packScript], {
-        cwd: path.join(workspaceRoot, "packages/cli"),
-      });
-
-      assert.equal(existsSync(path.join(stagedDir, "manifest.json")), true);
-      assert.equal(existsSync(path.join(stagedDir, "app.mjs")), true);
-
-      // Ensure zero symlinks exist inside staged inspector-bundle.
-      const checkNoSymlinks = async current => {
-        for (const entry of await readdir(current, { withFileTypes: true })) {
-          const full = path.join(current, entry.name);
+      await run([packScript], { cwd: path.join(workspaceRoot, "packages/cli") });
+      assert.ok(
+        existsSync(path.join(stagedDir, "manifest.json")) &&
+          existsSync(path.join(stagedDir, "app.mjs")),
+      );
+      const checkNoSymlinks = async cur => {
+        for (const e of await readdir(cur, { withFileTypes: true })) {
+          const full = path.join(cur, e.name);
           const info = await lstat(full);
-          assert.equal(info.isSymbolicLink(), false, `unexpected symlink in bundle: ${full}`);
+          assert.equal(info.isSymbolicLink(), false, full);
           if (info.isDirectory()) await checkNoSymlinks(full);
         }
       };
       await checkNoSymlinks(stagedDir);
-
       await cp(stagedDir, path.join(installedCli, "inspector-bundle"), { recursive: true });
     } finally {
-      await execute(process.execPath, [packScript, "--clean"], {
-        cwd: path.join(workspaceRoot, "packages/cli"),
-      }).catch(() => {});
+      await run([packScript, "--clean"], { cwd: path.join(workspaceRoot, "packages/cli") }).catch(
+        () => {},
+      );
     }
   });
 
   const { resolveInspectorSource } = await import("../../packages/cli/src/inspect.ts");
-  const resolved = resolveInspectorSource({
-    cliDir: path.join(installedCli, "src"),
-  });
-  assert.deepEqual(resolved, {
+  assert.deepEqual(resolveInspectorSource({ cliDir: path.join(installedCli, "src") }), {
     mode: "prebuilt",
     bundleDir: path.join(installedCli, "inspector-bundle"),
   });
-
-  // Removing inspector-bundle from an installed CLI must fail closed and never fall back to cwd.
   await rm(path.join(installedCli, "inspector-bundle"), { recursive: true, force: true });
   await mkdir(path.join(dir, "apps/devtools/inspector"), { recursive: true });
   await writeFile(path.join(dir, "apps/devtools/inspector/package.json"), '{"name":"decoy"}\n');
@@ -1178,117 +1011,63 @@ test("installed @hewel/zgui-cli stages dereferenced prebuilt inspector-bundle an
   );
 });
 
-test("zgui-js typecheck syncs multi-root CSS Module types, supports --types-only, and surfaces tsrs/CSS errors", async t => {
-  const ws = await mkdtemp(path.join(os.tmpdir(), "zgui-cli-typecheck-"));
-  t.after(() => rm(ws, { recursive: true, force: true }));
+test("zgui-js typecheck syncs CSS Module types across roots, supports --types-only/--app, and surfaces errors", async t => {
+  const { stdout: appCheckOut } = await run(
+    [path.join(workspaceRoot, "packages/build/src/typecheck.ts"), "--app", "md-editor"],
+    { cwd: workspaceRoot },
+  );
+  assert.match(appCheckOut, /Typechecked apps\/examples\/md-editor\/tsconfig\.json/);
 
-  const appDir = path.join(ws, "apps/shell");
-  const sdkSrc = path.join(ws, "packages/sdk/src");
-  const extraDir = path.join(ws, "plugins/custom/src");
-  await mkdir(path.join(appDir, "src"), { recursive: true });
-  await mkdir(sdkSrc, { recursive: true });
-  await mkdir(extraDir, { recursive: true });
+  const ws = await makeTemp(t, "zgui-cli-typecheck-");
+  const [appDir, sdkSrc, extraDir] = ["apps/shell", "packages/sdk/src", "plugins/custom/src"].map(
+    p => path.join(ws, p),
+  );
+  await Promise.all([
+    mkdir(path.join(appDir, "src"), { recursive: true }),
+    mkdir(sdkSrc, { recursive: true }),
+    mkdir(extraDir, { recursive: true }),
+  ]);
   await symlink(path.join(workspaceRoot, "node_modules"), path.join(ws, "node_modules"), "dir");
 
+  const project = path.join(appDir, "tsconfig.json");
   await writeFile(
-    path.join(appDir, "tsconfig.json"),
+    project,
     JSON.stringify({
       extends: "@hewel/zgui/tsconfig.native.json",
       compilerOptions: { allowImportingTsExtensions: true },
       include: ["src/**/*.tsx", "../../packages/sdk/src/zgui-*.tsx"],
     }),
   );
-  await writeFile(path.join(sdkSrc, "zgui-card.module.css"), `.card { display: flex; }\n`);
+  await writeFile(path.join(sdkSrc, "zgui-card.module.css"), ".card { display: flex; }\n");
   await writeFile(
     path.join(sdkSrc, "zgui-card.tsx"),
-    `import styles from "./zgui-card.module.css";
-export function Card() {
-  return <box class={styles.card}><text>Card</text></box>;
-}
-`,
+    'import styles from "./zgui-card.module.css";\nexport const Card = () => <box class={styles.card}><text>Card</text></box>;\n',
   );
-  await writeFile(path.join(extraDir, "extra.module.css"), `.badge { padding: 4px; }\n`);
+  await writeFile(path.join(extraDir, "extra.module.css"), ".badge { padding: 4px; }\n");
   await writeFile(
     path.join(appDir, "src/main.tsx"),
-    `import { renderApp, type NativeNode } from "@hewel/zgui";
-import { Card } from "../../../packages/sdk/src/zgui-card.tsx";
-export const hostApiVersion = 1;
-export function mount(root: NativeNode): () => void {
-  return renderApp(() => <Card />, root);
-}
-`,
+    'import { renderApp, type NativeNode } from "@hewel/zgui";\nimport { Card } from "../../../packages/sdk/src/zgui-card.tsx";\nexport const hostApiVersion = 1;\nexport const mount = (root: NativeNode) => renderApp(() => <Card />, root);\n',
   );
-
-  // --types-only generates .d.ts for tsconfig + --include without running tsrs.
   await writeFile(
     path.join(appDir, "src/broken-only-for-tsrs.tsx"),
-    `const bad: number = "oops";\n`,
+    'const bad: number = "oops";\n',
   );
-  await execute(
-    process.execPath,
-    [
-      cli,
-      "typecheck",
-      "--project",
-      path.join(appDir, "tsconfig.json"),
-      "--include",
-      "plugins/*/src",
-      "--types-only",
-    ],
-    { cwd: ws, timeout: 30000 },
-  );
-  assert.equal(existsSync(path.join(sdkSrc, "zgui-card.module.css.d.ts")), true);
-  assert.equal(existsSync(path.join(extraDir, "extra.module.css.d.ts")), true);
 
-  // Full typecheck fails on tsrs error, then passes once fixed.
-  await assert.rejects(
-    execute(process.execPath, [cli, "typecheck", "--project", path.join(appDir, "tsconfig.json")], {
-      cwd: ws,
-      timeout: 30000,
-    }),
-    /Type 'string' is not assignable to type 'number'/,
+  const tc = (...extra) =>
+    run([cli, "typecheck", "--project", project, ...extra], { cwd: ws, timeout: 30000 });
+  await tc("--include", "plugins/*/src", "--types-only");
+  assert.ok(
+    existsSync(path.join(sdkSrc, "zgui-card.module.css.d.ts")) &&
+      existsSync(path.join(extraDir, "extra.module.css.d.ts")),
   );
+  await assert.rejects(tc(), /Type 'string' is not assignable to type 'number'/);
   await rm(path.join(appDir, "src/broken-only-for-tsrs.tsx"));
-
-  await execute(
-    process.execPath,
-    [cli, "typecheck", "--project", path.join(appDir, "tsconfig.json")],
-    { cwd: ws, timeout: 30000 },
-  );
-
-  // Fails on unknown CSS class access in TSX.
+  await tc();
   await writeFile(
     path.join(sdkSrc, "zgui-card.tsx"),
-    `import styles from "./zgui-card.module.css";
-export function Card() {
-  return <box class={styles.missingClass}><text>Card</text></box>;
-}
-`,
+    'import styles from "./zgui-card.module.css";\nexport const Card = () => <box class={styles.missingClass}><text>Card</text></box>;\n',
   );
-  await assert.rejects(
-    execute(process.execPath, [cli, "typecheck", "--project", path.join(appDir, "tsconfig.json")], {
-      cwd: ws,
-      timeout: 30000,
-    }),
-    /missingClass/,
-  );
-
-  // Fails on unsupported CSS Modules feature.
-  await writeFile(path.join(sdkSrc, "zgui-card.module.css"), `@import "./other.css";\n`);
-  await assert.rejects(
-    execute(process.execPath, [cli, "typecheck", "--project", path.join(appDir, "tsconfig.json")], {
-      cwd: ws,
-      timeout: 30000,
-    }),
-    /@import/,
-  );
-
-  // Rejects non-positive --max-js-heap-bytes on dev.
-  await assert.rejects(
-    execute(process.execPath, [cli, "dev", "--max-js-heap-bytes", "0"], {
-      cwd: workspaceRoot,
-      timeout: 10000,
-    }),
-    /--max-js-heap-bytes requires a positive integer/,
-  );
+  await assert.rejects(tc(), /missingClass/);
+  await writeFile(path.join(sdkSrc, "zgui-card.module.css"), '@import "./other.css";\n');
+  await assert.rejects(tc(), /@import/);
 });

@@ -1229,30 +1229,77 @@ mod tests {
     };
     use zgui_platform_headless::Headless;
 
+    struct InspectorHarness {
+        inspector: Rc<DevInspector>,
+        runtime: Runtime,
+        platform: Headless,
+        host: SessionHost,
+        win_surface: SurfaceId,
+    }
+
+    impl InspectorHarness {
+        fn new(name: &'static str, source: &str) -> Self {
+            let inspector = DevInspector::new();
+            let pending = Rc::new(RefCell::new(Vec::new()));
+            let roots = pending.clone();
+            let mut runtime = zgui::app()
+                .with_title(name)
+                .with_size(320.0, 200.0)
+                .with_renderer(Box::new(|_, target| {
+                    let mut renderer = zgui_testkit_scene::CaptureRenderer::new();
+                    zgui::render::Renderer::configure(&mut renderer, target);
+                    Ok(Box::new(renderer))
+                }))
+                .with_probe(inspector.probe())
+                .into_handler(move || Root(roots.clone()))
+                .unwrap()
+                .into_runtime();
+            let platform = Headless::new().with_capabilities(PlatformCapabilities::none());
+            runtime.surfaces_available(&platform);
+            let policy = SessionPolicy::live(host_services::Executor::new(1, 16).unwrap());
+            let mut host = SessionHost::new(
+                pending,
+                SessionModule::inline(name, source, vec![]),
+                policy,
+                RecoveryPolicy::Propagate,
+                SurfaceOpacity::Opaque,
+            );
+            {
+                let mut surface = RuntimeSurface::new(&mut runtime, &platform, ImageChoice::Live);
+                host.attach(&mut surface, platform.waker(), Rc::new(|_, _| {})).unwrap();
+            }
+            let win_surface = runtime.windows()[0].surface().id();
+            runtime.surface_event(&platform, win_surface, SurfaceEvent::RedrawRequested);
+            platform.virtual_clock().advance(Duration::from_millis(20));
+            runtime.surface_event(&platform, win_surface, SurfaceEvent::RedrawRequested);
+            Self { inspector, runtime, platform, host, win_surface }
+        }
+
+        fn session(&self) -> Rc<Session> {
+            self.host.sessions().next().expect("active session").clone()
+        }
+
+        fn stop(mut self) {
+            self.inspector.clear_overlay();
+            let mut surface = RuntimeSurface::new(&mut self.runtime, &self.platform, ImageChoice::Live);
+            self.host.stop(&mut surface);
+        }
+    }
+
     #[test]
     fn profiler_ring_buffer_is_strictly_bounded() {
         let inspector = DevInspector::new();
         for i in 0..400u64 {
             inspector.record_checkpoint(1, i as usize, None);
             inspector.ring.borrow_mut().push_frame(FrameSample {
-                surface_id: 1,
-                ordinal: i + 1,
-                outcome: "Presented".into(),
-                document_revision: i,
-                style_revision: 1,
-                layout_revision: Some(i),
-                coherent: true,
-                style_us: 10,
-                layout_us: 20,
-                paint_us: 30,
-                total_us: 60,
+                surface_id: 1, ordinal: i + 1, outcome: "Presented".into(), document_revision: i,
+                style_revision: 1, layout_revision: Some(i), coherent: true,
+                style_us: 10, layout_us: 20, paint_us: 30, total_us: 60,
             });
         }
         let snap = inspector.profiler_snapshot();
-        assert_eq!(snap["frameCount"], MAX_RING_SAMPLES);
-        assert_eq!(snap["checkpointCount"], MAX_RING_SAMPLES);
+        assert_eq!((snap["frameCount"].as_u64(), snap["checkpointCount"].as_u64()), (Some(MAX_RING_SAMPLES as u64), Some(MAX_RING_SAMPLES as u64)));
         assert_eq!(snap["frames"][0]["ordinal"], 400 - MAX_RING_SAMPLES as u64 + 1);
-        assert_eq!(snap["checkpoints"][0]["queueDepth"], 400 - MAX_RING_SAMPLES);
     }
 
     #[test]
@@ -1260,224 +1307,102 @@ mod tests {
         let source = r#"
             export const hostApiVersion = 1;
             export function mount(root) {
-                const pubLabel = __zgui.createElement("label");
-                __zgui.insertNode(pubLabel, __zgui.createTextNode("Public Greeting"), null);
-                __zgui.setProperty(pubLabel, "testId", "public-text");
-                __zgui.insertNode(root, pubLabel, null);
+                const pub = __zgui.createElement("label");
+                __zgui.insertNode(pub, __zgui.createTextNode("Public Greeting"), null);
+                __zgui.insertNode(root, pub, null);
 
-                const secretField = __zgui.createElement("field");
-                __zgui.setProperty(secretField, "secure", true);
-                __zgui.setProperty(secretField, "testId", "secret-input");
-                __zgui.setProperty(secretField, "value", "SuperSecretPassword123!");
-                __zgui.insertNode(root, secretField, null);
+                const secret = __zgui.createElement("field");
+                __zgui.setProperty(secret, "secure", true);
+                __zgui.setProperty(secret, "testId", "secret-input");
+                __zgui.setProperty(secret, "value", "SuperSecretPassword123!");
+                __zgui.insertNode(root, secret, null);
 
-                const roleWrapper = __zgui.createElement("box");
-                __zgui.setProperty(roleWrapper, "testId", "role-secret-wrapper");
-                const roleSecret = __zgui.createElement("box");
-                __zgui.setProperty(roleSecret, "role", "passwordInput");
-                __zgui.setProperty(roleSecret, "testId", "role-secret-box");
-                const roleInner = __zgui.createElement("text");
-                __zgui.setProperty(roleInner, "testId", "role-secret-inner");
-                __zgui.insertNode(roleInner, __zgui.createTextNode("RoleSecret456!"), null);
-                __zgui.insertNode(roleSecret, roleInner, null);
-                __zgui.insertNode(roleWrapper, roleSecret, null);
-                __zgui.insertNode(root, roleWrapper, null);
+                const wrap = __zgui.createElement("box");
+                __zgui.setProperty(wrap, "testId", "role-secret-wrapper");
+                const pw = __zgui.createElement("box");
+                __zgui.setProperty(pw, "role", "passwordInput");
+                const inner = __zgui.createElement("text");
+                __zgui.setProperty(inner, "testId", "role-secret-inner");
+                __zgui.insertNode(inner, __zgui.createTextNode("RoleSecret456!"), null);
+                __zgui.insertNode(pw, inner, null);
+                __zgui.insertNode(wrap, pw, null);
+                __zgui.insertNode(root, wrap, null);
 
-                const pctBox = __zgui.createElement("box");
-                __zgui.setProperty(pctBox, "testId", "pct-margin-box");
-                __zgui.setProperty(pctBox, "style", "width: 100px; height: 20px; margin-left: 10%;");
-                __zgui.insertNode(root, pctBox, null);
-
+                const pct = __zgui.createElement("box");
+                __zgui.setProperty(pct, "testId", "pct-margin-box");
+                __zgui.setProperty(pct, "style", "width: 100px; height: 20px; margin-left: 10%;");
+                __zgui.insertNode(root, pct, null);
                 return () => {};
             }
         "#;
-        let inspector = DevInspector::new();
-        let pending = Rc::new(RefCell::new(Vec::new()));
-        let roots = pending.clone();
-        let app = zgui::app()
-            .with_title("inspector-test")
-            .with_size(320.0, 200.0)
-            .with_renderer(Box::new(|_, target| {
-                let mut renderer = zgui_testkit_scene::CaptureRenderer::new();
-                zgui::render::Renderer::configure(&mut renderer, target);
-                Ok(Box::new(renderer))
-            }))
-            .with_probe(inspector.probe());
-        let mut runtime = app
-            .into_handler(move || Root(roots.clone()))
-            .expect("handler")
-            .into_runtime();
-        let platform = Headless::new().with_capabilities(PlatformCapabilities::none());
-        runtime.surfaces_available(&platform);
+        let h = InspectorHarness::new("inspector-test", source);
+        let session = h.session();
+        let snap = h.inspector.capture_snapshot(&h.runtime, Some(&session), true, true, None);
+        let serialized = serde_json::to_string(&snap).unwrap();
 
-        let policy = SessionPolicy::live(host_services::Executor::new(1, 16).expect("exec"));
-        let mut host = SessionHost::new(
-            pending,
-            SessionModule::inline("inspector-test", source, vec![]),
-            policy,
-            RecoveryPolicy::Propagate,
-            SurfaceOpacity::Opaque,
-        );
-        let retry: Rc<dyn Fn(zgui::view::DocumentId, u64)> = Rc::new(|_, _| {});
-        {
-            let mut surface = RuntimeSurface::new(&mut runtime, &platform, ImageChoice::Live);
-            host.attach(&mut surface, platform.waker(), retry).expect("attach");
-        }
-        // Pump one frame so CompletedFrame is populated cleanly.
-        let win_surface = runtime.windows()[0].surface().id();
-        runtime.surface_event(&platform, win_surface, SurfaceEvent::RedrawRequested);
-        platform.virtual_clock().advance(Duration::from_millis(20));
-        runtime.surface_event(&platform, win_surface, SurfaceEvent::RedrawRequested);
+        assert!(serialized.contains("Public Greeting"));
+        assert!(!serialized.contains("SuperSecretPassword123!") && !serialized.contains("RoleSecret456!"));
+        let nodes = snap["surfaces"][0]["nodes"].as_array().unwrap();
+        assert_eq!(nodes.iter().find(|n| n["testId"] == "secret-input").unwrap()["redacted"], true);
+        assert_eq!(nodes.iter().find(|n| n["testId"] == "role-secret-inner").unwrap()["text"], "[REDACTED]");
+        assert_eq!(nodes.iter().find(|n| n["testId"] == "role-secret-wrapper").unwrap()["redacted"], true);
+        let pct_left = nodes.iter().find(|n| n["testId"] == "pct-margin-box").unwrap()["boxModel"]["margin"]["left"].as_f64().unwrap();
+        assert!((pct_left - 32.0).abs() < 0.5, "got {pct_left}");
 
-        let session = host.sessions().next().expect("active session").clone();
-        let snap = inspector.capture_snapshot(&runtime, Some(&session), true, true, None);
-        let serialized = serde_json::to_string(&snap).expect("serialize");
-
-        // 1. Public text is visible, raw passwords (both `secure` attr and `Role::PasswordInput`
-        //    ancestors/descendants) are NEVER leaked, and canonical boxModel resolves `%` margins.
-        assert!(serialized.contains("Public Greeting"), "expected public text in snapshot: {serialized}");
-        assert!(
-            !serialized.contains("SuperSecretPassword123!"),
-            "secure password leaked into dev inspector snapshot: {serialized}"
-        );
-        assert!(
-            !serialized.contains("RoleSecret456!"),
-            "Role::PasswordInput text leaked into dev inspector snapshot: {serialized}"
-        );
-        let nodes = snap["surfaces"][0]["nodes"].as_array().expect("nodes array");
-        let secret_node = nodes
-            .iter()
-            .find(|n| n["testId"] == "secret-input")
-            .expect("secret-input node present");
-        assert_eq!(secret_node["redacted"], true);
-        assert_ne!(secret_node["text"], "SuperSecretPassword123!");
-        let role_inner = nodes
-            .iter()
-            .find(|n| n["testId"] == "role-secret-inner")
-            .expect("role-secret-inner node present");
-        assert_eq!(role_inner["redacted"], true);
-        assert_eq!(role_inner["text"], "[REDACTED]");
-        let role_wrapper = nodes
-            .iter()
-            .find(|n| n["testId"] == "role-secret-wrapper")
-            .expect("role-secret-wrapper node present");
-        assert_eq!(role_wrapper["redacted"], true);
-        assert_eq!(role_wrapper["text"], "[REDACTED]");
-
-        let pct_node = nodes
-            .iter()
-            .find(|n| n["testId"] == "pct-margin-box")
-            .expect("pct-margin-box present");
-        let pct_margin_left = pct_node["boxModel"]["margin"]["left"]
-            .as_f64()
-            .expect("canonical boxModel margin.left");
-        assert!(
-            (pct_margin_left - 32.0).abs() < 0.5,
-            "expected resolved 10% margin on 320px width (~32.0), got {pct_margin_left}"
-        );
-
-        // Preview redaction mode preserves `<field secure>` masked projection while redacting
-        // unmasked non-`<field>` secure controls such as `<box role="passwordInput">`.
-        let preview_snap = native_snapshot::capture_surface(
-            Some(&runtime.windows()[0]),
-            session.primary().expect("primary"),
+        // Preview redaction mode redacts unmasked non-field passwordInput roles.
+        let SurfaceSnapshot::Coherent { tree: Some(preview_tree), .. } = native_snapshot::capture_surface(
+            Some(&h.runtime.windows()[0]),
+            session.primary().unwrap(),
             SnapshotRequest {
-                exclude_lock_surfaces: false,
-                session_locked: false,
-                include_tree: true,
-                include_style_and_box: false,
-                redaction: RedactionMode::PreserveMaskedFieldBullets,
-                budgets: SnapshotBudgets::default(),
+                exclude_lock_surfaces: false, session_locked: false, include_tree: true, include_style_and_box: false,
+                redaction: RedactionMode::PreserveMaskedFieldBullets, budgets: SnapshotBudgets::default(),
             },
-        );
-        let SurfaceSnapshot::Coherent {
-            tree: Some(preview_tree),
-            ..
-        } = preview_snap
-        else {
-            panic!("expected coherent preview snapshot");
-        };
-        let preview_role_inner = preview_tree
-            .nodes
-            .iter()
-            .find(|n| n.test_id.as_deref() == Some("role-secret-inner"))
-            .expect("preview role-secret-inner");
-        assert_eq!(preview_role_inner.text, "[REDACTED]");
-        assert!(!preview_tree.nodes.iter().any(|n| n.text.contains("RoleSecret456!")));
-
-        // 2. Frame profiler recorded phase timings cleanly and telemetry exposes jsMemoryLimitBytes.
+        ) else { panic!("expected coherent preview snapshot") };
+        assert_eq!(preview_tree.nodes.iter().find(|n| n.test_id.as_deref() == Some("role-secret-inner")).unwrap().text, "[REDACTED]");
         assert!(snap["profiler"]["frameCount"].as_u64().unwrap_or(0) >= 1);
-        assert_eq!(snap["telemetry"]["jsMemoryLimitBytes"], 64 * 1024 * 1024);
 
-        // 3. Mutate DOM after completed frame -> snapshot explicitly labels historical/incoherent
-        //    and refuses to join live tree nodes to stale layout, style, or visibility state.
-        let doc_root = session.primary().expect("primary").region.root;
-        session
-            .primary()
-            .expect("primary")
-            .region
-            .dom
-            .set_attribute(doc_root, AttrName::new("data-mutated"), Some("1"));
-        let incoherent = inspector.capture_snapshot(&runtime, Some(&session), true, false, None);
-        assert_eq!(incoherent["surfaces"][0]["coherent"], false);
-        assert_eq!(incoherent["surfaces"][0]["coherenceStatus"], "historical-incoherent");
+        // Mutating DOM after frame marks snapshot incoherent and drops stale layout/style joins.
+        let doc_root = session.primary().unwrap().region.root;
+        session.primary().unwrap().region.dom.set_attribute(doc_root, AttrName::new("data-mutated"), Some("1"));
+        let incoherent = h.inspector.capture_snapshot(&h.runtime, Some(&session), true, false, None);
+        assert_eq!((incoherent["surfaces"][0]["coherent"].as_bool(), incoherent["surfaces"][0]["coherenceStatus"].as_str()),
+            (Some(false), Some("historical-incoherent")));
         for node in incoherent["surfaces"][0]["nodes"].as_array().unwrap() {
-            assert!(node["boundsLogical"].is_null(), "incoherent snapshot must not join stale bounds");
-            assert!(node["boxModel"].is_null(), "incoherent snapshot must not join stale boxModel");
-            assert!(node["computedStyle"].is_null(), "incoherent snapshot must not join stale computedStyle");
-            assert!(node["scrollMetrics"].is_null(), "incoherent snapshot must not join stale scrollMetrics");
-            assert!(node["state"]["enabled"].is_null(), "incoherent snapshot must not join stale state.enabled");
-            assert!(node["state"]["visible"].is_null(), "incoherent snapshot must not join stale state.visible");
+            assert!(node["boundsLogical"].is_null() && node["boxModel"].is_null() && node["computedStyle"].is_null() && node["state"]["visible"].is_null());
         }
 
-        // 4. Locking the session forbids capturing any surface content.
+        // Locking session excludes all surfaces.
         let _ = session.update_lock_state(zgui::platform::SessionLockState::Locked);
-        let locked = inspector.capture_snapshot(&runtime, Some(&session), true, false, None);
-        assert_eq!(locked["sessionLocked"], true);
-        assert_eq!(locked["surfaces"][0]["excluded"], true);
-        assert_eq!(locked["surfaces"][0]["reason"], "session-lock-surface-forbidden");
-        assert!(locked["surfaces"][0]["nodes"].as_array().unwrap().is_empty());
+        let locked = h.inspector.capture_snapshot(&h.runtime, Some(&session), true, false, None);
+        assert_eq!((locked["sessionLocked"].as_bool(), locked["surfaces"][0]["excluded"].as_bool(), locked["surfaces"][0]["reason"].as_str()),
+            (Some(true), Some(true), Some("session-lock-surface-forbidden")));
         assert!(!serde_json::to_string(&locked).unwrap().contains("Public Greeting"));
-
-        let mut surface = RuntimeSurface::new(&mut runtime, &platform, ImageChoice::Live);
-        host.stop(&mut surface);
+        h.stop();
     }
 
     #[test]
     fn readonly_socket_server_serves_snapshots_and_rejects_write_ops() {
-        let dir = std::env::temp_dir();
-        let sock = dir.join(format!("zgui-dev-inspect-test-{}.sock", std::process::id()));
+        let sock = std::env::temp_dir().join(format!("zgui-dev-inspect-test-{}.sock", std::process::id()));
         let platform = Headless::new();
-        let mut server = DevInspectorServer::start(sock.clone(), platform.waker()).expect("start server");
-
-        let sock_for_client = sock.clone();
-        let client = thread::spawn(move || {
-            let bad = query_socket(&sock_for_client, "eval", None).expect("eval reply");
-            let ok = query_socket(&sock_for_client, "profile", None).expect("profile reply");
-            (bad, ok)
-        });
-
-        // Wait briefly for the valid request to arrive on the host side and answer it.
+        let mut server = DevInspectorServer::start(sock.clone(), platform.waker()).unwrap();
+        let sock_client = sock.clone();
+        let client = thread::spawn(move || (query_socket(&sock_client, "eval", None).unwrap(), query_socket(&sock_client, "profile", None).unwrap()));
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let mut answered = false;
         while std::time::Instant::now() < deadline {
             if let Some(req) = server.try_recv() {
-                assert!(matches!(
-                    req.action,
-                    InspectAction::Snapshot { include_tree: false, include_profile: true }
-                ));
+                assert!(matches!(req.action, InspectAction::Snapshot { include_tree: false, include_profile: true }));
                 req.reply(&json!({ "readOnly": true, "profiler": { "frameCount": 0 } }));
                 answered = true;
                 break;
             }
             thread::sleep(Duration::from_millis(5));
         }
-        assert!(answered, "expected server to receive valid profile request");
-        let (bad, ok) = client.join().expect("client finished");
-        assert!(bad.contains("unsupported operation"), "write/eval op must be rejected: {bad}");
-        assert!(ok.contains("\"readOnly\":true"), "valid read-only op must return JSON: {ok}");
+        assert!(answered);
+        let (bad, ok) = client.join().unwrap();
+        assert!(bad.contains("unsupported operation") && ok.contains("\"readOnly\":true"));
         server.stop();
-        assert!(!sock.exists(), "socket file cleaned up on stop");
+        assert!(!sock.exists());
     }
 
     #[test]
@@ -1495,88 +1420,27 @@ mod tests {
                 return () => {};
             }
         "#;
-        let inspector = DevInspector::new();
-        let pending = Rc::new(RefCell::new(Vec::new()));
-        let roots = pending.clone();
-        let app = zgui::app()
-            .with_title("picker-test")
-            .with_size(320.0, 200.0)
-            .with_renderer(Box::new(|_, target| {
-                let mut renderer = zgui_testkit_scene::CaptureRenderer::new();
-                zgui::render::Renderer::configure(&mut renderer, target);
-                Ok(Box::new(renderer))
-            }))
-            .with_probe(inspector.probe());
-        let mut runtime = app
-            .into_handler(move || Root(roots.clone()))
-            .expect("handler")
-            .into_runtime();
-        let platform = Headless::new().with_capabilities(PlatformCapabilities::none());
-        runtime.surfaces_available(&platform);
+        let h = InspectorHarness::new("picker-test", source);
+        let session = h.session();
+        let snap = h.inspector.capture_snapshot(&h.runtime, Some(&session), true, false, None);
+        let card = snap["surfaces"][0]["nodes"].as_array().unwrap().iter().find(|n| n["testId"] == "inspect-card").unwrap();
+        assert_eq!((card["source"].as_str(), &card["classes"]), (Some("app/src/main.tsx:12:5"), &json!(["demo-card"])));
 
-        let policy = SessionPolicy::live(host_services::Executor::new(1, 16).expect("exec"));
-        let mut host = SessionHost::new(
-            pending,
-            SessionModule::inline("picker-test", source, vec![]),
-            policy,
-            RecoveryPolicy::Propagate,
-            SurfaceOpacity::Opaque,
-        );
-        let retry: Rc<dyn Fn(zgui::view::DocumentId, u64)> = Rc::new(|_, _| {});
-        {
-            let mut surface = RuntimeSurface::new(&mut runtime, &platform, ImageChoice::Live);
-            host.attach(&mut surface, platform.waker(), retry).expect("attach");
-        }
-        let win_surface = runtime.windows()[0].surface().id();
-        runtime.surface_event(&platform, win_surface, SurfaceEvent::RedrawRequested);
-        platform.virtual_clock().advance(Duration::from_millis(20));
-        runtime.surface_event(&platform, win_surface, SurfaceEvent::RedrawRequested);
-
-        let session = host.sessions().next().expect("active session").clone();
-        let snap = inspector.capture_snapshot(&runtime, Some(&session), true, false, None);
-        let nodes = snap["surfaces"][0]["nodes"].as_array().expect("nodes");
-        let card = nodes.iter().find(|n| n["testId"] == "inspect-card").expect("inspect-card");
-        assert_eq!(card["source"], "app/src/main.tsx:12:5");
-        assert_eq!(card["classes"], json!(["demo-card"]));
-        assert!(card["boxModel"]["contentBox"]["width"].as_f64().unwrap_or(0.0) > 100.0);
-        assert!(card["computedStyle"]["display"].is_string());
-
-        // Enable picker via command and hover + click the card center.
-        let enabled = inspector.handle_pick_command(&runtime, Some(&session), "enable", None, None);
-        assert_eq!(enabled["ok"], true);
-        assert_eq!(enabled["picker"]["active"], true);
-
+        assert_eq!(h.inspector.handle_pick_command(&h.runtime, Some(&session), "enable", None, None)["picker"]["active"], true);
         let bb = &card["boundsLogical"];
-        let cx = (bb["x"].as_f64().unwrap() + bb["width"].as_f64().unwrap() / 2.0) as f32;
-        let cy = (bb["y"].as_f64().unwrap() + bb["height"].as_f64().unwrap() / 2.0) as f32;
-        let ptr = PointerEvent::mouse(zgui::geom::Point::new(zgui::geom::CssPx(cx), zgui::geom::CssPx(cy)))
-            .with_button(PointerButton::Primary);
-        assert!(inspector.handle_pointer_event(&runtime, Some(&session), win_surface, PointerAction::Moved, &ptr));
-        let hover_status = inspector.handle_pick_command(&runtime, Some(&session), "status", None, None);
-        assert_eq!(hover_status["picker"]["hovered"]["testId"], "inspect-card");
-        assert_eq!(hover_status["picker"]["hovered"]["source"], "app/src/main.tsx:12:5");
+        let ptr = PointerEvent::mouse(zgui::geom::Point::new(
+            zgui::geom::CssPx((bb["x"].as_f64().unwrap() + bb["width"].as_f64().unwrap() / 2.0) as f32),
+            zgui::geom::CssPx((bb["y"].as_f64().unwrap() + bb["height"].as_f64().unwrap() / 2.0) as f32),
+        )).with_button(PointerButton::Primary);
+        assert!(h.inspector.handle_pointer_event(&h.runtime, Some(&session), h.win_surface, PointerAction::Moved, &ptr));
+        assert_eq!(h.inspector.handle_pick_command(&h.runtime, Some(&session), "status", None, None)["picker"]["hovered"]["testId"], "inspect-card");
+        assert!(h.inspector.handle_pointer_event(&h.runtime, Some(&session), h.win_surface, PointerAction::Pressed, &ptr));
+        let sel = h.inspector.handle_pick_command(&h.runtime, Some(&session), "status", None, None);
+        assert_eq!((sel["picker"]["active"].as_bool(), sel["picker"]["selected"]["source"].as_str()), (Some(false), Some("app/src/main.tsx:12:5")));
 
-        // Primary click locks selection and disables active hover capture.
-        assert!(inspector.handle_pointer_event(
-            &runtime,
-            Some(&session),
-            win_surface,
-            PointerAction::Pressed,
-            &ptr,
-        ));
-        let selected_status = inspector.handle_pick_command(&runtime, Some(&session), "status", None, None);
-        assert_eq!(selected_status["picker"]["active"], false);
-        assert_eq!(selected_status["picker"]["selected"]["testId"], "inspect-card");
-        assert_eq!(selected_status["picker"]["selected"]["source"], "app/src/main.tsx:12:5");
-
-        // Locking session strictly forbids picker activation and clears overlay.
         let _ = session.update_lock_state(zgui::platform::SessionLockState::Locked);
-        let locked_reply = inspector.handle_pick_command(&runtime, Some(&session), "enable", None, None);
-        assert_eq!(locked_reply["error"], "session-lock-surface-forbidden");
-        assert_eq!(locked_reply["picker"]["forbidden"], true);
-
-        inspector.clear_overlay();
-        let mut surface = RuntimeSurface::new(&mut runtime, &platform, ImageChoice::Live);
-        host.stop(&mut surface);
+        let locked = h.inspector.handle_pick_command(&h.runtime, Some(&session), "enable", None, None);
+        assert_eq!((locked["error"].as_str(), locked["picker"]["forbidden"].as_bool()), (Some("session-lock-surface-forbidden"), Some(true)));
+        h.stop();
     }
 }

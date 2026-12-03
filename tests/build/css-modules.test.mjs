@@ -13,7 +13,11 @@ import {
 import { typecheckProject } from "../../packages/build/src/typecheck.ts";
 
 test("Lightning CSS AST validator rejects unsupported Stylo features and v1 CSS Module ICSS/composes", () => {
-  const disallowedNative = [
+  validateStylesheet(
+    ".html:not([dir]) { color: red; } .other-html[dir] { color: blue; }",
+    "app.css",
+  );
+  for (const [css, pattern] of [
     ['@import "./other.css";', /@import/],
     [".a { background-image: url(foo.png); }", /url\(/],
     ['.a { background-image: image-set("a.png" 1x); }', /image-set/],
@@ -22,18 +26,16 @@ test("Lightning CSS AST validator rejects unsupported Stylo features and v1 CSS 
     ["@media (prefers-reduced-motion: reduce) { .a { opacity: 1; } }", /prefers-reduced-motion/],
     ['@property --x { syntax: "*"; inherits: false; }', /@property/],
     ['html[dir="rtl"] .a { color: red; }', /html\[dir\]/],
-  ];
-  for (const [css, pattern] of disallowedNative) {
+    ["@media (min-width: 1px) { html[dir='rtl'] .x { color: red } }", /html\[dir\]/],
+  ]) {
     assert.throws(() => validateStylesheet(css, "test.css"), pattern, css);
   }
-
-  const disallowedModules = [
+  for (const [css, pattern] of [
     [".a { color: red; } .b { composes: a; }", /composes/],
     [":export { token: value; }", /:export/],
     [':import("./a.css") { a: b; }', /:import/],
     ["@value primary: #fff; .a { color: primary; }", /@value|deprecated/i],
-  ];
-  for (const [css, pattern] of disallowedModules) {
+  ]) {
     assert.throws(
       () => transformStylesheet(css, { filename: "app/src/bad.module.css", cssModules: true }),
       pattern,
@@ -55,90 +57,58 @@ test("Tabs, Accordion, Collapsible, and TreeView stylesheets hoist statically in
   );
   await writeFile(
     path.join(dir, "src/main.tsx"),
-    `
-import { renderApp, type NativeNode } from "@hewel/zgui";
-import {
-  Accordion, AccordionContent, AccordionItem, AccordionTrigger,
-  Collapsible, CollapsibleContent, CollapsibleTrigger,
-  Tabs, TabsContent, TabsList, TabsTrigger,
-  TreeView, ThemeProvider,
-} from "@hewel/zgui/components";
-
+    `import { renderApp, type NativeNode } from "@hewel/zgui";
+import { Accordion, AccordionContent, AccordionItem, AccordionTrigger, Collapsible, CollapsibleContent, CollapsibleTrigger, Tabs, TabsContent, TabsList, TabsTrigger, TreeView, ThemeProvider } from "@hewel/zgui/components";
 export const hostApiVersion = 1;
-export function mount(root: NativeNode): () => void {
-  return renderApp(() => (
-    <ThemeProvider>
-      <column>
-        <Tabs defaultValue="a">
-          <TabsList><TabsTrigger value="a">A</TabsTrigger></TabsList>
-          <TabsContent value="a"><label>Tab A</label></TabsContent>
-        </Tabs>
-        <Accordion defaultValue={["one"]}>
-          <AccordionItem value="one">
-            <AccordionTrigger>Item</AccordionTrigger>
-            <AccordionContent><label>Body</label></AccordionContent>
-          </AccordionItem>
-        </Accordion>
-        <Collapsible defaultOpen>
-          <CollapsibleTrigger>Toggle</CollapsibleTrigger>
-          <CollapsibleContent><label>Details</label></CollapsibleContent>
-        </Collapsible>
-        <TreeView items={[{ id: "root", label: "Root" }]} label="Files" />
-      </column>
-    </ThemeProvider>
-  ), root);
-}
+export const mount = (root: NativeNode) => renderApp(() => (
+  <ThemeProvider><column>
+    <Tabs defaultValue="a"><TabsList><TabsTrigger value="a">A</TabsTrigger></TabsList><TabsContent value="a"><label>Tab A</label></TabsContent></Tabs>
+    <Accordion defaultValue={["one"]}><AccordionItem value="one"><AccordionTrigger>Item</AccordionTrigger><AccordionContent><label>Body</label></AccordionContent></AccordionItem></Accordion>
+    <Collapsible defaultOpen><CollapsibleTrigger>Toggle</CollapsibleTrigger><CollapsibleContent><label>Details</label></CollapsibleContent></Collapsible>
+    <TreeView items={[{ id: "root", label: "Root" }]} label="Files" />
+  </column></ThemeProvider>
+), root);
 `,
   );
 
   const { dist, manifest } = await buildApplication("static-sheets", { appDirectory: dir });
   assert.deepEqual(manifest.styles, ["components.css", "app.css"]);
-  const componentsCss = await readFile(path.join(dist, "components.css"), "utf8");
-  const appJs = await readFile(path.join(dist, "app.mjs"), "utf8");
-
-  assert.match(componentsCss, /^@layer zgui\.components\s*\{/);
-  // Adapted Tabs selectors survive static hoisting (no dead runtime .replaceAll).
-  assert.match(
-    componentsCss,
+  const [componentsCss, appJs] = await Promise.all([
+    readFile(path.join(dist, "components.css"), "utf8"),
+    readFile(path.join(dist, "app.mjs"), "utf8"),
+  ]);
+  for (const re of [
+    /^@layer zgui\.components\s*\{/,
     /\.zui-tabs__trigger\[data-variant=["']default["']\]\[data-state=["']active["']\]/,
-  );
-  assert.match(componentsCss, /\.zui-tabs__trigger\[data-orientation=["']vertical["']\]/);
+    /\.zui-tabs__trigger\[data-orientation=["']vertical["']\]/,
+    /\.zui-accordion__chevron\[data-state=["']open["']\]/,
+    /\.zui-accordion__measure/,
+    /\.zui-collapsible__content\[data-collapsed\]/,
+    /\.zui-tree__row/,
+  ])
+    assert.match(componentsCss, re);
   assert.doesNotMatch(
     componentsCss,
     /\.zui-tabs__list\[data-variant=["']default["']\]\s+\.zui-tabs__trigger/,
   );
-  // Adapted Accordion & Collapsible rules survive static hoisting.
-  assert.match(componentsCss, /\.zui-accordion__chevron\[data-state=["']open["']\]/);
-  assert.match(componentsCss, /\.zui-accordion__measure/);
-  assert.match(componentsCss, /\.zui-collapsible__content\[data-collapsed\]/);
-  // TreeView stylesheet is hoisted into components.css and stripped from app.mjs.
-  assert.match(componentsCss, /\.zui-tree__row/);
-  assert.doesNotMatch(
-    appJs,
-    /padding-left:\s*calc\(8px \+ var\(--zui-tree-depth/,
-    "TreeViewStyle CSS must not remain in app.mjs",
-  );
-  assert.doesNotMatch(
-    appJs,
-    /\.zui-collapsible__content\[data-collapsed\]/,
-    "Collapsible extra CSS must not remain in app.mjs",
-  );
+  assert.doesNotMatch(appJs, /padding-left:\s*calc\(8px \+ var\(--zui-tree-depth/);
+  assert.doesNotMatch(appJs, /\.zui-collapsible__content\[data-collapsed\]/);
 });
 
 test("two separate checkout directories produce byte-identical CSS Modules artifacts and identical buildId, and .d.ts sync skips unchanged writes", async t => {
   const base = await mkdtemp(path.join(os.tmpdir(), "zgui-css-mod-repro-"));
   t.after(() => rm(base, { recursive: true, force: true }));
-  const dirA = path.join(base, "checkout-alpha", "app");
-  const dirB = path.join(base, "checkout-beta-nested", "app");
+  const [dirA, dirB] = [
+    path.join(base, "checkout-alpha/app"),
+    path.join(base, "checkout-beta-nested/app"),
+  ];
   const srcExample = path.join(workspaceRoot, "apps/examples/css-modules");
 
   for (const dir of [dirA, dirB]) {
     await mkdir(path.join(dir, "src"), { recursive: true });
     await symlink(path.join(workspaceRoot, "node_modules"), path.join(dir, "node_modules"));
-    await cp(path.join(srcExample, "package.json"), path.join(dir, "package.json"));
-    await cp(path.join(srcExample, "src/app.css"), path.join(dir, "src/app.css"));
-    await cp(path.join(srcExample, "src/card.module.css"), path.join(dir, "src/card.module.css"));
-    await cp(path.join(srcExample, "src/main.tsx"), path.join(dir, "src/main.tsx"));
+    for (const rel of ["package.json", "src/app.css", "src/card.module.css", "src/main.tsx"])
+      await cp(path.join(srcExample, rel), path.join(dir, rel));
     await writeFile(
       path.join(dir, "tsconfig.json"),
       JSON.stringify({
@@ -148,30 +118,28 @@ test("two separate checkout directories produce byte-identical CSS Modules artif
     );
   }
 
-  const buildA = await buildApplication("css-modules", { appDirectory: dirA });
-  const buildB = await buildApplication("css-modules", { appDirectory: dirB });
-
-  assert.equal(buildA.manifest.buildId, buildB.manifest.buildId);
+  const [buildA, buildB] = await Promise.all([
+    buildApplication("css-modules", { appDirectory: dirA }),
+    buildApplication("css-modules", { appDirectory: dirB }),
+  ]);
   assert.deepEqual(buildA.manifest, buildB.manifest);
   for (const artifact of ["components.css", "app.css", "app.mjs", "app.mjs.map"]) {
-    const bytesA = await readFile(path.join(buildA.dist, artifact));
-    const bytesB = await readFile(path.join(buildB.dist, artifact));
-    assert.deepEqual(bytesA, bytesB, `${artifact} must be byte-identical across checkout paths`);
+    assert.deepEqual(
+      await readFile(path.join(buildA.dist, artifact)),
+      await readFile(path.join(buildB.dist, artifact)),
+      artifact,
+    );
   }
 
-  // Verify syncCssModuleTypes skips rewriting unchanged .d.ts files (watch-loop safe)
-  // and prunes stale .d.ts files when a .module.css is deleted.
   const dtsPath = path.join(dirA, "src/card.module.css.d.ts");
-  const beforeStat = await stat(dtsPath);
-  await new Promise(resolve => setTimeout(resolve, 25));
+  const before = (await stat(dtsPath)).mtimeMs;
+  await Bun.sleep(25);
   await syncCssModuleTypes({ appDirectory: dirA });
-  const afterStat = await stat(dtsPath);
   assert.equal(
-    afterStat.mtimeMs,
-    beforeStat.mtimeMs,
+    (await stat(dtsPath)).mtimeMs,
+    before,
     "unchanged .module.css.d.ts must not be rewritten",
   );
-
   await rm(path.join(dirA, "src/card.module.css"));
   await syncCssModuleTypes({ appDirectory: dirA });
   await assert.rejects(() => stat(dtsPath), { code: "ENOENT" });
@@ -180,176 +148,108 @@ test("two separate checkout directories produce byte-identical CSS Modules artif
 test("multi-root tsconfig and cssModuleInclude sync, typecheck, build, and watch external SDK/plugin CSS Modules", async t => {
   const ws = await mkdtemp(path.join(os.tmpdir(), "zgui-multi-root-css-"));
   t.after(() => rm(ws, { recursive: true, force: true }));
-
-  const appDir = path.join(ws, "apps/shell");
-  const sdkSrcDir = path.join(ws, "packages/sdk/src");
-  const pluginAlphaSrc = path.join(ws, "plugins/alpha/src");
-  const pluginBetaSub = path.join(ws, "plugins/beta/src/sub");
-  const externalNoPkgDir = path.join(ws, "external-plugin/src");
-
+  const [appDir, sdkSrcDir, pluginAlphaSrc, pluginBetaSub, externalNoPkgDir] = [
+    "apps/shell",
+    "packages/sdk/src",
+    "plugins/alpha/src",
+    "plugins/beta/src/sub",
+    "external-plugin/src",
+  ].map(p => path.join(ws, p));
   for (const dir of [
     path.join(appDir, "src"),
     sdkSrcDir,
     pluginAlphaSrc,
     pluginBetaSub,
     externalNoPkgDir,
-  ]) {
+  ])
     await mkdir(dir, { recursive: true });
-  }
   await symlink(path.join(workspaceRoot, "node_modules"), path.join(ws, "node_modules"), "dir");
-  await writeFile(
-    path.join(ws, "package.json"),
-    JSON.stringify({ name: "multi-root-workspace", private: true, type: "module" }),
-  );
-  await writeFile(
-    path.join(ws, "packages/sdk/package.json"),
-    JSON.stringify({ name: "@multi/sdk", version: "0.1.0", type: "module" }),
-  );
-  await writeFile(
-    path.join(ws, "plugins/alpha/package.json"),
-    JSON.stringify({ name: "@multi/alpha", version: "0.1.0", type: "module" }),
-  );
-  await writeFile(
-    path.join(ws, "plugins/beta/package.json"),
-    JSON.stringify({ name: "@multi/beta", version: "0.1.0", type: "module" }),
-  );
-  // Deliberately omit package.json in externalNoPkgDir's hierarchy to prove standalone syncCssModuleTypes
-  // does not require moduleIdentity / package.json.
-  await writeFile(
-    path.join(appDir, "package.json"),
-    JSON.stringify({
-      name: "shell",
-      version: "0.1.0",
-      type: "module",
-      zgui: { id: "dev.test.shell" },
-    }),
-  );
-  await writeFile(
-    path.join(appDir, "tsconfig.base.json"),
-    JSON.stringify({
-      extends: "@hewel/zgui/tsconfig.native.json",
-      compilerOptions: {
-        strict: true,
-        noUncheckedIndexedAccess: true,
-        allowImportingTsExtensions: true,
-      },
-    }),
-  );
-  await writeFile(
-    path.join(appDir, "tsconfig.json"),
-    `{
-      // JSONC comments must be accepted
-      "extends": "./tsconfig.base.json",
-      "include": [
-        "src/**/*.ts",
-        "src/**/*.tsx",
-        "../../packages/sdk/src/zgui-*.tsx",
-        "../../plugins/*/src/*.tsx"
-      ]
-    }\n`,
-  );
 
-  await writeFile(
-    path.join(sdkSrcDir, "zgui-primitives.module.css"),
-    `.pill { display: flex; padding: 4px; }\n`,
-  );
-  await writeFile(
-    path.join(sdkSrcDir, "zgui-widget.tsx"),
-    `import styles from "./zgui-primitives.module.css";
-export function SdkWidget() {
-  return <box class={styles.pill}><text>SDK</text></box>;
-}
-`,
-  );
-  await writeFile(path.join(pluginAlphaSrc, "alpha.module.css"), `.panel { display: flex; }\n`);
-  await writeFile(
-    path.join(pluginAlphaSrc, "index.tsx"),
-    `import styles from "./alpha.module.css";
-export function AlphaPlugin() {
-  return <box class={styles.panel}><text>Alpha</text></box>;
-}
-`,
-  );
-  await writeFile(path.join(pluginBetaSub, "nested.module.css"), `.badge { color: #fff; }\n`);
-  await writeFile(path.join(externalNoPkgDir, "extra.module.css"), `.extraBox { gap: 8px; }\n`);
-  await writeFile(path.join(appDir, "src/shell.module.css"), `.root { display: flex; }\n`);
-  await writeFile(
-    path.join(appDir, "src/main.tsx"),
-    `import { renderApp, type NativeNode } from "@hewel/zgui";
+  const pkg = (name, extra = {}) =>
+    JSON.stringify({ name, version: "0.1.0", type: "module", ...extra });
+  await Promise.all([
+    writeFile(path.join(ws, "package.json"), pkg("multi-root-workspace", { private: true })),
+    writeFile(path.join(ws, "packages/sdk/package.json"), pkg("@multi/sdk")),
+    writeFile(path.join(ws, "plugins/alpha/package.json"), pkg("@multi/alpha")),
+    writeFile(path.join(ws, "plugins/beta/package.json"), pkg("@multi/beta")),
+    writeFile(path.join(appDir, "package.json"), pkg("shell", { zgui: { id: "dev.test.shell" } })),
+    writeFile(
+      path.join(appDir, "tsconfig.base.json"),
+      JSON.stringify({
+        extends: "@hewel/zgui/tsconfig.native.json",
+        compilerOptions: {
+          strict: true,
+          noUncheckedIndexedAccess: true,
+          allowImportingTsExtensions: true,
+        },
+      }),
+    ),
+    writeFile(
+      path.join(appDir, "tsconfig.json"),
+      '{\n  // JSONC comments must be accepted\n  "extends": "./tsconfig.base.json",\n  "include": ["src/**/*.ts", "src/**/*.tsx", "../../packages/sdk/src/zgui-*.tsx", "../../plugins/*/src/*.tsx"]\n}\n',
+    ),
+    writeFile(
+      path.join(sdkSrcDir, "zgui-primitives.module.css"),
+      ".pill { display: flex; padding: 4px; }\n",
+    ),
+    writeFile(
+      path.join(sdkSrcDir, "zgui-widget.tsx"),
+      'import styles from "./zgui-primitives.module.css";\nexport const SdkWidget = () => <box class={styles.pill}><text>SDK</text></box>;\n',
+    ),
+    writeFile(path.join(pluginAlphaSrc, "alpha.module.css"), ".panel { display: flex; }\n"),
+    writeFile(
+      path.join(pluginAlphaSrc, "index.tsx"),
+      'import styles from "./alpha.module.css";\nexport const AlphaPlugin = () => <box class={styles.panel}><text>Alpha</text></box>;\n',
+    ),
+    writeFile(path.join(pluginBetaSub, "nested.module.css"), ".badge { color: #fff; }\n"),
+    writeFile(path.join(externalNoPkgDir, "extra.module.css"), ".extraBox { gap: 8px; }\n"),
+    writeFile(path.join(appDir, "src/shell.module.css"), ".root { display: flex; }\n"),
+    writeFile(
+      path.join(appDir, "src/main.tsx"),
+      `import { renderApp, type NativeNode } from "@hewel/zgui";
 import { SdkWidget } from "../../../packages/sdk/src/zgui-widget.tsx";
 import { AlphaPlugin } from "../../../plugins/alpha/src/index.tsx";
 import betaStyles from "../../../plugins/beta/src/sub/nested.module.css";
 import shellStyles from "./shell.module.css";
-
 export const hostApiVersion = 1;
-export function mount(root: NativeNode): () => void {
-  return renderApp(
-    () => (
-      <box class={shellStyles.root}>
-        <SdkWidget />
-        <AlphaPlugin />
-        <text class={betaStyles.badge}>Beta</text>
-      </box>
-    ),
-    root,
-  );
-}
+export const mount = (root: NativeNode) => renderApp(() => <box class={shellStyles.root}><SdkWidget /><AlphaPlugin /><text class={betaStyles.badge}>Beta</text></box>, root);
 `,
-  );
+    ),
+  ]);
 
-  // 1. Cold syncCssModuleTypes + typecheckProject before any build.
-  const synced = await syncCssModuleTypes({
+  const syncOpts = {
     project: path.join(appDir, "tsconfig.json"),
     include: ["external-plugin/src"],
     cwd: ws,
-  });
-  assert.deepEqual(synced, [
+  };
+  assert.deepEqual(await syncCssModuleTypes(syncOpts), [
     path.join(appDir, "src/shell.module.css"),
     path.join(externalNoPkgDir, "extra.module.css"),
     path.join(sdkSrcDir, "zgui-primitives.module.css"),
     path.join(pluginAlphaSrc, "alpha.module.css"),
     path.join(pluginBetaSub, "nested.module.css"),
   ]);
-  typecheckProject(path.join(appDir, "tsconfig.json"));
+  typecheckProject(syncOpts.project);
 
-  const extraDts = path.join(externalNoPkgDir, "extra.module.css.d.ts");
-  const sdkDts = path.join(sdkSrcDir, "zgui-primitives.module.css.d.ts");
-  const extraBefore = await stat(extraDts);
-  await new Promise(resolve => setTimeout(resolve, 25));
-  await syncCssModuleTypes({
-    project: path.join(appDir, "tsconfig.json"),
-    include: ["external-plugin/src"],
-    cwd: ws,
-  });
-  const extraAfter = await stat(extraDts);
-  assert.equal(
-    extraAfter.mtimeMs,
-    extraBefore.mtimeMs,
-    "unchanged external .d.ts must not rewrite",
-  );
-
-  // Stale .d.ts in external root is pruned when CSS Module is removed.
+  const [extraDts, sdkDts] = [
+    path.join(externalNoPkgDir, "extra.module.css.d.ts"),
+    path.join(sdkSrcDir, "zgui-primitives.module.css.d.ts"),
+  ];
+  const extraBefore = (await stat(extraDts)).mtimeMs;
+  await Bun.sleep(25);
+  await syncCssModuleTypes(syncOpts);
+  assert.equal((await stat(extraDts)).mtimeMs, extraBefore);
   await rm(path.join(externalNoPkgDir, "extra.module.css"));
-  await syncCssModuleTypes({
-    project: path.join(appDir, "tsconfig.json"),
-    include: ["external-plugin/src"],
-    cwd: ws,
-  });
+  await syncCssModuleTypes(syncOpts);
   await assert.rejects(() => stat(extraDts), { code: "ENOENT" });
 
-  // 2. buildApplication syncs updated external CSS Module types before tsrs typecheck.
   await writeFile(
     path.join(sdkSrcDir, "zgui-primitives.module.css"),
-    `.pill { display: flex; padding: 4px; }\n.pillActive { opacity: 1; }\n`,
+    ".pill { display: flex; padding: 4px; }\n.pillActive { opacity: 1; }\n",
   );
   await writeFile(
     path.join(sdkSrcDir, "zgui-widget.tsx"),
-    `import { cx } from "@hewel/zgui";
-import styles from "./zgui-primitives.module.css";
-export function SdkWidget() {
-  return <box class={cx(styles.pill, styles.pillActive)}><text>SDK</text></box>;
-}
-`,
+    'import { cx } from "@hewel/zgui";\nimport styles from "./zgui-primitives.module.css";\nexport const SdkWidget = () => <box class={cx(styles.pill, styles.pillActive)}><text>SDK</text></box>;\n',
   );
   const built = await buildApplication("shell", {
     appDirectory: appDir,
@@ -358,35 +258,76 @@ export function SdkWidget() {
   assert.match(await readFile(sdkDts, "utf8"), /readonly pillActive: string;/);
   assert.match(await readFile(path.join(built.dist, "app.css"), "utf8"), /_pillActive/);
 
-  // 3. watchApplication watches external tsconfig directories and emits .d.ts for new CSS Modules.
-  let initialPublishedResolve;
-  const initialPublished = new Promise(resolve => {
-    initialPublishedResolve = resolve;
-  });
+  const ready = Promise.withResolvers();
   const watcher = watchApplication("shell", {
     appDirectory: appDir,
-    onSuccess: () => initialPublishedResolve(),
-    onError: error => {
-      throw error;
+    onSuccess: () => ready.resolve(),
+    onError: err => {
+      throw err;
     },
   });
   t.after(() => watcher.close());
-  await initialPublished;
+  await ready.promise;
 
-  const freshCssPath = path.join(pluginAlphaSrc, "fresh.module.css");
-  const freshDtsPath = `${freshCssPath}.d.ts`;
-  await writeFile(freshCssPath, `.freshTag { color: #0f0; }\n`);
-
-  const deadline = Date.now() + 10000;
+  const freshCss = path.join(pluginAlphaSrc, "fresh.module.css");
+  await writeFile(freshCss, ".freshTag { color: #0f0; }\n");
   let generatedDts = "";
-  while (Date.now() < deadline) {
-    try {
-      generatedDts = await readFile(freshDtsPath, "utf8");
-      if (generatedDts.includes("readonly freshTag: string;")) break;
-    } catch {
-      // Wait for external watcher debounced sync.
-    }
-    await new Promise(resolve => setTimeout(resolve, 25));
+  for (let i = 0; i < 400; i += 1) {
+    generatedDts = await readFile(`${freshCss}.d.ts`, "utf8").catch(() => "");
+    if (generatedDts.includes("readonly freshTag: string;")) break;
+    await Bun.sleep(25);
   }
   assert.match(generatedDts, /readonly freshTag: string;/);
+});
+
+test("@hewel/zgui/primitives compiles with zero generated/*Style imports, zero components.css, and exactOptionalPropertyTypes", async t => {
+  const dir = await mkdtemp(path.join(workspaceRoot, "tests/build/.fixture-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(path.join(dir, "src"), { recursive: true });
+  await writeFile(path.join(dir, "package.json"), '{"type":"module"}\n');
+  await writeFile(
+    path.join(dir, "tsconfig.json"),
+    JSON.stringify({
+      extends: path.join(workspaceRoot, "packages/ui/tsconfig.native.json"),
+      compilerOptions: { exactOptionalPropertyTypes: true },
+      include: ["src/**/*.ts", "src/**/*.tsx"],
+    }),
+  );
+  await writeFile(
+    path.join(dir, "src/main.tsx"),
+    `import { createSignal, renderApp, type NativeNode } from "@hewel/zgui";
+import { MenuCheckboxItemPrimitive, MenuItemPrimitive, MenuListPrimitive, MenuRadioGroupPrimitive, MenuRadioItemPrimitive, MenuRootPrimitive, MenuSubPrimitive, SliderPrimitive, createDelayed, createDismissLayer, createMarqueeSelection, createOverlayState, createPresence, createRetainedPresence, createRovingFocus, createSelectionModel } from "@hewel/zgui/primitives";
+export const hostApiVersion = 1;
+function Demo() {
+  const [checked, setChecked] = createSignal(false);
+  const [choice, setChoice] = createSignal("a");
+  const overlay = createOverlayState({ defaultOpen: true });
+  const [container, setContainer] = createSignal<NativeNode | null>(null);
+  const selection = createSelectionModel({ items: () => ["a", "b"] });
+  const marquee = createMarqueeSelection({ container, selection, resolveIntersectingKeys: r => (r.width > 100 ? ["a", "b"] : ["a"]) });
+  void [createPresence(overlay.open), createRetainedPresence(() => (overlay.open() ? choice() : null), { settled: undefined }), createDelayed(), createRovingFocus(() => "vertical"), createDismissLayer];
+  return (
+    <MenuRootPrimitive open={overlay.open()} onOpenChange={overlay.setOpen}>
+      <scroll ref={setContainer} onPointerDown={marquee.onPointerDown} onPointerMove={marquee.onPointerMove} onPointerUp={marquee.onPointerUp} onPointerCancel={marquee.onPointerCancel}><text>{selection.selectedKeys().size}</text></scroll>
+      <MenuListPrimitive label="Primitives Menu">
+        <MenuItemPrimitive onSelect={() => overlay.setOpen(false)}>Action</MenuItemPrimitive>
+        <MenuCheckboxItemPrimitive checked={checked()} onCheckedChange={setChecked}>Check</MenuCheckboxItemPrimitive>
+        <MenuRadioGroupPrimitive value={choice()} onValueChange={setChoice}><MenuRadioItemPrimitive value="a">Alpha</MenuRadioItemPrimitive><MenuRadioItemPrimitive value="b">Beta</MenuRadioItemPrimitive></MenuRadioGroupPrimitive>
+        <MenuSubPrimitive defaultOpen={false}><MenuItemPrimitive>Sub</MenuItemPrimitive></MenuSubPrimitive>
+        <SliderPrimitive min={0} max={100} step={5} pointerStep={1} defaultValue={25}>{({ value, fraction, dragging, trackRef }) => <box ref={trackRef}><text>{\`\${value()}-\${fraction()}-\${dragging()}\`}</text></box>}</SliderPrimitive>
+      </MenuListPrimitive>
+    </MenuRootPrimitive>
+  );
+}
+export const mount = (root: NativeNode) => renderApp(() => <Demo />, root);
+`,
+  );
+
+  const { dist, manifest } = await buildApplication("primitives-check", { appDirectory: dir });
+  assert.deepEqual(manifest.styles, ["app.css"], "primitives bundle must not emit components.css");
+  const info = JSON.parse(await readFile(path.join(dist, "build-info.json"), "utf8"));
+  assert.deepEqual(
+    info.graph.modules.filter(m => /components\/generated\/.*Style/.test(m)),
+    [],
+  );
 });

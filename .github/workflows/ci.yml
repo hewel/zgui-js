@@ -56,8 +56,8 @@ jobs:
           bun tools/test-vendor.mjs --fetch
       - run: bun run test:rust
       - run: bun run test:vendor
-      # Run all cross-renderer headless preview suites (including strict comparison.test.mjs).
-      # Hardware-pinned tests/preview/ci.test.mjs requires a runner-matched baseline for preview/baselines/counter.
+      # Run all cross-renderer headless preview suites (including strict visual comparison).
+      # The hardware-pinned counter baseline gate requires a runner-matched preview/baselines/counter.
       - name: Run headless preview tests (Lavapipe)
         run: |
           LVP_ICD=""

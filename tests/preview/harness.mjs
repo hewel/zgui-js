@@ -371,3 +371,12 @@ export function regionStats(image, rect) {
 export function uniqueColors(image, rect) {
   return regionStats(image, rect).colors;
 }
+
+export function runHost(args, { hostExecutable = nativeHostBinary, env, timeout = 60000 } = {}) {
+  return spawnSync(hostExecutable, args, {
+    cwd: workspaceRoot,
+    encoding: "utf8",
+    env: env ? { ...process.env, ...env } : undefined,
+    timeout,
+  });
+}

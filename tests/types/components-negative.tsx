@@ -1,8 +1,9 @@
 import {
   Alert, AspectRatio, Avatar, AvatarBadge, AvatarGroup, AvatarImage, Button, ButtonGroup, ButtonGroupSeparator,
   Checkbox, ContextMenuTrigger, EmptyMedia, Icon, Input, InputGroupAddon, InputGroupButton, InputGroupInput,
-  InputGroupTextarea, Item, ItemMedia, ItemSeparator, Label, Menubar, MenubarItem, MenubarLabel, MenubarMenu,
-  MenubarRadioItem, MenubarSeparator, Progress, Separator, Skeleton, Slider, Switch, Textarea, ThemeProvider, Toggle,
+  InputGroupTextarea, Item, ItemMedia, ItemSeparator, Label, MenuSeparator, Menubar, MenubarItem, MenubarLabel,
+  MenubarMenu, MenubarRadioItem, MenubarSeparator, Progress, Separator, Skeleton, Slider, Switch, Textarea,
+  ThemeProvider, Toggle, TooltipArrow,
 } from "@hewel/zgui/components";
 import type { Theme, ThemeToken } from "@hewel/zgui/components";
 import { CHECK } from "@hewel/zgui/icons";
@@ -139,6 +140,10 @@ const bad = <box>
   <MenubarLabel inset>No</MenubarLabel>
   {/* @ts-expect-error Menubar separators are childless. */}
   <MenubarSeparator>content</MenubarSeparator>
+  {/* @ts-expect-error Menu separators are childless. */}
+  <MenuSeparator>content</MenuSeparator>
+  {/* @ts-expect-error Tooltip arrows are childless. */}
+  <TooltipArrow>content</TooltipArrow>
   {/* @ts-expect-error ContextMenuTrigger onContextMenu cannot capture the pointer. */}
   <ContextMenuTrigger onContextMenu={event => event.capturePointer()} />
   {/* @ts-expect-error Styled Slider forbids children. */}

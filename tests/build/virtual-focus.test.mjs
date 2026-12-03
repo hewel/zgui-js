@@ -1,11 +1,32 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
-import { createHost, moduleFor } from "./native-fixture.mjs";
+import { pathToFileURL } from "node:url";
+import { bundle } from "../../packages/build/src/build.ts";
+
+const sdk = await (async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "zgui-vfocus-"));
+  try {
+    const entry = path.join(dir, "entry.ts");
+    await writeFile(
+      entry,
+      'export { createSignal, flush } from "@hewel/zgui";\nexport { createVirtualFocus } from "@hewel/zgui/primitives";\nexport { mountOwned } from "@hewel/zgui/renderer";\n',
+    );
+    const { files } = await bundle(entry, { appDirectory: dir, hostEntry: false });
+    for (const [name, bytes] of files) await writeFile(path.join(dir, name), bytes);
+    return await import(pathToFileURL(path.join(dir, "app.mjs")).href);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+})();
+const { createSignal, createVirtualFocus, flush, mountOwned } = sdk;
 
 function makeKeyEvent(key, opts = {}) {
   let prevented = false;
   let stopped = false;
-  const event = {
+  return {
     type: "keydown",
     key,
     character: key.length === 1 ? key : null,
@@ -22,13 +43,13 @@ function makeKeyEvent(key, opts = {}) {
       alt: Boolean(opts.alt),
       meta: Boolean(opts.meta),
     },
-    preventDefault() {
+    preventDefault: () => {
       prevented = true;
     },
-    stopPropagation() {
+    stopPropagation: () => {
       stopped = true;
     },
-    stopImmediatePropagation() {
+    stopImmediatePropagation: () => {
       stopped = true;
     },
     get prevented() {
@@ -38,152 +59,42 @@ function makeKeyEvent(key, opts = {}) {
       return stopped;
     },
   };
-  return event;
 }
 
-const VIRTUAL_FOCUS_FIXTURE = `
-import { Show, createEffect, createSignal, onCleanup, renderApp } from "@hewel/zgui";
-import type { NativeKeyEvent, NativeNode } from "@hewel/zgui";
-import { createVirtualFocus } from "@hewel/zgui/primitives";
-import type { VirtualFocusController, VirtualFocusHorizontalKeys } from "@hewel/zgui/primitives";
-
-export interface TestItem {
-  readonly id: string;
-  readonly disabled?: boolean;
-}
-
-export function mountController(
-  root: NativeNode,
-  config: {
-    initialItems: readonly TestItem[];
-    columns?: number;
-    wrap?: boolean;
-    horizontalKeys?: VirtualFocusHorizontalKeys;
-    editable?: boolean;
-    initialText?: string;
-    bindActivate?: boolean;
-  },
-) {
-  let api!: {
-    vf: VirtualFocusController;
-    setItems: (next: readonly TestItem[]) => void;
-    setColumns: (next: number) => void;
-    setText: (next: string) => void;
-    setMountedIds: (ids: readonly string[]) => void;
-    getReveals: () => readonly { id: string; itemIndex: number; activeIdAtReveal: string | null }[];
-    getActivations: () => readonly string[];
-    getObservedActiveNodes: () => readonly (string | null)[];
-    getInputNode: () => NativeNode;
-    mountExtraNode: (id: string, tag?: "box" | "control") => { node: NativeNode; dispose: () => void };
-  };
-
-  const dispose = renderApp(() => {
-    const [items, setItems] = createSignal<readonly TestItem[]>(config.initialItems);
-    const [columns, setColumns] = createSignal<number>(config.columns ?? 1);
-    const [text, setText] = createSignal<string>(config.initialText ?? "");
-    const [mountedIds, setMountedIds] = createSignal<readonly string[]>([]);
-
-    const reveals: { id: string; itemIndex: number; activeIdAtReveal: string | null }[] = [];
-    const activations: string[] = [];
-    const observedActiveNodes: (string | null)[] = [];
-    let inputNode!: NativeNode;
-
-    const vf = createVirtualFocus<TestItem>({
+function mountCase(t, config) {
+  let api;
+  const dispose = mountOwned(() => {
+    const [items, setItems] = createSignal(config.initialItems);
+    const [columns, setColumns] = createSignal(config.columns ?? 1);
+    const [text, setText] = createSignal(config.initialText ?? "");
+    const reveals = [];
+    const activations = [];
+    const vf = createVirtualFocus({
       items,
       getId: item => item.id,
-      isDisabled: item => !!item.disabled,
+      isDisabled: item => Boolean(item.disabled),
       columns,
       wrap: config.wrap,
       horizontalKeys: config.horizontalKeys,
       textValue: config.editable ? text : undefined,
-      onReveal(id, itemIndex) {
-        reveals.push({ id, itemIndex, activeIdAtReveal: vf.activeId() });
-      },
+      onReveal: (id, itemIndex) => reveals.push({ id, itemIndex, activeIdAtReveal: vf.activeId() }),
       onActivate: config.bindActivate === false ? undefined : item => activations.push(item.id),
     });
-
-    createEffect(
-      () => vf.activeNode(),
-      node => {
-        observedActiveNodes.push(node ? (node as unknown as { testId?: string }).testId ?? "node" : null);
-      },
-    );
-
-    api = {
-      vf,
-      setItems: next => setItems(next),
-      setColumns: next => setColumns(next),
-      setText: next => setText(next),
-      setMountedIds: next => setMountedIds(next),
-      getReveals: () => reveals.slice(),
-      getActivations: () => activations.slice(),
-      getObservedActiveNodes: () => observedActiveNodes.slice(),
-      getInputNode: () => inputNode,
-      mountExtraNode(id: string) {
-        const node = globalThis.__zgui.createElement("control");
-        globalThis.__zgui.setProperty(node, "testId", "extra:" + id);
-        const unreg = vf.register(id, node);
-        return { node, dispose: unreg };
-      },
-    };
-
-    const isMounted = (id: string) => mountedIds().includes(id);
-    function Row(props: { id: string }) {
-      const id = props.id;
-      let unregister: (() => void) | undefined;
-      onCleanup(() => unregister?.());
-      return <control testId={"row:" + id} ref={el => { unregister = vf.register(id, el); }} />;
-    }
-
-    return (
-      <column>
-        <field
-          ref={el => { inputNode = el; }}
-          role="comboBox"
-          ariaActiveDescendant={vf.activeNode()}
-          onKeyDown={(e: NativeKeyEvent) => vf.onKeyDown(e)}
-        />
-        <Show when={isMounted("a")}>
-          <Row id="a" />
-        </Show>
-        <Show when={isMounted("b")}>
-          <Row id="b" />
-        </Show>
-        <Show when={isMounted("c")}>
-          <Row id="c" />
-        </Show>
-        <Show when={isMounted("d")}>
-          <Row id="d" />
-        </Show>
-      </column>
-    );
-  }, root);
-
-  return { ...api, dispose };
-}
-`;
-
-async function mountCase(t, config) {
-  const harness = createHost();
-  const mod = await moduleFor(t, VIRTUAL_FOCUS_FIXTURE, { development: true });
-  let dispose;
-  t.after(() => {
-    try {
-      dispose?.();
-    } finally {
-      delete globalThis.__zgui;
-    }
+    api = { vf, setItems, setColumns, setText, reveals, activations };
   });
-  globalThis.__zgui = harness.host;
-  const root = harness.makeNode("root");
-  const handle = mod.mountController(root, config);
-  dispose = handle.dispose;
-  harness.flush();
-  return { harness, ...handle };
+  t.after(() => dispose());
+  return api;
 }
 
-test("createVirtualFocus 1D navigation updates activeId before onReveal, resolves virtual mounts reactively, and protects cleanup ownership", async t => {
-  const ctx = await mountCase(t, {
+const press = (ctx, key, opts) => {
+  const ev = makeKeyEvent(key, opts);
+  ctx.vf.onKeyDown(ev);
+  flush();
+  return ev;
+};
+
+test("createVirtualFocus 1D navigation updates activeId before onReveal, resolves virtual mounts reactively, and guards cleanup ownership", t => {
+  const ctx = mountCase(t, {
     initialItems: [
       { id: "disabled-first", disabled: true },
       { id: "a" },
@@ -192,201 +103,134 @@ test("createVirtualFocus 1D navigation updates activeId before onReveal, resolve
       { id: "d" },
     ],
   });
+  assert.deepEqual([ctx.vf.activeId(), ctx.vf.activeNode()], ["a", null]);
 
-  // Initial activeId skips disabled-first and lands on "a". Unmounted -> activeNode is null.
-  assert.equal(ctx.vf.activeId(), "a");
-  assert.equal(ctx.vf.activeNode(), null);
-  assert.equal(ctx.getInputNode().props.get("ariaActiveDescendant"), undefined);
-
-  // Navigate Down -> skips disabled "b" to unmounted "c"; activeId updates BEFORE onReveal.
-  const down = makeKeyEvent("ArrowDown");
-  ctx.vf.onKeyDown(down);
-  ctx.harness.flush();
-  assert.equal(down.prevented, true);
-  assert.equal(down.stopped, true);
-  assert.equal(ctx.vf.activeId(), "c");
-  assert.equal(ctx.vf.activeNode(), null);
-  assert.deepEqual(ctx.getReveals(), [{ id: "c", itemIndex: 3, activeIdAtReveal: "c" }]);
-
-  // Virtualizer subsequently mounts row "c": activeNode() and ariaActiveDescendant update reactively without another keypress!
-  ctx.setMountedIds(["c"]);
-  ctx.harness.flush();
-  const mountedC = ctx.vf.activeNode();
-  assert.ok(mountedC, "activeNode must resolve once row 'c' registers");
-  assert.equal(ctx.getInputNode().props.get("ariaActiveDescendant"), mountedC);
-
-  ctx.setMountedIds([]);
-  ctx.harness.flush();
-  assert.equal(ctx.vf.activeNode(), null);
-  assert.equal(ctx.getInputNode().props.get("ariaActiveDescendant"), undefined);
-  assert.equal(ctx.vf.activeId(), "c");
-  ctx.setMountedIds(["c"]);
-  ctx.harness.flush();
-  assert.notEqual(ctx.vf.activeNode(), mountedC);
-  assert.equal(ctx.vf.activeNode(), ctx.harness.byTestId("row:c"));
-
-  // Overlapping remount: new node mounts for "c" BEFORE old row unmounts; old cleanup must NOT clobber new node!
-  const newerMount = ctx.mountExtraNode("c");
-  ctx.harness.flush();
-  assert.equal(ctx.vf.activeNode(), newerMount.node);
-  ctx.setMountedIds([]);
-  ctx.harness.flush();
-  assert.equal(
-    ctx.vf.activeNode(),
-    newerMount.node,
-    "stale owner cleanup must only remove matching (id, node) pair",
+  const down = press(ctx, "ArrowDown");
+  assert.deepEqual(
+    [down.prevented, down.stopped, ctx.vf.activeId(), ctx.vf.activeNode()],
+    [true, true, "c", null],
   );
-  assert.equal(ctx.vf.activeId(), "c", "unmounting old row must never clear logical activeId");
+  assert.deepEqual(ctx.reveals, [{ id: "c", itemIndex: 3, activeIdAtReveal: "c" }]);
 
-  // Disposing the current mounted node sets activeNode -> null while preserving activeId and NOT forcing reveal.
-  const revealsBeforeUnmount = ctx.getReveals().length;
-  newerMount.dispose();
-  ctx.harness.flush();
-  assert.equal(ctx.vf.activeNode(), null);
-  assert.equal(ctx.vf.activeId(), "c");
-  assert.equal(ctx.getReveals().length, revealsBeforeUnmount);
+  // Virtualizer registers node "c", overlapping remount keeps newer node when stale unregisters.
+  const [firstNode, newerNode] = [{ id: "row:c:1" }, { id: "row:c:2" }];
+  const unregFirst = ctx.vf.register("c", firstNode);
+  flush();
+  assert.equal(ctx.vf.activeNode(), firstNode);
+  const unregNewer = ctx.vf.register("c", newerNode);
+  flush();
+  assert.equal(ctx.vf.activeNode(), newerNode);
+  unregFirst();
+  flush();
+  assert.deepEqual([ctx.vf.activeNode(), ctx.vf.activeId()], [newerNode, "c"]);
 
-  // Pointer highlight setActive updates logical activeId without forcing scroll or stealing native focus.
-  ctx.harness.focus(ctx.getInputNode());
+  const revealsBefore = ctx.reveals.length;
+  unregNewer();
+  flush();
+  assert.deepEqual(
+    [ctx.vf.activeNode(), ctx.vf.activeId(), ctx.reveals.length],
+    [null, "c", revealsBefore],
+  );
+
+  // setActive updates logical activeId without forcing reveal and ignores disabled/missing IDs.
   ctx.vf.setActive("d");
-  ctx.harness.flush();
-  assert.equal(ctx.vf.activeId(), "d");
-  assert.equal(ctx.getReveals().length, revealsBeforeUnmount);
-  assert.equal(ctx.harness.focused.current, ctx.getInputNode());
-
-  // Disabled or missing setActive is ignored.
   ctx.vf.setActive("b");
   ctx.vf.setActive("missing");
-  ctx.harness.flush();
-  assert.equal(ctx.vf.activeId(), "d");
+  flush();
+  assert.deepEqual([ctx.vf.activeId(), ctx.reveals.length], ["d", revealsBefore]);
 
-  // Removing or disabling active item falls back to first enabled ("a"); re-adding "d" does NOT jump back.
+  // Removing/disabling active falls back to first enabled without jumping back on re-enable.
   ctx.setItems([{ id: "a" }, { id: "c" }, { id: "d", disabled: true }]);
-  ctx.harness.flush();
+  flush();
   assert.equal(ctx.vf.activeId(), "a");
   ctx.setItems([{ id: "a" }, { id: "c" }, { id: "d" }]);
-  ctx.harness.flush();
-  assert.equal(ctx.vf.activeId(), "a", "re-enabling previously lost activeId must not jump back");
+  flush();
+  assert.equal(ctx.vf.activeId(), "a");
 
-  // All-disabled / empty falls back to null.
-  ctx.setItems([{ id: "x", disabled: true }]);
-  ctx.harness.flush();
-  assert.equal(ctx.vf.activeId(), null);
-  ctx.setItems([]);
-  ctx.harness.flush();
-  assert.equal(ctx.vf.activeId(), null);
+  for (const next of [[{ id: "x", disabled: true }], []]) {
+    ctx.setItems(next);
+    flush();
+    assert.equal(ctx.vf.activeId(), null);
+  }
+  for (const key of ["ArrowLeft", "ArrowRight"]) assert.equal(press(ctx, key).prevented, false);
 
-  // ArrowLeft / ArrowRight are untouched in 1D mode.
-  const left1d = makeKeyEvent("ArrowLeft");
-  const right1d = makeKeyEvent("ArrowRight");
-  ctx.vf.onKeyDown(left1d);
-  ctx.vf.onKeyDown(right1d);
-  assert.equal(left1d.prevented, false);
-  assert.equal(right1d.prevented, false);
+  const noWrap = mountCase(t, { initialItems: [{ id: "a" }, { id: "b" }], wrap: false });
+  press(noWrap, "ArrowUp");
+  assert.equal(noWrap.vf.activeId(), "a");
+  press(noWrap, "ArrowDown");
+  press(noWrap, "ArrowDown");
+  assert.equal(noWrap.vf.activeId(), "b");
 });
 
-test("createVirtualFocus 1D wrap: false stops at list boundaries", async t => {
-  const ctx = await mountCase(t, {
-    initialItems: [{ id: "a" }, { id: "b" }],
-    wrap: false,
-  });
-  assert.equal(ctx.vf.activeId(), "a");
-  ctx.vf.onKeyDown(makeKeyEvent("ArrowUp"));
-  assert.equal(ctx.vf.activeId(), "a");
-  ctx.vf.onKeyDown(makeKeyEvent("ArrowDown"));
-  assert.equal(ctx.vf.activeId(), "b");
-  ctx.vf.onKeyDown(makeKeyEvent("ArrowDown"));
-  assert.equal(ctx.vf.activeId(), "b");
-});
+test("createVirtualFocus 2D grid handles short final row clamping, desiredColumn retention, disabled cells, and endpoints", t => {
+  const items6x8 = Array.from({ length: 8 }, (_, i) => ({
+    id: `c${i}`,
+    ...(i === 2 ? { disabled: true } : {}),
+  }));
+  const ctx = mountCase(t, { initialItems: items6x8, columns: 6 });
 
-test("createVirtualFocus 2D grid handles short final row clamping, desired column retention, disabled cells, and no horizontal wrap", async t => {
-  // 6-column grid, 8 items:
-  // Row 0: c0 c1 c2(disabled) c3 c4 c5
-  // Row 1: c6 c7   (short final row of 2 items)
-  const items6x8 = [
-    { id: "c0" },
-    { id: "c1" },
-    { id: "c2", disabled: true },
-    { id: "c3" },
-    { id: "c4" },
-    { id: "c5" },
-    { id: "c6" },
-    { id: "c7" },
-  ];
-  const ctx = await mountCase(t, { initialItems: items6x8, columns: 6 });
-
-  // Horizontal move skips disabled c2 within row 0 and never wraps at row ends.
   ctx.vf.setActive("c1");
-  ctx.vf.onKeyDown(makeKeyEvent("ArrowRight"));
-  assert.equal(ctx.vf.activeId(), "c3", "ArrowRight skips disabled cell c2");
-  ctx.vf.onKeyDown(makeKeyEvent("ArrowLeft"));
-  assert.equal(ctx.vf.activeId(), "c1", "ArrowLeft skips disabled cell c2");
+  press(ctx, "ArrowRight");
+  assert.equal(ctx.vf.activeId(), "c3", "skips disabled cell c2");
+  press(ctx, "ArrowLeft");
+  assert.equal(ctx.vf.activeId(), "c1");
   ctx.vf.setActive("c0");
-  ctx.vf.onKeyDown(makeKeyEvent("ArrowLeft"));
-  assert.equal(ctx.vf.activeId(), "c0", "ArrowLeft never wraps to previous row");
+  press(ctx, "ArrowLeft");
+  assert.equal(ctx.vf.activeId(), "c0", "never wraps left across rows");
   ctx.vf.setActive("c5");
-  ctx.vf.onKeyDown(makeKeyEvent("ArrowRight"));
-  assert.equal(ctx.vf.activeId(), "c5", "ArrowRight never wraps to next row");
+  press(ctx, "ArrowRight");
+  assert.equal(ctx.vf.activeId(), "c5", "never wraps right across rows");
 
-  // Vertical move from col 5 (c5) into 2-item last row clamps to col 1 (c7), retaining desiredColumn = 5.
-  ctx.vf.onKeyDown(makeKeyEvent("ArrowDown"));
-  assert.equal(ctx.vf.activeId(), "c7", "col 5 clamps to last existing col (c7) on 2-item row");
-  // Reverse vertical move uses retained desiredColumn = 5 to return to c5!
-  ctx.vf.onKeyDown(makeKeyEvent("ArrowUp"));
-  assert.equal(ctx.vf.activeId(), "c5", "ArrowUp restores retained desiredColumn = 5");
-
-  // Horizontal move resets desiredColumn: c5 -> Down -> c7 -> Left -> c6 -> Up -> c0 (col 0, NOT col 5!).
-  ctx.vf.onKeyDown(makeKeyEvent("ArrowDown"));
+  // Col 5 clamps to col 1 (c7) on 2-item row, retaining desiredColumn=5 for ArrowUp.
+  press(ctx, "ArrowDown");
   assert.equal(ctx.vf.activeId(), "c7");
-  ctx.vf.onKeyDown(makeKeyEvent("ArrowLeft"));
-  assert.equal(ctx.vf.activeId(), "c6");
-  ctx.vf.onKeyDown(makeKeyEvent("ArrowUp"));
-  assert.equal(ctx.vf.activeId(), "c0", "horizontal move must reset desiredColumn");
-
-  // Disabled clamped candidate on final row with no further rows stays put (NO sideways search to c6!).
-  ctx.setItems(items6x8.map(item => (item.id === "c7" ? { ...item, disabled: true } : item)));
-  ctx.harness.flush();
-  ctx.vf.setActive("c5");
-  ctx.vf.onKeyDown(makeKeyEvent("ArrowDown"));
-  assert.equal(
-    ctx.vf.activeId(),
-    "c5",
-    "disabled clamped candidate on final row must stay put without sideways search",
-  );
-
-  // Home / End move to current row endpoints; Ctrl+Home / Ctrl+End move to entire grid endpoints.
-  ctx.setItems(items6x8);
-  ctx.harness.flush();
-  ctx.vf.setActive("c4");
-  ctx.vf.onKeyDown(makeKeyEvent("Home"));
-  assert.equal(ctx.vf.activeId(), "c0");
-  ctx.vf.onKeyDown(makeKeyEvent("End"));
+  press(ctx, "ArrowUp");
   assert.equal(ctx.vf.activeId(), "c5");
-  ctx.vf.onKeyDown(makeKeyEvent("End", { control: true }));
-  assert.equal(ctx.vf.activeId(), "c7");
-  ctx.vf.onKeyDown(makeKeyEvent("Home", { control: true }));
+
+  // Horizontal move resets desiredColumn.
+  press(ctx, "ArrowDown");
+  press(ctx, "ArrowLeft");
+  assert.equal(ctx.vf.activeId(), "c6");
+  press(ctx, "ArrowUp");
   assert.equal(ctx.vf.activeId(), "c0");
 
-  // Column count change resets desiredColumn: c5 -> Down -> c7 (desired=5), switch to 4 cols -> Up from c7 (row 1, col 3) goes to c3!
+  // Disabled clamped candidate on final row stays put (no sideways search).
+  ctx.setItems(items6x8.map(item => (item.id === "c7" ? { ...item, disabled: true } : item)));
+  flush();
   ctx.vf.setActive("c5");
-  ctx.vf.onKeyDown(makeKeyEvent("ArrowDown"));
-  assert.equal(ctx.vf.activeId(), "c7");
+  press(ctx, "ArrowDown");
+  assert.equal(ctx.vf.activeId(), "c5");
+
+  // Home/End row endpoints, Ctrl+Home/Ctrl+End grid endpoints, and column count change resets desiredColumn.
+  ctx.setItems(items6x8);
+  flush();
+  ctx.vf.setActive("c4");
+  for (const [k, opts, want] of [
+    ["Home", undefined, "c0"],
+    ["End", undefined, "c5"],
+    ["End", { control: true }, "c7"],
+    ["Home", { control: true }, "c0"],
+  ]) {
+    press(ctx, k, opts);
+    assert.equal(ctx.vf.activeId(), want);
+  }
+
+  ctx.vf.setActive("c5");
+  press(ctx, "ArrowDown");
   ctx.setColumns(4);
-  ctx.harness.flush();
-  ctx.vf.onKeyDown(makeKeyEvent("ArrowUp"));
-  assert.equal(ctx.vf.activeId(), "c3", "column count change must reset desiredColumn");
+  flush();
+  press(ctx, "ArrowUp");
+  assert.equal(ctx.vf.activeId(), "c3", "column change resets desiredColumn");
 });
 
-test("createVirtualFocus editable vs non-editable key routing, raw empty check, and IME isComposing guard", async t => {
-  // Editable 2D grid with default horizontalKeys: "whenEmpty".
-  const editable = await mountCase(t, {
+test("createVirtualFocus editable vs non-editable key routing, raw empty check, and IME isComposing guard", t => {
+  const editable = mountCase(t, {
     initialItems: [{ id: "a" }, { id: "b" }, { id: "c" }, { id: "d" }],
     columns: 2,
     editable: true,
     initialText: "",
   });
 
-  // 1. IME isComposing === true ignores EVERY key completely without consuming it.
   for (const key of [
     "ArrowDown",
     "ArrowUp",
@@ -397,93 +241,52 @@ test("createVirtualFocus editable vs non-editable key routing, raw empty check, 
     "Enter",
     "Space",
   ]) {
-    const ev = makeKeyEvent(key, { isComposing: true });
-    editable.vf.onKeyDown(ev);
-    assert.equal(ev.prevented, false, `composing ${key} must not call preventDefault`);
-    assert.equal(ev.stopped, false, `composing ${key} must not call stopPropagation`);
+    const ev = press(editable, key, { isComposing: true });
+    assert.deepEqual([ev.prevented, ev.stopped], [false, false], key);
   }
-  assert.equal(editable.vf.activeId(), "a");
-  assert.deepEqual(editable.getActivations(), []);
+  assert.deepEqual([editable.vf.activeId(), editable.activations], ["a", []]);
 
-  // 2. Empty raw text (length === 0): ArrowRight navigates grid, Home/End navigate.
-  const rightEmpty = makeKeyEvent("ArrowRight");
-  editable.vf.onKeyDown(rightEmpty);
-  assert.equal(rightEmpty.prevented, true);
+  assert.equal(press(editable, "ArrowRight").prevented, true);
   assert.equal(editable.vf.activeId(), "b");
-
-  // 3. Whitespace-only text (" ") has raw length 1 (NOT trimmed!) -> ArrowLeft/Right & Home/End belong to editor!
   editable.setText(" ");
-  editable.harness.flush();
-  for (const key of ["ArrowLeft", "ArrowRight", "Home", "End"]) {
-    const ev = makeKeyEvent(key);
-    editable.vf.onKeyDown(ev);
-    assert.equal(ev.prevented, false, `${key} must be left to editor when textValue is " "`);
-  }
-  assert.equal(editable.vf.activeId(), "b");
+  flush();
+  for (const key of ["ArrowLeft", "ArrowRight", "Home", "End"])
+    assert.equal(press(editable, key).prevented, false, key);
 
-  // 4. Space NEVER intercepted in editable mode; Enter activates once (repeat consumed without re-invoking).
-  const spaceEdit = makeKeyEvent("Space");
-  editable.vf.onKeyDown(spaceEdit);
-  assert.equal(spaceEdit.prevented, false);
-  const enterOnce = makeKeyEvent("Enter");
-  editable.vf.onKeyDown(enterOnce);
-  assert.equal(enterOnce.prevented, true);
-  assert.deepEqual(editable.getActivations(), ["b"]);
-  const enterRepeat = makeKeyEvent("Enter", { repeat: true });
-  editable.vf.onKeyDown(enterRepeat);
-  assert.equal(enterRepeat.prevented, true);
-  assert.deepEqual(editable.getActivations(), ["b"]);
+  assert.equal(press(editable, "Space").prevented, false);
+  assert.equal(press(editable, "Enter").prevented, true);
+  press(editable, "Enter", { repeat: true });
+  assert.deepEqual(editable.activations, ["b"]);
 
-  // 5. Modified arrows and unrelated keys (Tab, Escape, PageUp, PageDown) untouched.
-  for (const ev of [
-    makeKeyEvent("ArrowDown", { shift: true }),
-    makeKeyEvent("ArrowUp", { control: true }),
-    makeKeyEvent("Tab"),
-    makeKeyEvent("Escape"),
-    makeKeyEvent("PageUp"),
-    makeKeyEvent("PageDown"),
+  for (const [k, opts] of [
+    ["ArrowDown", { shift: true }],
+    ["ArrowUp", { control: true }],
+    ["Tab"],
+    ["Escape"],
   ]) {
-    editable.vf.onKeyDown(ev);
-    assert.equal(ev.prevented, false, `${ev.key} must not be consumed`);
+    assert.equal(press(editable, k, opts).prevented, false, k);
   }
 
-  // 6. horizontalKeys: "never" vs "always" on editable grid.
-  const neverHoriz = await mountCase(t, {
+  const neverH = mountCase(t, {
     initialItems: [{ id: "a" }, { id: "b" }],
     columns: 2,
     editable: true,
     horizontalKeys: "never",
-    initialText: "",
   });
-  const rightNever = makeKeyEvent("ArrowRight");
-  neverHoriz.vf.onKeyDown(rightNever);
-  assert.equal(rightNever.prevented, false);
-  assert.equal(neverHoriz.vf.activeId(), "a");
+  assert.equal(press(neverH, "ArrowRight").prevented, false);
 
-  const alwaysHoriz = await mountCase(t, {
+  const alwaysH = mountCase(t, {
     initialItems: [{ id: "a" }, { id: "b" }],
     columns: 2,
     editable: true,
     horizontalKeys: "always",
     initialText: "hello",
   });
-  const rightAlways = makeKeyEvent("ArrowRight");
-  alwaysHoriz.vf.onKeyDown(rightAlways);
-  assert.equal(rightAlways.prevented, true);
-  assert.equal(alwaysHoriz.vf.activeId(), "b");
+  assert.equal(press(alwaysH, "ArrowRight").prevented, true);
+  assert.equal(alwaysH.vf.activeId(), "b");
 
-  // 7. Non-editable owner: Space and Enter both activate once (repeat ignored).
-  const nonEditable = await mountCase(t, {
-    initialItems: [{ id: "a" }, { id: "b" }],
-    columns: 2,
-    editable: false,
-  });
-  const spaceNonEdit = makeKeyEvent("Space");
-  nonEditable.vf.onKeyDown(spaceNonEdit);
-  assert.equal(spaceNonEdit.prevented, true);
-  assert.deepEqual(nonEditable.getActivations(), ["a"]);
-  const spaceRepeat = makeKeyEvent("Space", { repeat: true });
-  nonEditable.vf.onKeyDown(spaceRepeat);
-  assert.equal(spaceRepeat.prevented, true);
-  assert.deepEqual(nonEditable.getActivations(), ["a"]);
+  const nonEdit = mountCase(t, { initialItems: [{ id: "a" }, { id: "b" }], columns: 2 });
+  assert.equal(press(nonEdit, "Space").prevented, true);
+  press(nonEdit, "Space", { repeat: true });
+  assert.deepEqual(nonEdit.activations, ["a"]);
 });

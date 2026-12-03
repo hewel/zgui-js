@@ -26,21 +26,17 @@ async function publisher(t) {
   const appDirectory = await mkdtemp(path.join(tmpdir(), "zgui-manifest-policy-"));
   t.after(() => rm(appDirectory, { recursive: true, force: true }));
   const src = path.join(appDirectory, "src");
-  const packageFile = path.join(appDirectory, "package.json");
-  const overlayFile = path.join(appDirectory, "overlay.json");
+  const [packageFile, overlayFile] = [
+    path.join(appDirectory, "package.json"),
+    path.join(appDirectory, "overlay.json"),
+  ];
   await mkdir(src);
   const entry = path.join(src, "main.tsx");
   await writeFile(
     entry,
-    `import { renderApp, type NativeNode } from "@hewel/zgui";
-export const hostApiVersion = 1;
-export function mount(root: NativeNode) { return renderApp(() => <text>Policy</text>, root); }
-`,
+    'import { renderApp, type NativeNode } from "@hewel/zgui";\nexport const hostApiVersion = 1;\nexport const mount = (root: NativeNode) => renderApp(() => <text>Policy</text>, root);\n',
   );
-  await writeFile(
-    path.join(src, "worker.ts"),
-    "export function run(value: unknown) { return value; }\n",
-  );
+  await writeFile(path.join(src, "worker.ts"), "export const run = (v: unknown) => v;\n");
   const compiled = await bundle(entry, { appDirectory });
   return async (zgui, { extraCapabilities, overlay } = {}) => {
     await writeFile(packageFile, JSON.stringify({ zgui }));
@@ -55,15 +51,16 @@ export function mount(root: NativeNode) { return renderApp(() => <text>Policy</t
   };
 }
 
-test("manifest text and worker declarations agree with package schema boundaries", async t => {
+test("manifest text, worker declarations, and bytecode formats agree with package schema boundaries", async t => {
   const publish = await publisher(t);
+  for (const { value, valid } of cases.bytecodeFormats)
+    checkSchema(value, props.bytecodeFormat, valid);
   for (const { value, valid } of cases.manifestText) {
     checkSchema(value, props.id, valid);
     checkSchema(value, props.window.properties.title, valid);
     if (valid) {
-      const manifest = await publish({ id: value, window: { title: value } });
-      assert.equal(manifest.id, value);
-      assert.equal(manifest.window.title, value);
+      const m = await publish({ id: value, window: { title: value } });
+      assert.deepEqual([m.id, m.window.title], [value, value]);
     } else {
       await assert.rejects(publish({ id: value }), /zgui.id.*trimmed/, JSON.stringify(value));
       await assert.rejects(
@@ -75,27 +72,20 @@ test("manifest text and worker declarations agree with package schema boundaries
   }
   for (const { value, valid } of cases.workerNames) {
     checkSchema(worker(value), props.workers.items, valid);
-    const publication = publish({ workers: { [value]: "src/worker.ts" } });
-    if (valid) assert.deepEqual((await publication).workers, [worker(value)]);
-    else await assert.rejects(publication, /Invalid compute worker name/, JSON.stringify(value));
+    const pub = publish({ workers: { [value]: "src/worker.ts" } });
+    if (valid) assert.deepEqual((await pub).workers, [worker(value)]);
+    else await assert.rejects(pub, /Invalid compute worker name/, JSON.stringify(value));
   }
   for (const { value, valid } of cases.workerCounts) {
     const names = Array.from({ length: value }, (_, i) => `Worker${String(i).padStart(2, "0")}`);
     checkSchema(names.map(worker), props.workers, valid);
-    const publication = publish({
-      workers: Object.fromEntries(names.map(name => [name, "src/worker.ts"])),
-    });
-    if (valid) assert.deepEqual((await publication).workers, names.map(worker));
-    else await assert.rejects(publication, /maximum of 32 workers/);
+    const pub = publish({ workers: Object.fromEntries(names.map(n => [n, "src/worker.ts"])) });
+    if (valid) assert.deepEqual((await pub).workers, names.map(worker));
+    else await assert.rejects(pub, /maximum of 32 workers/);
   }
 });
 
-test("package schema accepts only the versioned QuickJS bytecode format", () => {
-  for (const { value, valid } of cases.bytecodeFormats)
-    checkSchema(value, props.bytecodeFormat, valid);
-});
-
-test("host paths and file grants agree with the canonical package schema", async t => {
+test("host paths, filesystem ceilings, system file grants, and descriptor handoff enforce base-only policy", async t => {
   const publish = await publisher(t);
   for (const field of ["imagePrefixes", "unixSockets"]) {
     for (const { value, valid } of cases.hostPaths) {
@@ -115,42 +105,39 @@ test("host paths and file grants agree with the canonical package schema", async
         /directories contains invalid entries/,
       );
   }
-});
 
-test("filesystem grant ceilings survive sealing and cannot be widened by overlays", async t => {
-  const publish = await publisher(t);
-  const base = { files: { readOnlyGrants: true, allowBookmarks: false } };
-  const overlay = { files: { readOnlyGrants: false, allowBookmarks: true } };
-  const { capabilities } = await publish({ capabilities: base }, { overlay });
-  assert.deepEqual(capabilities, base);
-  checkSchema(capabilities, props.capabilities);
-  assert.equal((await publish({ capabilities: overlay })).capabilities, undefined);
-  const invalid = { files: { readOnlyGrants: "false" } };
-  checkSchema(invalid, props.capabilities, false);
-  await assert.rejects(publish({ capabilities: invalid }), /readOnlyGrants must be a boolean/);
-});
+  // Filesystem ceilings cannot be widened by overlays.
+  const baseCeiling = { files: { readOnlyGrants: true, allowBookmarks: false } };
+  const wideOverlay = { files: { readOnlyGrants: false, allowBookmarks: true } };
+  const sealedCeiling = (await publish({ capabilities: baseCeiling }, { overlay: wideOverlay }))
+    .capabilities;
+  assert.deepEqual(sealedCeiling, baseCeiling);
+  checkSchema(sealedCeiling, props.capabilities);
+  assert.equal((await publish({ capabilities: wideOverlay })).capabilities, undefined);
+  checkSchema({ files: { readOnlyGrants: "false" } }, props.capabilities, false);
+  await assert.rejects(
+    publish({ capabilities: { files: { readOnlyGrants: "false" } } }),
+    /readOnlyGrants must be a boolean/,
+  );
 
-test("system file grants seal separately from workspace grants", async t => {
-  const publish = await publisher(t);
-  const base = {
+  // System files seal separately from workspace files and reject duplicates/invalid keys.
+  const sysBase = {
     files: { directories: [{ path: "$HOME", mode: "read" }] },
     systemFiles: { read: true, directories: [{ path: "$HOME", mode: "read" }] },
   };
-  const { capabilities } = await publish(
-    { capabilities: base },
-    {
-      extraCapabilities: { systemFiles: { write: true, trash: false } },
-      overlay: { systemFiles: { directories: [{ path: "$HOME", mode: "readwrite" }] } },
-    },
-  );
-  checkSchema(capabilities, props.capabilities);
-  assert.deepEqual(capabilities, {
-    files: base.files,
-    systemFiles: {
-      read: true,
-      write: true,
-      directories: [{ path: "$HOME", mode: "readwrite" }],
-    },
+  const sysSealed = (
+    await publish(
+      { capabilities: sysBase },
+      {
+        extraCapabilities: { systemFiles: { write: true, trash: false } },
+        overlay: { systemFiles: { directories: [{ path: "$HOME", mode: "readwrite" }] } },
+      },
+    )
+  ).capabilities;
+  checkSchema(sysSealed, props.capabilities);
+  assert.deepEqual(sysSealed, {
+    files: sysBase.files,
+    systemFiles: { read: true, write: true, directories: [{ path: "$HOME", mode: "readwrite" }] },
   });
   for (const systemFiles of [
     { follow: true },
@@ -162,7 +149,7 @@ test("system file grants seal separately from workspace grants", async t => {
   }
   await assert.rejects(
     publish(
-      { capabilities: base },
+      { capabilities: sysBase },
       {
         overlay: {
           systemFiles: {
@@ -176,11 +163,9 @@ test("system file grants seal separately from workspace grants", async t => {
     ),
     /duplicate path/,
   );
-});
 
-test("descriptor handoff is a base-only subset of the normal endpoint declarations", async t => {
-  const publish = await publisher(t);
-  const base = {
+  // Descriptor handoff is a base-only subset of normal endpoint declarations.
+  const handoffBase = {
     unixSockets: ["$XDG_RUNTIME_DIR/peer.sock", "/tmp/plain.sock"],
     namedSockets: ["media", "plain"],
     commands: ["/usr/bin/cat", "echo"],
@@ -190,9 +175,11 @@ test("descriptor handoff is a base-only subset of the normal endpoint declaratio
       commands: ["/usr/bin/cat"],
     },
   };
-  const { capabilities } = await publish({ capabilities: base }, { extraCapabilities: base });
-  checkSchema(capabilities, props.capabilities);
-  assert.deepEqual(capabilities.descriptorHandoff, base.descriptorHandoff);
+  const handoffSealed = (
+    await publish({ capabilities: handoffBase }, { extraCapabilities: handoffBase })
+  ).capabilities;
+  checkSchema(handoffSealed, props.capabilities);
+  assert.deepEqual(handoffSealed.descriptorHandoff, handoffBase.descriptorHandoff);
   for (const descriptorHandoff of [
     { unixSockets: ["/tmp//bad"] },
     { commands: ["./relative"] },
@@ -201,17 +188,17 @@ test("descriptor handoff is a base-only subset of the normal endpoint declaratio
   ]) {
     checkSchema(descriptorHandoff, caps.descriptorHandoff, false);
     await assert.rejects(
-      publish({ capabilities: { ...base, descriptorHandoff } }),
+      publish({ capabilities: { ...handoffBase, descriptorHandoff } }),
       /descriptorHandoff/,
     );
   }
   await assert.rejects(
-    publish({ capabilities: { ...base, namedSockets: [] } }),
+    publish({ capabilities: { ...handoffBase, namedSockets: [] } }),
     /must also be declared/,
   );
   await assert.rejects(
     publish(
-      { capabilities: base },
+      { capabilities: handoffBase },
       { overlay: { namedSockets: ["plain"], descriptorHandoff: { namedSockets: ["plain"] } } },
     ),
     /overlays cannot grant/,
@@ -222,7 +209,6 @@ test("network policy canonicalizes origins and requires independent opt-ins per 
   const publish = await publisher(t);
   for (const { value, expected, error, schemaRejects } of cases.network) {
     if (error) {
-      // The schema checks syntax; it cannot classify private hosts or scope a policy opt-in.
       checkSchema(value, caps.network, !schemaRejects);
       await assert.rejects(
         publish({ capabilities: { network: value } }),
@@ -235,26 +221,61 @@ test("network policy canonicalizes origins and requires independent opt-ins per 
       checkSchema(capabilities.network, caps.network);
     }
   }
+
+  const wss = await publish({
+    capabilities: {
+      network: { origins: ["HTTPS://API.Example.COM:443", "wss://Stream.Example.com:8443"] },
+    },
+  });
+  assert.deepEqual(wss.capabilities.network, {
+    origins: ["https://api.example.com", "wss://stream.example.com:8443"],
+  });
+
+  const optIn = {
+    origins: ["http://127.0.0.1:8080", "ws://127.0.0.1:8080"],
+    allowInsecureHttp: true,
+    allowPrivateNetworks: true,
+  };
+  assert.deepEqual(
+    (await publish({ capabilities: { network: optIn } })).capabilities.network,
+    optIn,
+  );
+
+  for (const [label, network, pattern] of [
+    ["trailing-slash", { origins: ["https://api.example.com/"] }, /path/i],
+    ["insecure-ws", { origins: ["ws://api.example.com"] }, /allowInsecureHttp/i],
+    [
+      "rule-insecure",
+      { originRules: [{ origin: "http://public.example.com" }] },
+      /allowInsecureHttp/i,
+    ],
+    [
+      "rule-private",
+      { originRules: [{ origin: "https://127.0.0.1:8443" }] },
+      /allowPrivateNetworks/i,
+    ],
+  ]) {
+    await assert.rejects(publish({ capabilities: { network } }), pattern, label);
+  }
 });
 
-test("build-time overlays can grant shell surfaces but cannot grant session lock", async t => {
+test("overlays, singleInstance, namedImagePrefixes, resourceProfile, and full manifest schema agree", async t => {
+  assert.ok("resourceProfile" in props && !("resourceProfile" in caps));
+  for (const key of ["clipboard", "sqlite", "files", "systemFiles", "network", "singleInstance"])
+    assert.ok(key in caps, key);
+  assert.ok("originRules" in caps.network.properties);
+
   const publish = await publisher(t);
   for (const { base, extra, file, expected, error } of cases.overlays) {
-    const publication = publish(
-      { capabilities: base },
-      { extraCapabilities: extra, overlay: file },
-    );
-    if (error) await assert.rejects(publication, err => err.message.includes(error));
+    const pub = publish({ capabilities: base }, { extraCapabilities: extra, overlay: file });
+    if (error) await assert.rejects(pub, err => err.message.includes(error));
     else {
-      const { capabilities } = await publication;
+      const { capabilities } = await pub;
       assert.deepEqual(capabilities, expected);
       checkSchema(capabilities, props.capabilities);
     }
   }
-});
 
-test("single-instance launch policy comes from the base package and omits false", async t => {
-  const publish = await publisher(t);
   assert.equal(
     (await publish({ capabilities: { singleInstance: false } })).capabilities,
     undefined,
@@ -275,7 +296,125 @@ test("single-instance launch policy comes from the base package and omits false"
   for (const overlay of [
     { extraCapabilities: { singleInstance: true } },
     { overlay: { singleInstance: true } },
-  ]) {
+  ])
     await assert.rejects(publish({}, overlay), /singleInstance: true may only be declared in base/);
+
+  const baseZgui = {
+    id: "dev.test.schema-parity",
+    window: {
+      title: "Parity",
+      width: 640,
+      height: 480,
+      minWidth: 320,
+      minHeight: 240,
+      resizable: false,
+    },
+    capabilities: {
+      shellSurfaces: true,
+      controlChannel: true,
+      singleInstance: true,
+      namedImagePrefixes: ["Wallpapers", "thumb-cache_2"],
+      clipboard: { read: true },
+      sqlite: { databases: ["app_state"] },
+      files: { directories: [{ path: "$XDG_DOCUMENTS_DIR/notes", mode: "readwrite" }] },
+      systemFiles: { read: true, directories: [{ path: "/", mode: "read" }] },
+      network: {
+        originRules: [
+          { origin: "https://api.example.com" },
+          { origin: "http://127.0.0.1:8080", allowInsecureHttp: true, allowPrivateNetworks: true },
+        ],
+      },
+    },
+  };
+  const manifest = await publish(baseZgui);
+  validateAgainstSchema(manifest, schema, schema);
+  assert.deepEqual(
+    [
+      manifest.capabilities?.singleInstance,
+      manifest.capabilities?.namedImagePrefixes,
+      manifest.resourceProfile,
+    ],
+    [true, ["Wallpapers", "thumb-cache_2"], undefined],
+  );
+
+  const overlay = await publish(baseZgui, {
+    extraCapabilities: { namedImagePrefixes: ["icons", "Wallpapers"] },
+  });
+  assert.deepEqual(overlay.capabilities?.namedImagePrefixes, [
+    "Wallpapers",
+    "icons",
+    "thumb-cache_2",
+  ]);
+  assert.notEqual(overlay.buildId, manifest.buildId);
+  await assert.rejects(
+    publish(baseZgui, { extraCapabilities: { namedImagePrefixes: ["overlay", "overlay"] } }),
+    /extraCapabilities\.namedImagePrefixes contains duplicates/,
+  );
+  const emptyPrefixes = await publish({
+    ...baseZgui,
+    capabilities: { ...baseZgui.capabilities, namedImagePrefixes: [] },
+  });
+  assert.equal(Object.hasOwn(emptyPrefixes.capabilities, "namedImagePrefixes"), false);
+
+  for (const entries of [["a", "a"], ["2invalid"], ["invalid\n"], ["a".repeat(65)]]) {
+    await assert.rejects(
+      publish({
+        ...baseZgui,
+        capabilities: { ...baseZgui.capabilities, namedImagePrefixes: entries },
+      }),
+      /namedImagePrefixes/,
+    );
+    assert.throws(
+      () => validateAgainstSchema(entries, caps.namedImagePrefixes, schema),
+      /expected uniqueItems|failed pattern/,
+    );
   }
+  assert.throws(
+    () =>
+      validateAgainstSchema({ namedImagePrefixes: ["Wallpapers"] }, caps.descriptorHandoff, schema),
+    /unexpected property namedImagePrefixes/,
+  );
+
+  const explicitStandard = await publish({ ...baseZgui, resourceProfile: "standard" });
+  assert.deepEqual(
+    [explicitStandard.resourceProfile, explicitStandard.buildId],
+    [undefined, manifest.buildId],
+  );
+  const extended = await publish({ ...baseZgui, resourceProfile: "extended" });
+  validateAgainstSchema(extended, schema, schema);
+  assert.equal(extended.resourceProfile, "extended");
+  assert.notEqual(extended.buildId, manifest.buildId);
+  await assert.rejects(
+    publish({ ...baseZgui, resourceProfile: "turbo" }),
+    /zgui\.resourceProfile must be "standard" or "extended"/,
+  );
+
+  assert.throws(
+    () =>
+      validateAgainstSchema(
+        {
+          ...manifest,
+          capabilities: {
+            files: { directories: [{ path: "$WAYLAND_DISPLAY/escape", mode: "read" }] },
+          },
+        },
+        schema,
+        schema,
+      ),
+    /failed pattern|did not match anyOf/,
+  );
+  assert.throws(
+    () =>
+      validateAgainstSchema(
+        {
+          ...manifest,
+          capabilities: {
+            network: { originRules: [{ origin: "https://api.example.com", extraFlag: true }] },
+          },
+        },
+        schema,
+        schema,
+      ),
+    /unexpected property extraFlag/,
+  );
 });

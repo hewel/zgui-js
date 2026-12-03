@@ -348,13 +348,17 @@ mod tests {
         let k2 = compute_cache_key(abi, "m2", "s2", "g2");
         let k3 = compute_cache_key(abi, "m3", "s3", "g3");
 
+        let set_age = |path: &Path, secs_ago: u64| {
+            let t = SystemTime::now() - std::time::Duration::from_secs(secs_ago);
+            OpenOptions::new().write(true).open(path).unwrap().set_modified(t).unwrap();
+        };
+
         cache.put(abi, &k1, &payload);
-        std::thread::sleep(std::time::Duration::from_millis(20));
         cache.put(abi, &k2, &payload);
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        // Touch k1 so k2 becomes the LRU victim.
+        set_age(&cache.entry_path(&k1), 30);
+        set_age(&cache.entry_path(&k2), 20);
+        // Touch k1 via get() so its mtime refreshes to now and k2 becomes the LRU victim.
         assert!(cache.get(abi, &k1).is_some());
-        std::thread::sleep(std::time::Duration::from_millis(20));
         cache.put(abi, &k3, &payload);
 
         assert!(cache.entry_path(&k1).exists(), "recently accessed k1 must survive");

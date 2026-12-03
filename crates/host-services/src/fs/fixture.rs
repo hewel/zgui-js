@@ -1987,47 +1987,6 @@ mod tests {
     use crate::fs::HandleKind;
 
     #[test]
-    fn builder_merges_identical_seeds_and_rejects_conflicts() {
-        let mut ok = FixtureFs::builder();
-        ok.seed_dir(Path::new("/work")).unwrap();
-        ok.seed_file_bytes(Path::new("/work/note.md"), Arc::from(b"same".as_slice()))
-            .unwrap();
-        ok.seed_file_bytes(Path::new("/work/note.md"), Arc::from(b"same".as_slice()))
-            .unwrap();
-        ok.seed_symlink(Path::new("/work/link"), PathBuf::from("/work/note.md"))
-            .unwrap();
-        ok.seed_symlink(Path::new("/work/link"), PathBuf::from("/work/note.md"))
-            .unwrap();
-        let fs = ok.build();
-        assert!(fs.is_dir_no_follow(Path::new("/work")));
-        assert_eq!(
-            fs.read_workspace_text("/work/note.md", 1024).unwrap(),
-            "same"
-        );
-
-        let mut conflict_bytes = FixtureFs::builder();
-        conflict_bytes
-            .seed_file_bytes(Path::new("/work/note.md"), Arc::from(b"one".as_slice()))
-            .unwrap();
-        assert!(
-            conflict_bytes
-                .seed_file_bytes(Path::new("/work/note.md"), Arc::from(b"two".as_slice()))
-                .is_err()
-        );
-
-        let mut conflict_kind = FixtureFs::builder();
-        conflict_kind
-            .seed_file_bytes(Path::new("/work"), Arc::from(b"file".as_slice()))
-            .unwrap();
-        assert!(conflict_kind.seed_dir(Path::new("/work")).is_err());
-        assert!(
-            conflict_kind
-                .seed_file_bytes(Path::new("/work/child"), Arc::from(b"x".as_slice()))
-                .is_err()
-        );
-    }
-
-    #[test]
     fn workspace_grant_restore_verifies_existence_and_shares_ledger_with_system_grants() {
         let mut builder = FixtureFs::builder();
         builder

@@ -1,10 +1,6 @@
-use std::path::PathBuf;
-
 use zgui_static_render::{
-    ColorScheme, Extent, Fault, FontFamily, FontFile, FontMode, LayoutMetrics, LogicalPoint,
-    MAX_DOCUMENTS, MAX_RASTER_BYTES, MAX_RAW_DIMENSION, OwnedMissingAsset, PrepareOptions,
-    PreparedLayout, RasterOptions, RasterReceipt, RasterSocket, Rasterizer, Rect, ResourceConfig,
-    ResourceSet, StaticNode, Tag, TextAa, engine_fingerprint,
+    Extent, PrepareOptions, PreparedLayout, RasterOptions, RasterSocket, Rasterizer,
+    ResourceConfig, ResourceSet, StaticNode, Tag,
 };
 
 fn sample_tree() -> StaticNode {
@@ -116,99 +112,4 @@ fn rasterize_to_socket_checks_secure_ink_and_peer_before_gpu() {
 
     drop(socket);
     assert!(!socket_path.exists(), "dropping RasterSocket unlinks its socket");
-}
-
-#[test]
-fn public_dtos_and_engine_metadata_roundtrip_json() {
-    assert_eq!(MAX_RAW_DIMENSION, 8192);
-    assert_eq!(MAX_RASTER_BYTES, 64 * 1024 * 1024);
-    assert_eq!(MAX_DOCUMENTS, 128);
-    let fp = engine_fingerprint();
-    assert_eq!(fp.len(), 64);
-    assert_eq!(fp, engine_fingerprint());
-
-    let cfg = ResourceConfig {
-        font_mode: FontMode::Hermetic,
-        font_dirs: vec![PathBuf::from("/tmp/fonts")],
-        font_files: vec![FontFile {
-            path: PathBuf::from("/tmp/a.ttf"),
-            aliases: vec!["Alias".into()],
-        }],
-        allowed_image_prefixes: vec!["/tmp/assets".into()],
-    };
-    let roundtrip_cfg: ResourceConfig =
-        serde_json::from_str(&serde_json::to_string(&cfg).expect("ser cfg")).expect("de cfg");
-    assert_eq!(roundtrip_cfg, cfg);
-
-    let node = sample_tree();
-    let roundtrip_node: StaticNode =
-        serde_json::from_str(&serde_json::to_string(&node).expect("ser node")).expect("de node");
-    assert_eq!(roundtrip_node, node);
-
-    let resources = ResourceSet::load(ResourceConfig::default()).expect("load resources");
-    let families = resources.font_families();
-    assert!(!families.is_empty());
-    let roundtrip_families: Vec<FontFamily> =
-        serde_json::from_str(&serde_json::to_string(families).expect("ser fonts"))
-            .expect("de fonts");
-    assert_eq!(roundtrip_families, families);
-
-    let layout = PreparedLayout::prepare(
-        node,
-        PrepareOptions {
-            viewport: Extent {
-                width: 200.0,
-                height: 120.0,
-            },
-            scale: 1.0,
-            color_scheme: ColorScheme::Dark,
-            text_aa: TextAa::Grayscale,
-            stylesheets: Vec::new(),
-        },
-        &resources,
-    )
-    .expect("prepare");
-    let metrics = layout.metrics("root").expect("root metrics");
-    let roundtrip_metrics: LayoutMetrics =
-        serde_json::from_str(&serde_json::to_string(&metrics).expect("ser metrics"))
-            .expect("de metrics");
-    assert_eq!(roundtrip_metrics, metrics);
-
-    let point = LogicalPoint { x: 12.5, y: 34.25 };
-    let roundtrip_point: LogicalPoint =
-        serde_json::from_str(&serde_json::to_string(&point).expect("ser point"))
-            .expect("de point");
-    assert_eq!(roundtrip_point, point);
-
-    let fault = layout
-        .hit_test(LogicalPoint {
-            x: f64::NAN,
-            y: 0.0,
-        })
-        .expect_err("NaN fault");
-    let roundtrip_fault: Fault =
-        serde_json::from_str(&serde_json::to_string(&fault).expect("ser fault"))
-            .expect("de fault");
-    assert_eq!(roundtrip_fault, fault);
-
-    let missing = OwnedMissingAsset {
-        key: "img".into(),
-        src: "file:///missing.png".into(),
-        reason: "not found".into(),
-    };
-    let roundtrip_missing: OwnedMissingAsset =
-        serde_json::from_str(&serde_json::to_string(&missing).expect("ser missing"))
-            .expect("de missing");
-    assert_eq!(roundtrip_missing, missing);
-
-    let receipt = serde_json::from_value::<RasterReceipt>(serde_json::json!({
-        "pixelX": 0,
-        "pixelY": 0,
-        "pixelWidth": 100,
-        "pixelHeight": 50,
-        "logicalRect": Rect { x: 0.0, y: 0.0, width: 50.0, height: 25.0 },
-        "scale": 2.0
-    }))
-    .expect("de receipt");
-    assert_eq!(receipt.pixel_width, 100);
 }

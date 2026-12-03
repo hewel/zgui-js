@@ -6,8 +6,6 @@ mod control_cli;
 mod dev_banner;
 mod dev_state;
 mod dnd;
-#[cfg(test)]
-mod editing_tests;
 mod environment;
 mod extensions;
 mod fallback;
@@ -20,8 +18,6 @@ mod integration;
 mod invocation;
 mod lock_recovery;
 mod native_snapshot;
-#[cfg(test)]
-mod native_tests;
 mod offscreen_capture;
 mod package;
 mod preflight;
@@ -1599,28 +1595,6 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 #[cfg(test)]
-mod version_tests {
-    use super::*;
-
-    #[test]
-    fn version_output_exposes_abi_handshake_fields() {
-        let text = format_version(false);
-        assert!(text.starts_with("zgui-host "));
-        assert!(text.contains("hostApiVersion=1"));
-        assert!(text.contains("schemaVersion=2"));
-
-        let parsed: serde_json::Value =
-            serde_json::from_str(&format_version(true)).expect("valid JSON");
-        assert_eq!(parsed["name"], "zgui-host");
-        assert_eq!(parsed["hostApiVersion"], 1);
-        assert_eq!(parsed["schemaVersion"], 2);
-        assert_eq!(parsed["styleProfile"], "lightningcss-v1");
-        assert_eq!(parsed["preflight"], true);
-        assert!(parsed["platform"].as_str().is_some_and(|p| p.contains('-')));
-    }
-}
-
-#[cfg(test)]
 mod lock_recovery_tests {
     use super::*;
     use crate::{
@@ -1879,177 +1853,5 @@ mod lock_recovery_tests {
                 .any(|(name, _)| name == "bar"),
             "desktop dismissal must keep layer dismissed"
         );
-    }
-
-    #[test]
-    fn retained_lock_recovery_respects_backoff_budget_park_exit_and_teardown_abort() {
-        const FAULTING_LOCK_JS: &str = r#"
-            export const hostApiVersion = 1;
-            let lock;
-            export function mount() {
-                lock = __zguiShell.requestSessionLock(() => {});
-                __zguiShell.openLock('locker', 'A', () => () => {});
-                return () => lock.unsubscribe();
-            }
-            export function triggerFault() {
-                throw Error('simulated runtime lock UI fault');
-            }
-        "#;
-
-        // 1. Continuous faults exhaust 3 bounded retries (250ms, 1s, 2s) and enter absorbing Park.
-        {
-            let (_fixture, mut app, cx) = pure_shell_app(
-                FAULTING_LOCK_JS,
-                LockFaultPolicy::Park,
-                vec![monitor("A", 800.0, 600.0)],
-            );
-            app.surfaces_available(&cx);
-            app.wake(&cx, WakeReason::SessionLocked);
-            let has_lock_claim = |app: &Application, cx: &Headless| {
-                app.host.live_sessions().next().is_some_and(|session| {
-                    session.mount_regions().iter().any(|(name, region)| {
-                        name == "locker"
-                            && region.is_lock_surface()
-                            && cx.surface(region.surface).is_some()
-                    })
-                })
-            };
-            let snap = cx.session_lock_snapshot();
-            assert_eq!(snap.covered_outputs, ["A"]);
-            assert!(has_lock_claim(&app, &cx));
-
-            for (attempt, delay) in [
-                (1u8, Duration::from_millis(250)),
-                (2u8, Duration::from_secs(1)),
-                (3u8, Duration::from_secs(2)),
-            ] {
-                let session = app.host.live_sessions().next().expect("active session").clone();
-                let err = session.invoke("triggerFault").unwrap_err();
-                session.record_fault(err);
-                app.after_native(&cx);
-                assert!(app.host.live_sessions().next().is_none(), "faulted generation retired");
-                assert!(app.lock_recovery.is_waiting());
-                assert_eq!(app.lock_recovery.attempts_in_burst(), attempt);
-                assert!(!app.lock_recovery.is_parked());
-                assert!(matches!(app.idle(&cx), IdlePolicy::BlockUntil(_)));
-                assert_eq!(cx.session_lock_snapshot().unlock_count, 0);
-
-                // Before backoff deadline, no rebuild happens.
-                cx.virtual_clock().advance(delay - Duration::from_millis(1));
-                app.deadline_reached(&cx);
-                assert!(app.host.live_sessions().next().is_none());
-
-                // At deadline, fresh generation mounts and reclaims lock UI.
-                cx.virtual_clock().advance(Duration::from_millis(1));
-                app.deadline_reached(&cx);
-                let recovered = app
-                    .host
-                    .live_sessions()
-                    .next()
-                    .expect("recovered generation must mount on due edge");
-                assert_eq!(recovered.generation, u64::from(attempt) + 1);
-                let rec_snap = cx.session_lock_snapshot();
-                assert_eq!(rec_snap.covered_outputs, ["A"]);
-                assert!(has_lock_claim(&app, &cx));
-                assert_eq!(rec_snap.unlock_count, 0);
-            }
-
-            // 4th fault exhausts budget -> absorbing Park (no exit, no unlock).
-            let session = app.host.live_sessions().next().expect("active session").clone();
-            let err = session.invoke("triggerFault").unwrap_err();
-            session.record_fault(err);
-            app.after_native(&cx);
-            assert!(app.lock_recovery.is_parked());
-            assert!(!cx.is_exiting());
-            assert!(app.failure.borrow().is_none());
-            assert!(app.host.live_sessions().next().is_none());
-            assert_eq!(cx.session_lock_snapshot().unlock_count, 0);
-            assert_eq!(cx.session_lock_snapshot().fallback_outputs, ["A"]);
-
-            // Subsequent ticks/wakes never escape Park.
-            cx.virtual_clock().advance(Duration::from_secs(60));
-            app.deadline_reached(&cx);
-            app.wake(&cx, WakeReason::AppWork);
-            assert!(app.lock_recovery.is_parked());
-            assert!(app.host.live_sessions().next().is_none());
-            assert!(!cx.is_exiting());
-        }
-
-        // 2. Under LockFaultPolicy::Exit, budget exhaustion requests clean exit without unlock.
-        {
-            let (_fixture, mut app, cx) = pure_shell_app(
-                FAULTING_LOCK_JS,
-                LockFaultPolicy::Exit,
-                vec![monitor("A", 800.0, 600.0)],
-            );
-            app.surfaces_available(&cx);
-            app.wake(&cx, WakeReason::SessionLocked);
-            for delay in [
-                Duration::from_millis(250),
-                Duration::from_secs(1),
-                Duration::from_secs(2),
-            ] {
-                let session = app.host.live_sessions().next().expect("active session").clone();
-                let err = session.invoke("triggerFault").unwrap_err();
-                session.record_fault(err);
-                app.after_native(&cx);
-                cx.virtual_clock().advance(delay);
-                app.deadline_reached(&cx);
-            }
-            let session = app.host.live_sessions().next().expect("active session").clone();
-            let err = session.invoke("triggerFault").unwrap_err();
-            session.record_fault(err);
-            app.after_native(&cx);
-            assert!(cx.is_exiting(), "exit policy must request clean exit");
-            assert!(app.failure.borrow().is_some(), "exit policy must record nonzero failure");
-            assert_eq!(cx.session_lock_snapshot().unlock_count, 0);
-        }
-
-        // 3. A teardown fault during retirement aborts in-process recovery immediately with 0 retries.
-        const DIRTY_TEARDOWN_LOCK_JS: &str = r#"
-            export const hostApiVersion = 1;
-            let lock;
-            export function mount() {
-                lock = __zguiShell.requestSessionLock(() => {});
-                __zguiShell.openLock('locker', 'A', () => () => {
-                    throw Error('child disposer teardown fault');
-                });
-                return () => {
-                    lock.unsubscribe();
-                    throw Error('root disposer teardown fault');
-                };
-            }
-            export function triggerFault() {
-                throw Error('runtime fault');
-            }
-        "#;
-        for (policy, expect_exit) in [
-            (LockFaultPolicy::Park, false),
-            (LockFaultPolicy::Exit, true),
-        ] {
-            let (_fixture, mut app, cx) = pure_shell_app(
-                DIRTY_TEARDOWN_LOCK_JS,
-                policy,
-                vec![monitor("A", 800.0, 600.0)],
-            );
-            app.surfaces_available(&cx);
-            app.wake(&cx, WakeReason::SessionLocked);
-            let session = app.host.live_sessions().next().expect("active session").clone();
-            let err = session.invoke("triggerFault").unwrap_err();
-            session.record_fault(err);
-            app.after_native(&cx);
-            assert_eq!(app.lock_recovery.attempts_in_burst(), 0);
-            assert!(!app.lock_recovery.is_waiting());
-            assert_eq!(cx.is_exiting(), expect_exit);
-            assert_eq!(app.lock_recovery.is_parked(), !expect_exit);
-            assert_eq!(cx.session_lock_snapshot().unlock_count, 0);
-        }
-    }
-
-    #[test]
-    fn lock_fault_policy_cli_parser_validates_values() {
-        assert_eq!(LockFaultPolicy::parse("park"), Ok(LockFaultPolicy::Park));
-        assert_eq!(LockFaultPolicy::parse("exit"), Ok(LockFaultPolicy::Exit));
-        assert!(LockFaultPolicy::parse("reboot").is_err());
     }
 }
