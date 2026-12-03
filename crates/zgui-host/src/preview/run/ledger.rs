@@ -141,7 +141,7 @@ impl RunLedger {
             let progress=driver.begin_step(self.action,step);
             let published={
                 let mut held=output.borrow_mut();
-                held.json(&format!("progress/action-{:06}.json",self.action),"action-progress",
+                held.json_compact(&format!("progress/action-{:06}.json",self.action),"action-progress",
                     &json!({"stage":self.stage,"step":step.id(),"actionSequence":self.action,"build":self.build,"readiness":progress}))
             };
             if let Err(error)=published {
@@ -175,7 +175,7 @@ impl RunLedger {
             }
             let published={
                 let mut held=output.borrow_mut();
-                held.json(&format!("progress/result-{:06}.json",self.action),"action-result",&row)
+                held.json_compact(&format!("progress/result-{:06}.json",self.action),"action-result",&row)
             };
             if let Err(error)=published {
                 // The application cause was already persisted; the publication

@@ -1760,6 +1760,7 @@ test(
       check("file-export-sub", "exists", false),
       check("file-content", "exists", true),
       key("Escape"),
+      adv(20),
       check("file-content", "exists", false),
       check("file-trigger", "focused", true),
       key("ArrowRight"),

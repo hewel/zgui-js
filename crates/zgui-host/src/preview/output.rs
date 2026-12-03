@@ -16,6 +16,13 @@ pub(crate) fn json_bytes(value: &Value) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
+pub(crate) fn json_compact_bytes(value: &Value) -> Result<Vec<u8>, Error> {
+    let mut bytes = serde_json::to_vec(value)
+        .map_err(|error| Error::new("E_OUTPUT_IO", 8, error.to_string()))?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
 pub(super) fn relative_path(name: &str) -> Result<&Path, Error> {
     bounded_fs::relative_path(name)
         .map_err(|_| Error::new("E_OUTPUT_IO", 8, "artifact path must be canonical and relative"))
@@ -254,6 +261,10 @@ impl Output {
 
     pub fn json(&mut self, name: &str, role: &str, value: &Value) -> Result<(), Error> {
         self.bytes(name, role, &json_bytes(value)?)
+    }
+
+    pub fn json_compact(&mut self, name: &str, role: &str, value: &Value) -> Result<(), Error> {
+        self.bytes(name, role, &json_compact_bytes(value)?)
     }
 
     pub fn bytes(&mut self, name: &str, role: &str, bytes: &[u8]) -> Result<(), Error> {

@@ -287,7 +287,7 @@ pub fn worker(args: impl Iterator<Item=String>) -> supervisor::Report {
         environment["graphicsEvidence"]=json!("graphics.json");
         resolved_environment = Some(environment);
         ledger.enter("mount");
-        sink.borrow_mut().json("progress/action-000000.json","action-progress",&json!({"stage":"mount","actionSequence":0,"build":build}))?;
+        sink.borrow_mut().json_compact("progress/action-000000.json","action-progress",&json!({"stage":"mount","actionSequence":0,"build":build}))?;
         let reload = super::driver::ReloadConfig {
             dev_state: scenario.scenario.required_capabilities.iter().any(|cap| cap == "lifecycle.reload"),
             bundle_dir: options.bundle.clone(),

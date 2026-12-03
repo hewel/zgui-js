@@ -94,9 +94,12 @@ impl CheckpointSink for OutputSink {
         frame_path: &str,
         frame: &Value,
     ) -> Result<(), Error> {
+        // High-frequency per-frame recovery checkpoints stay compact JSON to avoid
+        // spending ~33% of maxOutputBytes on pretty-printing indentation; human-facing
+        // captures and failure snapshots remain pretty-printed.
         let mut output = self.0.borrow_mut();
-        output.json(tree_path, "validation-tree", tree)?;
-        output.json(frame_path, "validation-frame", frame)
+        output.json_compact(tree_path, "validation-tree", tree)?;
+        output.json_compact(frame_path, "validation-frame", frame)
     }
 
     fn write_capture(
@@ -905,6 +908,25 @@ impl FrameProbe for FrameObservers {
     }
 }
 
+fn telemetry_outcome(outcome: FrameOutcome) -> &'static str {
+    match outcome {
+        FrameOutcome::Presented(_) => "presented",
+        FrameOutcome::Skipped(SkipReason::Undamaged) => "skipped:undamaged",
+        FrameOutcome::Skipped(SkipReason::Occluded) => "skipped:occluded",
+        FrameOutcome::Skipped(SkipReason::DeviceUnavailable) => "skipped:device-unavailable",
+        FrameOutcome::Skipped(SkipReason::Unconfigured) => "skipped:unconfigured",
+        FrameOutcome::Skipped(SkipReason::Timeout) => "skipped:timeout",
+        FrameOutcome::Skipped(SkipReason::Declined) => "skipped:declined",
+        FrameOutcome::Skipped(SkipReason::Unacquired) => "skipped:unacquired",
+        FrameOutcome::Skipped(SkipReason::Outdated) => "skipped:outdated",
+        FrameOutcome::Skipped(SkipReason::Validation) => "skipped:validation",
+        FrameOutcome::Skipped(SkipReason::Held) => "skipped:held",
+        FrameOutcome::Skipped(_) => "skipped:other",
+        FrameOutcome::Recovered => "recovered",
+        _ => "other",
+    }
+}
+
 impl ObserverInner {
     fn record_telemetry(
         &self,
@@ -914,7 +936,7 @@ impl ObserverInner {
         overhead: PreviewOverheadTotals,
     ) {
         let p = observation.phases;
-        let outcome = format!("{:?}", observation.outcome);
+        let outcome = telemetry_outcome(observation.outcome);
         {
             let mut run = self.context.run_telemetry.borrow_mut();
             run.phases.absorb(observation.outcome, p);

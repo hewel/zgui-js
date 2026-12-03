@@ -1106,11 +1106,19 @@ mod tests {
         let output = Rc::new(RefCell::new(Output::create(&root, profile.profile.limits.max_output_bytes).unwrap()));
         let mut driver = Driver::new(&profile, package, FixtureDefinition::default(), output.clone(), deadline_for(&profile), stylesheet(&profile), ReloadConfig::default()).unwrap();
         driver.begin_step(0, None); driver.settle(true).unwrap();
+        let step_tel = driver.take_step_telemetry();
+        let frame_outcomes: Vec<_> = step_tel["frames"].as_array().unwrap().iter()
+            .filter_map(|entry| entry["outcome"].as_str()).collect();
+        assert!(frame_outcomes.contains(&"presented"), "unexpected telemetry outcomes: {frame_outcomes:?}");
+        assert!(frame_outcomes.iter().all(|o| !o.contains("FrameStats")), "verbose debug outcome leaked: {frame_outcomes:?}");
         driver.begin_step(1, None); driver.advance(100).unwrap();
         driver.begin_step(2, None); driver.advance(100).unwrap();
         drop(driver);
 
         let recovered = evidence::recover(&mut output.borrow_mut()).unwrap();
+        let evidence_files: Vec<_> = std::fs::read_dir(root.join("evidence")).unwrap().map(|e| e.unwrap().path()).collect();
+        assert!(evidence_files.iter().all(|p| std::fs::read_to_string(p).unwrap().lines().count() == 1),
+            "per-frame recovery checkpoints must serialize as compact single-line JSON");
         let read = |p: &std::path::Path| -> Value { serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap() };
         let named_frame = read(&std::fs::read_dir(root.join("evidence")).unwrap().map(|e| e.unwrap().path())
             .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.contains("-checkpoint-") && n.ends_with(".frame.json")))
