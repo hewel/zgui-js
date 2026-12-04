@@ -8,6 +8,7 @@ use crate::{
         make_mount_region, no_retry,
     },
 };
+use js_runtime::{PendingException, v8, v8_helpers};
 use std::{sync::mpsc, time::Duration};
 use zgui::{
     geom::{DevicePx, Point, Size},
@@ -521,7 +522,9 @@ fn lock_cleanup_faults_veto_staged_unlock_and_disposer_cannot_defer_unlock() {
     let good = lock_package(LOCK_UI);
     for (source, fault) in [
         ("export const hostApiVersion = 1; export function mount() { const lock = __zguiShell.requestSessionLock(() => {}); __zguiShell.openLock('locker', 'A', () => () => { throw Error('lock disposer fault'); }); lock.unlock(); return () => lock.unsubscribe(); }", "lock disposer fault"),
-        ("export const hostApiVersion = 1; export function mount() { const lock = __zguiShell.requestSessionLock(() => {}); __zguiShell.openLock('locker', 'A', () => () => { Promise.reject(Error('lock disposal rejected')); }); lock.unlock(); return () => lock.unsubscribe(); }", "lock disposal rejected"),
+        ("export const hostApiVersion = 1; export function mount() { const lock = __zguiShell.requestSessionLock(() => {}); __zguiShell.openLock('locker', 'A', () => () => { const p = Promise.reject(Error('synchronous lock rejection')); queueMicrotask(() => { p.catch(() => {}); }); }); lock.unlock(); return () => lock.unsubscribe(); }", "synchronous lock rejection"),
+        ("export const hostApiVersion = 1; export function mount() { const lock = __zguiShell.requestSessionLock(() => {}); __zguiShell.openLock('locker', 'A', () => () => { Promise.resolve().then(() => { throw Error('lock disposal rejected'); }); }); lock.unlock(); return () => lock.unsubscribe(); }", "lock disposal rejected"),
+        ("export const hostApiVersion = 1; export function mount() { const lock = __zguiShell.requestSessionLock(() => {}); const l = __zguiShell.openLayer('panel', {}, () => () => {}); __zguiShell.openLock('locker', 'A', () => () => { __zguiShell.closeLayer(l); const p = Promise.reject(Error('lock rejection during layer close')); queueMicrotask(() => { p.catch(() => {}); }); }); lock.unlock(); return () => lock.unsubscribe(); }", "lock rejection during layer close"),
         ("export const hostApiVersion = 1; export function mount() { const lock = __zguiShell.requestSessionLock(() => {}); const l = __zguiShell.openLayer('panel', {}, () => () => { throw Error('layer disposer fault'); }); __zguiShell.openLock('locker', 'A', () => () => __zguiShell.closeLayer(l)); lock.unlock(); return () => lock.unsubscribe(); }", "layer disposer fault"),
     ] {
         let mut fx = PureShell::new(&good, false, true);
@@ -609,7 +612,13 @@ fn pure_shell_frame_callbacks_isolate_occlusion_migrate_on_close_and_tick_per_su
     let mut sh = PureShell::new(&pkg, false, false);
     let (wp, dock) = (sh.surface("wallpaper"), sh.surface("dock"));
     let check = |sh: &PureShell, expected: &str| {
-        sh.session().engine.borrow_mut().as_mut().unwrap().with_module(|_, m| m.get::<_, rquickjs::Function>("check")?.call::<_, ()>((expected,))).unwrap();
+        sh.session().engine.borrow_mut().as_mut().unwrap().with_module(|s, module| {
+            let check = crate::session::module_function(s, module, "check")?;
+            let expected = v8_helpers::alloc_string(s, expected)?;
+            let receiver = v8::undefined(s);
+            check.call(s, receiver.into(), &[expected.into()]).ok_or(PendingException)?;
+            Ok(())
+        }).unwrap();
     };
 
     sh.session().invoke("scheduleDockOnly").unwrap();
@@ -883,16 +892,29 @@ fn dev_banner_respects_dev_flag_session_lock_heap_ratchet_and_input_watermark() 
     native.host.show_dev_banner(&mut native.surface, doc, "Build failed", "must never appear on lock");
     assert!(!native.host.has_dev_banner(doc));
 
-    // Heap ratchet never displaces a build error, and click dispatch records watermark synchronously before release microtask.
+    // Exercise the combined memory budget without exhausting V8's backing-store partition.
     let heap_pkg = Fixture::new(r#"export const hostApiVersion = 1; export function mount(root) {
-        const retained = [];
+        const mib = 1024 * 1024;
+        function addHeap(heap) {
+            for (let i = 0; i < 7; i++) heap.push(new Array(mib / 8).fill(0.5));
+        }
+        function allocate() {
+            const backing = new ArrayBuffer(40 * mib);
+            const heap = [];
+            addHeap(heap);
+            return { heap, backing };
+        }
+        let retained;
         const btn = __zgui.createElement('control');
         let tmp;
-        __zgui.setProperty(btn, 'onClick', () => { tmp = new Uint8Array(49 * 1024 * 1024); queueMicrotask(() => { tmp = null; }); });
+        __zgui.setProperty(btn, 'onClick', () => {
+            tmp = allocate();
+            queueMicrotask(() => { tmp.backing.transfer(0); tmp = null; });
+        });
         __zgui.insertNode(root, btn, null);
-        setTimeout(() => retained.push(new Uint8Array(48 * 1024 * 1024)), 1);
-        setTimeout(() => retained.push(new Uint8Array(7 * 1024 * 1024)), 2);
-        return () => { retained.length = 0; __zgui.clearRoot(root); };
+        setTimeout(() => { retained = allocate(); }, 1);
+        setTimeout(() => addHeap(retained.heap), 2);
+        return () => { retained = null; __zgui.clearRoot(root); };
     }"#, "");
     for build_error in [false, true] {
         let mut n = Native::new(RecoveryPolicy::Fallback, SessionModule::package(heap_pkg.package()));
@@ -919,8 +941,8 @@ fn dev_banner_respects_dev_flag_session_lock_heap_ratchet_and_input_watermark() 
     wm.attach();
     let sess = wm.session();
     click_node(&wm, wm.backend.children(wm.region.root)[0]);
-    assert_eq!(sess.take_dev_warning().unwrap().1.title, "High QuickJS heap");
+    assert_eq!(sess.take_dev_warning().unwrap().1.title, "High V8 memory");
     wm.host.checkpoint(&mut wm.surface, no_retry()).unwrap();
     let tel = sess.retire().telemetry.unwrap();
-    assert!(tel.js_heap_bytes >= 49 * 1024 * 1024 && tel.js_heap_live_bytes < 4 * 1024 * 1024);
+    assert!(tel.js_heap_bytes >= 48 * 1024 * 1024 && tel.js_heap_live_bytes < tel.js_heap_bytes);
 }

@@ -3,7 +3,10 @@ use std::{cell::RefCell, rc::Rc};
 use zgui::{
     geom::{CssPx, Point},
     view::{DiscardCommands, DomHandle, ElementName, EventControl, EventCx, NodeId},
-    vocab::{DefaultAction, EventKind, KeyCode, KeyEvent, Modifiers, NamedKey, Payload, Phase, PhysicalKey, PointerEvent, Propagation, Timestamp},
+    vocab::{
+        DefaultAction, EventKind, KeyCode, KeyEvent, Modifiers, NamedKey, Payload, Phase,
+        PhysicalKey, PointerEvent, Propagation, Timestamp,
+    },
 };
 use zgui_dom::Document;
 use zgui_view_dom::DocumentDom;
@@ -20,12 +23,24 @@ fn fixture(session: u64, limit: usize) -> SyncFixture {
 
 fn press(fx: &SyncFixture, target: NodeId) -> (DefaultAction, Propagation) {
     let payload = Payload::Pointer(PointerEvent::mouse(Point::new(CssPx(1.0), CssPx(2.0))));
-    emit_capture(&fx.backend, fx.window, EventKind::PointerDown, &payload, target)
+    emit_capture(
+        &fx.backend,
+        fx.window,
+        EventKind::PointerDown,
+        &payload,
+        target,
+    )
 }
 
 fn key(fx: &SyncFixture, named: NamedKey, code: KeyCode) -> (DefaultAction, Propagation) {
     let payload = Payload::Key(KeyEvent::named(named, code.into()));
-    emit_capture(&fx.backend, fx.window, EventKind::KeyDown, &payload, fx.mount)
+    emit_capture(
+        &fx.backend,
+        fx.window,
+        EventKind::KeyDown,
+        &payload,
+        fx.mount,
+    )
 }
 
 fn escape(fx: &SyncFixture) -> (DefaultAction, Propagation) {
@@ -59,12 +74,21 @@ fn topmost_layer_band_order_flags_and_leaving_gate_each_decision() {
     press(&fx, trigger_child);
     assert_eq!(fx.eval("calls.join(',')"), "");
 
-    assert_eq!(escape(&fx), (DefaultAction::Prevented, Propagation::StopImmediate));
-    assert_eq!(press(&fx, outside), (DefaultAction::Allowed, Propagation::Continue));
+    assert_eq!(
+        escape(&fx),
+        (DefaultAction::Prevented, Propagation::StopImmediate)
+    );
+    assert_eq!(
+        press(&fx, outside),
+        (DefaultAction::Allowed, Propagation::Continue)
+    );
     press(&fx, outside);
     press(&fx, a);
     escape(&fx);
-    assert_eq!(fx.eval("calls.join(',')"), "B:escape,B:outside-press,A:outside-press,A:escape");
+    assert_eq!(
+        fx.eval("calls.join(',')"),
+        "B:escape,B:outside-press,A:outside-press,A:escape"
+    );
     fx.bridge.dispose();
     assert_eq!(fx.backend.handler_count(), 0);
 
@@ -88,7 +112,10 @@ fn topmost_layer_band_order_flags_and_leaving_gate_each_decision() {
     fx.script("tLease.update(options('toast', true, true, null, true)); 'reopen'");
     press(&fx, fx.backend.children(fx.mount)[1]);
     key(&fx, NamedKey::Enter, KeyCode::Enter);
-    assert_eq!(fx.eval("calls.join(',')"), "T:escape,M:escape,T:outside-press");
+    assert_eq!(
+        fx.eval("calls.join(',')"),
+        "T:escape,M:escape,T:outside-press"
+    );
 }
 
 #[test]
@@ -123,15 +150,79 @@ fn sessions_arbitrate_on_shared_window_and_preserve_peer_exclusions() {
     let second_trigger = backend.children(second_mount)[0];
     first.script("__zgui.removeNode(root, trig); 'retired'");
     press(&second, second_trigger);
-    assert_eq!((first.eval("calls.join(',')"), second.eval("calls.join(',')")), ("".into(), "".into()));
+    assert_eq!(
+        (
+            first.eval("calls.join(',')"),
+            second.eval("calls.join(',')")
+        ),
+        ("".into(), "".into())
+    );
 
     escape(&first);
-    assert_eq!((first.eval("calls.join(',')"), second.eval("calls.join(',')")), ("".into(), "two:escape".into()));
+    assert_eq!(
+        (
+            first.eval("calls.join(',')"),
+            second.eval("calls.join(',')")
+        ),
+        ("".into(), "two:escape".into())
+    );
     second.bridge.dispose();
     escape(&first);
     assert_eq!(first.eval("calls.join(',')"), "one:escape");
     first.script("lease.dispose(); 'released'");
     assert_eq!(backend.handler_count(), 0);
+}
+
+#[test]
+fn runtime_first_teardown_revokes_only_its_window_dismissals() {
+    let backend = Rc::new(DocumentDom::new(Rc::new(RefCell::new(Document::new()))));
+    let dom = DomHandle::from_rc(backend.clone());
+    let window = backend.root_node();
+    let open = |session| {
+        let mount = dom.create_element(ElementName::new("box"));
+        dom.insert(window, mount, None);
+        let fx = SyncFixture::on(backend.clone(), mount, session, 16);
+        fx.script(OPTS_HELPER);
+        fx
+    };
+    let live = open(92);
+    live.script(
+        "globalThis.lease = __zgui.registerDismissLayer(root, r => calls.push(r), options('modal')); 'mounted'",
+    );
+    let retiring = open(93);
+    retiring.script(
+        "globalThis.lease = __zgui.registerDismissLayer(root, r => calls.push(r), options('toast')); 'mounted'",
+    );
+    assert_eq!(
+        escape(&live),
+        (DefaultAction::Prevented, Propagation::StopImmediate)
+    );
+    assert_eq!(retiring.eval("calls.join(',')"), "escape");
+    assert_eq!(live.eval("calls.join(',')"), "");
+
+    let SyncFixture { bridge, runner, .. } = retiring;
+    drop(runner);
+    assert!(!bridge.is_disposed());
+    assert_eq!(
+        escape(&live),
+        (DefaultAction::Prevented, Propagation::StopImmediate)
+    );
+    assert_eq!(live.eval("calls.join(',')"), "escape");
+
+    let SyncFixture {
+        bridge: live_bridge,
+        runner,
+        mount,
+        ..
+    } = live;
+    drop(runner);
+    assert_eq!(backend.handler_count(), 0);
+    let payload = Payload::Key(KeyEvent::named(NamedKey::Escape, KeyCode::Escape.into()));
+    assert_eq!(
+        emit_capture(&backend, window, EventKind::KeyDown, &payload, mount),
+        (DefaultAction::Allowed, Propagation::Continue)
+    );
+    assert!(!live_bridge.is_disposed());
 }
 
 #[test]
@@ -160,13 +251,26 @@ fn owner_removal_limits_validation_getters_and_faults_maintain_clean_state() {
     let control = EventControl::new();
     let mut sink = DiscardCommands;
     let payload = Payload::Pointer(PointerEvent::mouse(Point::new(CssPx(1.0), CssPx(2.0))));
-    let mut ev = EventCx::new(EventKind::PointerDown, out, fx.window, Phase::Capture, Modifiers::NONE, Timestamp::ORIGIN, &payload, &control, &mut sink);
+    let mut ev = EventCx::new(
+        EventKind::PointerDown,
+        out,
+        fx.window,
+        Phase::Capture,
+        Modifiers::NONE,
+        Timestamp::ORIGIN,
+        &payload,
+        &control,
+        &mut sink,
+    );
     for h in &stale_handlers {
         h(&mut ev);
     }
     assert_eq!(fx.eval("calls.join(',')"), "L:outside-press");
     press(&fx, out);
-    assert_eq!(fx.eval("calls.join(',')"), "L:outside-press,L2:outside-press");
+    assert_eq!(
+        fx.eval("calls.join(',')"),
+        "L:outside-press,L2:outside-press"
+    );
 
     // Option getters may reenter; self-disposal in getter rejects with ReferenceError; throwing getter leaves no state.
     fx.script(r#"
@@ -184,7 +288,10 @@ fn owner_removal_limits_validation_getters_and_faults_maintain_clean_state() {
         if (!ok) throw Error('bogus layer accepted');
         'checked'
     "#);
-    assert_eq!((fx.bridge.callback_count(), fx.backend.handler_count()), (0, 0));
+    assert_eq!(
+        (fx.bridge.callback_count(), fx.backend.handler_count()),
+        (0, 0)
+    );
 
     // Stopping & limits & faulted turn.
     let bounded = fixture(96, 2);
@@ -202,10 +309,18 @@ fn owner_removal_limits_validation_getters_and_faults_maintain_clean_state() {
     bounded.script("for (const fn of [() => __zgui.registerDismissLayer(root,()=>{},options()), () => third.update(options())]) { let ok=false; try{fn();}catch(e){ok=e instanceof ReferenceError;} if(!ok) throw Error('stop'); } 'stopped'");
     let fault = {
         let mut engine = bounded.runner.engine.borrow_mut();
-        bounded.bridge.run_turn(engine.turn(), |_, js| js.evaluate_script("throw Error('abort')"))
+        bounded.bridge.run_turn(engine.turn(), |_, js| {
+            js.evaluate_script("throw Error('abort')")
+        })
     };
     assert!(fault.is_err());
-    assert_eq!((bounded.backend.handler_count(), bounded.bridge.callback_count()), (0, 0));
+    assert_eq!(
+        (
+            bounded.backend.handler_count(),
+            bounded.bridge.callback_count()
+        ),
+        (0, 0)
+    );
 }
 
 #[test]
@@ -225,16 +340,47 @@ fn key_event_is_composing_reaches_js_and_guards_capture_escape_dismiss() {
     "#);
     let field_native = fx.backend.children(fx.backend.children(fx.mount)[0])[0];
     let dispatch = |kind: EventKind, composing: bool| {
-        let payload = Payload::Key(KeyEvent::named(NamedKey::Escape, PhysicalKey::Code(KeyCode::Escape)));
+        let payload = Payload::Key(KeyEvent::named(
+            NamedKey::Escape,
+            PhysicalKey::Code(KeyCode::Escape),
+        ));
         let control = EventControl::new();
         let mut sink = DiscardCommands;
-        for l in registrations(&fx.backend, fx.window).into_iter().filter(|l| l.kind == kind && l.options.capture) {
-            let mut cx = EventCx::<zgui::view::AnyEvent>::new(kind, field_native, fx.window, Phase::Capture, Modifiers::NONE, Timestamp::ORIGIN, &payload, &control, &mut sink).with_composing(composing);
+        for l in registrations(&fx.backend, fx.window)
+            .into_iter()
+            .filter(|l| l.kind == kind && l.options.capture)
+        {
+            let mut cx = EventCx::<zgui::view::AnyEvent>::new(
+                kind,
+                field_native,
+                fx.window,
+                Phase::Capture,
+                Modifiers::NONE,
+                Timestamp::ORIGIN,
+                &payload,
+                &control,
+                &mut sink,
+            )
+            .with_composing(composing);
             fx.backend.handler(l.id).unwrap()(&mut cx);
         }
         if control.propagation().continues_to_next_element() {
-            for l in registrations(&fx.backend, field_native).into_iter().filter(|l| l.kind == kind && !l.options.capture) {
-                let mut cx = EventCx::<zgui::view::AnyEvent>::new(kind, field_native, field_native, Phase::Target, Modifiers::NONE, Timestamp::ORIGIN, &payload, &control, &mut sink).with_composing(composing);
+            for l in registrations(&fx.backend, field_native)
+                .into_iter()
+                .filter(|l| l.kind == kind && !l.options.capture)
+            {
+                let mut cx = EventCx::<zgui::view::AnyEvent>::new(
+                    kind,
+                    field_native,
+                    field_native,
+                    Phase::Target,
+                    Modifiers::NONE,
+                    Timestamp::ORIGIN,
+                    &payload,
+                    &control,
+                    &mut sink,
+                )
+                .with_composing(composing);
                 fx.backend.handler(l.id).unwrap()(&mut cx);
             }
         }
@@ -245,11 +391,17 @@ fn key_event_is_composing_reaches_js_and_guards_capture_escape_dismiss() {
     assert!(dispatch(EventKind::KeyDown, true).continues_to_next_element());
     dispatch(EventKind::KeyUp, true);
     fx.flush_all();
-    assert_eq!(fx.eval("JSON.stringify({ events: __events, dismisses: __dismisses })"), r#"{"events":[["down","Escape",true],["up","Escape",true]],"dismisses":[]}"#);
+    assert_eq!(
+        fx.eval("JSON.stringify({ events: __events, dismisses: __dismisses })"),
+        r#"{"events":[["down","Escape",true],["up","Escape",true]],"dismisses":[]}"#
+    );
 
     // Ordinary Escape triggers capture dismiss and stops propagation.
     assert!(!dispatch(EventKind::KeyDown, false).continues_to_next_element());
     fx.flush_all();
-    assert_eq!(fx.eval("JSON.stringify({ events: __events, dismisses: __dismisses })"), r#"{"events":[["down","Escape",true],["up","Escape",true]],"dismisses":["escape"]}"#);
+    assert_eq!(
+        fx.eval("JSON.stringify({ events: __events, dismisses: __dismisses })"),
+        r#"{"events":[["down","Escape",true],["up","Escape",true]],"dismisses":["escape"]}"#
+    );
     fx.bridge.dispose();
 }

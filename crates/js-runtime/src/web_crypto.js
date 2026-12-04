@@ -11,7 +11,6 @@ Object(function installCryptoGlobal(DOMExceptionCtor, fillRandomBytes, randomUui
   const typedProto = Object.getPrototypeOf(Uint8.prototype);
   const typedTag = getter(typedProto, Symbol.toStringTag);
   const typedBuffer = getter(typedProto, "buffer");
-  const typedOffset = getter(typedProto, "byteOffset");
   const typedBytes = getter(typedProto, "byteLength");
   const bufferBytes = getter(ArrayBuffer.prototype, "byteLength");
   const detached = getter(ArrayBuffer.prototype, "detached");
@@ -62,9 +61,7 @@ Object(function installCryptoGlobal(DOMExceptionCtor, fillRandomBytes, randomUui
         "QuotaExceededError",
       );
     }
-    if (byteLength > 0) {
-      fillRandomBytes(new Uint8(buffer, typedOffset(array), byteLength));
-    }
+    fillRandomBytes(array);
     return array;
   }
 

@@ -6,16 +6,37 @@
 //! Application classes and inline declarations are separate from SDK ownership.
 //! All inline updates parse before committing through the native DOM transaction.
 
-use std::{collections::{HashMap, HashSet}, sync::Arc};
-use rquickjs::{Ctx, Exception, FromJs, Value};
-use zgui::{
-    view::{AttrName, ClassName, CustomPropertyName, DomHandle, NodeId, PropKey, PropValue, Semantics, UiState},
-    vocab::{AriaCurrent, HasPopup, Invalid, Live, Orientation, Role, SemanticFlags, SortDirection, Toggled},
+use crate::{
+    StyleDiagnostic,
+    js::{self, L, Object, S, Value},
+};
+use js_runtime::{
+    JsResult, PendingException, v8,
+    v8_helpers::{throw_range_error, throw_type_error},
+};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
 };
 use zgui::vocab::prop::drawing;
+use zgui::{
+    view::{
+        AttrName, ClassName, CustomPropertyName, DomHandle, NodeId, PropKey, PropValue, Semantics,
+        UiState,
+    },
+    vocab::{
+        AriaCurrent, HasPopup, Invalid, Live, Orientation, Role, SemanticFlags, SortDirection,
+        Toggled,
+    },
+};
 
 #[derive(Clone, Default, PartialEq)]
-pub(crate) enum Style { #[default] Empty, Text(String), Object(Vec<(String, Option<String>)>) }
+pub(crate) enum Style {
+    #[default]
+    Empty,
+    Text(String),
+    Object(Vec<(String, Option<String>)>),
+}
 
 impl Style {
     fn affects_font(&self) -> bool {
@@ -34,7 +55,11 @@ impl Style {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum StyleOwner { Application, Defaults, Invariants }
+pub(crate) enum StyleOwner {
+    Application,
+    Defaults,
+    Invariants,
+}
 
 #[derive(Clone)]
 pub(crate) enum Mutation {
@@ -76,13 +101,27 @@ pub(crate) enum Mutation {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum NumericField { Min, Max, Value, Step }
+pub(crate) enum NumericField {
+    Min,
+    Max,
+    Value,
+    Step,
+}
 
 #[derive(Clone, Copy)]
-pub(crate) enum Relation { LabelledBy, DescribedBy, Controls, Owns, RadioGroup, PopupFor }
+pub(crate) enum Relation {
+    LabelledBy,
+    DescribedBy,
+    Controls,
+    Owns,
+    RadioGroup,
+    PopupFor,
+}
 
 #[derive(Clone, Copy)]
-pub(crate) enum ScalarRelation { ActiveDescendant }
+pub(crate) enum ScalarRelation {
+    ActiveDescendant,
+}
 
 impl ScalarRelation {
     pub(crate) fn parse(name: &str) -> Option<Self> {
@@ -107,93 +146,182 @@ impl Relation {
     }
 }
 
-fn numeric<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<Option<f64>> {
-    if value.is_null() || value.is_undefined() { return Ok(None); }
-    if !value.is_number() { return Err(Exception::throw_type(ctx, "aria value properties must be finite numbers")); }
-    let number = f64::from_js(ctx, value)?;
-    if !number.is_finite() { return Err(Exception::throw_type(ctx, "aria value properties must be finite numbers")); }
+fn numeric<'js>(ctx: &mut S<'js, '_>, value: Value<'js>) -> JsResult<Option<f64>> {
+    if value.is_null() || value.is_undefined() {
+        return Ok(None);
+    }
+    let number = js::as_number(value)
+        .ok_or_else(|| throw_type_error(ctx, "aria value properties must be finite numbers"))?;
+    if !number.is_finite() {
+        return Err(throw_type_error(
+            ctx,
+            "aria value properties must be finite numbers",
+        ));
+    }
     Ok(Some(number))
 }
 
-fn validate_svg(ctx: &Ctx<'_>, source: &str) -> rquickjs::Result<()> {
+fn validate_svg(ctx: &mut S<'_, '_>, source: &str) -> JsResult<()> {
     zgui_static_core::validate_drawing(source)
-        .map_err(|error| Exception::throw_type(ctx, &error.to_string()))
+        .map_err(|error| throw_type_error(ctx, &error.to_string()))
 }
 
 impl Mutation {
-    // Parse all JS properties/getters before borrowing any native property state.
-    pub(crate) fn parse<'js>(ctx: &Ctx<'js>, name: &str, value: Value<'js>) -> rquickjs::Result<Self> {
+    // Keep native validation separate from exceptions from user getters and proxies.
+    pub(crate) fn parse<'js>(
+        ctx: &mut S<'js, '_>,
+        name: &str,
+        value: Value<'js>,
+    ) -> JsResult<Result<Self, StyleDiagnostic>> {
+        let owner = match name {
+            "style" => StyleOwner::Application,
+            "__zguiStyle" => StyleOwner::Defaults,
+            "__zguiInvariantStyle" => StyleOwner::Invariants,
+            custom if CustomPropertyName::parse(custom).is_some() => {
+                return Ok(
+                    style_value(ctx, custom, value).map(|v| Self::Custom(custom.to_owned(), v))
+                );
+            }
+            _ => return Self::parse_value(ctx, name, value).map(Ok),
+        };
+        if value.is_null_or_undefined() {
+            return Ok(Ok(Self::Style(owner, Style::Empty)));
+        }
+        if let Ok(text) = L::<v8::String>::try_from(value) {
+            return if matches!(owner, StyleOwner::Application) {
+                Ok(Ok(Self::Style(
+                    owner,
+                    Style::Text(text.to_rust_string_lossy(ctx)),
+                )))
+            } else {
+                Ok(Err(style_diagnostic(
+                    "STYLE_VALUE_INVALID: SDK ownership requires a declaration map",
+                )))
+            };
+        }
+        let Ok(object) = Object::try_from(value) else {
+            return Ok(Err(style_diagnostic(
+                "STYLE_VALUE_INVALID: style must be a CSS string or object",
+            )));
+        };
+        if value.is_array() || value.is_function() {
+            return Ok(Err(style_diagnostic(
+                "STYLE_VALUE_INVALID: style must be a CSS string or object",
+            )));
+        }
+        let keys = js::own_enumerable_keys(ctx, object)?;
+        let mut properties = Vec::with_capacity(keys.length() as usize);
+        for i in 0..keys.length() {
+            let key = js::index(ctx, keys, i)?;
+            let value = object.get(ctx, key).ok_or(PendingException)?;
+            let key = js::string(ctx, key, "expected a style property name")?;
+            let key = match normalize_name(key) {
+                Ok(key) => key,
+                Err(error) => return Ok(Err(error)),
+            };
+            let value = match style_value(ctx, &key, value) {
+                Ok(value) => value,
+                Err(error) => return Ok(Err(error)),
+            };
+            properties.push((key, value));
+        }
+        Ok(Ok(Self::Style(owner, Style::Object(properties))))
+    }
+
+    fn parse_value<'js>(ctx: &mut S<'js, '_>, name: &str, value: Value<'js>) -> JsResult<Self> {
         let empty = value.is_null() || value.is_undefined();
-        let string = |value| Option::<String>::from_js(ctx, value);
+        let mut string = |value| {
+            js::optional(ctx, value, |ctx, value| {
+                js::string(ctx, value, "expected a string")
+            })
+        };
         match name {
             "class" => Ok(Self::Class("class", string(value)?.map(Arc::<str>::from))),
-            "__zguiClass" => Ok(Self::Class("__zguiClass", string(value)?.map(Arc::<str>::from))),
+            "__zguiClass" => Ok(Self::Class(
+                "__zguiClass",
+                string(value)?.map(Arc::<str>::from),
+            )),
             "testId" => {
                 let value = string(value)?;
                 if value.as_ref().is_some_and(|value| value.len() > 512) {
-                    return Err(Exception::throw_type(ctx, "testId exceeds 512 UTF-8 bytes"));
+                    return Err(throw_type_error(ctx, "testId exceeds 512 UTF-8 bytes"));
                 }
                 Ok(Self::TestId(value))
-            }
-            "style" | "__zguiStyle" | "__zguiInvariantStyle" => {
-                let owner = match name {
-                    "__zguiStyle" => StyleOwner::Defaults,
-                    "__zguiInvariantStyle" => StyleOwner::Invariants,
-                    _ => StyleOwner::Application,
-                };
-                if !matches!(owner, StyleOwner::Application) && value.is_string() {
-                    return Err(Exception::throw_type(ctx, "STYLE_VALUE_INVALID: SDK ownership requires a declaration map"));
-                }
-                let style = if empty { Style::Empty }
-                else if value.is_string() { Style::Text(String::from_js(ctx, value)?) }
-                else {
-                    let object = value.as_object().filter(|_| !value.is_array() && !value.is_function())
-                        .ok_or_else(|| Exception::throw_type(ctx, "STYLE_VALUE_INVALID: style must be a CSS string or object"))?;
-                    let mut properties = Vec::new();
-                    for property in object.props::<String, Value>() {
-                        let (key, value) = property?;
-                        let key = normalize_name(ctx, key)?;
-                        let value = style_value(ctx, &key, value)?;
-                        properties.push((key, value));
-                    }
-                    Style::Object(properties)
-                };
-                Ok(Self::Style(owner, style))
             }
             "id" => Ok(Self::Attribute("id", string(value)?)),
             "src" => {
                 let source = string(value)?;
                 if source.as_ref().is_some_and(|source| source.len() > 4096) {
-                    return Err(Exception::throw_type(ctx, "src exceeds 4096 UTF-8 bytes"));
+                    return Err(throw_type_error(ctx, "src exceeds 4096 UTF-8 bytes"));
                 }
                 Ok(Self::Attribute("src", source))
             }
             "title" => Ok(Self::Attribute("title", string(value)?)),
             "tabIndex" if empty => Ok(Self::Attribute("tabindex", None)),
             "tabIndex" => {
-                let number = value.as_number().ok_or_else(|| Exception::throw_type(ctx, "tabIndex must be an integer"))?;
-                if !number.is_finite() || number.fract() != 0.0 || number < i32::MIN as f64 || number > i32::MAX as f64 { return Err(Exception::throw_type(ctx, "tabIndex is outside the integer range")); }
-                Ok(Self::Attribute("tabindex", Some((number as i32).to_string())))
+                let number = js::as_number(value)
+                    .ok_or_else(|| throw_type_error(ctx, "tabIndex must be an integer"))?;
+                if !number.is_finite()
+                    || number.fract() != 0.0
+                    || number < i32::MIN as f64
+                    || number > i32::MAX as f64
+                {
+                    return Err(throw_type_error(
+                        ctx,
+                        "tabIndex is outside the integer range",
+                    ));
+                }
+                Ok(Self::Attribute(
+                    "tabindex",
+                    Some((number as i32).to_string()),
+                ))
             }
-            "disabled" => Ok(Self::Disabled(if empty { false } else { bool::from_js(ctx, value)? })),
-            "inert" => Ok(Self::Inert(if empty { false } else { bool::from_js(ctx, value)? })),
-            "readOnly" => Ok(Self::ReadOnly(if empty { false } else { bool::from_js(ctx, value)? })),
+            "disabled" => Ok(Self::Disabled(if empty {
+                false
+            } else {
+                js::bool(ctx, value)?
+            })),
+            "inert" => Ok(Self::Inert(if empty {
+                false
+            } else {
+                js::bool(ctx, value)?
+            })),
+            "readOnly" => Ok(Self::ReadOnly(if empty {
+                false
+            } else {
+                js::bool(ctx, value)?
+            })),
             "value" => Ok(Self::Value(string(value)?.unwrap_or_default())),
             "defaultValue" => Ok(Self::DefaultValue(string(value)?.unwrap_or_default())),
             "placeholder" => Ok(Self::Placeholder(string(value)?)),
-            "secure" => Ok(Self::Attribute("secure", if !empty && bool::from_js(ctx, value)? { Some(String::new()) } else { None })),
+            "secure" => Ok(Self::Attribute(
+                "secure",
+                if !empty && js::bool(ctx, value)? {
+                    Some(String::new())
+                } else {
+                    None
+                },
+            )),
             "documentSelection" => Ok(Self::Attribute(
                 "data-zgui-document-selection",
-                if !empty && bool::from_js(ctx, value)? { Some("true".to_owned()) } else { None },
+                if !empty && js::bool(ctx, value)? {
+                    Some("true".to_owned())
+                } else {
+                    None
+                },
             )),
-            "ariaBusy" => Ok(Self::Busy(if empty { false } else { bool::from_js(ctx, value)? })),
+            "ariaBusy" => Ok(Self::Busy(if empty {
+                false
+            } else {
+                js::bool(ctx, value)?
+            })),
             "ariaLive" => {
                 let live = match string(value)?.as_deref() {
                     None => None,
                     Some("off") => Some(Live::Off),
                     Some("polite") => Some(Live::Polite),
                     Some("assertive") => Some(Live::Assertive),
-                    Some(_) => return Err(Exception::throw_type(ctx, "unsupported aria-live value")),
+                    Some(_) => return Err(throw_type_error(ctx, "unsupported aria-live value")),
                 };
                 Ok(Self::Live(live))
             }
@@ -204,22 +332,45 @@ impl Mutation {
             "checked" => {
                 let toggled = if empty {
                     None
-                } else if value.is_bool() {
-                    Some(Toggled::from(bool::from_js(ctx, value)?))
-                } else if string(value.clone())?.as_deref() == Some("mixed") {
+                } else if value.is_boolean() {
+                    Some(Toggled::from(js::bool(ctx, value)?))
+                } else if string(value)?.as_deref() == Some("mixed") {
                     Some(Toggled::Mixed)
                 } else {
-                    return Err(Exception::throw_type(ctx, "checked must be a boolean, \"mixed\", null, or undefined"));
+                    return Err(throw_type_error(
+                        ctx,
+                        "checked must be a boolean, \"mixed\", null, or undefined",
+                    ));
                 };
                 Ok(Self::Checked(toggled))
             }
-            "expanded" => Ok(Self::Expanded(Option::<bool>::from_js(ctx, value)?)),
-            "selected" => Ok(Self::Selected(Option::<bool>::from_js(ctx, value)?)),
-            "open" => Ok(Self::Open(if empty { false } else { bool::from_js(ctx, value)? })),
-            "invalid" => Ok(Self::Invalid(if empty { false } else { bool::from_js(ctx, value)? })),
-            "required" => Ok(Self::Required(if empty { false } else { bool::from_js(ctx, value)? })),
-            "ariaHidden" => Ok(Self::Hidden(if empty { false } else { bool::from_js(ctx, value)? })),
-            "ariaModal" => Ok(Self::Modal(if empty { false } else { bool::from_js(ctx, value)? })),
+            "expanded" => Ok(Self::Expanded(js::optional(ctx, value, js::bool)?)),
+            "selected" => Ok(Self::Selected(js::optional(ctx, value, js::bool)?)),
+            "open" => Ok(Self::Open(if empty {
+                false
+            } else {
+                js::bool(ctx, value)?
+            })),
+            "invalid" => Ok(Self::Invalid(if empty {
+                false
+            } else {
+                js::bool(ctx, value)?
+            })),
+            "required" => Ok(Self::Required(if empty {
+                false
+            } else {
+                js::bool(ctx, value)?
+            })),
+            "ariaHidden" => Ok(Self::Hidden(if empty {
+                false
+            } else {
+                js::bool(ctx, value)?
+            })),
+            "ariaModal" => Ok(Self::Modal(if empty {
+                false
+            } else {
+                js::bool(ctx, value)?
+            })),
             "ariaHasPopup" => {
                 let popup = match string(value)?.as_deref() {
                     None => None,
@@ -228,15 +379,23 @@ impl Mutation {
                     Some("tree") => Some(HasPopup::Tree),
                     Some("grid") => Some(HasPopup::Grid),
                     Some("dialog") => Some(HasPopup::Dialog),
-                    Some(_) => return Err(Exception::throw_type(ctx, "unsupported ariaHasPopup value")),
+                    Some(_) => return Err(throw_type_error(ctx, "unsupported ariaHasPopup value")),
                 };
                 Ok(Self::HasPopup(popup))
             }
             "ariaLevel" if empty => Ok(Self::Level(None)),
             "ariaLevel" => {
-                let level = value.as_number().ok_or_else(|| Exception::throw_type(ctx, "ariaLevel must be a number"))?;
-                if !level.is_finite() || level.fract() != 0.0 || level < 1.0 || level > u32::MAX as f64 {
-                    return Err(Exception::throw_range(ctx, "ariaLevel must be an integer between 1 and 4294967295"));
+                let level = js::as_number(value)
+                    .ok_or_else(|| throw_type_error(ctx, "ariaLevel must be a number"))?;
+                if !level.is_finite()
+                    || level.fract() != 0.0
+                    || level < 1.0
+                    || level > u32::MAX as f64
+                {
+                    return Err(throw_range_error(
+                        ctx,
+                        "ariaLevel must be an integer between 1 and 4294967295",
+                    ));
                 }
                 Ok(Self::Level(Some(level as usize)))
             }
@@ -245,7 +404,7 @@ impl Mutation {
                     None => None,
                     Some("horizontal") => Some(Orientation::Horizontal),
                     Some("vertical") => Some(Orientation::Vertical),
-                    Some(_) => return Err(Exception::throw_type(ctx, "unsupported orientation")),
+                    Some(_) => return Err(throw_type_error(ctx, "unsupported orientation")),
                 };
                 Ok(Self::Orientation(orientation))
             }
@@ -253,7 +412,9 @@ impl Mutation {
             drawing::VIEW_BOX => Ok(Self::Drawing(drawing::VIEW_BOX, string(value)?)),
             drawing::DOCUMENT => {
                 let source = string(value)?;
-                if let Some(source) = &source { validate_svg(ctx, source)?; }
+                if let Some(source) = &source {
+                    validate_svg(ctx, source)?;
+                }
                 Ok(Self::Drawing(drawing::DOCUMENT, source))
             }
             "ariaLabel" => Ok(Self::Label(string(value)?)),
@@ -263,7 +424,7 @@ impl Mutation {
                 Some("ascending") => Some(SortDirection::Ascending),
                 Some("descending") => Some(SortDirection::Descending),
                 Some("other") => Some(SortDirection::Other),
-                Some(_) => return Err(Exception::throw_type(ctx, "unsupported ariaSort value")),
+                Some(_) => return Err(throw_type_error(ctx, "unsupported ariaSort value")),
             })),
             "ariaCurrent" => Ok(Self::Current(match string(value)?.as_deref() {
                 None => None,
@@ -274,7 +435,7 @@ impl Mutation {
                 Some("location") => Some(AriaCurrent::Location),
                 Some("date") => Some(AriaCurrent::Date),
                 Some("time") => Some(AriaCurrent::Time),
-                Some(_) => return Err(Exception::throw_type(ctx, "unsupported ariaCurrent value")),
+                Some(_) => return Err(throw_type_error(ctx, "unsupported ariaCurrent value")),
             })),
             "ariaKeyShortcuts" => Ok(Self::KeyShortcuts(string(value)?)),
             "role" => {
@@ -333,27 +494,37 @@ impl Mutation {
                     Some("textInput") => Role::TextInput,
                     Some("toolbar") => Role::Toolbar,
                     Some("tooltip") => Role::Tooltip,
-                    _ => return Err(Exception::throw_type(ctx, "unsupported accessibility role")),
+                    _ => return Err(throw_type_error(ctx, "unsupported accessibility role")),
                 };
                 Ok(Self::Role(role))
             }
-            custom if CustomPropertyName::parse(custom).is_some() => Ok(Self::Custom(custom.to_owned(), style_value(ctx, custom, value)?)),
             "data-zgui-source" => Ok(Self::Attribute("data-zgui-source", string(value)?)),
             data if data.starts_with("data-") => {
                 let suffix = &data[5..];
-                let valid = !suffix.is_empty() && suffix.bytes().all(|byte|
-                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_');
+                let valid = !suffix.is_empty()
+                    && suffix.bytes().all(|byte| {
+                        byte.is_ascii_lowercase()
+                            || byte.is_ascii_digit()
+                            || byte == b'-'
+                            || byte == b'_'
+                    });
                 if !valid {
-                    return Err(Exception::throw_type(ctx, "unsupported data attribute name"));
+                    return Err(throw_type_error(ctx, "unsupported data attribute name"));
                 }
                 Ok(Self::DataAttribute(data.to_owned(), string(value)?))
             }
-            _ => Err(Exception::throw_type(ctx, &format!("unsupported native property: {name}"))),
+            _ => Err(throw_type_error(
+                ctx,
+                &format!("unsupported native property: {name}"),
+            )),
         }
     }
 
     pub(crate) fn requires_editable(&self) -> bool {
-        matches!(self, Self::Value(_) | Self::DefaultValue(_) | Self::ReadOnly(_) | Self::Placeholder(_))
+        matches!(
+            self,
+            Self::Value(_) | Self::DefaultValue(_) | Self::ReadOnly(_) | Self::Placeholder(_)
+        )
     }
 }
 
@@ -456,13 +627,20 @@ impl Properties {
                 }
             }
             Entry::Occupied(mut slot) => match slot.get_mut() {
-                ClassState::SyncedSingle { is_internal: cur_internal, value: cur_value } => {
+                ClassState::SyncedSingle {
+                    is_internal: cur_internal,
+                    value: cur_value,
+                } => {
                     if *cur_internal == is_internal {
                         if value.as_deref() == Some(cur_value.as_ref()) {
                             return;
                         }
                         let prev = Arc::clone(cur_value);
-                        let (canonical, internal) = if is_internal { (None, value) } else { (value, None) };
+                        let (canonical, internal) = if is_internal {
+                            (None, value)
+                        } else {
+                            (value, None)
+                        };
                         *slot.get_mut() = ClassState::Complex(Box::new(ComplexClassState {
                             canonical,
                             internal,
@@ -486,7 +664,10 @@ impl Properties {
                         self.class_dirty.push(token);
                     }
                 }
-                ClassState::FreshSingle { is_internal: cur_internal, value: cur_value } => {
+                ClassState::FreshSingle {
+                    is_internal: cur_internal,
+                    value: cur_value,
+                } => {
                     if *cur_internal == is_internal {
                         if let Some(next) = value {
                             *cur_value = next;
@@ -536,7 +717,13 @@ impl Properties {
 
     /// Returns an owned native value command, to execute after releasing this borrow.
     /// Only initialization metadata is retained; the native editor owns the text.
-    pub(crate) fn apply(&mut self, dom: &DomHandle, node: NodeId, token: u64, mutation: Mutation) -> Result<Option<String>, crate::StyleDiagnostic> {
+    pub(crate) fn apply(
+        &mut self,
+        dom: &DomHandle,
+        node: NodeId,
+        token: u64,
+        mutation: Mutation,
+    ) -> Result<Option<String>, StyleDiagnostic> {
         match mutation {
             Mutation::Value(value) => {
                 self.initialized_values.insert(token);
@@ -558,18 +745,36 @@ impl Properties {
                 }
                 dom.set_attribute(node, AttrName::new(name), value.as_deref());
             }
-            Mutation::DataAttribute(name, value) => dom.set_attribute(node, AttrName::new(&name), value.as_deref()),
-            Mutation::Drawing(name, value) => dom.set_property(node, PropKey::new(name), value.as_deref().map_or(PropValue::Unset, PropValue::from)),
+            Mutation::DataAttribute(name, value) => {
+                dom.set_attribute(node, AttrName::new(&name), value.as_deref())
+            }
+            Mutation::Drawing(name, value) => dom.set_property(
+                node,
+                PropKey::new(name),
+                value.as_deref().map_or(PropValue::Unset, PropValue::from),
+            ),
             Mutation::Inert(inert) => dom.set_ui_state(node, UiState::INERT, inert),
             Mutation::Open(open) => dom.set_ui_state(node, UiState::OPEN, open),
             Mutation::Custom(name, value) => {
                 let state = self.styles.entry(token).or_default();
-                let direct = state.direct.iter().filter(|(key, _)| key != &name)
+                let direct = state
+                    .direct
+                    .iter()
+                    .filter(|(key, _)| key != &name)
                     .map(|(key, value)| (key.as_str(), value.as_deref()))
                     .chain(std::iter::once((name.as_str(), value.as_deref())));
-                commit_style(dom, node, &state.defaults, &state.application, direct, &state.invariants)?;
+                commit_style(
+                    dom,
+                    node,
+                    &state.defaults,
+                    &state.application,
+                    direct,
+                    &state.invariants,
+                )?;
                 state.direct.retain(|(key, _)| key != &name);
-                if value.is_some() { state.direct.push((name, value)); }
+                if value.is_some() {
+                    state.direct.push((name, value));
+                }
                 let affects = state.affects_font();
                 self.record_font_style_change(token, affects);
             }
@@ -577,8 +782,18 @@ impl Properties {
                 let state = self.styles.entry(token).or_default();
                 let (defaults, application, direct, invariants) = match owner {
                     StyleOwner::Application => (&state.defaults, &next, &[][..], &state.invariants),
-                    StyleOwner::Defaults => (&next, &state.application, state.direct.as_slice(), &state.invariants),
-                    StyleOwner::Invariants => (&state.defaults, &state.application, state.direct.as_slice(), &next),
+                    StyleOwner::Defaults => (
+                        &next,
+                        &state.application,
+                        state.direct.as_slice(),
+                        &state.invariants,
+                    ),
+                    StyleOwner::Invariants => (
+                        &state.defaults,
+                        &state.application,
+                        state.direct.as_slice(),
+                        &next,
+                    ),
                 };
                 // Equality skips native work, except direct application writes invalidate it.
                 let unchanged = match owner {
@@ -586,9 +801,23 @@ impl Properties {
                     StyleOwner::Defaults => state.defaults == next,
                     StyleOwner::Invariants => state.invariants == next,
                 };
-                if !unchanged { commit_style(dom, node, defaults, application, direct.iter().map(|(key, value)| (key.as_str(), value.as_deref())), invariants)?; }
+                if !unchanged {
+                    commit_style(
+                        dom,
+                        node,
+                        defaults,
+                        application,
+                        direct
+                            .iter()
+                            .map(|(key, value)| (key.as_str(), value.as_deref())),
+                        invariants,
+                    )?;
+                }
                 match owner {
-                    StyleOwner::Application => { state.application = next; state.direct.clear(); }
+                    StyleOwner::Application => {
+                        state.application = next;
+                        state.direct.clear();
+                    }
                     StyleOwner::Defaults => state.defaults = next,
                     StyleOwner::Invariants => state.invariants = next,
                 }
@@ -602,17 +831,27 @@ impl Properties {
                 match semantic {
                     Mutation::Disabled(disabled) => {
                         dom.set_ui_state(node, UiState::DISABLED, disabled);
-                        if disabled { semantics.flags |= SemanticFlags::DISABLED; }
-                        else { semantics.flags = semantics.flags & !SemanticFlags::DISABLED; }
+                        if disabled {
+                            semantics.flags |= SemanticFlags::DISABLED;
+                        } else {
+                            semantics.flags = semantics.flags & !SemanticFlags::DISABLED;
+                        }
                     }
                     Mutation::ReadOnly(read_only) => {
                         dom.set_ui_state(node, UiState::READ_ONLY, read_only);
-                        if read_only { semantics.flags |= SemanticFlags::READ_ONLY; }
-                        else { semantics.flags = semantics.flags & !SemanticFlags::READ_ONLY; }
+                        if read_only {
+                            semantics.flags |= SemanticFlags::READ_ONLY;
+                        } else {
+                            semantics.flags = semantics.flags & !SemanticFlags::READ_ONLY;
+                        }
                     }
                     Mutation::Checked(toggled) => {
                         dom.set_ui_state(node, UiState::CHECKED, toggled == Some(Toggled::True));
-                        dom.set_ui_state(node, UiState::INDETERMINATE, toggled == Some(Toggled::Mixed));
+                        dom.set_ui_state(
+                            node,
+                            UiState::INDETERMINATE,
+                            toggled == Some(Toggled::Mixed),
+                        );
                         semantics.toggled = toggled;
                     }
                     Mutation::Expanded(expanded) => semantics.expanded = expanded,
@@ -623,23 +862,37 @@ impl Properties {
                     }
                     Mutation::Required(required) => {
                         dom.set_ui_state(node, UiState::REQUIRED, required);
-                        if required { semantics.flags |= SemanticFlags::REQUIRED; }
-                        else { semantics.flags = semantics.flags & !SemanticFlags::REQUIRED; }
+                        if required {
+                            semantics.flags |= SemanticFlags::REQUIRED;
+                        } else {
+                            semantics.flags = semantics.flags & !SemanticFlags::REQUIRED;
+                        }
                     }
                     Mutation::Hidden(hidden) => {
-                        if hidden { semantics.flags |= SemanticFlags::HIDDEN; }
-                        else { semantics.flags = semantics.flags & !SemanticFlags::HIDDEN; }
+                        if hidden {
+                            semantics.flags |= SemanticFlags::HIDDEN;
+                        } else {
+                            semantics.flags = semantics.flags & !SemanticFlags::HIDDEN;
+                        }
                     }
                     Mutation::Modal(modal) => {
-                        if modal { semantics.flags |= SemanticFlags::MODAL; }
-                        else { semantics.flags = semantics.flags & !SemanticFlags::MODAL; }
+                        if modal {
+                            semantics.flags |= SemanticFlags::MODAL;
+                        } else {
+                            semantics.flags = semantics.flags & !SemanticFlags::MODAL;
+                        }
                     }
                     Mutation::HasPopup(popup) => semantics.has_popup = popup,
                     Mutation::Orientation(orientation) => semantics.orientation = orientation,
-                    Mutation::Placeholder(placeholder) => semantics.placeholder = placeholder.map(Into::into),
+                    Mutation::Placeholder(placeholder) => {
+                        semantics.placeholder = placeholder.map(Into::into)
+                    }
                     Mutation::Busy(busy) => {
-                        if busy { semantics.flags |= SemanticFlags::BUSY; }
-                        else { semantics.flags = semantics.flags & !SemanticFlags::BUSY; }
+                        if busy {
+                            semantics.flags |= SemanticFlags::BUSY;
+                        } else {
+                            semantics.flags = semantics.flags & !SemanticFlags::BUSY;
+                        }
                     }
                     Mutation::Live(live) => semantics.live = live,
                     Mutation::Numeric(field, number) => match field {
@@ -654,22 +907,34 @@ impl Properties {
                         Relation::Controls => semantics.relations.controls = targets,
                         Relation::Owns => semantics.relations.owns = targets,
                         Relation::RadioGroup => semantics.relations.radio_group = targets,
-                        Relation::PopupFor => semantics.relations.popup_for = targets.first().copied(),
+                        Relation::PopupFor => {
+                            semantics.relations.popup_for = targets.first().copied()
+                        }
                     },
                     Mutation::ScalarRelation(relation, target) => match relation {
-                        ScalarRelation::ActiveDescendant => semantics.relations.active_descendant = target,
+                        ScalarRelation::ActiveDescendant => {
+                            semantics.relations.active_descendant = target
+                        }
                     },
                     Mutation::Role(role) => semantics.role = role,
                     Mutation::Level(level) => semantics.position.level = level,
                     Mutation::Label(label) => semantics.label = label.map(Into::into),
-                    Mutation::Description(description) => semantics.description = description.map(Into::into),
+                    Mutation::Description(description) => {
+                        semantics.description = description.map(Into::into)
+                    }
                     Mutation::Sort(direction) => semantics.sort_direction = direction,
                     Mutation::Current(current) => semantics.current = current,
-                    Mutation::KeyShortcuts(shortcuts) => semantics.keyboard_shortcut = shortcuts.map(Into::into),
+                    Mutation::KeyShortcuts(shortcuts) => {
+                        semantics.keyboard_shortcut = shortcuts.map(Into::into)
+                    }
                     _ => unreachable!(),
                 }
-                if *semantics == Semantics::default() { dom.set_semantics(node, None); self.semantics.remove(&token); }
-                else { dom.set_semantics(node, Some(semantics)); }
+                if *semantics == Semantics::default() {
+                    dom.set_semantics(node, None);
+                    self.semantics.remove(&token);
+                } else {
+                    dom.set_semantics(node, Some(semantics));
+                }
             }
         }
         Ok(None)
@@ -706,7 +971,10 @@ impl Properties {
                         } else {
                             Arc::<str>::from(trimmed)
                         };
-                        *entry.get_mut() = ClassState::SyncedSingle { is_internal, value: stored };
+                        *entry.get_mut() = ClassState::SyncedSingle {
+                            is_internal,
+                            value: stored,
+                        };
                         continue;
                     }
                     classes.clear();
@@ -729,7 +997,10 @@ impl Properties {
                         } else {
                             Arc::<str>::from(fingerprint.as_str())
                         };
-                        *entry.get_mut() = ClassState::SyncedSingle { is_internal, value: stored };
+                        *entry.get_mut() = ClassState::SyncedSingle {
+                            is_internal,
+                            value: stored,
+                        };
                     }
                 }
                 ClassState::Complex(complex) => {
@@ -760,12 +1031,24 @@ impl Properties {
                             entry.remove();
                         }
                         (None, Some(canonical)) => {
-                            let synced = complex.native.clone().unwrap_or_else(|| Arc::clone(canonical));
-                            *entry.get_mut() = ClassState::SyncedSingle { is_internal: false, value: synced };
+                            let synced = complex
+                                .native
+                                .clone()
+                                .unwrap_or_else(|| Arc::clone(canonical));
+                            *entry.get_mut() = ClassState::SyncedSingle {
+                                is_internal: false,
+                                value: synced,
+                            };
                         }
                         (Some(internal), None) => {
-                            let synced = complex.native.clone().unwrap_or_else(|| Arc::clone(internal));
-                            *entry.get_mut() = ClassState::SyncedSingle { is_internal: true, value: synced };
+                            let synced = complex
+                                .native
+                                .clone()
+                                .unwrap_or_else(|| Arc::clone(internal));
+                            *entry.get_mut() = ClassState::SyncedSingle {
+                                is_internal: true,
+                                value: synced,
+                            };
                         }
                         (Some(_), Some(_)) => {}
                     }
@@ -775,7 +1058,14 @@ impl Properties {
         self.class_dirty = dirty;
     }
 }
-fn commit_style<'a>(dom: &DomHandle, node: NodeId, defaults: &Style, application: &Style, direct: impl Iterator<Item = (&'a str, Option<&'a str>)>, invariants: &Style) -> Result<(), crate::StyleDiagnostic> {
+fn commit_style<'a>(
+    dom: &DomHandle,
+    node: NodeId,
+    defaults: &Style,
+    application: &Style,
+    direct: impl Iterator<Item = (&'a str, Option<&'a str>)>,
+    invariants: &Style,
+) -> Result<(), StyleDiagnostic> {
     use zgui::view::dom::InlineStyle;
     fn append<'a>(entries: &mut Vec<InlineStyle<'a>>, style: &'a Style, important: bool) {
         match style {
@@ -783,78 +1073,205 @@ fn commit_style<'a>(dom: &DomHandle, node: NodeId, defaults: &Style, application
             Style::Text(text) => entries.push(InlineStyle::Text(text)),
             Style::Object(properties) => {
                 for (key, value) in properties {
-                    if let Some(value) = value { entries.push(InlineStyle::Declaration(key, value, important)); }
+                    if let Some(value) = value {
+                        entries.push(InlineStyle::Declaration(key, value, important));
+                    }
                 }
             }
         }
     }
     zgui_profile::latency::mark("bridge.style");
-    let count = |style: &Style| match style { Style::Empty => 0, Style::Text(_) => 1, Style::Object(properties) => properties.len() };
-    let mut entries = Vec::with_capacity(count(defaults) + count(application) + count(invariants) + direct.size_hint().1.unwrap_or(0));
+    let count = |style: &Style| match style {
+        Style::Empty => 0,
+        Style::Text(_) => 1,
+        Style::Object(properties) => properties.len(),
+    };
+    let mut entries = Vec::with_capacity(
+        count(defaults)
+            + count(application)
+            + count(invariants)
+            + direct.size_hint().1.unwrap_or(0),
+    );
     append(&mut entries, defaults, false);
     append(&mut entries, application, false);
     for (key, value) in direct {
-        if let Some(value) = value { entries.push(InlineStyle::Declaration(key, value, false)); }
+        if let Some(value) = value {
+            entries.push(InlineStyle::Declaration(key, value, false));
+        }
     }
     append(&mut entries, invariants, true);
     let result = dom.replace_inline_style(node, &entries);
     zgui_profile::latency::mark("bridge.style.done");
-    result.map_err(|message| crate::StyleDiagnostic { code: "STYLE_PARSE_INVALID", message })
+    result.map_err(|message| StyleDiagnostic {
+        code: "STYLE_PARSE_INVALID",
+        message,
+    })
 }
 
-fn normalize_name<'js>(ctx: &Ctx<'js>, key: String) -> rquickjs::Result<String> {
+fn style_diagnostic(message: impl Into<String>) -> StyleDiagnostic {
+    StyleDiagnostic {
+        code: "STYLE_VALUE_INVALID",
+        message: message.into(),
+    }
+}
+
+fn normalize_name(key: String) -> Result<String, StyleDiagnostic> {
     if key.starts_with("--") {
-        return CustomPropertyName::parse(&key).map(|_| key.clone())
-            .ok_or_else(|| Exception::throw_type(ctx, "STYLE_NAME_INVALID: invalid custom property"));
+        return if CustomPropertyName::parse(&key).is_some() {
+            Ok(key)
+        } else {
+            Err(style_diagnostic(
+                "STYLE_NAME_INVALID: invalid custom property",
+            ))
+        };
     }
     if let Some((_, native)) = CAMEL_PROPERTIES.iter().find(|(alias, _)| *alias == key) {
         return Ok((*native).into());
     }
-    if !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'-') { return Ok(key); }
-    Err(Exception::throw_type(ctx, &format!("STYLE_NAME_INVALID: unsupported native style name {key}")))
-}
-
-fn style_value<'js>(ctx: &Ctx<'js>, key: &str, value: Value<'js>) -> rquickjs::Result<Option<String>> {
-    if value.is_null() || value.is_undefined() { return Ok(None); }
-    if let Some(number) = value.as_number() {
-        if number.is_finite() && (key.starts_with("--") || UNITLESS.contains(&key)) { return Ok(Some(number.to_string())); }
-        return Err(Exception::throw_type(ctx, &format!("STYLE_VALUE_INVALID: numeric {key} requires a finite custom or unitless value")));
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+    {
+        return Ok(key);
     }
-    if !value.is_string() { return Err(Exception::throw_type(ctx, "STYLE_VALUE_INVALID: style values must be strings, finite unitless numbers, or empty")); }
-    Ok(Some(String::from_js(ctx, value)?))
+    Err(style_diagnostic(format!(
+        "STYLE_NAME_INVALID: unsupported native style name {key}"
+    )))
 }
 
-const UNITLESS: &[&str] = &["opacity", "flex", "flex-grow", "flex-shrink", "font-weight", "line-height", "z-index", "order", "animation-iteration-count", "scale"];
+fn style_value(
+    ctx: &mut S<'_, '_>,
+    key: &str,
+    value: Value<'_>,
+) -> Result<Option<String>, StyleDiagnostic> {
+    if value.is_null() || value.is_undefined() {
+        return Ok(None);
+    }
+    if let Some(number) = js::as_number(value) {
+        if number.is_finite() && (key.starts_with("--") || UNITLESS.contains(&key)) {
+            return Ok(Some(number.to_string()));
+        }
+        return Err(style_diagnostic(format!(
+            "STYLE_VALUE_INVALID: numeric {key} requires a finite custom or unitless value"
+        )));
+    }
+    let value = L::<v8::String>::try_from(value).map_err(|_| {
+        style_diagnostic(
+            "STYLE_VALUE_INVALID: style values must be strings, finite unitless numbers, or empty",
+        )
+    })?;
+    Ok(Some(value.to_rust_string_lossy(ctx)))
+}
+
+const UNITLESS: &[&str] = &[
+    "opacity",
+    "flex",
+    "flex-grow",
+    "flex-shrink",
+    "font-weight",
+    "line-height",
+    "z-index",
+    "order",
+    "animation-iteration-count",
+    "scale",
+];
 
 const CAMEL_PROPERTIES: &[(&str, &str)] = &[
     ("boxSizing", "box-sizing"),
-    ("flexDirection", "flex-direction"), ("flexWrap", "flex-wrap"), ("flexGrow", "flex-grow"), ("flexShrink", "flex-shrink"), ("flexBasis", "flex-basis"),
-    ("alignItems", "align-items"), ("alignSelf", "align-self"), ("justifyContent", "justify-content"), ("justifySelf", "justify-self"),
-    ("rowGap", "row-gap"), ("columnGap", "column-gap"),
-    ("gridTemplateColumns", "grid-template-columns"), ("gridTemplateRows", "grid-template-rows"),
-    ("gridColumn", "grid-column"), ("gridRow", "grid-row"), ("gridArea", "grid-area"), ("gridAutoFlow", "grid-auto-flow"),
-    ("paddingTop", "padding-top"), ("paddingRight", "padding-right"), ("paddingBottom", "padding-bottom"), ("paddingLeft", "padding-left"),
-    ("marginTop", "margin-top"), ("marginRight", "margin-right"), ("marginBottom", "margin-bottom"), ("marginLeft", "margin-left"),
-    ("minWidth", "min-width"), ("minHeight", "min-height"), ("maxWidth", "max-width"), ("maxHeight", "max-height"),
-    ("objectFit", "object-fit"), ("objectPosition", "object-position"),
+    ("flexDirection", "flex-direction"),
+    ("flexWrap", "flex-wrap"),
+    ("flexGrow", "flex-grow"),
+    ("flexShrink", "flex-shrink"),
+    ("flexBasis", "flex-basis"),
+    ("alignItems", "align-items"),
+    ("alignSelf", "align-self"),
+    ("justifyContent", "justify-content"),
+    ("justifySelf", "justify-self"),
+    ("rowGap", "row-gap"),
+    ("columnGap", "column-gap"),
+    ("gridTemplateColumns", "grid-template-columns"),
+    ("gridTemplateRows", "grid-template-rows"),
+    ("gridColumn", "grid-column"),
+    ("gridRow", "grid-row"),
+    ("gridArea", "grid-area"),
+    ("gridAutoFlow", "grid-auto-flow"),
+    ("paddingTop", "padding-top"),
+    ("paddingRight", "padding-right"),
+    ("paddingBottom", "padding-bottom"),
+    ("paddingLeft", "padding-left"),
+    ("marginTop", "margin-top"),
+    ("marginRight", "margin-right"),
+    ("marginBottom", "margin-bottom"),
+    ("marginLeft", "margin-left"),
+    ("minWidth", "min-width"),
+    ("minHeight", "min-height"),
+    ("maxWidth", "max-width"),
+    ("maxHeight", "max-height"),
+    ("objectFit", "object-fit"),
+    ("objectPosition", "object-position"),
     ("backgroundColor", "background-color"),
-    ("borderTop", "border-top"), ("borderRight", "border-right"), ("borderBottom", "border-bottom"), ("borderLeft", "border-left"),
-    ("borderTopStyle", "border-top-style"), ("borderRightStyle", "border-right-style"), ("borderBottomStyle", "border-bottom-style"), ("borderLeftStyle", "border-left-style"),
-    ("borderTopWidth", "border-top-width"), ("borderRightWidth", "border-right-width"), ("borderBottomWidth", "border-bottom-width"), ("borderLeftWidth", "border-left-width"),
-    ("borderTopColor", "border-top-color"), ("borderRightColor", "border-right-color"), ("borderBottomColor", "border-bottom-color"), ("borderLeftColor", "border-left-color"),
-    ("borderColor", "border-color"), ("borderStyle", "border-style"), ("borderWidth", "border-width"), ("borderRadius", "border-radius"),
-    ("outlineColor", "outline-color"), ("outlineStyle", "outline-style"), ("outlineWidth", "outline-width"), ("outlineOffset", "outline-offset"),
-    ("fontFamily", "font-family"), ("fontSize", "font-size"), ("fontWeight", "font-weight"), ("lineHeight", "line-height"),
-    ("letterSpacing", "letter-spacing"), ("fontVariantNumeric", "font-variant-numeric"), ("fontFeatureSettings", "font-feature-settings"),
-    ("fontVariationSettings", "font-variation-settings"), ("fontStyle", "font-style"), ("fontStretch", "font-stretch"),
-    ("textAlign", "text-align"), ("textTransform", "text-transform"), ("textDecoration", "text-decoration"), ("textDecorationLine", "text-decoration-line"),
-    ("whiteSpace", "white-space"), ("textOverflow", "text-overflow"),
-    ("overflowX", "overflow-x"), ("overflowY", "overflow-y"),
-    ("boxShadow", "box-shadow"), ("textShadow", "text-shadow"), ("backdropFilter", "backdrop-filter"), ("mixBlendMode", "mix-blend-mode"), ("clipPath", "clip-path"),
-    ("pointerEvents", "pointer-events"), ("userSelect", "user-select"),
-    ("zIndex", "z-index"), ("transformOrigin", "transform-origin"),
-    ("animationName", "animation-name"), ("animationDuration", "animation-duration"), ("animationDelay", "animation-delay"),
-    ("animationTimingFunction", "animation-timing-function"), ("animationIterationCount", "animation-iteration-count"),
-    ("animationFillMode", "animation-fill-mode"), ("animationDirection", "animation-direction"), ("animationPlayState", "animation-play-state"),
-    ("transitionProperty", "transition-property"), ("transitionDuration", "transition-duration"), ("transitionDelay", "transition-delay"), ("transitionTimingFunction", "transition-timing-function"),
+    ("borderTop", "border-top"),
+    ("borderRight", "border-right"),
+    ("borderBottom", "border-bottom"),
+    ("borderLeft", "border-left"),
+    ("borderTopStyle", "border-top-style"),
+    ("borderRightStyle", "border-right-style"),
+    ("borderBottomStyle", "border-bottom-style"),
+    ("borderLeftStyle", "border-left-style"),
+    ("borderTopWidth", "border-top-width"),
+    ("borderRightWidth", "border-right-width"),
+    ("borderBottomWidth", "border-bottom-width"),
+    ("borderLeftWidth", "border-left-width"),
+    ("borderTopColor", "border-top-color"),
+    ("borderRightColor", "border-right-color"),
+    ("borderBottomColor", "border-bottom-color"),
+    ("borderLeftColor", "border-left-color"),
+    ("borderColor", "border-color"),
+    ("borderStyle", "border-style"),
+    ("borderWidth", "border-width"),
+    ("borderRadius", "border-radius"),
+    ("outlineColor", "outline-color"),
+    ("outlineStyle", "outline-style"),
+    ("outlineWidth", "outline-width"),
+    ("outlineOffset", "outline-offset"),
+    ("fontFamily", "font-family"),
+    ("fontSize", "font-size"),
+    ("fontWeight", "font-weight"),
+    ("lineHeight", "line-height"),
+    ("letterSpacing", "letter-spacing"),
+    ("fontVariantNumeric", "font-variant-numeric"),
+    ("fontFeatureSettings", "font-feature-settings"),
+    ("fontVariationSettings", "font-variation-settings"),
+    ("fontStyle", "font-style"),
+    ("fontStretch", "font-stretch"),
+    ("textAlign", "text-align"),
+    ("textTransform", "text-transform"),
+    ("textDecoration", "text-decoration"),
+    ("textDecorationLine", "text-decoration-line"),
+    ("whiteSpace", "white-space"),
+    ("textOverflow", "text-overflow"),
+    ("overflowX", "overflow-x"),
+    ("overflowY", "overflow-y"),
+    ("boxShadow", "box-shadow"),
+    ("textShadow", "text-shadow"),
+    ("backdropFilter", "backdrop-filter"),
+    ("mixBlendMode", "mix-blend-mode"),
+    ("clipPath", "clip-path"),
+    ("pointerEvents", "pointer-events"),
+    ("userSelect", "user-select"),
+    ("zIndex", "z-index"),
+    ("transformOrigin", "transform-origin"),
+    ("animationName", "animation-name"),
+    ("animationDuration", "animation-duration"),
+    ("animationDelay", "animation-delay"),
+    ("animationTimingFunction", "animation-timing-function"),
+    ("animationIterationCount", "animation-iteration-count"),
+    ("animationFillMode", "animation-fill-mode"),
+    ("animationDirection", "animation-direction"),
+    ("animationPlayState", "animation-play-state"),
+    ("transitionProperty", "transition-property"),
+    ("transitionDuration", "transition-duration"),
+    ("transitionDelay", "transition-delay"),
+    ("transitionTimingFunction", "transition-timing-function"),
 ];

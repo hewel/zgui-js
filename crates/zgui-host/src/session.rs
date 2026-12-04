@@ -20,8 +20,10 @@ use crate::{
     work::{StopStage, Work, WorkPhase, WorkSession},
 };
 use activation::ActivationTokens;
-use js_runtime::{JsRuntime, RejectionPolicy, RuntimeLimits};
-use rquickjs::{Exception, Function, Persistent};
+use js_runtime::{
+    JsResult, JsRuntime, PendingException, RejectionPolicy, RuntimeLimits, register_teardown_hook,
+    v8, v8_helpers,
+};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
@@ -37,8 +39,17 @@ use zgui::{
     app::Fonts,
     platform::{BackgroundBlurMode, SessionLockState, Surface, SurfaceId, WakeReason, Waker},
     runtime::{AppTimers, ImageBlobs},
-    view::DocumentId,
+    view::{DocumentId, NodeId},
 };
+
+fn strict_v8_string(
+    s: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::String>,
+) -> JsResult<String> {
+    let mut units = vec![0; value.length()];
+    value.write_v2(s, 0, &mut units, v8::WriteFlags::empty());
+    String::from_utf16(&units).map_err(|_| v8_helpers::throw_type_error(s, "invalid UTF-16 string"))
+}
 
 /// Typed session failure: engine diagnostics, sticky provider contracts, and
 /// host invariants keep distinct categories through recovery classification.
@@ -178,15 +189,12 @@ impl SessionModule {
 
 type TeardownReporter = Rc<dyn Fn(&ResourceCounts)>;
 
-/// Maximum consecutive soft-yielded checkpoints that may defer strict rejection checks
-/// while queued Promise jobs remain pending, preventing both premature faults and
-/// unbounded rejection deferral via infinite Promise chains.
+/// Bound strict rejection deferral while a slice leaves the V8 queue unexamined.
 const MAX_DEFERRED_STRICT_REJECTION_SLICES: u8 = 8;
 
 /// Dual admission strategy for `Session::checkpoint`:
-/// live runs bound macro-work admission with a wall-clock soft slice (checked only
-/// between complete steps, never passed to QuickJS as an interrupt deadline) plus a
-/// bounded microtask tail, while virtual-time preview yields on fixed work-unit quotas.
+/// Live runs use wall-clock admission cutoffs, never V8 interrupt deadlines.
+/// Virtual-time preview admits a fixed number of macro steps per slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CheckpointAdmission {
     Live {
@@ -622,13 +630,13 @@ impl ProcessMemory {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RuntimeTelemetry {
     pub max_entry_duration: Duration,
-    /// Peak QuickJS heap observed before disposal, including rejected bootstraps.
+    /// Highest sampled V8 heap and ArrayBuffer usage before retirement GC, including rejected bootstraps.
     pub js_heap_bytes: u64,
-    /// Live QuickJS heap sampled immediately before teardown disposers ran.
+    /// Current V8 memory; collected before disposers when retirement telemetry is enabled.
     pub js_heap_live_bytes: u64,
-    /// Residual QuickJS heap sampled after teardown disposers and bridge cleanup.
+    /// V8 memory after disposers and bridge cleanup, collected when retirement telemetry is enabled.
     pub js_heap_post_dispose_bytes: u64,
-    /// Effective QuickJS heap limit configured for this session generation.
+    /// Effective V8 memory limit configured for this session generation.
     pub js_memory_limit_bytes: usize,
     pub js_stack_limit_bytes: usize,
     /// Linux `/proc/self/smaps_rollup` process memory snapshot sampled before disposal.
@@ -636,7 +644,7 @@ pub(crate) struct RuntimeTelemetry {
 }
 
 impl RuntimeTelemetry {
-    fn live(engine: &JsRuntime) -> Self {
+    fn live(engine: &mut JsRuntime) -> Self {
         let live = engine.memory_usage_bytes();
         Self {
             max_entry_duration: engine.max_entry_duration(),
@@ -685,7 +693,7 @@ pub(crate) struct SessionRegion {
     pub(crate) bridge: Rc<UiBridge>,
     pub(crate) surface: SurfaceId,
     pub(crate) name: String,
-    disposer: RefCell<Option<Persistent<Function<'static>>>>,
+    disposer: RefCell<Option<v8::Global<v8::Function>>>,
     lock_claim: Option<std::sync::Weak<dyn Surface>>,
     font_validation: RefCell<FontValidationCache>,
 }
@@ -722,8 +730,7 @@ pub(crate) struct DevWarning {
 }
 
 pub(crate) struct Session {
-    // All persistent JS roots precede the engine and drain before it drops.
-    disposer: RefCell<Option<Persistent<Function<'static>>>>,
+    disposer: RefCell<Option<v8::Global<v8::Function>>>,
     primary: Option<Rc<SessionRegion>>,
     layers: RefCell<BTreeMap<u32, Rc<SessionRegion>>>,
     shell_stylesheets: RefCell<Vec<(String, String)>>,
@@ -957,6 +964,7 @@ impl Session {
                     authority: module.shell_authority(),
                     window_authority,
                     lock_authority,
+                    overlay_active: active_overlay.is_some(),
                     lock_state: policy.session_lock.unwrap_or_default(),
                     contract,
                 },
@@ -1017,7 +1025,7 @@ impl Session {
             work.guard_cleanup_with(shell.clone());
             work.set_gesture_source(bridges.clone());
             let resolver_weak = weak.clone();
-            work.set_capture_target_resolver(Rc::new(move |node| {
+            work.set_capture_target_resolver(Rc::new(move |node: &ui_bridge::NativeNode| {
                 let Some(session) = resolver_weak.upgrade() else {
                     return Err(crate::work::CaptureTargetError::StaleOrForeign(
                         "native session is disposed".into(),
@@ -1027,8 +1035,7 @@ impl Session {
                 for owned in session
                     .primary
                     .iter()
-                    .cloned()
-                    .chain(session.layers.borrow().values().cloned())
+                    .chain(session.layers.borrow().values())
                 {
                     match owned.bridge.resolve_owned_native_node(node) {
                         Ok(native) => {
@@ -1164,30 +1171,42 @@ impl Session {
         engine: &mut JsRuntime,
         extension_module_provider: Option<Rc<dyn js_runtime::VerifiedModuleProvider>>,
     ) -> Result<()> {
-        engine.with_context(|ctx| {
+        engine.with_context(|s| {
+            let weak = Rc::downgrade(self);
+            register_teardown_hook(s, move || {
+                if let Some(session) = weak.upgrade() {
+                    session.disposer.borrow_mut().take();
+                    for owned in session.layers.borrow().values() {
+                        owned.disposer.borrow_mut().take();
+                    }
+                }
+            })?;
+            self.window_controls.install_teardown(s)?;
             if let Some(environment) = &self.policy.environment {
-                environment.install(&ctx)?;
+                environment.install(s)?;
             }
             if let Some(primary) = &self.primary {
-                let api = primary.bridge.api(&ctx)?;
+                let api = primary.bridge.api(s)?;
                 self.work
-                    .install_region_frame_api(&api, primary.region.host.clone())?;
+                    .install_region_frame_api(s, api, primary.region.host.clone())?;
                 self.window_controls
-                    .install_region_window_api(&api, primary.surface, true)?;
-                ctx.globals().set("__zgui", api)?;
-                ctx.globals().set("mountRoot", primary.bridge.root(&ctx)?)?;
+                    .install_region_window_api(s, api, primary.surface, true)?;
+                let globals = s.get_current_context().global(s);
+                v8_helpers::set_prop(s, globals, "__zgui", api.into())?;
+                let root = primary.bridge.root(s)?;
+                v8_helpers::set_prop(s, globals, "mountRoot", root.into())?;
             }
-            let shell_api = self.shell.install(&ctx)?;
-            self.shell.install_stylesheet_api(&shell_api, self)?;
-            self.install_activation_api(&shell_api)?;
-            self.install_dnd(&ctx)?;
+            let shell_api = self.shell.install(s)?;
+            self.shell.install_stylesheet_api(s, shell_api, self)?;
+            self.install_activation_api(s, shell_api)?;
+            self.install_dnd(s)?;
             if let Some(dev_state) = &self.dev_state {
-                DevStateStore::install(dev_state, &ctx)?;
+                DevStateStore::install(dev_state, s)?;
             }
             if let Some(shell_host) = &self.shell_host {
-                shell_host.install(&ctx)?;
+                shell_host.install(s)?;
             }
-            self.work.install(&ctx)
+            self.work.install(s)
         })?;
         if let Some(provider) = extension_module_provider {
             engine.set_module_provider(provider);
@@ -1199,48 +1218,46 @@ impl Session {
             crate::package::EntryPayload::Source(source) => {
                 engine.load_module(self.module.name(), &source)
             }
-            crate::package::EntryPayload::Bytecode(bytes) => engine.load_bytecode_module(&bytes),
+            crate::package::EntryPayload::Bytecode(bytes) => {
+                let package = self.module.as_package().ok_or("bytecode requires a package")?;
+                engine.load_named_bytecode_module(
+                    package.generated_entry(),
+                    &crate::package::logical_js_path(&package.manifest.entry),
+                    &bytes,
+                )
+            }
         };
         self.check_bootstrap_result(loaded)?;
         engine
-            .with_module(|ctx, loaded| {
-                let version: rquickjs::Value = loaded.get("hostApiVersion")?;
-                if version.as_int() != Some(1) {
-                    return Err(Exception::throw_type(
-                        &ctx,
+            .with_module(|s, loaded| {
+                let version = v8_helpers::get_prop(s, loaded, "hostApiVersion")?;
+                if !version.is_int32() || version.int32_value(s) != Some(1) {
+                    return Err(v8_helpers::throw_type_error(
+                        s,
                         "module hostApiVersion must equal manifest version 1",
                     ));
                 }
-                let _: Function = loaded.get("mount")?;
+                module_function(s, loaded, "mount")?;
                 Ok(())
             })
             .map_err(|error| remap(&self.module, error))?;
         // Drain bootstrap continuations while every host-creation guard is
         // still closed. Otherwise a top-level Promise could defer side effects
         // until the first mounted checkpoint and bypass preflight.
-        let jobs = engine.pump_jobs();
+        let budget = engine.limits().job_timeout;
+        // Unlike mounted checkpoints, this must not activate the native bridges.
+        let checkpoint = engine.run_microtasks(budget);
         if !self.policy.package_preflight {
             self.check_contract()?;
         }
-        if let Some(error) = jobs.diagnostics.into_iter().next() {
-            return Err(remap(&self.module, error));
-        }
-        if jobs.has_pending_jobs {
-            return Err(js_runtime::Diagnostic {
-                kind: js_runtime::DiagnosticKind::BudgetExceeded,
-                phase: "preflight",
-                message: "preflight jobs exceeded their bounded pump".into(),
-                stack: None,
-                generated_stack: None,
-            }
-            .into());
-        }
+        checkpoint.map_err(|error| remap(&self.module, error))?;
         self.check_bootstrap_result(engine.drain_rejections(RejectionPolicy::Strict))?;
-        if engine.is_job_pending() {
+        if engine.checkpoint_due() {
             return Err(js_runtime::Diagnostic {
                 kind: js_runtime::DiagnosticKind::BudgetExceeded,
                 phase: "preflight",
-                message: "preflight diagnostic accessors scheduled more jobs".into(),
+                message: "preflight diagnostic accessors scheduled another microtask checkpoint"
+                    .into(),
                 stack: None,
                 generated_stack: None,
             }
@@ -1252,10 +1269,7 @@ impl Session {
         {
             let source = package.chunk_preflight_source();
             engine
-                .with_context(|ctx| {
-                    rquickjs::Module::declare(ctx, crate::package::PREFLIGHT_CHUNK_MODULE, source)?;
-                    Ok(())
-                })
+                .preflight_module(crate::package::PREFLIGHT_CHUNK_MODULE, &source)
                 .map_err(|error| remap(&self.module, error))?;
         }
         Ok(())
@@ -1362,7 +1376,7 @@ impl Session {
         let mut engine = self.engine.borrow_mut();
         let engine = engine.as_mut().ok_or("session disposed")?;
         let result = self.bridges.run(engine.turn(), |js| {
-            js.with_context(|ctx| self.shell.dispatch_monitors(&ctx))
+            js.with_context(|s| self.shell.dispatch_monitors(s))
         });
         self.mark_reported(self.check_contract())?;
         result
@@ -1386,7 +1400,7 @@ impl Session {
         let mut engine = self.engine.borrow_mut();
         let engine = engine.as_mut().ok_or("session disposed")?;
         let result = self.bridges.run(engine.turn(), |js| {
-            js.with_context(|ctx| self.shell.dispatch_lock_state(&ctx))
+            js.with_context(|s| self.shell.dispatch_lock_state(s))
         });
         self.mark_reported(self.check_contract())?;
         result
@@ -1424,7 +1438,7 @@ impl Session {
         let mut engine = self.engine.borrow_mut();
         let engine = engine.as_mut().ok_or("session disposed")?;
         let result = self.bridges.run(engine.turn(), |js| {
-            js.with_context(|ctx| owned.bridge.set_caps_lock(&ctx, caps_lock))
+            js.with_context(|s| owned.bridge.set_caps_lock(s, caps_lock))
         });
         self.mark_reported(self.check_contract())?;
         result.map_err(|error| self.diagnostic(error).into())
@@ -1453,10 +1467,10 @@ impl Session {
             .cloned()
             .collect();
         let result = self.bridges.run(engine.turn(), |js| {
-            js.with_context(|ctx| {
-                self.shell.dispatch_reduced_motion(&ctx, effective)?;
+            js.with_context(|s| {
+                self.shell.dispatch_reduced_motion(s, effective)?;
                 for owned in &regions {
-                    owned.bridge.set_reduced_motion(&ctx, effective)?;
+                    owned.bridge.set_reduced_motion(s, effective)?;
                 }
                 Ok(())
             })
@@ -1491,10 +1505,10 @@ impl Session {
             .cloned()
             .collect();
         let result = self.bridges.run(engine.turn(), |js| {
-            js.with_context(|ctx| {
-                self.shell.dispatch_background_blur_mode(&ctx, previous)?;
+            js.with_context(|s| {
+                self.shell.dispatch_background_blur_mode(s, previous)?;
                 for owned in &regions {
-                    owned.bridge.dispatch_background_blur_mode(&ctx, previous)?;
+                    owned.bridge.dispatch_background_blur_mode(s, previous)?;
                 }
                 Ok(())
             })
@@ -1510,7 +1524,7 @@ impl Session {
         if self.shutdown_started.get() {
             return close();
         }
-        // QuickJS shares one queue: settle active work before a disposer can enqueue into it.
+        // V8 shares one queue: settle active work before a disposer can enqueue into it.
         self.settle_popup_jobs()?;
         close()?;
         self.settle_popup_jobs()?;
@@ -1520,7 +1534,7 @@ impl Session {
         let mut engine = self.engine.borrow_mut();
         let engine = engine.as_mut().ok_or("session disposed")?;
         let result = self.bridges.run(engine.turn(), |js| {
-            js.with_context(|ctx| self.shell.dispatch_popup_dismiss(&ctx, id))
+            js.with_context(|s| self.shell.dispatch_popup_dismiss(s, id))
         });
         self.mark_reported(self.check_contract())?;
         result.map_err(|error| self.diagnostic(error).into())
@@ -1540,7 +1554,7 @@ impl Session {
         let mut engine = self.engine.borrow_mut();
         let engine = engine.as_mut().ok_or("session disposed")?;
         let result = self.bridges.run(engine.turn(), |js| {
-            js.with_context(|ctx| self.shell.dispatch_window_close(&ctx, id))
+            js.with_context(|s| self.shell.dispatch_window_close(s, id))
         });
         self.mark_reported(self.check_contract())?;
         result.map_err(|error| self.diagnostic(error).into())
@@ -1549,36 +1563,34 @@ impl Session {
     fn settle_popup_jobs(&self) -> Result<()> {
         let mut engine = self.engine.borrow_mut();
         let engine = engine.as_mut().ok_or("session disposed")?;
-        if !engine.is_job_pending() {
-            self.shell.clear_cleanup_jobs_pending();
-            return Ok(());
-        }
-        let end = self.deadline(Instant::now() + engine.limits().job_timeout);
-        let mut remaining = engine.limits().max_jobs_per_pump;
-        while engine.is_job_pending() {
-            if remaining == 0 || Instant::now() >= end {
-                return Err(js_runtime::Diagnostic {
-                    kind: js_runtime::DiagnosticKind::BudgetExceeded,
-                    phase: "popup dismissal",
-                    message: "pending jobs did not settle before the next popup phase".into(),
-                    stack: None,
-                    generated_stack: None,
-                }
-                .into());
-            }
-            if let Err(error) = self.bridges.run(engine.turn(), |js| {
-                js.execute_job(end.saturating_duration_since(Instant::now()))
-            }) {
-                self.mark_reported(self.check_contract())?;
-                return Err(self.diagnostic(error).into());
-            }
-            remaining -= 1;
-        }
-        self.shell.clear_cleanup_jobs_pending();
-        self.mark_reported(self.check_contract())
+        let budget = engine.limits().job_timeout;
+        let result = self.run_microtask_checkpoint(engine, budget);
+        self.mark_reported(self.check_contract())?;
+        result.map(|_| ())
     }
 
-    /// Leave staged lock commands queued while the current checkpoint has more JS jobs to check.
+    fn run_microtask_checkpoint(&self, engine: &mut JsRuntime, budget: Duration) -> Result<bool> {
+        if !engine.checkpoint_due() {
+            return Ok(false);
+        }
+        let result = self
+            .bridges
+            .run(engine.turn(), |turn| turn.run_microtasks(budget));
+        if !engine.checkpoint_due() {
+            self.shell.clear_cleanup_jobs_pending();
+        }
+        result.map_err(|error| self.diagnostic(error).into())
+    }
+
+    pub(crate) fn drain_unlock_cleanup_jobs(&self) -> Result<()> {
+        let mut engine = self.engine.borrow_mut();
+        let engine = engine.as_mut().ok_or("session disposed")?;
+        let result = self.drain_cleanup_jobs(engine);
+        self.mark_reported(self.check_contract())?;
+        result.map_err(SessionError::from)
+    }
+
+    /// Leave staged lock commands queued until the current V8 checkpoint has settled.
     pub(crate) fn lock_commands_ready(&self) -> bool {
         !self.shutdown_started.get()
             && self.fault.borrow().is_none()
@@ -1586,7 +1598,7 @@ impl Session {
                 .engine
                 .borrow()
                 .as_ref()
-                .is_some_and(|engine| !engine.is_job_pending())
+                .is_some_and(|engine| !engine.checkpoint_due())
     }
 
     /// Inspect rejections from synchronous unlock teardown without running any queued jobs.
@@ -1615,10 +1627,6 @@ impl Session {
         lock_claim: Option<std::sync::Weak<dyn Surface>>,
         blur_slot: Option<Rc<zgui::runtime::BlurSlot>>,
     ) -> Result<()> {
-        let attach = self
-            .shell
-            .attach(id)
-            .ok_or("shell surface was closed before attachment")?;
         let options = ui_bridge::BridgeOptions {
             strict_styles: self.policy.strict_rejections,
             reduced_motion: self.reduced_motion.get(),
@@ -1677,17 +1685,17 @@ impl Session {
         let mut engine = self.engine.borrow_mut();
         let engine = engine.as_mut().ok_or("session disposed")?;
         let result = self.bridges.run(engine.turn(), |js| {
-            js.with_context(|ctx| {
-                let callback = attach.restore(&ctx)?;
-                let api = owned.bridge.api(&ctx)?;
+            js.with_context(|s| {
+                let callback = self.shell.attach(s, id).ok_or_else(|| {
+                    v8_helpers::throw_reference_error(s, "shell surface was closed before attachment")
+                })?;
+                let api = owned.bridge.api(s)?;
                 self.work
-                    .install_region_frame_api(&api, owned.region.host.clone())?;
+                    .install_region_frame_api(s, api, owned.region.host.clone())?;
                 self.window_controls
-                    .install_region_window_api(&api, surface, is_window)?;
-                let disposer = owned
-                    .bridge
-                    .mount_shell_region_with_api(&ctx, &callback, api)?;
-                Ok(Persistent::save(&ctx, disposer))
+                    .install_region_window_api(s, api, surface, is_window)?;
+                let disposer = owned.bridge.mount_shell_region_with_api(s, callback, api)?;
+                Ok(v8::Global::new(s, disposer))
             })
         });
         match result {
@@ -1738,7 +1746,7 @@ impl Session {
         let mut engine = self.engine.borrow_mut();
         let engine = engine.as_mut().ok_or("session disposed")?;
         let result = self.bridges.run(engine.turn(), |js| {
-            js.with_context(|ctx| self.window_controls.dispatch_close_request(&ctx, surface))
+            js.with_context(|s| self.window_controls.dispatch_close_request(s, surface))
         });
         self.mark_reported(self.check_contract())?;
         result.map_err(|error| self.diagnostic(error).into())
@@ -1758,9 +1766,9 @@ impl Session {
         let mut engine = self.engine.borrow_mut();
         let engine = engine.as_mut().ok_or("session disposed")?;
         let result = self.bridges.run(engine.turn(), |js| {
-            js.with_context(|ctx| {
+            js.with_context(|s| {
                 self.window_controls
-                    .sync_platform_flags(&ctx, surface, fullscreen, maximized, minimized)
+                    .sync_platform_flags(s, surface, fullscreen, maximized, minimized)
             })
         });
         self.mark_reported(self.check_contract())?;
@@ -1791,18 +1799,18 @@ impl Session {
         if self.shutdown_started.get() {
             return false;
         }
-        let jobs_pending = self
+        let checkpoint_due = self
             .engine
             .borrow()
             .as_ref()
-            .is_some_and(JsRuntime::is_job_pending);
-        // A queued bridge fault requires a checkpoint even without pending jobs.
-        self.fault.borrow().is_some() || self.deliverable_work(jobs_pending).unwrap_or(true)
+            .is_some_and(JsRuntime::checkpoint_due);
+        // A queued bridge fault requires a checkpoint even with a clean V8 queue.
+        self.fault.borrow().is_some() || self.deliverable_work(checkpoint_due).unwrap_or(true)
     }
 
-    fn deliverable_work(&self, jobs_pending: bool) -> Result<bool> {
+    fn deliverable_work(&self, checkpoint_due: bool) -> Result<bool> {
         let notifications = self.has_queued_notifications()?;
-        Ok(jobs_pending
+        Ok(checkpoint_due
             || notifications
             || self.activation.has_ready()
             || self.work.has_deliverable_work()
@@ -1886,21 +1894,16 @@ impl Session {
 
     pub(crate) fn resolve_node_and_surface(
         &self,
-        ctx: &rquickjs::Ctx<'_>,
-        node: &rquickjs::Class<'_, ui_bridge::NativeNode>,
-    ) -> rquickjs::Result<(SurfaceId, zgui::view::NodeId)> {
-        if let Some(primary) = &self.primary
-            && let Ok(native) = primary.bridge.resolve_native_node(ctx, node)
-        {
-            return Ok((primary.surface, native));
-        }
-        for owned in self.layers.borrow().values() {
-            if let Ok(native) = owned.bridge.resolve_native_node(ctx, node) {
+        s: &mut v8::PinScope<'_, '_>,
+        node: &ui_bridge::NativeNode,
+    ) -> JsResult<(SurfaceId, NodeId)> {
+        for owned in self.primary.iter().chain(self.layers.borrow().values()) {
+            if let Ok(native) = owned.bridge.resolve_owned_native_node(node) {
                 return Ok((owned.surface, native));
             }
         }
-        Err(Exception::throw_reference(
-            ctx,
+        Err(v8_helpers::throw_reference_error(
+            s,
             "drag source node does not belong to any live surface in this session",
         ))
     }
@@ -1917,16 +1920,43 @@ impl Session {
 
     /// Dispose one auxiliary document while the native surface still exists.
     pub(crate) fn detach_layer(&self, id: u32) -> Result<()> {
+        self.detach_layer_inner(id, true)
+    }
+
+    /// Preserve synchronous disposer rejections until the unlock gate checks them.
+    pub(crate) fn detach_layer_deferred(&self, id: u32) -> Result<()> {
+        self.detach_layer_inner(id, false)
+    }
+
+    fn detach_layer_inner(&self, id: u32, drain_cleanup: bool) -> Result<()> {
+        // Keep the region live until already queued active work has settled.
+        let settled = if drain_cleanup
+            && !self.shutdown_started.get()
+            && self.layers.borrow().contains_key(&id)
+        {
+            self.settle_popup_jobs()
+        } else {
+            Ok(())
+        };
         self.shell.detach_blur_target(id);
         let Some(owned) = self.layers.borrow_mut().remove(&id) else {
-            return Ok(());
+            return settled;
         };
         // Disposers can remove sheets from the session set after this region leaves it.
         for (name, _) in self.shell_stylesheets.borrow().iter() {
             owned.region.host.remove_stylesheet(name);
         }
         let disposer = owned.disposer.borrow_mut().take();
-        let cleanup = self.cleanup(disposer);
+        let cleanup = settled.and_then(|()| {
+            self.cleanup(disposer)?;
+            if drain_cleanup
+                && !self.shutdown_started.get()
+                && let Some(engine) = self.engine.borrow_mut().as_mut()
+            {
+                self.drain_cleanup_jobs(engine)?;
+            }
+            Ok(())
+        });
         self.window_controls.remove_surface(owned.surface);
         self.surface_caps_lock.borrow_mut().remove(&owned.surface);
         self.bridges.remove(&owned.bridge);
@@ -1934,6 +1964,7 @@ impl Session {
         owned.bridge.dispose();
         self.remove_sheets(&owned);
         self.work.remove_frame_host(&owned.region.host);
+        cleanup?;
         if scenes != 0 {
             return Err(format!(
                 "E_TEARDOWN: shell surface {:?} retained {scenes} canvas scenes",
@@ -1941,8 +1972,7 @@ impl Session {
             )
             .into());
         }
-        self.check_contract()?;
-        cleanup.map_err(SessionError::from)
+        self.check_contract()
     }
 
     /// Update live occlusion state for a shell surface so unscoped frame callbacks migrate off
@@ -1972,14 +2002,20 @@ impl Session {
         let mut engine = self.engine.borrow_mut();
         let engine = engine.as_mut().ok_or("session disposed")?;
         let mounted = self.bridges.run(engine.turn(), |js| {
-            js.with_module(|ctx, module| {
-                let mount: Function = module.get("mount")?;
-                let disposer: Function = if let Some(primary) = self.primary() {
-                    mount.call((primary.bridge.root(&ctx)?,))?
+            js.with_module(|s, module| {
+                let mount = module_function(s, module, "mount")?;
+                let receiver = v8::undefined(s).into();
+                let result = if let Some(primary) = self.primary() {
+                    let root = primary.bridge.root(s)?;
+                    mount.call(s, receiver, &[root.into()])
                 } else {
-                    mount.call(())?
-                };
-                Ok(Persistent::save(&ctx, disposer))
+                    mount.call(s, receiver, &[])
+                }
+                .ok_or(PendingException)?;
+                let disposer = v8::Local::<v8::Function>::try_from(result).map_err(|_| {
+                    v8_helpers::throw_type_error(s, "module mount must return a disposer function")
+                })?;
+                Ok(v8::Global::new(s, disposer))
             })
         });
         match mounted {
@@ -2047,7 +2083,7 @@ impl Session {
             return DispatchOutcome::Retired;
         };
         if let Err(error) =
-            step.run_turn(engine.turn(), |js, cb| js.with_context(|ctx| cb.call(&ctx)))
+            step.run_turn(engine.turn(), |js, cb| js.with_context(|s| cb.call(s)))
         {
             let failure = self
                 .contract_failure()
@@ -2066,7 +2102,7 @@ impl Session {
             || self.contract_failure().is_some()
             || self.dev_warning.borrow().is_some()
             || self
-                .deliverable_work(engine.is_job_pending())
+                .deliverable_work(engine.checkpoint_due())
                 .unwrap_or(true);
         if needs_wake {
             // Wake the owner loop to run `checkpoint()` without forcing an unconditional
@@ -2164,25 +2200,28 @@ impl Session {
             .into());
         }
         self.redeem_startup_activation();
-        let max_jobs = engine.limits().max_jobs_per_pump;
+        const MICROTASK_PHASE: usize = 3;
         let mut worked = self.frame_streams().take_changed();
-        let mut remaining = [32, 32, 32, max_jobs, 32, 16, 16, 16];
+        let mut remaining = [32, 32, 32, 1, 32, 16, 16, 16];
         let mut idle_phases = 0usize;
         let mut steps_run = 0usize;
         let mut macro_steps = 0usize;
         let mut max_step_us = 0u64;
         let admission = self.policy.checkpoint_admission;
+        let policy = if self.strict_rejections() {
+            RejectionPolicy::Strict
+        } else {
+            RejectionPolicy::Log
+        };
+        let mut ran_clean_checkpoint = false;
         let soft_macro_end = match admission {
             CheckpointAdmission::Live { macro_slice, .. } => hard_end.min(started + macro_slice),
             CheckpointAdmission::Deterministic { .. } => hard_end,
         };
         // Interleave work classes and preserve the next class across slices.
-        // Ready native work, network floods, and workers must not starve timers or promise jobs.
-        // Do not permanently zero an empty phase's budget mid-checkpoint: a later phase (such as
-        // a rAF or timer callback) can enqueue JS microtasks or notifications that can drain in
-        // this same checkpoint before paint instead of spilling into a spurious extra frame.
-        // Soft admission targets are checked only between complete steps and are never passed to
-        // QuickJS as interrupt deadlines.
+        // A V8 checkpoint drains the whole queue, not one reaction. If a later macro
+        // step dirties it again, yield at the next microtask phase and resume there.
+        // An idle phase can acquire work from a later phase in the same slice.
         while idle_phases < remaining.len() && remaining.iter().any(|&count| count != 0) {
             let now = Instant::now();
             if now >= hard_end {
@@ -2201,6 +2240,9 @@ impl Session {
                 }
             }
             let phase = self.checkpoint_cursor.get();
+            if phase == MICROTASK_PHASE && remaining[phase] == 0 && engine.checkpoint_due() {
+                break;
+            }
             self.checkpoint_cursor.set((phase + 1) % remaining.len());
             if remaining[phase] == 0 {
                 idle_phases += 1;
@@ -2225,7 +2267,7 @@ impl Session {
                         Some(true) => {
                             self.bridges
                                 .run(engine.turn(), |js| {
-                                    js.with_context(|ctx| self.settle_next_activation_token(&ctx))
+                                    js.with_context(|s| self.settle_next_activation_token(s))
                                 })
                                 .map_err(|error| self.diagnostic(error))?;
                             true
@@ -2233,8 +2275,8 @@ impl Session {
                         Some(false) => self
                             .bridges
                             .run(engine.turn(), |js| {
-                                js.with_context(|ctx| {
-                                    self.work.step_phase(WorkPhase::FastCompletions, &ctx)
+                                js.with_context(|s| {
+                                    self.work.step_phase(WorkPhase::FastCompletions, s)
                                 })
                             })
                             .map_err(|error| self.diagnostic(error))?,
@@ -2245,8 +2287,8 @@ impl Session {
                     if self.work.has_phase_work(WorkPhase::ScheduledCalls) {
                         self.bridges
                             .run(engine.turn(), |js| {
-                                js.with_context(|ctx| {
-                                    self.work.step_phase(WorkPhase::ScheduledCalls, &ctx)
+                                js.with_context(|s| {
+                                    self.work.step_phase(WorkPhase::ScheduledCalls, s)
                                 })
                             })
                             .map_err(|error| self.diagnostic(error))?
@@ -2260,7 +2302,7 @@ impl Session {
                         owned
                             .bridge
                             .flush_notification(engine.turn(), |js, cb| {
-                                js.with_context(|ctx| cb.call(&ctx))
+                                js.with_context(|s| cb.call(s))
                             })
                             .map_err(|error| self.diagnostic(error))?
                     } else {
@@ -2286,8 +2328,8 @@ impl Session {
                         }
                         self.bridges
                             .run(engine.turn(), |js| {
-                                js.with_context(|ctx| {
-                                    self.work.deliver_invocation(&ctx, &activation.info)
+                                js.with_context(|s| {
+                                    self.work.deliver_invocation(s, &activation.info)
                                 })
                             })
                             .map_err(|error| self.diagnostic(error))?;
@@ -2300,7 +2342,7 @@ impl Session {
                     if self.work.has_phase_work(WorkPhase::HostIo) {
                         self.bridges
                             .run(engine.turn(), |js| {
-                                js.with_context(|ctx| self.work.step_phase(WorkPhase::HostIo, &ctx))
+                                js.with_context(|s| self.work.step_phase(WorkPhase::HostIo, s))
                             })
                             .map_err(|error| self.diagnostic(error))?
                     } else {
@@ -2311,8 +2353,8 @@ impl Session {
                     if self.work.has_phase_work(WorkPhase::Network) {
                         self.bridges
                             .run(engine.turn(), |js| {
-                                js.with_context(|ctx| {
-                                    self.work.step_phase(WorkPhase::Network, &ctx)
+                                js.with_context(|s| {
+                                    self.work.step_phase(WorkPhase::Network, s)
                                 })
                             })
                             .map_err(|error| self.diagnostic(error))?
@@ -2324,7 +2366,7 @@ impl Session {
                     Some(crate::work::WorkerStep::Delivery(delivery)) => {
                         self.bridges
                             .run(engine.turn(), |js| {
-                                js.with_context(|ctx| self.work.settle_worker_event(&ctx, delivery))
+                                js.with_context(|s| self.work.settle_worker_event(s, delivery))
                             })
                             .map_err(|error| self.diagnostic(error))?;
                         true
@@ -2332,19 +2374,23 @@ impl Session {
                     Some(crate::work::WorkerStep::QuantumStepped) => true,
                     None => false,
                 },
-                _ => {
-                    let job_budget = engine.limits().job_timeout;
-                    self.bridges
-                        .run(engine.turn(), |js| js.execute_job(job_budget))
-                        .map_err(|error| self.diagnostic(error))?
-                }
+                MICROTASK_PHASE => self.run_microtask_checkpoint(
+                    engine,
+                    hard_end.saturating_duration_since(step_start),
+                )?,
+                _ => unreachable!("invalid checkpoint phase"),
             };
             if attempted {
+                if phase == MICROTASK_PHASE && !engine.checkpoint_due() {
+                    ran_clean_checkpoint = true;
+                    self.deferred_strict_rejection_slices.set(0);
+                    self.drain_and_log_rejections(engine, policy)?;
+                }
                 let step_us = step_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
                 max_step_us = max_step_us.max(step_us);
                 worked = true;
                 steps_run += 1;
-                if phase != 3 {
+                if phase != MICROTASK_PHASE {
                     macro_steps += 1;
                 }
                 remaining[phase] -= 1;
@@ -2353,110 +2399,57 @@ impl Session {
                 idle_phases += 1;
             }
         }
-        // Bounded microtask tail: after soft macro-work admission stops, drain queued Promise/Solid
-        // jobs within the remaining shared `max_jobs_per_pump` quota to reduce extra frames without
-        // passing the soft tail deadline as an engine interrupt.
-        let mut soft_yielded = false;
-        let mut tail_overflow = false;
-        match admission {
-            CheckpointAdmission::Live { microtask_tail, .. } => {
-                let now = Instant::now();
-                let hit_soft = steps_run > 0 && now >= soft_macro_end && now < hard_end;
-                if hit_soft {
-                    soft_yielded = true;
-                    if remaining[3] > 0 && engine.is_job_pending() {
-                        let tail_end = hard_end.min(now + microtask_tail);
-                        while Instant::now() < tail_end
-                            && remaining[3] > 0
-                            && engine.is_job_pending()
-                        {
-                            let step_start = Instant::now();
-                            let job_budget = engine.limits().job_timeout;
-                            let ran = self
-                                .bridges
-                                .run(engine.turn(), |js| js.execute_job(job_budget))
-                                .map_err(|error| self.diagnostic(error))?;
-                            if !ran {
-                                break;
-                            }
-                            let step_us =
-                                step_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-                            max_step_us = max_step_us.max(step_us);
-                            worked = true;
-                            remaining[3] -= 1;
-                        }
-                        if engine.is_job_pending() {
-                            tail_overflow = true;
-                        }
-                    }
-                }
-            }
+        // A slice that stopped before its microtask phase may still admit one whole
+        // checkpoint. A zero live tail defers admission; only the hard end interrupts.
+        let now = Instant::now();
+        let (hit_soft_cutoff, tail_end) = match admission {
+            CheckpointAdmission::Live { microtask_tail, .. } => (
+                steps_run > 0 && now >= soft_macro_end && now < hard_end,
+                hard_end.min(now + microtask_tail),
+            ),
             CheckpointAdmission::Deterministic { max_macro_steps } => {
-                if macro_steps >= max_macro_steps {
-                    soft_yielded = true;
-                    while Instant::now() < hard_end && remaining[3] > 0 && engine.is_job_pending() {
-                        let step_start = Instant::now();
-                        let job_budget = engine.limits().job_timeout;
-                        let ran = self
-                            .bridges
-                            .run(engine.turn(), |js| js.execute_job(job_budget))
-                            .map_err(|error| self.diagnostic(error))?;
-                        if !ran {
-                            break;
-                        }
-                        let step_us =
-                            step_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-                        max_step_us = max_step_us.max(step_us);
-                        worked = true;
-                        remaining[3] -= 1;
-                    }
-                    if engine.is_job_pending() {
-                        tail_overflow = true;
-                    }
+                (macro_steps >= max_macro_steps, hard_end)
+            }
+        };
+        if hit_soft_cutoff && remaining[MICROTASK_PHASE] != 0 {
+            let step_start = Instant::now();
+            if step_start < tail_end
+                && self.run_microtask_checkpoint(
+                    engine,
+                    hard_end.saturating_duration_since(step_start),
+                )?
+            {
+                let step_us = step_start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                max_step_us = max_step_us.max(step_us);
+                worked = true;
+                if !engine.checkpoint_due() {
+                    ran_clean_checkpoint = true;
+                    self.deferred_strict_rejection_slices.set(0);
+                    self.drain_and_log_rejections(engine, policy)?;
                 }
             }
         }
-        let policy = if self.strict_rejections() {
-            RejectionPolicy::Strict
-        } else {
-            RejectionPolicy::Log
-        };
-        let jobs_pending = engine.is_job_pending();
-        let defer_strict_rejections = policy == RejectionPolicy::Strict
-            && soft_yielded
-            && jobs_pending
-            && self.deferred_strict_rejection_slices.get() < MAX_DEFERRED_STRICT_REJECTION_SLICES;
-        if defer_strict_rejections {
-            self.deferred_strict_rejection_slices
-                .set(self.deferred_strict_rejection_slices.get() + 1);
-        } else {
+        let checkpoint_due = engine.checkpoint_due();
+        let tail_overflow = checkpoint_due && now < hard_end;
+        let soft_yielded = hit_soft_cutoff || tail_overflow;
+        if !checkpoint_due || policy == RejectionPolicy::Log {
             self.deferred_strict_rejection_slices.set(0);
-            let drain = engine
-                .drain_rejections(policy)
-                .map_err(|error| self.diagnostic(error))?;
-            worked |= !drain.updates.is_empty();
-            if policy == RejectionPolicy::Log {
-                if drain.dropped_rejections != 0 {
-                    eprintln!(
-                        "promise-rejection: evicted={} (tracking limit)",
-                        drain.dropped_rejections
-                    );
-                }
-                for rejection in drain.updates {
-                    let diagnostic = self.diagnostic(rejection.diagnostic);
-                    eprintln!(
-                        "promise-rejection: id={} handled={} {diagnostic}",
-                        rejection.id, rejection.handled
-                    );
-                }
+            worked |= self.drain_and_log_rejections(engine, policy)?;
+        } else if !ran_clean_checkpoint {
+            let deferred = self.deferred_strict_rejection_slices.get();
+            if deferred < MAX_DEFERRED_STRICT_REJECTION_SLICES {
+                self.deferred_strict_rejection_slices.set(deferred + 1);
+            } else {
+                self.deferred_strict_rejection_slices.set(0);
+                worked |= self.drain_and_log_rejections(engine, policy)?;
             }
         }
         self.check_contract()?;
-        let jobs_pending = engine.is_job_pending();
-        if !jobs_pending {
+        let checkpoint_due = engine.checkpoint_due();
+        if !checkpoint_due {
             self.shell.clear_cleanup_jobs_pending();
         }
-        let has_more = self.deliverable_work(jobs_pending)?;
+        let has_more = self.deliverable_work(checkpoint_due)?;
         if has_more {
             self.wake_owner();
         }
@@ -2480,6 +2473,33 @@ impl Session {
         self.checkpoint_telemetry.set(telemetry);
         if worked {
             self.record_dev_warnings(engine);
+        }
+        Ok(worked)
+    }
+
+    fn drain_and_log_rejections(
+        &self,
+        engine: &mut JsRuntime,
+        policy: RejectionPolicy,
+    ) -> Result<bool> {
+        let drain = engine
+            .drain_rejections(policy)
+            .map_err(|error| self.diagnostic(error))?;
+        let worked = !drain.updates.is_empty();
+        if policy == RejectionPolicy::Log {
+            if drain.dropped_rejections != 0 {
+                eprintln!(
+                    "promise-rejection: evicted={} (tracking limit)",
+                    drain.dropped_rejections
+                );
+            }
+            for rejection in drain.updates {
+                let diagnostic = self.diagnostic(rejection.diagnostic);
+                eprintln!(
+                    "promise-rejection: id={} handled={} {diagnostic}",
+                    rejection.id, rejection.handled
+                );
+            }
         }
         Ok(worked)
     }
@@ -2615,9 +2635,11 @@ impl Session {
         let mut engine = self.engine.borrow_mut();
         let engine = engine.as_mut().ok_or("session disposed")?;
         let result = self.bridges.run(engine.turn(), |js| {
-            js.with_module(|_, module| {
-                let callback: Function = module.get(export)?;
-                callback.call::<_, ()>(())
+            js.with_module(|s, module| {
+                let callback = module_function(s, module, export)?;
+                let receiver = v8::undefined(s);
+                callback.call(s, receiver.into(), &[]).ok_or(PendingException)?;
+                Ok(())
             })
         });
         match result {
@@ -2705,7 +2727,7 @@ impl Session {
     }
 
     /// Hot-swap packaged Stylo stylesheets across all mounted surfaces of this
-    /// live session without restarting QuickJS. Preflights every stylesheet
+    /// live session without restarting V8. Preflights every stylesheet
     /// fail-closed before mutating any installed sheet.
     pub(crate) fn replace_packaged_stylesheets(&self, candidate: &Rc<Package>) -> Result<()> {
         let mut font_families = std::collections::BTreeSet::new();
@@ -3036,7 +3058,7 @@ impl Session {
 
     fn cleanup(
         &self,
-        disposer: Option<Persistent<Function<'static>>>,
+        disposer: Option<v8::Global<v8::Function>>,
     ) -> std::result::Result<(), js_runtime::Diagnostic> {
         let Some(disposer) = disposer else {
             return Ok(());
@@ -3046,7 +3068,12 @@ impl Session {
             return Ok(());
         };
         self.with_cleanup(engine, |engine| {
-            let call = |ctx: rquickjs::Ctx<'_>| disposer.restore(&ctx)?.call::<_, ()>(());
+            let call = |s: &mut v8::PinScope<'_, '_>| {
+                let function = v8::Local::new(s, &disposer);
+                let receiver = v8::undefined(s);
+                function.call(s, receiver.into(), &[]).ok_or(PendingException)?;
+                Ok(())
+            };
             // Cleanup may still release process/image leases after the native bridges faulted.
             if self
                 .primary
@@ -3070,11 +3097,38 @@ impl Session {
         self.shell.with_cleanup(|| {
             let result = cleanup(engine);
             // Keep synchronous cleanup restrictions active in queued continuations.
-            if engine.is_job_pending() {
+            if engine.checkpoint_due() {
                 self.shell.mark_cleanup_jobs_pending();
             }
             result.map_err(|error| self.diagnostic(error))
         })
+    }
+
+    fn drain_cleanup_jobs(
+        &self,
+        engine: &mut JsRuntime,
+    ) -> std::result::Result<(), js_runtime::Diagnostic> {
+        if !engine.checkpoint_due() {
+            return Ok(());
+        }
+        let budget = engine.limits().cleanup_timeout;
+        let result = self.with_cleanup(engine, |engine| {
+            let drained = if self
+                .primary
+                .iter()
+                .chain(self.layers.borrow().values())
+                .any(|owned| owned.bridge.is_disposed())
+            {
+                engine.run_microtasks(budget)
+            } else {
+                self.bridges.run(engine.turn(), |turn| turn.run_microtasks(budget))
+            };
+            drained.map(|_| ())
+        });
+        if !engine.checkpoint_due() {
+            self.shell.clear_cleanup_jobs_pending();
+        }
+        result
     }
 
     pub(crate) fn hide_lock_ui(&self) {
@@ -3095,14 +3149,21 @@ impl Session {
             return;
         }
         let before = self.counts();
+        let collect_retirement_memory =
+            self.policy.retired_telemetry.is_some() || self.policy.dev_state_enabled();
         if self.mount_started.get()
-            && let Some(engine) = self.engine.borrow().as_ref()
+            && let Some(engine) = self.engine.borrow_mut().as_mut()
         {
             let mut snapshot = RuntimeTelemetry::live(engine);
             if let Some(mount) = self.telemetry.get() {
                 snapshot.js_heap_bytes = snapshot.js_heap_bytes.max(mount.js_heap_bytes);
             }
             snapshot.process_memory = sample_process_memory();
+            if collect_retirement_memory {
+                snapshot.js_heap_live_bytes = engine
+                    .collect_memory_usage_bytes()
+                    .unwrap_or(snapshot.js_heap_live_bytes);
+            }
             self.telemetry.set(Some(snapshot));
         }
         self.shutdown_started.set(true);
@@ -3122,13 +3183,23 @@ impl Session {
                 cleanup_error.get_or_insert(error);
             }
         }
-        if let Err(error) = self.cleanup(self.disposer.borrow_mut().take()) {
+        let disposer = self.disposer.borrow_mut().take();
+        if let Err(error) = self.cleanup(disposer) {
             cleanup_error.get_or_insert(error);
         }
-        for owned in self.layers.borrow().values() {
-            if let Err(error) = self.cleanup(owned.disposer.borrow_mut().take()) {
+        let disposers: Vec<_> = self.layers.borrow().values()
+            .filter_map(|owned| owned.disposer.borrow_mut().take())
+            .collect();
+        for disposer in disposers {
+            if let Err(error) = self.cleanup(Some(disposer)) {
                 cleanup_error.get_or_insert(error);
             }
+        }
+        if self.mount_started.get()
+            && let Some(engine) = self.engine.borrow_mut().as_mut()
+            && let Err(error) = self.drain_cleanup_jobs(engine)
+        {
+            cleanup_error.get_or_insert(error);
         }
         if self.strict_rejections()
             && let Some(engine) = self.engine.borrow_mut().as_mut()
@@ -3180,14 +3251,21 @@ impl Session {
         {
             self.remove_sheets(primary);
         }
-        if let Some(engine) = self.engine.borrow().as_ref()
+        if let Some(engine) = self.engine.borrow_mut().as_mut()
             && let Some(mut snapshot) = self.telemetry.get()
         {
             snapshot.max_entry_duration = engine.max_entry_duration();
-            snapshot.js_heap_post_dispose_bytes = engine.memory_usage_bytes();
+            snapshot.js_heap_post_dispose_bytes = if collect_retirement_memory {
+                engine
+                    .collect_memory_usage_bytes()
+                    .unwrap_or_else(|| engine.memory_usage_bytes())
+            } else {
+                engine.memory_usage_bytes()
+            };
             self.telemetry.set(Some(snapshot));
         }
-        drop(self.engine.borrow_mut().take());
+        let engine = self.engine.borrow_mut().take();
+        drop(engine);
         let mut counts = self.counts_with_work(leaked_work);
         counts.callbacks += window_callbacks + caps_lock_callbacks;
         counts.canvas_scenes = canvas_scenes;
@@ -3212,7 +3290,7 @@ impl Session {
 
     /// Current read-only runtime telemetry without mutating or evaluating JS.
     pub(crate) fn live_telemetry(&self) -> Option<RuntimeTelemetry> {
-        let Some(engine) = self.engine.borrow().as_ref().map(RuntimeTelemetry::live) else {
+        let Some(engine) = self.engine.borrow_mut().as_mut().map(RuntimeTelemetry::live) else {
             return self.telemetry.get();
         };
         Some(RuntimeTelemetry {
@@ -3261,7 +3339,7 @@ impl Session {
         let engine = engine.as_mut()?;
         engine
             .turn()
-            .with_context(|ctx| Ok(shell_host.capture_handoff(&ctx)))
+            .with_context(|s| Ok(shell_host.capture_handoff(s)))
             .ok()
             .flatten()
     }
@@ -3281,7 +3359,7 @@ impl Session {
             return;
         };
         if let Err(err) = self.bridges.run(engine.turn(), |js| {
-            js.with_context(|ctx| shell_host.invoke_before_commit(&ctx))
+            js.with_context(|s| shell_host.invoke_before_commit(s))
         }) {
             eprintln!("before-session-commit-error: {err}");
         }
@@ -3299,7 +3377,7 @@ impl Session {
         let mut engine = self.engine.borrow_mut();
         let engine = engine.as_mut().ok_or("session disposed")?;
         let result = self.bridges.run(engine.turn(), |js| {
-            js.with_context(|ctx| shell_host.invoke_session_committed(&ctx))
+            js.with_context(|s| shell_host.invoke_session_committed(s))
         });
         self.mark_reported(self.check_contract())?;
         result.map_err(|err| self.diagnostic(err).into())
@@ -3379,7 +3457,7 @@ impl Session {
         pending.take().map(|warning| (region, warning))
     }
 
-    fn record_dev_warnings(&self, engine: &JsRuntime) {
+    fn record_dev_warnings(&self, engine: &mut JsRuntime) {
         use std::fmt::Write as _;
 
         if !self.policy.dev_state_enabled() {
@@ -3393,14 +3471,14 @@ impl Session {
                 DevHeapWatermark::Critical85,
                 BannerSeverity::Error,
                 "critical",
-                "Critical QuickJS heap",
+                "Critical V8 memory",
             ))
         } else if peak >= (limit / 4) * 3 && watermark < DevHeapWatermark::Warning75 {
             Some((
                 DevHeapWatermark::Warning75,
                 BannerSeverity::Warning,
                 "warning",
-                "High QuickJS heap",
+                "High V8 memory",
             ))
         } else {
             None
@@ -3450,6 +3528,21 @@ impl Session {
         }
     }
 }
+
+pub(super) fn module_function<'s>(
+    s: &mut v8::PinScope<'s, '_>,
+    module: v8::Local<'s, v8::Object>,
+    name: &str,
+) -> JsResult<v8::Local<'s, v8::Function>> {
+    let value = v8_helpers::get_prop(s, module, name)?;
+    if value.is_undefined() {
+        return Err(v8_helpers::throw_type_error(s, &format!("missing module export {name}")));
+    }
+    v8::Local::<v8::Function>::try_from(value).map_err(|_| {
+        v8_helpers::throw_type_error(s, &format!("module export {name} must be a function"))
+    })
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         if self.mount_started.get() {

@@ -1,4 +1,4 @@
-//! Verified persistent QuickJS bytecode cache (`.zsqb`) keyed by ABI, canonical ID, source SHA-256, and import graph digest.
+//! Private V8 code cache (`.zv8r`) keyed by ABI, canonical ID, source SHA-256, and import graph digest.
 use std::{
     fs::{self, DirBuilder, OpenOptions},
     io::{Read, Write},
@@ -10,8 +10,10 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
-pub(crate) const ZSQB_MAGIC: &[u8; 4] = b"ZSQB";
-pub(crate) const ZSQB_FORMAT_VERSION: u32 = 1;
+const ZV8R_MAGIC: &[u8; 4] = b"ZV8R";
+const ZV8R_FORMAT_VERSION: u32 = 1;
+const CACHE_EXTENSION: &str = "zv8r";
+const FIXED_HEADER_BYTES: usize = 4 + 4 + 2 + 32 + 4 + 32;
 pub(crate) const DEFAULT_MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CACHE_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -26,13 +28,13 @@ pub(crate) struct BytecodeCache {
 /// Computes the 4-tuple SHA-256 cache key isolating ABI, canonical ID, source bytes, and import graph.
 #[must_use]
 pub(crate) fn compute_cache_key(
-    quickjs_abi_tag: &str,
+    engine_abi_tag: &str,
     canonical_module_name: &str,
     module_sha256: &str,
     resolved_import_graph_digest: &str,
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(quickjs_abi_tag.as_bytes());
+    hasher.update(engine_abi_tag.as_bytes());
     hasher.update([0]);
     hasher.update(canonical_module_name.as_bytes());
     hasher.update([0]);
@@ -92,16 +94,16 @@ impl BytecodeCache {
     }
 
     pub(crate) fn entry_path(&self, key: &[u8; 32]) -> PathBuf {
-        self.dir.join(format!("{}.zsqb", hex_encode(key)))
+        self.dir.join(hex_encode(key)).with_extension(CACHE_EXTENSION)
     }
 
-    /// Reads, verifies (`ZSQB` header, ABI tag, 4-tuple key, payload SHA-256), and returns cached bytecode.
+    /// Verifies the record header, ABI, key and SHA-256 before returning the code cache.
     /// Any corrupt or untrusted entry is unlinked immediately and `None` is returned for source fallback.
     pub(crate) fn get(&self, expected_abi: &str, key: &[u8; 32]) -> Option<Vec<u8>> {
         let path = self.entry_path(key);
         let mut file = match OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)
         {
             Ok(file) => file,
@@ -132,13 +134,16 @@ impl BytecodeCache {
         }
 
         let mut bytes = Vec::with_capacity(meta.len() as usize);
-        if let Err(err) = file.read_to_end(&mut bytes) {
+        if let Err(err) = (&mut file)
+            .take(MAX_CACHE_ENTRY_BYTES + 1)
+            .read_to_end(&mut bytes)
+        {
             eprintln!("bytecode-cache-invalid: read {} failed ({err}), removing", path.display());
             let _ = fs::remove_file(&path);
             return None;
         }
 
-        let Some(payload) = verify_zsqb_record(&bytes, expected_abi, key) else {
+        let Some(payload) = verify_zv8r_record(&bytes, expected_abi, key) else {
             eprintln!("bytecode-cache-invalid: header/digest verification failed for {}, removing", path.display());
             let _ = fs::remove_file(&path);
             return None;
@@ -148,19 +153,21 @@ impl BytecodeCache {
         Some(payload)
     }
 
-    /// Atomically writes a verified `ZSQB` record with mode `0600`, `fsync`, rename, and LRU eviction.
+    /// Atomically writes a private `ZV8R` record, then evicts least recently used records.
     pub(crate) fn put(&self, abi_tag: &str, key: &[u8; 32], payload: &[u8]) {
-        if payload.is_empty() || payload.len() as u64 > self.max_bytes.max(MAX_CACHE_ENTRY_BYTES) {
+        let record_limit = self.max_bytes.min(MAX_CACHE_ENTRY_BYTES);
+        let record_size = FIXED_HEADER_BYTES as u64 + abi_tag.len() as u64 + payload.len() as u64;
+        let final_path = self.entry_path(key);
+        if payload.is_empty() || record_size > record_limit {
+            let _ = fs::remove_file(&final_path);
             return;
         }
-        let Ok(record) = encode_zsqb_record(abi_tag, key, payload) else {
+        let Ok(record) = encode_zv8r_record(abi_tag, key, payload) else {
+            let _ = fs::remove_file(&final_path);
             return;
         };
-        if record.len() as u64 > MAX_CACHE_ENTRY_BYTES {
-            return;
-        }
         let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = self.dir.join(format!(".tmp-{}-{seq}.zsqb", std::process::id()));
+        let tmp_path = self.dir.join(format!(".tmp-{}-{seq}.{CACHE_EXTENSION}", std::process::id()));
         let write_res = (|| -> std::io::Result<()> {
             let mut file = OpenOptions::new()
                 .write(true)
@@ -174,12 +181,13 @@ impl BytecodeCache {
         if let Err(err) = write_res {
             eprintln!("bytecode-cache-write-error: {}: {err}", tmp_path.display());
             let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_file(&final_path);
             return;
         }
-        let final_path = self.entry_path(key);
         if let Err(err) = fs::rename(&tmp_path, &final_path) {
             eprintln!("bytecode-cache-rename-error: {}: {err}", final_path.display());
             let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_file(&final_path);
             return;
         }
         self.evict_lru();
@@ -193,7 +201,7 @@ impl BytecodeCache {
         let mut total_bytes: u64 = 0;
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("zsqb") {
+            if path.extension().and_then(|s| s.to_str()) != Some(CACHE_EXTENSION) {
                 continue;
             }
             let name = entry.file_name();
@@ -226,16 +234,16 @@ impl BytecodeCache {
     }
 }
 
-fn encode_zsqb_record(abi_tag: &str, key: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>, String> {
+fn encode_zv8r_record(abi_tag: &str, key: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>, String> {
     let abi_bytes = abi_tag.as_bytes();
     let abi_len = u16::try_from(abi_bytes.len()).map_err(|_| "ABI tag exceeds u16 length".to_owned())?;
     let payload_len =
         u32::try_from(payload.len()).map_err(|_| "bytecode payload exceeds u32 length".to_owned())?;
     let payload_sha: [u8; 32] = Sha256::digest(payload).into();
 
-    let mut out = Vec::with_capacity(4 + 4 + 2 + abi_bytes.len() + 32 + 4 + 32 + payload.len());
-    out.extend_from_slice(ZSQB_MAGIC);
-    out.extend_from_slice(&ZSQB_FORMAT_VERSION.to_le_bytes());
+    let mut out = Vec::with_capacity(FIXED_HEADER_BYTES + abi_bytes.len() + payload.len());
+    out.extend_from_slice(ZV8R_MAGIC);
+    out.extend_from_slice(&ZV8R_FORMAT_VERSION.to_le_bytes());
     out.extend_from_slice(&abi_len.to_le_bytes());
     out.extend_from_slice(abi_bytes);
     out.extend_from_slice(key);
@@ -245,7 +253,10 @@ fn encode_zsqb_record(abi_tag: &str, key: &[u8; 32], payload: &[u8]) -> Result<V
     Ok(out)
 }
 
-fn verify_zsqb_record(bytes: &[u8], expected_abi: &str, expected_key: &[u8; 32]) -> Option<Vec<u8>> {
+fn verify_zv8r_record(bytes: &[u8], expected_abi: &str, expected_key: &[u8; 32]) -> Option<Vec<u8>> {
+    if bytes.len() as u64 > MAX_CACHE_ENTRY_BYTES {
+        return None;
+    }
     let mut cursor = 0usize;
     let take = |len: usize, cursor: &mut usize| -> Option<&[u8]> {
         let end = cursor.checked_add(len)?;
@@ -253,11 +264,11 @@ fn verify_zsqb_record(bytes: &[u8], expected_abi: &str, expected_key: &[u8; 32])
         *cursor = end;
         Some(slice)
     };
-    if take(4, &mut cursor)? != ZSQB_MAGIC {
+    if take(4, &mut cursor)? != ZV8R_MAGIC {
         return None;
     }
     let version = u32::from_le_bytes(take(4, &mut cursor)?.try_into().ok()?);
-    if version != ZSQB_FORMAT_VERSION {
+    if version != ZV8R_FORMAT_VERSION {
         return None;
     }
     let abi_len = usize::from(u16::from_le_bytes(take(2, &mut cursor)?.try_into().ok()?));
@@ -301,25 +312,36 @@ mod tests {
     fn round_trip_four_tuple_key_and_corrupt_cache_unlink_fallback() {
         let dir = temp_cache_dir("roundtrip");
         let cache = BytecodeCache::open(&dir, DEFAULT_MAX_CACHE_BYTES).expect("open cache");
-        let abi_string = js_runtime::quickjs_abi_tag();
-        let abi = abi_string.as_str();
+        let abi = "test-engine-abi";
         let k1 = compute_cache_key(abi, "zgui-ext://ext-a/dist/a.mjs", "sha256:1111", "sha256:aaaa");
         let k2 = compute_cache_key(abi, "zgui-ext://ext-a/dist/a.mjs", "sha256:1111", "sha256:bbbb");
         assert_ne!(k1, k2, "changing resolved_import_graph_digest must change cache key");
         let k3 = compute_cache_key("different-abi", "zgui-ext://ext-a/dist/a.mjs", "sha256:1111", "sha256:aaaa");
         assert_ne!(k1, k3, "changing ABI tag must change cache key");
 
-        let payload = b"verified-bytecode-bytes".to_vec();
-        cache.put(abi, &k1, &payload);
+        let payload = b"verified-bytecode-bytes";
+        cache.put(abi, &k1, payload);
         let entry = cache.entry_path(&k1);
         assert_eq!(fs::metadata(&entry).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(cache.get(abi, &k1).as_deref(), Some(payload.as_slice()));
+        let legacy = entry.with_extension("zsqb");
+        let mut legacy_record = fs::read(&entry).unwrap();
+        legacy_record[..4].copy_from_slice(b"ZSQB");
+        fs::write(&entry, &legacy_record).unwrap();
+        fs::rename(&entry, &legacy).unwrap();
+        assert!(cache.get(abi, &k1).is_none());
+        assert!(legacy.exists(), "legacy cache files must not be opened");
+        fs::rename(&legacy, &entry).unwrap();
+        assert!(cache.get(abi, &k1).is_none(), "legacy magic must be rejected at a V8 cache path");
+        assert!(!entry.exists());
+
+        cache.put(abi, &k1, payload);
         assert!(cache.get("wrong-abi", &k1).is_none());
         // Wrong ABI unlinked the mismatching file safely.
         assert!(!entry.exists());
 
         // Corrupt payload triggers removal + None fallback.
-        cache.put(abi, &k1, &payload);
+        cache.put(abi, &k1, payload);
         let mut raw = fs::read(&entry).unwrap();
         let last = raw.len() - 1;
         raw[last] ^= 0xff;
@@ -328,12 +350,52 @@ mod tests {
         assert!(!entry.exists(), "corrupt cache entry must be unlinked");
 
         // Unsafe file mode triggers removal + None fallback.
-        cache.put(abi, &k1, &payload);
+        cache.put(abi, &k1, payload);
         fs::set_permissions(&entry, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(cache.get(abi, &k1).is_none());
         assert!(!entry.exists(), "permissive mode cache entry must be rejected and unlinked");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_size_includes_header_and_symlinks_are_not_followed() {
+        let dir = temp_cache_dir("limits");
+        let cache = BytecodeCache::open(&dir, DEFAULT_MAX_CACHE_BYTES).unwrap();
+        let abi = "test-abi";
+        let key = compute_cache_key(abi, "test.mjs", "source", "graph");
+        let max_payload = MAX_CACHE_ENTRY_BYTES as usize - FIXED_HEADER_BYTES - abi.len();
+        let payload = vec![0xa5; max_payload + 1];
+        let path = cache.entry_path(&key);
+        cache.put(abi, &key, &payload);
+        assert!(!path.exists());
+        cache.put(abi, &key, &payload[..max_payload]);
+        assert_eq!(fs::metadata(&path).unwrap().len(), MAX_CACHE_ENTRY_BYTES);
+        assert_eq!(cache.get(abi, &key).unwrap().len(), max_payload);
+
+        let target = dir.join("target");
+        fs::rename(&path, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(cache.get(abi, &key).is_none());
+        assert!(fs::symlink_metadata(&path).is_err());
+        assert_eq!(fs::metadata(&target).unwrap().len(), MAX_CACHE_ENTRY_BYTES);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_replacement_invalidates_existing_record() {
+        let dir = temp_cache_dir("oversized-replacement");
+        let cache = BytecodeCache::open(&dir, 256).unwrap();
+        let abi = "test-abi";
+        let key = compute_cache_key(abi, "test.mjs", "source", "graph");
+        cache.put(abi, &key, b"stale");
+        assert_eq!(cache.get(abi, &key).as_deref(), Some(b"stale".as_slice()));
+
+        cache.put(abi, &key, &[0; 256]);
+        assert!(cache.get(abi, &key).is_none());
+        assert!(!cache.entry_path(&key).exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

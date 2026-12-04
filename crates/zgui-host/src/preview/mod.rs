@@ -184,7 +184,7 @@ fn doctor_worker(args: impl Iterator<Item = String>) -> supervisor::Report {
         environment["capabilities"] = capabilities(true);
         let selected_dependencies: Vec<_> = environment["dependencies"]["resolvedCargoPackages"]
             .as_array().expect("inventory package array").iter()
-            .filter(|package| matches!(package["name"].as_str(), Some("zgui" | "rquickjs" | "rquickjs-sys" | "fontique")))
+            .filter(|package| matches!(package["name"].as_str(), Some("zgui" | "v8" | "fontique")))
             .cloned().collect();
         let result = json!({
             "schemaVersion":1, "command":"doctor", "status":"passed", "exitCode":0,

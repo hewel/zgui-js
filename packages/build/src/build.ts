@@ -184,18 +184,18 @@ export async function buildInfo(
   { appDirectory = root, development = false } = {},
 ): Promise<BuildInfo> {
   const cargoLock = await Bun.file(path.join(root, "Cargo.lock")).text();
-  const revision = cargoLock.match(
-    /name = "rquickjs-sys"\nversion = "([^"]+)"\nsource = "[^"\n]+#([a-f0-9]+)"/,
-  );
-  // This gitlink was verified against the pinned rquickjs checkout, not inferred from its crate version.
-  const engines: Record<string, string | undefined> = {
-    "73fcd6062ee615aeb2a4675cd32be67a56e93973": "6d46d07d04041b40f4f49eaa7fdebe44c314c699",
-  };
-  const engineRevision = revision && engines[revision[2]];
-  if (!revision || !engineRevision)
+  const v8 = cargoLock.match(
+    /^\[\[package\]\]\r?\nname = "v8"\r?\n([\s\S]*?)(?=^\[|(?![\s\S]))/m,
+  )?.[1];
+  const rustyV8Version = v8?.match(/^version = "([^"\r\n]+)"$/m)?.[1];
+  const rustyV8Checksum = v8?.match(/^checksum = "([a-f0-9]{64})"$/m)?.[1];
+  const cratesIo =
+    v8 && /^source = "registry\+https:\/\/github\.com\/rust-lang\/crates\.io-index"$/m.test(v8);
+  if (!cratesIo || !rustyV8Version || !rustyV8Checksum) {
     throw new Error(
-      "Unknown resolved rquickjs engine; audit its QuickJS-NG gitlink before packaging",
+      "Cargo.lock must contain a crates.io v8 package with a version and 64-hex checksum",
     );
+  }
   const packageJson = (await Bun.file(path.join(root, "package.json")).json()) as {
     packageManager: string;
   };
@@ -212,10 +212,9 @@ export async function buildInfo(
     },
     cargoLock: { path: "Cargo.lock", digest: sha256(cargoLock) },
     engine: {
-      name: "QuickJS-NG",
-      revision: engineRevision,
-      rquickjsVersion: revision[1],
-      rquickjsRevision: revision[2],
+      name: "V8",
+      rustyV8Version,
+      rustyV8Checksum,
     },
     conditions: development ? ["development", "browser"] : ["browser", "production"],
     target: "es2022",
@@ -461,11 +460,11 @@ export async function publishApplication(
       const profileAdvice =
         profile === "standard" ? ' or select "resourceProfile": "extended"' : "";
       throw new Error(
-        `${modulePath} (${bytes} bytes) exceeds the ${profile} resource profile limit of ${limitMiB} MiB. QuickJS parse/AST memory can be several times the module source size. Split the code, move static data to assets/${profileAdvice}.`,
+        `${modulePath} (${bytes} bytes) exceeds the ${profile} resource profile limit of ${limitMiB} MiB. V8 parse/AST memory can be several times the module source size. Split the code, move static data to assets/${profileAdvice}.`,
       );
     }
     if (bytes > warningMiB * mib) {
-      const message = `${modulePath} (${bytes} bytes) exceeds the ${profile} resource profile warning threshold of ${warningMiB} MiB. QuickJS parse/AST memory can be several times the module source size.`;
+      const message = `${modulePath} (${bytes} bytes) exceeds the ${profile} resource profile warning threshold of ${warningMiB} MiB. V8 parse/AST memory can be several times the module source size.`;
       console.warn(message);
     }
   }
@@ -476,7 +475,7 @@ export async function publishApplication(
     ),
   );
   let entryPath = "app.mjs";
-  let bytecodeMeta: { bytecodeFormat: "qjs-bytecode-v1"; quickjsAbi: string } | undefined;
+  let bytecodeMeta: { bytecodeFormat: "v8-codecache-v1"; engineAbi: string } | undefined;
   let finalChunks = chunks;
   let finalWorkers = workers;
   let resolvedHost = nativeHost;
@@ -493,11 +492,11 @@ export async function publishApplication(
     });
   if (bytecode) {
     const host = (resolvedHost ??= await resolveHost(true));
-    const bytecodeFormat = host.abi?.bytecodeFormat;
-    const quickjsAbi = host.abi?.quickjsAbi;
-    if (bytecodeFormat !== "qjs-bytecode-v1" || !quickjsAbi) {
+    const abi = host.abi;
+    const engineAbi = abi?.engineAbi;
+    if (abi?.engine !== "V8" || abi.bytecodeFormat !== "v8-codecache-v1" || !engineAbi) {
       throw new Error(
-        `Resolved zgui-host (${host.executable}) does not report qjs-bytecode-v1 ABI metadata for --bytecode compilation`,
+        `Resolved zgui-host (${host.executable}) must report engine V8, bytecodeFormat v8-codecache-v1, and a non-empty engineAbi for --bytecode compilation`,
       );
     }
     const tempDir = await mkdtemp(path.join(os.tmpdir(), "zgui-bytecode-"));
@@ -506,7 +505,7 @@ export async function publishApplication(
         if (!jsPath.endsWith(".mjs")) {
           throw new Error(`Expected .mjs module path for bytecode compilation: ${jsPath}`);
         }
-        return `${jsPath.slice(0, -4)}.qjsb`;
+        return `${jsPath.slice(0, -4)}.v8bc`;
       };
       const sourceDir = path.join(tempDir, "src");
       const outDir = path.join(tempDir, "out");
@@ -548,7 +547,7 @@ export async function publishApplication(
           sourceMap: worker.sourceMap,
         });
       }
-      bytecodeMeta = { bytecodeFormat: "qjs-bytecode-v1", quickjsAbi };
+      bytecodeMeta = { bytecodeFormat: "v8-codecache-v1", engineAbi };
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }

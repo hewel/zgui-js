@@ -309,13 +309,13 @@ function parseVersionText(text: string): NativeHostAbi | null {
         schemaVersion: parsed.schemaVersion,
         platform: parsed.platform,
         ...(typeof parsed.engine === "string" ? { engine: parsed.engine } : {}),
-        ...(typeof parsed.engineRevision === "string"
-          ? { engineRevision: parsed.engineRevision }
+        ...(typeof parsed.engineVersion === "string"
+          ? { engineVersion: parsed.engineVersion }
           : {}),
         ...(typeof parsed.bytecodeFormat === "string"
           ? { bytecodeFormat: parsed.bytecodeFormat }
           : {}),
-        ...(typeof parsed.quickjsAbi === "string" ? { quickjsAbi: parsed.quickjsAbi } : {}),
+        ...(typeof parsed.engineAbi === "string" ? { engineAbi: parsed.engineAbi } : {}),
         ...(typeof parsed.styleProfile === "string" ? { styleProfile: parsed.styleProfile } : {}),
         preflight: typeof parsed.preflight === "boolean" ? parsed.preflight : undefined,
       };

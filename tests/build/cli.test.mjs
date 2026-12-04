@@ -69,19 +69,35 @@ function makeMockHostScript({
   hostApiVersion = 1,
   schemaVersion = 2,
   platform = `${process.platform}-${process.arch}`,
+  engine = "V8",
+  bytecodeFormat = "v8-codecache-v1",
+  engineAbi = "v8-codecache-v1:fixture",
   tag = "mock-host",
   preflight,
   preflightLog,
   preflightError,
   invocationLog,
 } = {}) {
+  const abi = {
+    name: "zgui-host",
+    version,
+    hostApiVersion,
+    schemaVersion,
+    platform,
+    engine,
+    engineVersion: "158.0.0-fixture",
+    bytecodeFormat,
+    engineAbi,
+    styleProfile: "lightningcss-v1",
+    preflight,
+  };
   return `#!${process.execPath}
 import { appendFileSync, readFileSync } from "node:fs";
 import path from "node:path";
 const args = process.argv.slice(2);
 if (args[0] === "--version" || args[0] === "-V") {
   console.log(args.includes("--json")
-    ? JSON.stringify({ name: "zgui-host", version: ${JSON.stringify(version)}, hostApiVersion: ${JSON.stringify(hostApiVersion)}, schemaVersion: ${JSON.stringify(schemaVersion)}, platform: ${JSON.stringify(platform)}, engine: "QuickJS-NG", styleProfile: "lightningcss-v1", preflight: ${JSON.stringify(preflight)} })
+    ? ${JSON.stringify(JSON.stringify(abi))}
     : ${JSON.stringify(`zgui-host ${version} (hostApiVersion=${hostApiVersion} schemaVersion=${schemaVersion} platform=${platform})`)});
   process.exit(0);
 }
@@ -284,8 +300,10 @@ test("Cargo-built host resolution shares one build and ABI probe across resolve,
     hostApiVersion: 1,
     schemaVersion: 2,
     platform: `${process.platform}-${process.arch}`,
-    bytecodeFormat: "qjs-bytecode-v1",
-    quickjsAbi: "qjs-ng-fixture",
+    engine: "V8",
+    engineVersion: "158.0.0-fixture",
+    bytecodeFormat: "v8-codecache-v1",
+    engineAbi: "v8-codecache-v1:fixture",
   };
   const makeCheckout = async () => {
     const cwd = await makeTemp(t, "zgui-host-cargo-");
@@ -361,9 +379,23 @@ else if (args[0] === "compile-bytecode") {
   const f2 = await makeCheckout();
   await f2.invoke([cli, "build", f2.appDir, "--bytecode", "--host-root", "host checkout"]);
   const bm = await readJson(path.join(f2.appDir, "dist/manifest.json"));
-  assert.equal(bm.entry, "app.qjsb");
-  assert.equal(bm.quickjsAbi, abi.quickjsAbi);
+  assert.equal(bm.entry, "app.v8bc");
+  assert.equal(bm.bytecodeFormat, abi.bytecodeFormat);
+  assert.equal(bm.engineAbi, abi.engineAbi);
   assert.equal(await readFile(f2.log, "utf8"), "build\nprobe\ncompile:app.mjs\n");
+
+  const incompatibleHost = path.join(f2.cwd, "incompatible-host");
+  for (const options of [
+    { engine: "other-engine" },
+    { bytecodeFormat: "v8-codecache-v2" },
+    { engineAbi: "" },
+  ]) {
+    await writeExec(incompatibleHost, makeMockHostScript(options));
+    await assert.rejects(
+      f2.invoke([cli, "build", f2.appDir, "--bytecode", "--host-executable", incompatibleHost]),
+      /must report engine V8, bytecodeFormat v8-codecache-v1, and a non-empty engineAbi/,
+    );
+  }
 
   const f3 = await makeCheckout();
   const out = path.join(f3.cwd, "release");
@@ -380,7 +412,7 @@ else if (args[0] === "compile-bytecode") {
   const pm = await readJson(path.join(out, "package-manifest.json"));
   assert.equal(pm.hostVersion, abi.version);
   assert.equal(pm.hostSource, "cargo");
-  assert.equal(await readFile(path.join(out, "bundle/app.qjsb"), "utf8"), "fixture bytecode");
+  assert.equal(await readFile(path.join(out, "bundle/app.v8bc"), "utf8"), "fixture bytecode");
   assert.equal(await readFile(f3.log, "utf8"), "build\nprobe\ncompile:app.mjs\n");
 });
 
@@ -955,13 +987,18 @@ test(
       const abi = probeNativeHost(path.join(bcOutDir, "bin/zgui-host"));
       const bm = await readJson(path.join(bcOutDir, "bundle/manifest.json"));
       assert.equal(abi.hostApiVersion, 1);
-      assert.equal(abi.bytecodeFormat, "qjs-bytecode-v1");
-      assert.equal(bm.entry, "app.qjsb");
-      assert.equal(bm.quickjsAbi, abi.quickjsAbi);
-      assert.ok(
-        existsSync(path.join(bcOutDir, "bundle/app.qjsb")) &&
-          !existsSync(path.join(bcOutDir, "bundle/app.mjs")),
+      assert.equal(abi.engine, "V8");
+      assert.match(abi.engineAbi ?? "", /^v8-codecache-v1:/);
+      assert.equal(bm.entry, "app.v8bc");
+      assert.equal(bm.bytecodeFormat, "v8-codecache-v1");
+      assert.equal(bm.bytecodeFormat, abi.bytecodeFormat);
+      assert.equal(bm.engineAbi, abi.engineAbi);
+      assert.equal(
+        (await readFile(path.join(bcOutDir, "bundle/app.v8bc"))).toString("ascii", 0, 4),
+        "ZGV8",
       );
+      assert.equal(existsSync(path.join(bcOutDir, "bundle/app.mjs")), false);
+      assert.equal(existsSync(path.join(bcOutDir, "bundle/app.mjs.map")), true);
     }
   },
 );

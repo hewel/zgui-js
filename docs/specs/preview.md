@@ -37,7 +37,7 @@ Profile, fixture, and scenario JSON inputs each cap at 1 MiB (larger files fail 
 - **Surface bounds.** Logical dimensions must be 1 to 16,384, scale must be in `(0, 8]`, and rounded physical dimensions must fit 1 to 16,384 per axis and at most 16,777,216 pixels (64 MiB RGBA8).
 - **Shipped fonts.** `preview/fonts/fonts.json` registers unmodified `NotoSans-Regular.ttf` and `NotoSansCJKsc-Regular.otf` under `Preview Latin`, `Preview CJK`, and SDK fallback family aliases without enumerating system fonts. See [`preview/fonts/PROVENANCE.md`](../../preview/fonts/PROVENANCE.md) for hashes and bounds.
 - **Dual clock model.** Virtual-time mode drives timers, `requestAnimationFrame`, animations, scroll physics, compute workers (lockstep quantum stepping), and seeded `splitmix64-v1` `crypto` deterministically without wall-clock jitter. Wall-clock mode uses OS time and OS CSPRNG.
-- **Heap budgets.** Optional `limits.maxJsHeapUsedBytes` and `limits.maxJsHeapPostDisposeBytes` (262,144 to 1,073,741,824 bytes) fail runs when peak or post-dispose JS heap exceeds the limit.
+- **Heap budgets.** Optional `limits.maxJsHeapUsedBytes` and `limits.maxJsHeapPostDisposeBytes` (262,144 to 1,073,741,824 bytes) fail runs when the corresponding metric exceeds the limit. `jsHeapBytes` reports the sampled peak before retirement collection, including rejected bootstraps. `jsHeapLiveBytes` and `jsHeapPostDisposeBytes` report memory after garbage collection before and after disposal, respectively, while the JS context is still alive. References cleared by cleanup do not count toward the post-dispose budget; globals still reachable after cleanup do.
 
 ## Fixtures
 

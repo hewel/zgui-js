@@ -2,26 +2,58 @@
 //! A structural turn is one outermost JavaScript entry; pending removals expire at its end.
 #![forbid(unsafe_code)]
 
-pub mod dnd;
-pub mod registry;
-mod properties;
-mod events;
+mod api;
+mod canvas;
 mod dismiss;
+pub mod dnd;
+mod events;
 mod focus;
 mod geometry;
+mod js;
+mod properties;
+pub mod registry;
 mod scroll;
-mod canvas;
 
-use std::{cell::{Cell, RefCell}, collections::{BTreeMap, HashMap, VecDeque}, fmt, marker::PhantomData, rc::{Rc, Weak}, sync::Arc};
-use rquickjs::{class::Trace, function::{Func, Opt}, Class, Ctx, Exception, FromJs, JsLifetime, Object, Persistent, Value};
+use js::{Array, Function, Global, L, Object, S, ToValue, Value, put};
+use js_runtime::v8_helpers::{
+    alloc_string, get_prop, throw_range_error, throw_reference_error, throw_type_error,
+};
+use js_runtime::{Brand, JsResult, PendingException, new_branded, read_brand, v8};
 use registry::{BridgeError, Handle, LargeChildrenWarning, NodeRegistry, Snapshot};
+use std::{
+    cell::{Cell, OnceCell, RefCell},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    fmt,
+    marker::PhantomData,
+    rc::{Rc, Weak},
+    sync::Arc,
+};
 use zgui::platform::BackgroundBlurMode;
 
-#[derive(Trace, JsLifetime)]
-#[rquickjs::class]
+/// An opaque handle to a node in a specific session, generation and document.
+#[derive(Debug)]
 pub struct NativeNode {
-    #[qjs(skip_trace)]
     handle: Handle,
+}
+
+/// Decodes an authentic node wrapper. The owning bridge validates liveness separately.
+pub fn decode_native_node(s: &mut S<'_, '_>, value: Value<'_>) -> JsResult<Rc<NativeNode>> {
+    read_brand(s, value, Brand::NativeNode)
+}
+
+/// Decodes a `NativeNode` wrapper without throwing a JS exception for non-nodes.
+/// Preserves V8 execution termination as `Err(PendingException)`.
+pub fn try_decode_native_node(
+    s: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
+) -> JsResult<Option<Rc<NativeNode>>> {
+    v8::tc_scope!(let tc, s);
+    let result = decode_native_node(tc, value);
+    if tc.has_terminated() {
+        Err(PendingException)
+    } else {
+        Ok(result.ok())
+    }
 }
 
 /// Bounded capacity for deferred native notifications awaiting a host flush.
@@ -76,7 +108,11 @@ struct DeferredEvent {
 
 enum QueuedNotification {
     Event(DeferredEvent),
-    Geometry { id: u64, value: zgui::view::ObservedValue, scale: f32 },
+    Geometry {
+        id: u64,
+        value: zgui::view::ObservedValue,
+        scale: f32,
+    },
 }
 
 enum DispatchPayload<'a> {
@@ -104,14 +140,21 @@ pub struct BridgeCallback<'a> {
 
 impl<'a> BridgeCallback<'a> {
     /// Dispatches the notification into JavaScript inside the active structural turn.
-    pub fn call<'js>(self, ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+    pub fn call<'js>(self, ctx: &mut S<'js, '_>) -> JsResult<()> {
         match self.payload {
-            DispatchPayload::LiveEvent { id, snapshot, grant, apply } => {
+            DispatchPayload::LiveEvent {
+                id,
+                snapshot,
+                grant,
+                apply,
+            } => {
                 let snapshot = snapshot.take().expect("live event snapshot consumed twice");
-                self.bridge.invoke_snapshot(ctx, id, snapshot, grant, Some(apply))
+                self.bridge
+                    .invoke_snapshot(ctx, id, snapshot, grant, Some(apply))
             }
             DispatchPayload::QueuedEvent(event) => {
-                self.bridge.invoke_snapshot(ctx, event.id, event.snapshot, None, None)
+                self.bridge
+                    .invoke_snapshot(ctx, event.id, event.snapshot, None, None)
             }
             DispatchPayload::Geometry { id, slot, scale } => {
                 let value = slot.take().expect("geometry observation consumed twice");
@@ -167,20 +210,21 @@ impl fmt::Debug for BridgeTurn<'_> {
 
 impl<'turn> BridgeTurn<'turn> {
     /// Exposes the native mount-region root wrapper within the active structural turn.
-    pub fn root<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+    pub fn root<'js>(&self, ctx: &mut S<'js, '_>) -> JsResult<Object<'js>> {
         self.bridge.root(ctx)
     }
 
     /// Drains one queued notification inside this active structural turn.
     /// Returns `Ok(false)` if the internal queue is empty or disposed.
-    pub fn flush_notification<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<bool> {
+    pub fn flush_notification<'js>(&self, ctx: &mut S<'js, '_>) -> JsResult<bool> {
         let item = self.bridge.pending.borrow_mut().pop_front();
         let Some(item) = item else {
             return Ok(false);
         };
         match item {
             QueuedNotification::Event(event) => {
-                self.bridge.invoke_snapshot(ctx, event.id, event.snapshot, None, None)?;
+                self.bridge
+                    .invoke_snapshot(ctx, event.id, event.snapshot, None, None)?;
             }
             QueuedNotification::Geometry { id, value, scale } => {
                 self.bridge.invoke_geometry_inner(ctx, id, value, scale)?;
@@ -285,9 +329,13 @@ struct GestureGuard<'a> {
 
 impl Drop for GestureGuard<'_> {
     fn drop(&mut self) {
-        self.bridge.user_gesture_depth.set(self.bridge.user_gesture_depth.get().saturating_sub(1));
+        self.bridge
+            .user_gesture_depth
+            .set(self.bridge.user_gesture_depth.get().saturating_sub(1));
         if let Some(group) = &self.group {
-            group.user_gesture_depth.set(group.user_gesture_depth.get().saturating_sub(1));
+            group
+                .user_gesture_depth
+                .set(group.user_gesture_depth.get().saturating_sub(1));
         }
     }
 }
@@ -358,7 +406,9 @@ impl fmt::Debug for BridgeGroup {
 
 impl BridgeGroup {
     /// Creates an empty turn boundary, usable before the first mount region opens.
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     /// Enables a once-per-group diagnostic for large direct-child lists.
     pub fn with_large_children_warnings() -> Self {
@@ -373,16 +423,23 @@ impl BridgeGroup {
             return None;
         }
         let bridges = self.bridges.borrow();
-        let warning = bridges.iter().find_map(|bridge| bridge.registry.borrow_mut().large_children_warning())?;
+        let warning = bridges
+            .iter()
+            .find_map(|bridge| bridge.registry.borrow_mut().large_children_warning())?;
         self.large_children_warnings.set(false);
         for bridge in &*bridges {
-            bridge.registry.borrow_mut().disable_large_children_warnings();
+            bridge
+                .registry
+                .borrow_mut()
+                .disable_large_children_warnings();
         }
         Some(warning)
     }
 
     /// Whether a user-initiated input event handler is currently executing in this group.
-    pub fn in_user_gesture(&self) -> bool { self.user_gesture_depth.get() > 0 }
+    pub fn in_user_gesture(&self) -> bool {
+        self.user_gesture_depth.get() > 0
+    }
 
     /// Consumes the innermost unmasked physical gesture grant, if any live gesture handler is
     /// currently on top of the active dispatch stack.
@@ -413,10 +470,19 @@ impl BridgeGroup {
 
     fn add_inner(self: &Rc<Self>, bridge: &Rc<UiBridge>, lock_surface: bool) {
         let mut bridges = self.bridges.borrow_mut();
-        assert!(!bridge.active.get() && !bridge.disposed.get(), "bridge must be live and idle");
-        assert!(bridge.group.borrow().upgrade().is_none(), "bridge already belongs to a group");
+        assert!(
+            !bridge.active.get() && !bridge.disposed.get(),
+            "bridge must be live and idle"
+        );
+        assert!(
+            bridge.group.borrow().upgrade().is_none(),
+            "bridge already belongs to a group"
+        );
         if self.large_children_warnings.get() && !lock_surface {
-            bridge.registry.borrow_mut().enable_large_children_warnings();
+            bridge
+                .registry
+                .borrow_mut()
+                .enable_large_children_warnings();
         }
         bridges.push(bridge.clone());
         *bridge.group.borrow_mut() = Rc::downgrade(self);
@@ -430,9 +496,15 @@ impl BridgeGroup {
     /// Panics if this group is running a turn.
     pub fn remove(&self, bridge: &UiBridge) {
         let mut bridges = self.bridges.borrow_mut();
-        if let Some(index) = bridges.iter().position(|member| std::ptr::eq(member.as_ref(), bridge)) {
+        if let Some(index) = bridges
+            .iter()
+            .position(|member| std::ptr::eq(member.as_ref(), bridge))
+        {
             *bridge.group.borrow_mut() = Weak::new();
-            bridge.registry.borrow_mut().disable_large_children_warnings();
+            bridge
+                .registry
+                .borrow_mut()
+                .disable_large_children_warnings();
             bridges.remove(index);
             self.doms_dirty.set(true);
         }
@@ -448,13 +520,19 @@ impl BridgeGroup {
     /// # Panics
     ///
     /// Panics on nested turn entry.
-    pub fn run<J, T, E>(&self, mut js: J, action: impl FnOnce(&mut J) -> Result<T, E>) -> Result<T, E> {
+    pub fn run<J, T, E>(
+        &self,
+        mut js: J,
+        action: impl FnOnce(&mut J) -> Result<T, E>,
+    ) -> Result<T, E> {
         self.execute_turn(|| action(&mut js))
     }
 
     /// Prevents new tree resources from being allocated in any current member.
     pub fn begin_stop(&self) {
-        for bridge in &*self.bridges.borrow() { bridge.begin_stop(); }
+        for bridge in &*self.bridges.borrow() {
+            bridge.begin_stop();
+        }
     }
 
     /// Revokes all current regions and releases their persistent JavaScript roots.
@@ -465,13 +543,18 @@ impl BridgeGroup {
             doms.clear();
             self.cached_live_bridges.set(0);
         }
-        for bridge in &*self.bridges.borrow() { bridge.dispose(); }
+        for bridge in &*self.bridges.borrow() {
+            bridge.dispose();
+        }
     }
 
     fn execute_turn<T, E>(&self, action: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
         let bridges = self.bridges.borrow();
         assert!(!self.active.replace(true), "nested bridge group entry");
-        let mut guard = GroupActiveGuard { active: &self.active, entered: &[] };
+        let mut guard = GroupActiveGuard {
+            active: &self.active,
+            entered: &[],
+        };
         let mut live_bridges = 0usize;
         for (index, bridge) in bridges.iter().enumerate() {
             assert!(!bridge.active.replace(true), "nested bridge entry");
@@ -497,7 +580,11 @@ impl BridgeGroup {
             let doms = self.cached_doms.borrow();
             batch_doms(&doms, || {
                 let result = action();
-                if result.is_err() || bridges.iter().any(|bridge| bridge.overflowed.get()) {
+                if result.is_err()
+                    || bridges
+                        .iter()
+                        .any(|bridge| bridge.overflowed.get() || bridge.panicked.get())
+                {
                     self.dispose();
                 } else {
                     for bridge in bridges.iter().filter(|bridge| !bridge.disposed.get()) {
@@ -524,7 +611,9 @@ fn batch_doms<R>(doms: &[zgui::view::DomHandle], body: impl FnOnce() -> R) -> R 
 }
 
 impl Drop for BridgeGroup {
-    fn drop(&mut self) { self.dispose(); }
+    fn drop(&mut self) {
+        self.dispose();
+    }
 }
 
 struct GroupActiveGuard<'a> {
@@ -534,7 +623,9 @@ struct GroupActiveGuard<'a> {
 
 impl Drop for GroupActiveGuard<'_> {
     fn drop(&mut self) {
-        for bridge in self.entered { bridge.active.set(false); }
+        for bridge in self.entered {
+            bridge.active.set(false);
+        }
         self.active.set(false);
     }
 }
@@ -559,31 +650,36 @@ enum CompiledProp {
 struct CompiledTemplate {
     nodes: Vec<registry::TemplateNodeSpec>,
     props: Vec<(usize, CompiledProp)>,
-    exposed: Vec<usize>,
+    exposed: Vec<ExposedNode>,
 }
 
-type BlurSubscribers = RefCell<BTreeMap<u64, Persistent<rquickjs::Function<'static>>>>;
+enum ExposedNode {
+    Fresh(usize),
+    Reuse(usize),
+}
 
-/// Dispose and drop this before destroying its JS engine. For locals, declare
-/// the engine first; for struct fields, place this bridge before the engine.
-/// Installed callbacks hold only weak references, so the context cannot own its own roots.
+type Subscribers = RefCell<BTreeMap<u64, Global<v8::Function>>>;
+
+/// Owner of one native mount region. V8 roots are released at disposal or isolate teardown.
 pub struct UiBridge {
+    self_weak: Weak<Self>,
+    binding: OnceCell<api::IsolateBinding>,
     registry: RefCell<NodeRegistry>,
     host: zgui::view::HostHandle,
     port: HostPort,
-    wrappers: RefCell<HashMap<u64, Persistent<Object<'static>>>>,
+    wrappers: RefCell<HashMap<u64, Global<v8::Object>>>,
     properties: RefCell<properties::Properties>,
     templates: RefCell<Vec<Rc<CompiledTemplate>>>,
     options: BridgeOptions,
     reduced_motion: Cell<bool>,
-    reduced_motion_subscribers: RefCell<HashMap<u64, Persistent<rquickjs::Function<'static>>>>,
+    reduced_motion_subscribers: Subscribers,
     next_reduced_motion_id: Cell<u64>,
     background_blur_mode: Cell<BackgroundBlurMode>,
-    blur_support_subscribers: BlurSubscribers,
-    blur_mode_subscribers: BlurSubscribers,
+    blur_support_subscribers: Subscribers,
+    blur_mode_subscribers: Subscribers,
     next_background_blur_id: Cell<u64>,
     caps_lock: Cell<bool>,
-    caps_lock_subscribers: RefCell<HashMap<u64, Persistent<rquickjs::Function<'static>>>>,
+    caps_lock_subscribers: Subscribers,
     next_caps_lock_id: Cell<u64>,
     style_diagnostics: RefCell<Vec<StyleDiagnostic>>,
     stylesheets: RefCell<Vec<(String, String)>>,
@@ -591,7 +687,7 @@ pub struct UiBridge {
     events: RefCell<events::Events>,
     dnd: RefCell<dnd::DndListeners>,
     event_dispatcher: EventDispatcher,
-    event_invoker: RefCell<Option<Persistent<rquickjs::Function<'static>>>>,
+    event_invoker: RefCell<Option<Global<v8::Function>>>,
     geometry: RefCell<geometry::Geometry>,
     geometry_dispatcher: GeometryDispatcher,
     focus_traps: RefCell<focus::FocusTraps>,
@@ -601,6 +697,7 @@ pub struct UiBridge {
     pending: RefCell<VecDeque<QueuedNotification>>,
     wakes: Cell<usize>,
     overflowed: Cell<bool>,
+    panicked: Cell<bool>,
     group: RefCell<Weak<BridgeGroup>>,
     active: Cell<bool>,
     user_gesture_depth: Cell<u32>,
@@ -616,16 +713,33 @@ impl UiBridge {
         Self::new_with_options(registry, host, port, BridgeOptions::default())
     }
 
-    pub fn new_with_options(registry: NodeRegistry, host: zgui::view::HostHandle, port: HostPort, options: BridgeOptions) -> Rc<Self> {
+    pub fn new_with_options(
+        registry: NodeRegistry,
+        host: zgui::view::HostHandle,
+        port: HostPort,
+        options: BridgeOptions,
+    ) -> Rc<Self> {
         let dom = registry.dom_handle();
-        let root_native = registry.native(registry.root()).expect("the session root is a live native node");
+        let root_native = registry
+            .native(registry.root())
+            .expect("the session root is a live native node");
         let limit = registry.node_limit();
         let events = RefCell::new(events::Events::new(dom.clone()));
-        let geometry = RefCell::new(geometry::Geometry::new(dom.clone(), root_native, host.clone(), limit.saturating_mul(4)));
+        let geometry = RefCell::new(geometry::Geometry::new(
+            dom.clone(),
+            root_native,
+            host.clone(),
+            limit.saturating_mul(4),
+        ));
         let focus_traps = RefCell::new(focus::FocusTraps::new(limit));
         let dismissals = RefCell::new(dismiss::Dismissals::new(dom.clone(), root_native, limit));
         let canvas_scenes = RefCell::new(canvas::CanvasScenes::new(dom.clone()));
-        let scroll_locks = RefCell::new(scroll::ScrollLocks::new(dom, root_native, host.clone(), limit));
+        let scroll_locks = RefCell::new(scroll::ScrollLocks::new(
+            dom,
+            root_native,
+            host.clone(),
+            limit,
+        ));
         Rc::new_cyclic(|weak: &Weak<Self>| {
             let event_weak = weak.clone();
             let event_dispatcher: EventDispatcher = Rc::new(move |id, event| {
@@ -640,6 +754,8 @@ impl UiBridge {
                 }
             });
             Self {
+                self_weak: weak.clone(),
+                binding: OnceCell::new(),
                 registry: RefCell::new(registry),
                 host,
                 port,
@@ -648,14 +764,14 @@ impl UiBridge {
                 templates: RefCell::new(Vec::new()),
                 options,
                 reduced_motion: Cell::new(options.reduced_motion),
-                reduced_motion_subscribers: RefCell::new(HashMap::new()),
+                reduced_motion_subscribers: Subscribers::default(),
                 next_reduced_motion_id: Cell::new(1),
                 background_blur_mode: Cell::new(options.background_blur_mode),
-                blur_support_subscribers: BlurSubscribers::default(),
-                blur_mode_subscribers: BlurSubscribers::default(),
+                blur_support_subscribers: Subscribers::default(),
+                blur_mode_subscribers: Subscribers::default(),
                 next_background_blur_id: Cell::new(1),
                 caps_lock: Cell::new(false),
-                caps_lock_subscribers: RefCell::new(HashMap::new()),
+                caps_lock_subscribers: Subscribers::default(),
                 next_caps_lock_id: Cell::new(1),
                 style_diagnostics: RefCell::new(Vec::new()),
                 stylesheets: RefCell::new(Vec::new()),
@@ -673,6 +789,7 @@ impl UiBridge {
                 pending: RefCell::new(VecDeque::new()),
                 wakes: Cell::new(0),
                 overflowed: Cell::new(false),
+                panicked: Cell::new(false),
                 group: RefCell::new(Weak::new()),
                 active: Cell::new(false),
                 user_gesture_depth: Cell::new(0),
@@ -690,26 +807,40 @@ impl UiBridge {
 
     /// Returns mount-generated stylesheet candidates for validation outside the JS entry.
     pub fn stylesheet_candidates(&self) -> Vec<(String, String)> {
-        self.stylesheets.borrow().iter().map(|(name, css)| (name.clone(), css.clone())).collect()
+        self.stylesheets
+            .borrow()
+            .iter()
+            .map(|(name, css)| (name.clone(), css.clone()))
+            .collect()
     }
 
     /// Installs all admitted mount-generated sheets and enables ordinary queued updates.
     pub fn arm_stylesheets(&self) {
-        if !self.stylesheet_install_deferred.get() { return; }
+        if !self.stylesheet_install_deferred.get() {
+            return;
+        }
         for (name, css) in self.stylesheet_candidates() {
             self.host.install_stylesheet(&name, &css);
         }
         self.stylesheet_install_deferred.set(false);
     }
 
-    fn style_result<T>(&self, ctx: &Ctx<'_>, result: Result<T, StyleDiagnostic>) -> rquickjs::Result<Option<T>> {
+    fn style_result<T>(
+        &self,
+        ctx: &mut S<'_, '_>,
+        result: Result<T, StyleDiagnostic>,
+    ) -> JsResult<Option<T>> {
         match result {
             Ok(value) => Ok(Some(value)),
             Err(diagnostic) => {
                 let fail = self.options.strict_styles;
                 let message = fail.then(|| format!("{}: {}", diagnostic.code, diagnostic.message));
                 self.style_diagnostics.borrow_mut().push(diagnostic);
-                if let Some(message) = message { Err(Exception::throw_type(ctx, &message)) } else { Ok(None) }
+                if let Some(message) = message {
+                    Err(throw_type_error(ctx, &message))
+                } else {
+                    Ok(None)
+                }
             }
         }
     }
@@ -722,7 +853,10 @@ impl UiBridge {
         mut js: J,
         action: impl for<'turn> FnOnce(&BridgeTurn<'turn>, &mut J) -> Result<T, E>,
     ) -> Result<T, E> {
-        let turn = BridgeTurn { bridge: self, _marker: PhantomData };
+        let turn = BridgeTurn {
+            bridge: self,
+            _marker: PhantomData,
+        };
         self.execute_turn(|| action(&turn, &mut js))
     }
 
@@ -740,12 +874,32 @@ impl UiBridge {
         match item {
             QueuedNotification::Event(event) => {
                 let payload = DispatchPayload::QueuedEvent(event);
-                self.execute_turn(|| enter(&mut js, BridgeCallback { bridge: self, payload }))?;
+                self.execute_turn(|| {
+                    enter(
+                        &mut js,
+                        BridgeCallback {
+                            bridge: self,
+                            payload,
+                        },
+                    )
+                })?;
             }
             QueuedNotification::Geometry { id, value, scale } => {
                 let mut slot = Some(value);
-                let payload = DispatchPayload::Geometry { id, slot: &mut slot, scale };
-                self.execute_turn(|| enter(&mut js, BridgeCallback { bridge: self, payload }))?;
+                let payload = DispatchPayload::Geometry {
+                    id,
+                    slot: &mut slot,
+                    scale,
+                };
+                self.execute_turn(|| {
+                    enter(
+                        &mut js,
+                        BridgeCallback {
+                            bridge: self,
+                            payload,
+                        },
+                    )
+                })?;
             }
         }
         Ok(true)
@@ -778,7 +932,11 @@ impl UiBridge {
         dom.batch_writes(|| {
             let result = action();
             drop(guard);
-            if result.is_err() || self.disposed.get() {
+            if result.is_err()
+                || self.disposed.get()
+                || self.overflowed.get()
+                || self.panicked.get()
+            {
                 self.dispose();
             } else {
                 self.finish_turn();
@@ -797,15 +955,26 @@ impl UiBridge {
                 properties.finish_turn(&dom, |token| registry.native_token(token).ok());
             }
         }
+        self.release_nodes(&invalid);
+    }
+
+    fn discard_unpublished(&self, root: Handle) {
+        let invalid = self.registry.borrow_mut().discard_unpublished(root);
+        self.release_nodes(&invalid);
+    }
+
+    fn release_nodes(&self, invalid: &[Handle]) {
         if !invalid.is_empty() {
-            for callback in self.dismissals.borrow_mut().remove_nodes(&invalid) {
+            for callback in self.dismissals.borrow_mut().remove_nodes(invalid) {
                 self.events.borrow_mut().remove_callback(callback);
             }
-            self.geometry.borrow_mut().remove_nodes(&invalid);
-            self.scroll_locks.borrow_mut().remove_nodes(&invalid);
-            self.canvas_scenes.borrow_mut().remove_nodes(&invalid);
-            let traps = self.focus_traps.borrow_mut().remove_nodes(&invalid);
-            for trap in traps { drop(trap); }
+            self.geometry.borrow_mut().remove_nodes(invalid);
+            self.scroll_locks.borrow_mut().remove_nodes(invalid);
+            self.canvas_scenes.borrow_mut().remove_nodes(invalid);
+            let traps = self.focus_traps.borrow_mut().remove_nodes(invalid);
+            for trap in traps {
+                drop(trap);
+            }
             let mut wrappers = self.wrappers.borrow_mut();
             let mut properties = self.properties.borrow_mut();
             let mut events = self.events.borrow_mut();
@@ -820,39 +989,54 @@ impl UiBridge {
         }
     }
 
-    pub fn live_count(&self) -> usize { self.registry.borrow().live_count() }
-    pub fn wrapper_count(&self) -> usize { self.wrappers.borrow().len() }
-    pub fn is_disposed(&self) -> bool { self.disposed.get() }
+    pub fn live_count(&self) -> usize {
+        self.registry.borrow().live_count()
+    }
+    pub fn wrapper_count(&self) -> usize {
+        self.wrappers.borrow().len()
+    }
+    pub fn is_disposed(&self) -> bool {
+        self.disposed.get()
+    }
     pub fn callback_count(&self) -> usize {
         self.events.borrow().len() + self.geometry.borrow().len() + self.dnd.borrow().len()
     }
 
     /// Resolves a branded `NativeNode` owned by this bridge into its native `NodeId`.
-    pub fn resolve_native_node(&self, ctx: &Ctx<'_>, node: &Class<'_, NativeNode>) -> rquickjs::Result<zgui::view::NodeId> {
-        let handle = node.borrow().handle;
-        self.registry.borrow().native(handle).map_err(|e| host_error(ctx, e))
+    pub fn resolve_native_node(
+        &self,
+        ctx: &mut S<'_, '_>,
+        node: &NativeNode,
+    ) -> JsResult<zgui::view::NodeId> {
+        self.registry
+            .borrow()
+            .native(node.handle)
+            .map_err(|e| throw_reference_error(ctx, &e.to_string()))
     }
 
-    /// Resolves a branded `NativeNode` owned by this bridge without throwing into QuickJS,
-    /// returning a human-readable ownership/liveness failure reason on mismatch.
-    pub fn resolve_owned_native_node(&self, node: &Class<'_, NativeNode>) -> Result<zgui::view::NodeId, String> {
+    /// Resolves a node without entering JavaScript, reporting ownership/liveness failures.
+    pub fn resolve_owned_native_node(
+        &self,
+        node: &NativeNode,
+    ) -> Result<zgui::view::NodeId, String> {
         if self.disposed.get() {
             return Err(BridgeError::Disposed.to_string());
         }
-        let handle = node.borrow().handle;
-        self.registry.borrow().native(handle).map_err(|e| e.to_string())
+        self.registry
+            .borrow()
+            .native(node.handle)
+            .map_err(|e| e.to_string())
     }
 
     /// Returns whether `node`, any of its ancestors, or any of its descendants in this bridge
     /// carries `secure` or `Role::PasswordInput`.
-    pub fn has_secure_in_chain_or_subtree(&self, node: &Class<'_, NativeNode>) -> Result<bool, BridgeError> {
+    pub fn has_secure_in_chain_or_subtree(&self, node: &NativeNode) -> Result<bool, BridgeError> {
         if self.disposed.get() {
             return Err(BridgeError::Disposed);
         }
-        let handle = node.borrow().handle;
         let registry = self.registry.borrow();
         let properties = self.properties.borrow();
-        registry.any_token_in_chain_or_subtree(handle, |token, _native| {
+        registry.any_token_in_chain_or_subtree(node.handle, |token, _native| {
             properties.is_secure_token(token)
         })
     }
@@ -900,17 +1084,27 @@ impl UiBridge {
 
     /// Returns the registered JS DnD callback for `(native, kind)`, if any.
     #[must_use]
-    pub fn dnd_callback(
+    pub fn dnd_callback<'js>(
         &self,
+        ctx: &mut S<'js, '_>,
         native: zgui::view::NodeId,
         kind: dnd::DndEventKind,
-    ) -> Option<Persistent<rquickjs::Function<'static>>> {
-        self.dnd.borrow().callback(native, kind)
+    ) -> Option<Function<'js>> {
+        if !self.is_bound_to(ctx) {
+            return None;
+        }
+        self.dnd.borrow().callback(ctx, native, kind)
     }
-    pub fn focus_trap_count(&self) -> usize { self.focus_traps.borrow().len() }
-    pub fn scroll_lock_count(&self) -> usize { self.scroll_locks.borrow().len() }
+    pub fn focus_trap_count(&self) -> usize {
+        self.focus_traps.borrow().len()
+    }
+    pub fn scroll_lock_count(&self) -> usize {
+        self.scroll_locks.borrow().len()
+    }
     /// Returns the number of retained canvas scenes still owned by this session.
-    pub fn canvas_scene_count(&self) -> usize { self.canvas_scenes.borrow().len() }
+    pub fn canvas_scene_count(&self) -> usize {
+        self.canvas_scenes.borrow().len()
+    }
 
     /// Copies the attached live tree without entering JavaScript. The returned
     /// snapshot owns its records and holds no registry borrow during subsequent
@@ -920,7 +1114,9 @@ impl UiBridge {
     }
 
     /// Diagnostic changes need a fresh validation frame even without native DOM changes.
-    pub fn metadata_revision(&self) -> u64 { self.registry.borrow().metadata_revision() }
+    pub fn metadata_revision(&self) -> u64 {
+        self.registry.borrow().metadata_revision()
+    }
 
     /// Monotonic counter bumped whenever inline font, custom-property, or raw CSS style text changes.
     #[must_use]
@@ -971,10 +1167,18 @@ impl UiBridge {
     }
 
     fn try_dispatch_synchronously<'a>(&'a self, payload: DispatchPayload<'a>) -> bool {
-        let Some(dispatch) = self.port.dispatch.as_ref().filter(|_| self.can_dispatch_synchronously()) else {
+        let Some(dispatch) = self
+            .port
+            .dispatch
+            .as_ref()
+            .filter(|_| self.can_dispatch_synchronously())
+        else {
             return false;
         };
-        match dispatch(BridgeStep { bridge: self, payload }) {
+        match dispatch(BridgeStep {
+            bridge: self,
+            payload,
+        }) {
             DispatchOutcome::Executed | DispatchOutcome::Retired => true,
             DispatchOutcome::Faulted => {
                 self.dispose();
@@ -1014,7 +1218,11 @@ impl UiBridge {
             return;
         }
         let mut value_slot = Some(value);
-        let payload = DispatchPayload::Geometry { id, slot: &mut value_slot, scale };
+        let payload = DispatchPayload::Geometry {
+            id,
+            slot: &mut value_slot,
+            scale,
+        };
         if !self.try_dispatch_synchronously(payload)
             && let Some(value) = value_slot.take()
         {
@@ -1022,26 +1230,42 @@ impl UiBridge {
         }
     }
 
-    fn invoke_geometry_inner<'js>(&self, ctx: &Ctx<'js>, id: u64, value: zgui::view::ObservedValue, scale: f32) -> rquickjs::Result<()> {
+    fn invoke_geometry_inner<'js>(
+        &self,
+        ctx: &mut S<'js, '_>,
+        id: u64,
+        value: zgui::view::ObservedValue,
+        scale: f32,
+    ) -> JsResult<()> {
         self.require_turn(ctx)?;
+        self.bind_isolate(ctx)?;
         let prepared = self.geometry.borrow_mut().prepare(ctx, id, value, scale)?;
-        let Some((callback, measurement)) = prepared else { return Ok(()); };
+        let Some((callback, measurement)) = prepared else {
+            return Ok(());
+        };
         let object = measurement.into_js(ctx)?;
         let _grant_scope = GrantScopeGuard::enter(self, None);
-        callback.restore(ctx)?.call::<_, Value>((object,)).map(|_| ())
+        js::call(ctx, callback, &[object.into()]).map(|_| ())
     }
 
-    fn sync_geometry_attachment<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<()> {
+    fn sync_geometry_attachment<'js>(&self, ctx: &mut S<'js, '_>) -> JsResult<()> {
         if !self.geometry.borrow().has_attachments() {
             return Ok(());
         }
-        let changes = self.geometry.borrow().attachment_changes(&self.registry.borrow());
+        let changes = self
+            .geometry
+            .borrow()
+            .attachment_changes(&self.registry.borrow());
         for id in changes {
             // Earlier callbacks may cancel a lease or mutate the tree before this one runs.
-            let change = self.geometry.borrow_mut().prepare_attachment(id, &self.registry.borrow());
+            let change =
+                self.geometry
+                    .borrow_mut()
+                    .prepare_attachment(ctx, id, &self.registry.borrow());
             if let Some((callback, attached)) = change {
                 let _grant_scope = GrantScopeGuard::enter(self, None);
-                callback.restore(ctx)?.call::<_, Value>((attached,))?;
+                let attached = attached.to_value(ctx)?;
+                js::call(ctx, callback, &[attached])?;
             }
         }
         Ok(())
@@ -1055,37 +1279,48 @@ impl UiBridge {
     /// Propagates any JavaScript exception thrown by the adapter or callback.
     pub fn invoke_event_callback<'js>(
         &self,
-        ctx: &Ctx<'js>,
-        callback: Persistent<rquickjs::Function<'static>>,
+        ctx: &mut S<'js, '_>,
+        callback: Function<'js>,
         event: Object<'js>,
-    ) -> rquickjs::Result<()> {
-        let invoker = self.event_invoker.borrow().clone();
-        let callback = callback.restore(ctx)?;
+    ) -> JsResult<()> {
+        let invoker = {
+            let invoker = self.event_invoker.borrow();
+            if let Some(invoker) = invoker.as_ref() {
+                self.bind_isolate(ctx)?;
+                Some(L::new(ctx, invoker))
+            } else {
+                None
+            }
+        };
         if let Some(invoker) = invoker {
-            invoker.restore(ctx)?.call::<_, Value>((callback, event)).map(|_| ())
+            js::call(ctx, invoker, &[callback.into(), event.into()]).map(|_| ())
         } else {
-            callback.call::<_, Value>((event,)).map(|_| ())
+            js::call(ctx, callback, &[event.into()]).map(|_| ())
         }
     }
 
     fn invoke_snapshot<'js>(
         &self,
-        ctx: &Ctx<'js>,
+        ctx: &mut S<'js, '_>,
         id: u64,
         snapshot: events::EventSnapshot,
         grant: Option<zgui::view::GestureGrant>,
         apply: Option<&mut dyn FnMut(events::DispatchControl)>,
-    ) -> rquickjs::Result<()> {
+    ) -> JsResult<()> {
         self.require_turn(ctx)?;
+        self.bind_isolate(ctx)?;
         let (callback, dismiss) = {
             let events = self.events.borrow();
-            (events.callback(id), events.is_dismiss(id))
+            (events.callback(ctx, id), events.is_dismiss(id))
         };
-        let Some(callback) = callback else { return Ok(()); };
+        let Some(callback) = callback else {
+            return Ok(());
+        };
         if dismiss {
             if let Some(reason) = snapshot.dismiss_reason() {
                 let _grant_scope = GrantScopeGuard::enter(self, None);
-                callback.restore(ctx)?.call::<_, Value>((reason.name(),))?;
+                let reason = alloc_string(ctx, reason.name())?;
+                js::call(ctx, callback, &[reason.into()])?;
             }
             return Ok(());
         }
@@ -1097,11 +1332,15 @@ impl UiBridge {
                 registry.event_handle(snapshot.current_target),
             )
         };
-        let (Some(target), Some(current)) = (target, current) else { return Ok(()); };
+        let (Some(target), Some(current)) = (target, current) else {
+            return Ok(());
+        };
         let target = self.wrap(ctx, target)?;
         let current = self.wrap(ctx, current)?;
-        let (object, control) = snapshot.to_js(ctx, &target, &current)?;
-        let _gesture = snapshot.is_user_gesture().then(|| self.enter_user_gesture());
+        let (object, control) = snapshot.to_js(ctx, target, current, &self.self_weak)?;
+        let _gesture = snapshot
+            .is_user_gesture()
+            .then(|| self.enter_user_gesture());
         let _grant_scope = GrantScopeGuard::enter(self, grant.map(|cell| (document, cell)));
         if let Some(apply) = apply {
             let result = self.invoke_event_callback(ctx, callback, object);
@@ -1127,43 +1366,72 @@ impl UiBridge {
     /// Whether a user-initiated input event handler is currently executing on this bridge.
     pub fn in_user_gesture(&self) -> bool {
         self.user_gesture_depth.get() > 0
-            || self.group.borrow().upgrade().is_some_and(|group| group.in_user_gesture())
+            || self
+                .group
+                .borrow()
+                .upgrade()
+                .is_some_and(|group| group.in_user_gesture())
     }
 
     fn enter_user_gesture(&self) -> GestureGuard<'_> {
         let group = self.group.borrow().upgrade();
-        self.user_gesture_depth.set(self.user_gesture_depth.get().saturating_add(1));
+        self.user_gesture_depth
+            .set(self.user_gesture_depth.get().saturating_add(1));
         if let Some(group) = &group {
-            group.user_gesture_depth.set(group.user_gesture_depth.get().saturating_add(1));
+            group
+                .user_gesture_depth
+                .set(group.user_gesture_depth.get().saturating_add(1));
         }
-        GestureGuard { bridge: self, group }
+        GestureGuard {
+            bridge: self,
+            group,
+        }
     }
 
     /// Retiring owners may remove resources, but cannot allocate or register new work.
-    pub fn begin_stop(&self) { self.stopping.set(true); }
+    pub fn begin_stop(&self) {
+        self.stopping.set(true);
+    }
 
-    pub fn dispose(&self) {
-        let stylesheets: Vec<String> = self.stylesheets.borrow_mut().drain(..).map(|(name, _)| name).collect();
-        for name in stylesheets { self.host.remove_stylesheet(&name); }
-        for callback in self.dismissals.borrow_mut().clear() {
-            self.events.borrow_mut().remove_callback(callback);
-        }
-        self.events.borrow_mut().clear();
+    fn clear_v8_handles(&self) {
+        // No native calls until every V8 root owned by this bridge has been released.
+        self.wrappers.borrow_mut().clear();
+        self.event_invoker.borrow_mut().take();
+        self.events.borrow_mut().clear_v8_handles();
         self.dnd.borrow_mut().clear();
-        *self.event_invoker.borrow_mut() = None;
-        self.geometry.borrow_mut().clear();
-        self.scroll_locks.borrow_mut().clear();
-        self.pending.borrow_mut().clear();
-        let traps = self.focus_traps.borrow_mut().take_all();
-        for trap in traps { drop(trap); }
-        if !self.disposed.replace(true) { self.registry.borrow_mut().dispose(); }
-        self.canvas_scenes.borrow_mut().clear();
+        self.geometry.borrow_mut().clear_v8_handles();
         self.reduced_motion_subscribers.borrow_mut().clear();
         self.blur_support_subscribers.borrow_mut().clear();
         self.blur_mode_subscribers.borrow_mut().clear();
         self.caps_lock_subscribers.borrow_mut().clear();
+
+        js::catch_cleanup(|| self.dismissals.borrow_mut().clear());
+        js::catch_cleanup(|| self.events.borrow_mut().clear_listeners());
+        js::catch_cleanup(|| self.geometry.borrow_mut().clear_leases());
+    }
+
+    pub fn dispose(&self) {
+        let stylesheets: Vec<String> = self
+            .stylesheets
+            .borrow_mut()
+            .drain(..)
+            .map(|(name, _)| name)
+            .collect();
+        for name in stylesheets {
+            self.host.remove_stylesheet(&name);
+        }
+        self.clear_v8_handles();
+        self.scroll_locks.borrow_mut().clear();
+        self.pending.borrow_mut().clear();
+        let traps = self.focus_traps.borrow_mut().take_all();
+        for trap in traps {
+            drop(trap);
+        }
+        if !self.disposed.replace(true) {
+            self.registry.borrow_mut().dispose();
+        }
+        self.canvas_scenes.borrow_mut().clear();
         self.grant_stack.borrow_mut().clear();
-        self.wrappers.borrow_mut().clear();
         self.properties.borrow_mut().clear();
         self.templates.borrow_mut().clear();
     }
@@ -1194,18 +1462,13 @@ impl UiBridge {
     /// # Errors
     ///
     /// Propagates any JavaScript exception thrown by a subscriber callback.
-    pub fn set_reduced_motion(&self, ctx: &Ctx<'_>, value: bool) -> rquickjs::Result<bool> {
+    pub fn set_reduced_motion(&self, ctx: &mut S<'_, '_>, value: bool) -> JsResult<bool> {
         if self.reduced_motion.get() == value {
             return Ok(false);
         }
+        self.bind_isolate(ctx)?;
         self.reduced_motion.set(value);
-        let ids: Vec<u64> = self.reduced_motion_subscribers.borrow().keys().copied().collect();
-        for id in ids {
-            let callback = self.reduced_motion_subscribers.borrow().get(&id).cloned();
-            if let Some(callback) = callback {
-                callback.restore(ctx)?.call::<_, ()>((value,))?;
-            }
-        }
+        Self::notify_subscribers(ctx, &self.reduced_motion_subscribers, value)?;
         Ok(true)
     }
 
@@ -1214,33 +1477,42 @@ impl UiBridge {
     /// # Errors
     ///
     /// Propagates any JavaScript exception thrown by a subscriber callback.
-    pub fn dispatch_background_blur_mode(&self, ctx: &Ctx<'_>, previous: BackgroundBlurMode) -> rquickjs::Result<()> {
+    pub fn dispatch_background_blur_mode(
+        &self,
+        ctx: &mut S<'_, '_>,
+        previous: BackgroundBlurMode,
+    ) -> JsResult<()> {
         let mode = self.background_blur_mode.get();
         if mode != previous {
-            Self::notify_blur(ctx, &self.blur_mode_subscribers, mode.as_str())?;
+            self.bind_isolate(ctx)?;
+            Self::notify_subscribers(ctx, &self.blur_mode_subscribers, mode.as_str())?;
             if mode.is_supported() != previous.is_supported() {
-                Self::notify_blur(ctx, &self.blur_support_subscribers, mode.is_supported())?;
+                Self::notify_subscribers(ctx, &self.blur_support_subscribers, mode.is_supported())?;
             }
         }
         Ok(())
     }
 
-    fn notify_blur<'js>(
-        ctx: &Ctx<'js>,
-        subscribers: &BlurSubscribers,
-        value: impl rquickjs::IntoJs<'js> + Copy,
-    ) -> rquickjs::Result<()> {
+    fn notify_subscribers<'js>(
+        ctx: &mut S<'js, '_>,
+        subscribers: &Subscribers,
+        value: impl ToValue<'js>,
+    ) -> JsResult<()> {
+        if subscribers.borrow().is_empty() {
+            return Ok(());
+        }
         let ids: Vec<_> = subscribers.borrow().keys().copied().collect();
+        let value = value.to_value(ctx)?;
         for id in ids {
-            let callback = subscribers.borrow().get(&id).cloned();
+            let callback = subscribers.borrow().get(&id).map(|f| L::new(ctx, f));
             if let Some(callback) = callback {
-                callback.restore(ctx)?.call::<_, ()>((value,))?;
+                js::call(ctx, callback, &[value])?;
             }
         }
         Ok(())
     }
 
-    fn blur_subscribers(&self, kind: BlurSubscriptionKind) -> &BlurSubscribers {
+    fn blur_subscribers(&self, kind: BlurSubscriptionKind) -> &Subscribers {
         match kind {
             BlurSubscriptionKind::Supported => &self.blur_support_subscribers,
             BlurSubscriptionKind::Mode => &self.blur_mode_subscribers,
@@ -1258,19 +1530,13 @@ impl UiBridge {
     /// # Errors
     ///
     /// Propagates any JavaScript exception thrown by a subscriber callback.
-    pub fn set_caps_lock(&self, ctx: &Ctx<'_>, value: bool) -> rquickjs::Result<bool> {
+    pub fn set_caps_lock(&self, ctx: &mut S<'_, '_>, value: bool) -> JsResult<bool> {
         if self.caps_lock.get() == value {
             return Ok(false);
         }
+        self.bind_isolate(ctx)?;
         self.caps_lock.set(value);
-        let mut ids: Vec<u64> = self.caps_lock_subscribers.borrow().keys().copied().collect();
-        ids.sort_unstable();
-        for id in ids {
-            let callback = self.caps_lock_subscribers.borrow().get(&id).cloned();
-            if let Some(callback) = callback {
-                callback.restore(ctx)?.call::<_, ()>((value,))?;
-            }
-        }
+        Self::notify_subscribers(ctx, &self.caps_lock_subscribers, value)?;
         Ok(true)
     }
 
@@ -1280,52 +1546,81 @@ impl UiBridge {
         self.caps_lock_subscribers.borrow().len()
     }
 
-    fn require_turn(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-        if self.disposed.get() { return Err(Exception::throw_reference(ctx, "native session is disposed")); }
-        if !self.active.get() { return Err(Exception::throw_type(ctx, "native mutation outside a structural turn")); }
+    fn require_turn(&self, ctx: &mut S<'_, '_>) -> JsResult<()> {
+        if self.disposed.get() {
+            return Err(throw_reference_error(ctx, "native session is disposed"));
+        }
+        if !self.active.get() {
+            return Err(throw_type_error(
+                ctx,
+                "native mutation outside a structural turn",
+            ));
+        }
         Ok(())
     }
 
-    fn require_creation(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    fn require_creation(&self, ctx: &mut S<'_, '_>) -> JsResult<()> {
         self.require_turn(ctx)?;
-        if self.stopping.get() { return Err(Exception::throw_reference(ctx, "native session is stopping")); }
+        if self.stopping.get() {
+            return Err(throw_reference_error(ctx, "native session is stopping"));
+        }
         Ok(())
     }
 
-    fn wrap<'js>(&self, ctx: &Ctx<'js>, handle: Handle) -> rquickjs::Result<Object<'js>> {
-        self.registry.borrow().native(handle).map_err(|error| host_error(ctx, error))?;
-        let existing = self.wrappers.borrow().get(&handle.token()).cloned();
-        if let Some(wrapper) = existing { return wrapper.restore(ctx); }
-        let object = Class::instance(ctx.clone(), NativeNode { handle })?.into_inner();
-        self.wrappers.borrow_mut().insert(handle.token(), Persistent::save(ctx, object.clone()));
-        Ok(object)
+    fn wrap<'js>(&self, ctx: &mut S<'js, '_>, handle: Handle) -> JsResult<Object<'js>> {
+        self.registry
+            .borrow()
+            .native(handle)
+            .map_err(|error| host_error(ctx, error))?;
+        if let Some(wrapper) = self.wrappers.borrow().get(&handle.token()) {
+            return Ok(L::new(ctx, wrapper));
+        }
+        self.wrap_fresh(ctx, handle)
     }
 
     /// Fast wrapper path for freshly allocated handles that cannot have an existing JS wrapper.
-    fn wrap_fresh<'js>(&self, ctx: &Ctx<'js>, handle: Handle) -> rquickjs::Result<Object<'js>> {
-        let object = Class::instance(ctx.clone(), NativeNode { handle })?.into_inner();
-        self.wrappers.borrow_mut().insert(handle.token(), Persistent::save(ctx, object.clone()));
+    fn wrap_fresh<'js>(&self, ctx: &mut S<'js, '_>, handle: Handle) -> JsResult<Object<'js>> {
+        let object = new_branded(ctx, Brand::NativeNode, NativeNode { handle })?;
+        self.wrappers
+            .borrow_mut()
+            .insert(handle.token(), Global::new(ctx, object));
         Ok(object)
     }
 
     fn apply_named_property<'js>(
-        self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        &self,
+        ctx: &mut S<'js, '_>,
         handle: Handle,
         name: &str,
         value: Value<'js>,
-    ) -> rquickjs::Result<()> {
+    ) -> JsResult<()> {
         self.require_turn(ctx)?;
         if name == zgui::vocab::prop::drawing::CANVAS {
             return canvas::bind(self, ctx, handle, value);
         }
         if name.starts_with("on") {
-            if !value.is_null() && !value.is_undefined() { self.require_creation(ctx)?; }
-            let native = self.registry.borrow().native(handle).map_err(|e| host_error(ctx, e))?;
-            if let Some(dnd_kind) = dnd::DndEventKind::parse(name) {
-                return self.dnd.borrow_mut().set(ctx, handle, native, dnd_kind, value);
+            if !value.is_null() && !value.is_undefined() {
+                self.require_creation(ctx)?;
             }
-            return self.events.borrow_mut().set(ctx, handle, native, name, value, self.event_dispatcher.clone());
+            let native = self
+                .registry
+                .borrow()
+                .native(handle)
+                .map_err(|e| host_error(ctx, e))?;
+            if let Some(dnd_kind) = dnd::DndEventKind::parse(name) {
+                return self
+                    .dnd
+                    .borrow_mut()
+                    .set(ctx, handle, native, dnd_kind, value);
+            }
+            return self.events.borrow_mut().set(
+                ctx,
+                handle,
+                native,
+                name,
+                value,
+                self.event_dispatcher.clone(),
+            );
         }
         if let Some(relation) = properties::ScalarRelation::parse(name) {
             let target_handle = scalar_relation_handle(ctx, name, value)?;
@@ -1333,13 +1628,19 @@ impl UiBridge {
                 let registry = self.registry.borrow();
                 let source_native = registry.native(handle).map_err(|e| host_error(ctx, e))?;
                 if registry.is_text(handle).map_err(|e| host_error(ctx, e))? {
-                    return Err(Exception::throw_type(ctx, &format!("{name} cannot be set on a raw text node")));
+                    return Err(throw_type_error(
+                        ctx,
+                        &format!("{name} cannot be set on a raw text node"),
+                    ));
                 }
                 let target_native = match target_handle {
                     Some(target) => {
                         let native = registry.native(target).map_err(|e| host_error(ctx, e))?;
                         if registry.is_text(target).map_err(|e| host_error(ctx, e))? {
-                            return Err(Exception::throw_type(ctx, &format!("{name} target cannot be a raw text node")));
+                            return Err(throw_type_error(
+                                ctx,
+                                &format!("{name} target cannot be a raw text node"),
+                            ));
                         }
                         Some(zgui::vocab::NodeId(native.as_u64()))
                     }
@@ -1348,13 +1649,19 @@ impl UiBridge {
                 (registry.dom_handle(), source_native, target_native)
             };
             let mutation = properties::Mutation::ScalarRelation(relation, target_native);
-            let result = self.properties.borrow_mut().apply(&dom, native, handle.token(), mutation);
+            let result = self
+                .properties
+                .borrow_mut()
+                .apply(&dom, native, handle.token(), mutation);
             self.style_result(ctx, result)?;
             return Ok(());
         }
         if let Some(relation) = properties::Relation::parse(name) {
             if matches!(relation, properties::Relation::PopupFor) && value.is_array() {
-                return Err(Exception::throw_type(ctx, "ariaPopupFor requires a native node, null, or undefined"));
+                return Err(throw_type_error(
+                    ctx,
+                    "ariaPopupFor requires a native node, null, or undefined",
+                ));
             }
             let limit = self.registry.borrow().node_limit();
             let handles = relation_handles(ctx, value, limit)?;
@@ -1365,74 +1672,104 @@ impl UiBridge {
                     let native = registry.native(target).map_err(|e| host_error(ctx, e))?;
                     targets.push(zgui::vocab::NodeId(native.as_u64()));
                 }
-                (registry.dom_handle(), registry.native(handle).map_err(|e| host_error(ctx, e))?,
-                    properties::Mutation::Relation(relation, targets))
+                (
+                    registry.dom_handle(),
+                    registry.native(handle).map_err(|e| host_error(ctx, e))?,
+                    properties::Mutation::Relation(relation, targets),
+                )
             };
-            let result = self.properties.borrow_mut().apply(&dom, native, handle.token(), mutation);
+            let result = self
+                .properties
+                .borrow_mut()
+                .apply(&dom, native, handle.token(), mutation);
             self.style_result(ctx, result)?;
             return Ok(());
         }
-        let mutation = match properties::Mutation::parse(ctx, name, value) {
-            Ok(mutation) => mutation,
-            Err(error) if name == "style" || name == "__zguiStyle" || name == "__zguiInvariantStyle" || name.starts_with("--") => {
-                if !error.is_exception() { return Err(error); }
-                let exception = ctx.catch();
-                let message = exception.as_object().and_then(|object| object.get::<_, String>("message").ok()).unwrap_or_else(|| "invalid style value".into());
-                if !message.starts_with("STYLE_") {
-                    return Err(ctx.throw(exception));
-                }
-                self.style_result::<()>(ctx, Err(StyleDiagnostic { code: "STYLE_VALUE_INVALID", message }))?;
-                return Ok(());
-            }
-            Err(error) => return Err(error),
+        let parsed = properties::Mutation::parse(ctx, name, value)?;
+        self.require_turn(ctx)?;
+        let Some(mutation) = self.style_result(ctx, parsed)? else {
+            return Ok(());
         };
         if matches!(&mutation, properties::Mutation::Attribute("src", Some(_))) {
             self.require_creation(ctx)?;
         }
         if let properties::Mutation::TestId(value) = mutation {
-            return self.registry.borrow_mut().set_test_id(handle, value).map_err(|error| host_error(ctx, error));
+            return self
+                .registry
+                .borrow_mut()
+                .set_test_id(handle, value)
+                .map_err(|error| host_error(ctx, error));
         }
         if let properties::Mutation::Attribute("data-zgui-source", value) = mutation {
             let (dom, native) = {
                 let registry = self.registry.borrow();
-                (registry.dom_handle(), registry.native(handle).map_err(|error| host_error(ctx, error))?)
+                (
+                    registry.dom_handle(),
+                    registry
+                        .native(handle)
+                        .map_err(|error| host_error(ctx, error))?,
+                )
             };
-            dom.set_attribute(native, zgui::view::AttrName::new("data-zgui-source"), value.as_deref());
-            self.registry.borrow_mut().record_dev_source(handle.token(), value);
+            dom.set_attribute(
+                native,
+                zgui::view::AttrName::new("data-zgui-source"),
+                value.as_deref(),
+            );
+            self.registry
+                .borrow_mut()
+                .record_dev_source(handle.token(), value);
             return Ok(());
         }
         let (dom, native) = {
             let registry = self.registry.borrow();
             if mutation.requires_editable() {
-                registry.require_editable(handle).map_err(|e| host_error(ctx, e))?;
+                registry
+                    .require_editable(handle)
+                    .map_err(|e| host_error(ctx, e))?;
             }
             if matches!(mutation, properties::Mutation::Attribute("src", _)) {
-                registry.require_image(handle).map_err(|e| host_error(ctx, e))?;
+                registry
+                    .require_image(handle)
+                    .map_err(|e| host_error(ctx, e))?;
             }
             if matches!(mutation, properties::Mutation::Attribute("secure", _)) {
-                registry.require_field(handle).map_err(|e| host_error(ctx, e))?;
+                registry
+                    .require_field(handle)
+                    .map_err(|e| host_error(ctx, e))?;
             }
             if matches!(mutation, properties::Mutation::Drawing(_, _)) {
-                registry.require_vector(handle).map_err(|e| host_error(ctx, e))?;
+                registry
+                    .require_vector(handle)
+                    .map_err(|e| host_error(ctx, e))?;
             }
-            (registry.dom_handle(), registry.native(handle).map_err(|e| host_error(ctx, e))?)
+            (
+                registry.dom_handle(),
+                registry.native(handle).map_err(|e| host_error(ctx, e))?,
+            )
         };
-        let result = self.properties.borrow_mut().apply(&dom, native, handle.token(), mutation);
+        let result = self
+            .properties
+            .borrow_mut()
+            .apply(&dom, native, handle.token(), mutation);
         let value = self.style_result(ctx, result)?.flatten();
         // Native editing can notify listeners; release all registry/property
         // borrows before entering the host.
-        if let Some(value) = value { self.host.set_value(native, &value); }
+        if let Some(value) = value {
+            self.host.set_value(native, &value);
+        }
         Ok(())
     }
 
-    pub fn root<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+    pub fn root<'js>(&self, ctx: &mut S<'js, '_>) -> JsResult<Object<'js>> {
+        self.bind_isolate(ctx)?;
         let handle = self.registry.borrow().root();
         self.wrap(ctx, handle)
     }
 
     /// Installs the private host contract globally for a single-region frontend.
-    pub fn install<'js>(self: &Rc<Self>, ctx: &Ctx<'js>) -> rquickjs::Result<()> {
-        ctx.globals().set("__zgui", self.api(ctx)?)
+    pub fn install<'js>(self: &Rc<Self>, ctx: &mut S<'js, '_>) -> JsResult<()> {
+        let global = ctx.get_current_context().global(ctx);
+        put!(ctx, global, "__zgui", self.api(ctx)?)
     }
 
     /// Mount layer or lock content against this document without changing the primary bridge.
@@ -1442,9 +1779,9 @@ impl UiBridge {
     /// Returns an error outside a bridge turn, if mounting throws, or if no disposer is returned.
     pub fn mount_shell_region<'js>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        attach: &rquickjs::Function<'js>,
-    ) -> rquickjs::Result<rquickjs::Function<'js>> {
+        ctx: &mut S<'js, '_>,
+        attach: Function<'js>,
+    ) -> JsResult<Function<'js>> {
         let api = self.api(ctx)?;
         self.mount_shell_region_with_api(ctx, attach, api)
     }
@@ -1456,29 +1793,64 @@ impl UiBridge {
     /// Returns an error outside a bridge turn, if mounting throws, or if no disposer is returned.
     pub fn mount_shell_region_with_api<'js>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        attach: &rquickjs::Function<'js>,
+        ctx: &mut S<'js, '_>,
+        attach: Function<'js>,
         api: Object<'js>,
-    ) -> rquickjs::Result<rquickjs::Function<'js>> {
+    ) -> JsResult<Function<'js>> {
         self.require_turn(ctx)?;
-        attach.call((self.root(ctx)?, api))
+        let root = self.root(ctx)?;
+        let dispose = js::call(ctx, attach, &[root.into(), api.into()])?;
+        Function::try_from(dispose)
+            .map_err(|_| throw_type_error(ctx, "shell region attach must return a disposer"))
+    }
+
+    fn finish_constructed_element<'js>(
+        &self,
+        ctx: &mut S<'js, '_>,
+        handle: Handle,
+        dom: &zgui::view::DomHandle,
+        native: zgui::view::NodeId,
+        props: Option<Object<'js>>,
+    ) -> JsResult<Object<'js>> {
+        let result = (|| {
+            if let Some(props) = props {
+                self.apply_static_props_object(ctx, handle, dom, native, props)?;
+            }
+            self.wrap_fresh(ctx, handle)
+        })();
+        if result.is_err() {
+            self.discard_unpublished(handle);
+        }
+        result
     }
 
     fn apply_static_props_object<'js>(
-        self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        &self,
+        ctx: &mut S<'js, '_>,
         handle: Handle,
         dom: &zgui::view::DomHandle,
         native: zgui::view::NodeId,
         props: Object<'js>,
-    ) -> rquickjs::Result<()> {
-        for entry in props.props::<String, Value<'js>>() {
-            let (key, value) = entry?;
+    ) -> JsResult<()> {
+        let keys = js::own_enumerable_keys(ctx, props)?;
+        self.require_creation(ctx)?;
+        for i in 0..keys.length() {
+            let key = js::index(ctx, keys, i)?;
+            let value = props.get(ctx, key).ok_or(PendingException)?;
+            self.require_creation(ctx)?;
+            let key = js::string(ctx, key, "expected a property name")?;
             match key.as_str() {
                 "children" => continue,
                 "class" | "__zguiClass" => {
-                    let class_value = Option::<String>::from_js(ctx, value)?.map(Arc::<str>::from);
-                    let attr = if key == "class" { "class" } else { "__zguiClass" };
+                    let class_value = js::optional(ctx, value, |ctx, value| {
+                        js::string(ctx, value, "expected a string")
+                    })?
+                    .map(Arc::<str>::from);
+                    let attr = if key == "class" {
+                        "class"
+                    } else {
+                        "__zguiClass"
+                    };
                     let result = self.properties.borrow_mut().apply(
                         dom,
                         native,
@@ -1487,9 +1859,9 @@ impl UiBridge {
                     );
                     let _ = self.style_result(ctx, result)?;
                 }
-                "onClick" | "onPointerDown" | "onPointerMove" | "onPointerUp" | "onPointerEnter"
-                | "onPointerLeave" | "onKeyDown" | "onKeyUp" | "onFocus" | "onBlur" | "onInput"
-                | "onChange" => {
+                "onClick" | "onPointerDown" | "onPointerMove" | "onPointerUp"
+                | "onPointerEnter" | "onPointerLeave" | "onKeyDown" | "onKeyUp" | "onFocus"
+                | "onBlur" | "onInput" | "onChange" => {
                     if !value.is_null() && !value.is_undefined() {
                         self.require_creation(ctx)?;
                     }
@@ -1510,43 +1882,46 @@ impl UiBridge {
         Ok(())
     }
 
-    fn compile_template<'js>(self: &Rc<Self>, ctx: &Ctx<'js>, spec: Object<'js>) -> rquickjs::Result<u32> {
+    fn compile_template<'js>(&self, ctx: &mut S<'js, '_>, spec: Object<'js>) -> JsResult<u32> {
         self.require_turn(ctx)?;
         if self.templates.borrow().len() >= MAX_COMPILED_TEMPLATES {
-            return Err(Exception::throw_range(ctx, "native template limit reached"));
+            return Err(throw_range_error(ctx, "native template limit reached"));
         }
-        let raw_nodes: rquickjs::Array<'js> = spec.get("n")
-            .map_err(|_| Exception::throw_type(ctx, "template spec requires node array n"))?;
-        let node_len = u32::try_from(raw_nodes.len())
-            .map_err(|_| Exception::throw_range(ctx, "template node count out of bounds"))? as usize;
+        let raw_nodes = Array::try_from(get_prop(ctx, spec, "n")?)
+            .map_err(|_| throw_type_error(ctx, "template spec requires node array n"))?;
+        let node_len = raw_nodes.length() as usize;
         if node_len == 0 || node_len > MAX_TEMPLATE_NODES {
-            return Err(Exception::throw_range(ctx, "template node count out of bounds"));
+            return Err(throw_range_error(ctx, "template node count out of bounds"));
         }
-        let raw_exposed: rquickjs::Array<'js> = spec.get("e")
-            .map_err(|_| Exception::throw_type(ctx, "template spec requires exposed array e"))?;
-        let exposed_len = u32::try_from(raw_exposed.len())
-            .map_err(|_| Exception::throw_range(ctx, "template exposed count out of bounds"))? as usize;
+        let raw_exposed = Array::try_from(get_prop(ctx, spec, "e")?)
+            .map_err(|_| throw_type_error(ctx, "template spec requires exposed array e"))?;
+        let exposed_len = raw_exposed.length() as usize;
         if exposed_len == 0 || exposed_len > node_len {
-            return Err(Exception::throw_range(ctx, "template exposed count out of bounds"));
+            return Err(throw_range_error(
+                ctx,
+                "template exposed count out of bounds",
+            ));
         }
 
         let mut nodes: Vec<registry::TemplateNodeSpec> = Vec::with_capacity(node_len);
         let mut props: Vec<(usize, CompiledProp)> = Vec::new();
         for index in 0..node_len {
-            let entry: Object<'js> = raw_nodes.get(index)
-                .map_err(|_| Exception::throw_type(ctx, "template node must be an object"))?;
-            let tag_id: i32 = entry.get("t")
-                .map_err(|_| Exception::throw_type(ctx, "template node requires integer tag t"))?;
-            let parent_raw: i32 = entry.get("p")
-                .map_err(|_| Exception::throw_type(ctx, "template node requires integer parent p"))?;
+            let entry = js::index(ctx, raw_nodes, index as u32)?;
+            let entry = js::object(ctx, entry, "template node must be an object")?;
+            let tag_id = L::<v8::Int32>::try_from(get_prop(ctx, entry, "t")?)
+                .map_err(|_| throw_type_error(ctx, "template node requires integer tag t"))?
+                .value();
+            let parent_raw = L::<v8::Int32>::try_from(get_prop(ctx, entry, "p")?)
+                .map_err(|_| throw_type_error(ctx, "template node requires integer parent p"))?
+                .value();
             let parent = if index == 0 {
                 if parent_raw != -1 {
-                    return Err(Exception::throw_range(ctx, "template root parent must be -1"));
+                    return Err(throw_range_error(ctx, "template root parent must be -1"));
                 }
                 None
             } else {
                 if parent_raw < 0 || (parent_raw as usize) >= index {
-                    return Err(Exception::throw_range(ctx, "template parent must precede child"));
+                    return Err(throw_range_error(ctx, "template parent must precede child"));
                 }
                 let parent_idx = parent_raw as usize;
                 match nodes[parent_idx].kind {
@@ -1554,41 +1929,45 @@ impl UiBridge {
                         return Err(host_error(ctx, BridgeError::TextParent));
                     }
                     registry::TemplateNodeKind::Element { kind, .. } => {
-                        kind.check_can_contain_children().map_err(|e| host_error(ctx, e))?;
+                        kind.check_can_contain_children()
+                            .map_err(|e| host_error(ctx, e))?;
                     }
                 }
                 Some(parent_idx)
             };
 
             if tag_id == -1 {
-                let text: String = entry.get("x")
-                    .map_err(|_| Exception::throw_type(ctx, "template text node requires string x"))?;
+                let text = get_prop(ctx, entry, "x")?;
+                let text = js::string(ctx, text, "template text node requires string x")?;
                 nodes.push(registry::TemplateNodeSpec {
                     kind: registry::TemplateNodeKind::Text(Arc::<str>::from(text)),
                     parent,
                 });
             } else {
-                let tag_u8 = u8::try_from(tag_id)
-                    .map_err(|_| host_error(ctx, BridgeError::UnsupportedTag(format!("#{tag_id}"))))?;
-                let (kind, tag) = registry::Kind::from_tag_id(tag_u8).map_err(|e| host_error(ctx, e))?;
+                let tag_u8 = u8::try_from(tag_id).map_err(|_| {
+                    host_error(ctx, BridgeError::UnsupportedTag(format!("#{tag_id}")))
+                })?;
+                let (kind, tag) =
+                    registry::Kind::from_tag_id(tag_u8).map_err(|e| host_error(ctx, e))?;
                 nodes.push(registry::TemplateNodeSpec {
                     kind: registry::TemplateNodeKind::Element { kind, tag },
                     parent,
                 });
-                let raw_attrs: Value<'js> = entry.get("a")?;
-                if !raw_attrs.is_undefined() && !raw_attrs.is_null() {
-                    let attrs = raw_attrs.into_array()
-                        .ok_or_else(|| Exception::throw_type(ctx, "template props a must be an array"))?;
-                    let attr_len = u32::try_from(attrs.len())
-                        .map_err(|_| Exception::throw_range(ctx, "template prop count out of bounds"))? as usize;
-                    if !attr_len.is_multiple_of(2) || attr_len > MAX_TEMPLATE_PROPS_PER_NODE * 2 {
-                        return Err(Exception::throw_range(ctx, "template prop count out of bounds"));
+                let raw_attrs = get_prop(ctx, entry, "a")?;
+                if !raw_attrs.is_null_or_undefined() {
+                    let attrs = Array::try_from(raw_attrs)
+                        .map_err(|_| throw_type_error(ctx, "template props a must be an array"))?;
+                    let attr_len = attrs.length();
+                    if !attr_len.is_multiple_of(2)
+                        || attr_len as usize > MAX_TEMPLATE_PROPS_PER_NODE * 2
+                    {
+                        return Err(throw_range_error(ctx, "template prop count out of bounds"));
                     }
                     let mut pos = 0;
                     while pos < attr_len {
-                        let key: String = attrs.get(pos)
-                            .map_err(|_| Exception::throw_type(ctx, "template prop name must be a string"))?;
-                        let val: Value<'js> = attrs.get(pos + 1)?;
+                        let key = js::index(ctx, attrs, pos)?;
+                        let key = js::string(ctx, key, "template prop name must be a string")?;
+                        let val = js::index(ctx, attrs, pos + 1)?;
                         pos += 2;
                         if key == "children" {
                             continue;
@@ -1598,15 +1977,18 @@ impl UiBridge {
                             || properties::ScalarRelation::parse(&key).is_some()
                             || properties::Relation::parse(&key).is_some()
                         {
-                            return Err(Exception::throw_type(
+                            return Err(throw_type_error(
                                 ctx,
                                 &format!("unsupported static template property: {key}"),
                             ));
                         }
-                        match properties::Mutation::parse(ctx, &key, val) {
+                        match properties::Mutation::parse(ctx, &key, val)? {
                             Ok(mutation) => {
                                 if mutation.requires_editable()
-                                    && !matches!(kind, registry::Kind::Field | registry::Kind::Editor)
+                                    && !matches!(
+                                        kind,
+                                        registry::Kind::Field | registry::Kind::Editor
+                                    )
                                 {
                                     return Err(host_error(ctx, BridgeError::NotEditable));
                                 }
@@ -1627,32 +2009,9 @@ impl UiBridge {
                                 }
                                 props.push((index, CompiledProp::Mutation(mutation)));
                             }
-                            Err(error)
-                                if key == "style"
-                                    || key == "__zguiStyle"
-                                    || key == "__zguiInvariantStyle"
-                                    || key.starts_with("--") =>
-                            {
-                                if !error.is_exception() {
-                                    return Err(error);
-                                }
-                                let exception = ctx.catch();
-                                let message = exception
-                                    .as_object()
-                                    .and_then(|object| object.get::<_, String>("message").ok())
-                                    .unwrap_or_else(|| "invalid style value".into());
-                                if !message.starts_with("STYLE_") {
-                                    return Err(ctx.throw(exception));
-                                }
-                                props.push((
-                                    index,
-                                    CompiledProp::InvalidStyle(StyleDiagnostic {
-                                        code: "STYLE_VALUE_INVALID",
-                                        message,
-                                    }),
-                                ));
+                            Err(diagnostic) => {
+                                props.push((index, CompiledProp::InvalidStyle(diagnostic)))
                             }
-                            Err(error) => return Err(error),
                         }
                     }
                 }
@@ -1660,41 +2019,85 @@ impl UiBridge {
         }
 
         let mut exposed = Vec::with_capacity(exposed_len);
+        let mut wrapped = HashSet::new();
         for i in 0..exposed_len {
-            let idx: u32 = raw_exposed.get(i)
-                .map_err(|_| Exception::throw_type(ctx, "template exposed index must be an integer"))?;
-            let idx = idx as usize;
+            let idx = L::<v8::Uint32>::try_from(js::index(ctx, raw_exposed, i as u32)?)
+                .map_err(|_| throw_type_error(ctx, "template exposed index must be an integer"))?
+                .value() as usize;
             if idx >= node_len {
-                return Err(Exception::throw_range(ctx, "template exposed index out of bounds"));
+                return Err(throw_range_error(
+                    ctx,
+                    "template exposed index out of bounds",
+                ));
             }
-            exposed.push(idx);
+            exposed.push(if exposed_len == 1 || wrapped.insert(idx) {
+                ExposedNode::Fresh(idx)
+            } else {
+                ExposedNode::Reuse(idx)
+            });
         }
 
+        self.require_turn(ctx)?;
         let mut templates = self.templates.borrow_mut();
-        let id = u32::try_from(templates.len())
-            .map_err(|_| Exception::throw_range(ctx, "native template limit reached"))?;
-        templates.push(Rc::new(CompiledTemplate { nodes, props, exposed }));
+        if templates.len() >= MAX_COMPILED_TEMPLATES {
+            return Err(throw_range_error(ctx, "native template limit reached"));
+        }
+        let id = templates.len() as u32;
+        templates.push(Rc::new(CompiledTemplate {
+            nodes,
+            props,
+            exposed,
+        }));
         Ok(id)
     }
 
-    fn instantiate_template<'js>(self: &Rc<Self>, ctx: &Ctx<'js>, template_id: u32) -> rquickjs::Result<Value<'js>> {
+    fn instantiate_template<'js>(
+        &self,
+        ctx: &mut S<'js, '_>,
+        template_id: u32,
+    ) -> JsResult<Value<'js>> {
         self.require_creation(ctx)?;
         let template = self
             .templates
             .borrow()
             .get(template_id as usize)
             .cloned()
-            .ok_or_else(|| Exception::throw_range(ctx, "unknown native template ID"))?;
+            .ok_or_else(|| throw_range_error(ctx, "unknown native template ID"))?;
+        if self.options.strict_styles
+            && let Some(diagnostic) = template.props.iter().find_map(|(_, prop)| match prop {
+                CompiledProp::InvalidStyle(diagnostic) => Some(diagnostic),
+                CompiledProp::Mutation(_) => None,
+            })
+        {
+            self.style_result::<()>(ctx, Err(diagnostic.clone()))?;
+        }
 
         let mut created = Vec::with_capacity(template.nodes.len());
-        let dom = {
+        let (dom, allocation) = {
             let mut registry = self.registry.borrow_mut();
-            registry
-                .instantiate_template(&template.nodes, &mut created)
-                .map_err(|e| host_error(ctx, e))?;
-            registry.dom_handle()
+            let allocation = registry.instantiate_template(&template.nodes, &mut created);
+            (registry.dom_handle(), allocation)
         };
+        let result = allocation
+            .map_err(|e| host_error(ctx, e))
+            .and_then(|()| self.finish_template(ctx, &template, &created, &dom));
+        if result.is_err() {
+            for ((handle, _), node) in created.into_iter().zip(&template.nodes) {
+                if node.parent.is_none() {
+                    self.discard_unpublished(handle);
+                }
+            }
+        }
+        result
+    }
 
+    fn finish_template<'js>(
+        &self,
+        ctx: &mut S<'js, '_>,
+        template: &CompiledTemplate,
+        created: &[(Handle, zgui::view::NodeId)],
+        dom: &zgui::view::DomHandle,
+    ) -> JsResult<Value<'js>> {
         let mut pending_values: Vec<(zgui::view::NodeId, String)> = Vec::new();
         if !template.props.is_empty() {
             for (node_idx, prop) in &template.props {
@@ -1709,7 +2112,10 @@ impl UiBridge {
                             .set_test_id(handle, value.clone())
                             .map_err(|e| host_error(ctx, e))?;
                     }
-                    CompiledProp::Mutation(properties::Mutation::Attribute("data-zgui-source", value)) => {
+                    CompiledProp::Mutation(properties::Mutation::Attribute(
+                        "data-zgui-source",
+                        value,
+                    )) => {
                         dom.set_attribute(
                             native,
                             zgui::view::AttrName::new("data-zgui-source"),
@@ -1721,7 +2127,7 @@ impl UiBridge {
                     }
                     CompiledProp::Mutation(mutation) => {
                         let result = self.properties.borrow_mut().apply(
-                            &dom,
+                            dom,
                             native,
                             handle.token(),
                             mutation.clone(),
@@ -1737,884 +2143,70 @@ impl UiBridge {
             self.host.set_value(native, &value);
         }
 
-        if template.exposed.len() == 1 {
-            let handle = created[template.exposed[0]].0;
-            return self.wrap_fresh(ctx, handle).map(Object::into_value);
+        if let [ExposedNode::Fresh(index)] = template.exposed.as_slice() {
+            return self.wrap_fresh(ctx, created[*index].0).map(Into::into);
         }
-        let out = rquickjs::Array::new(ctx.clone())?;
-        for (slot, &node_idx) in template.exposed.iter().enumerate() {
-            let handle = created[node_idx].0;
-            out.set(slot, self.wrap_fresh(ctx, handle)?)?;
+        let mut out = Vec::with_capacity(template.exposed.len());
+        for entry in &template.exposed {
+            let object = match *entry {
+                ExposedNode::Fresh(index) => self.wrap_fresh(ctx, created[index].0)?,
+                ExposedNode::Reuse(index) => self.wrap(ctx, created[index].0)?,
+            };
+            out.push(object.into());
         }
-        Ok(out.into_value())
-    }
-
-    /// Builds the region's private host contract without changing any global binding.
-    /// Node objects are branded and can only be used with their owning document.
-    pub fn api<'js>(self: &Rc<Self>, ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
-        let api = Object::new(ctx.clone())?;
-        canvas::install(self, &api)?;
-        let weak = Rc::downgrade(self);
-        api.set("setProperty", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>, name: String, value: Value<'js>, _previous: Opt<Value<'js>>| {
-            let bridge = owner(&weak, &ctx)?;
-            let handle = node.borrow().handle;
-            bridge.apply_named_property(&ctx, handle, &name, value)
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("setPropertyId", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>, prop_id: u32, value: Value<'js>| {
-            let bridge = owner(&weak, &ctx)?;
-            let handle = node.borrow().handle;
-            match prop_id {
-                0 | 1 => {
-                    bridge.require_turn(&ctx)?;
-                    let class_value = Option::<String>::from_js(&ctx, value)?.map(Arc::<str>::from);
-                    let (dom, native) = {
-                        let registry = bridge.registry.borrow();
-                        (registry.dom_handle(), registry.native(handle).map_err(|e| host_error(&ctx, e))?)
-                    };
-                    let key = if prop_id == 0 { "class" } else { "__zguiClass" };
-                    let result = bridge.properties.borrow_mut().apply(
-                        &dom,
-                        native,
-                        handle.token(),
-                        properties::Mutation::Class(key, class_value),
-                    );
-                    let _ = bridge.style_result(&ctx, result)?;
-                    Ok(())
-                }
-                39 => {
-                    bridge.require_turn(&ctx)?;
-                    canvas::bind(&bridge, &ctx, handle, value)
-                }
-                40..=51 => {
-                    bridge.require_turn(&ctx)?;
-                    if !value.is_null() && !value.is_undefined() {
-                        bridge.require_creation(&ctx)?;
-                    }
-                    let native = bridge.registry.borrow().native(handle).map_err(|e| host_error(&ctx, e))?;
-                    let name = prop_name_from_id(prop_id).expect("event prop id in 40..=51");
-                    bridge.events.borrow_mut().set(&ctx, handle, native, name, value, bridge.event_dispatcher.clone())
-                }
-                _ => {
-                    let name = prop_name_from_id(prop_id)
-                        .ok_or_else(|| Exception::throw_range(&ctx, "unsupported native property ID"))?;
-                    bridge.apply_named_property(&ctx, handle, name, value)
-                }
-            }
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("getReducedMotion", Func::from(move |ctx: Ctx<'js>| -> rquickjs::Result<bool> {
-            Ok(owner(&weak, &ctx)?.reduced_motion.get())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("subscribeReducedMotion", Func::from(move |ctx: Ctx<'js>, callback: rquickjs::Function<'js>| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_creation(&ctx)?;
-            let mut subs = bridge.reduced_motion_subscribers.borrow_mut();
-            if subs.len() >= 128 {
-                return Err(Exception::throw_range(&ctx, "reduced-motion subscription limit reached"));
-            }
-            let id = bridge.next_reduced_motion_id.get();
-            bridge.next_reduced_motion_id.set(id.checked_add(1).ok_or_else(|| Exception::throw_range(&ctx, "reduced-motion subscriber IDs exhausted"))?);
-            subs.insert(id, Persistent::save(&ctx, callback));
-            drop(subs);
-            let unsub_weak = weak.clone();
-            rquickjs::Function::new(ctx, move || {
-                if let Some(bridge) = unsub_weak.upgrade() {
-                    bridge.reduced_motion_subscribers.borrow_mut().remove(&id);
-                }
-            })
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("getBackgroundBlurSupported", Func::from(move |ctx: Ctx<'js>| -> rquickjs::Result<bool> {
-            Ok(owner(&weak, &ctx)?.background_blur_mode.get().is_supported())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("getBackgroundBlurMode", Func::from(move |ctx: Ctx<'js>| -> rquickjs::Result<&'static str> {
-            Ok(owner(&weak, &ctx)?.background_blur_mode.get().as_str())
-        }))?;
-        for (name, kind) in [
-            ("subscribeBackgroundBlurSupported", BlurSubscriptionKind::Supported),
-            ("subscribeBackgroundBlurMode", BlurSubscriptionKind::Mode),
-        ] {
-            let weak = Rc::downgrade(self);
-            api.set(name, Func::from(move |ctx: Ctx<'js>, callback: rquickjs::Function<'js>| {
-                let bridge = owner(&weak, &ctx)?;
-                bridge.require_creation(&ctx)?;
-                let mut subs = bridge.blur_subscribers(kind).borrow_mut();
-                if subs.len() >= 128 {
-                    return Err(Exception::throw_range(&ctx, "background-blur subscription limit reached"));
-                }
-                let id = bridge.next_background_blur_id.get();
-                bridge.next_background_blur_id.set(id.checked_add(1).ok_or_else(|| Exception::throw_range(&ctx, "background-blur subscriber IDs exhausted"))?);
-                subs.insert(id, Persistent::save(&ctx, callback));
-                let unsub_weak = weak.clone();
-                rquickjs::Function::new(ctx, move || {
-                    if let Some(bridge) = unsub_weak.upgrade() {
-                        bridge.blur_subscribers(kind).borrow_mut().remove(&id);
-                    }
-                })
-            }))?;
-        }
-        let weak = Rc::downgrade(self);
-        api.set("getCapsLock", Func::from(move |ctx: Ctx<'js>| -> rquickjs::Result<bool> {
-            Ok(owner(&weak, &ctx)?.caps_lock.get())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("subscribeCapsLock", Func::from(move |ctx: Ctx<'js>, callback: rquickjs::Function<'js>| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_creation(&ctx)?;
-            let mut subs = bridge.caps_lock_subscribers.borrow_mut();
-            if subs.len() >= 128 {
-                return Err(Exception::throw_range(&ctx, "caps-lock subscription limit reached"));
-            }
-            let id = bridge.next_caps_lock_id.get();
-            bridge.next_caps_lock_id.set(id.checked_add(1).ok_or_else(|| Exception::throw_range(&ctx, "caps-lock subscriber IDs exhausted"))?);
-            subs.insert(id, Persistent::save(&ctx, callback));
-            drop(subs);
-            let unsub_weak = weak.clone();
-            rquickjs::Function::new(ctx, move || {
-                if let Some(bridge) = unsub_weak.upgrade() {
-                    bridge.caps_lock_subscribers.borrow_mut().remove(&id);
-                }
-            })
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("setEventInvoker", Func::from(move |ctx: Ctx<'js>, invoker: Value<'js>| -> rquickjs::Result<()> {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_turn(&ctx)?;
-            if invoker.is_null() || invoker.is_undefined() {
-                *bridge.event_invoker.borrow_mut() = None;
-                return Ok(());
-            }
-            let func = invoker.into_function().ok_or_else(|| {
-                Exception::throw_type(&ctx, "setEventInvoker requires a Function, null, or undefined")
-            })?;
-            *bridge.event_invoker.borrow_mut() = Some(Persistent::save(&ctx, func));
-            Ok(())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("createElement", Func::from(move |ctx: Ctx<'js>, tag: String| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_creation(&ctx)?;
-            let handle = bridge.registry.borrow_mut().create_element(&tag).map_err(|e| host_error(&ctx, e))?;
-            bridge.wrap_fresh(&ctx, handle)
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("createElementId", Func::from(move |ctx: Ctx<'js>, tag_id: u8| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_creation(&ctx)?;
-            let handle = bridge.registry.borrow_mut().create_element_by_id(tag_id).map_err(|e| host_error(&ctx, e))?;
-            bridge.wrap_fresh(&ctx, handle)
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("createElementWithProps", Func::from(move |ctx: Ctx<'js>, tag_id: u8, props: Object<'js>| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_creation(&ctx)?;
-            let handle = bridge.registry.borrow_mut().create_element_by_id(tag_id).map_err(|e| host_error(&ctx, e))?;
-            let (dom, native) = {
-                let registry = bridge.registry.borrow();
-                (registry.dom_handle(), registry.native(handle).map_err(|e| host_error(&ctx, e))?)
-            };
-            bridge.apply_static_props_object(&ctx, handle, &dom, native, props)?;
-            bridge.wrap_fresh(&ctx, handle)
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("createElementWithText", Func::from(move |ctx: Ctx<'js>, tag_id: u8, props: Option<Object<'js>>, text: String| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_creation(&ctx)?;
-            let (dom, handle, native) = {
-                let mut registry = bridge.registry.borrow_mut();
-                let (handle, native) = registry.create_element_with_text_by_id(tag_id, &text).map_err(|e| host_error(&ctx, e))?;
-                (registry.dom_handle(), handle, native)
-            };
-            if let Some(props) = props {
-                bridge.apply_static_props_object(&ctx, handle, &dom, native, props)?;
-            }
-            bridge.wrap_fresh(&ctx, handle)
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("compileTemplate", Func::from(move |ctx: Ctx<'js>, spec: Object<'js>| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.compile_template(&ctx, spec)
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("instantiateTemplate", Func::from(move |ctx: Ctx<'js>, template_id: u32| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.instantiate_template(&ctx, template_id)
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("createPortal", Func::from(move |ctx: Ctx<'js>, layer: String| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_creation(&ctx)?;
-            let layer = overlay_layer(&ctx, &layer)?;
-            let handle = bridge.registry.borrow_mut().create_portal(layer).map_err(|e| host_error(&ctx, e))?;
-            bridge.wrap_fresh(&ctx, handle)
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("createTextNode", Func::from(move |ctx: Ctx<'js>, text: String| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_creation(&ctx)?;
-            let handle = bridge.registry.borrow_mut().create_text(&text).map_err(|e| host_error(&ctx, e))?;
-            bridge.wrap_fresh(&ctx, handle)
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("replaceText", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>, text: String| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_turn(&ctx)?;
-            let handle = node.borrow().handle;
-            let result = bridge.registry.borrow_mut().replace_text(handle, &text);
-            result.map_err(|e| host_error(&ctx, e))
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("isTextNode", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>| {
-            let bridge = owner(&weak, &ctx)?;
-            let handle = node.borrow().handle;
-            let result = bridge.registry.borrow().is_text(handle);
-            result.map_err(|e| host_error(&ctx, e))
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("insertNode", Func::from(move |ctx: Ctx<'js>, parent: Class<'js, NativeNode>, node: Class<'js, NativeNode>, anchor: Option<Class<'js, NativeNode>>| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_creation(&ctx)?;
-            let parent = parent.borrow().handle;
-            let node = node.borrow().handle;
-            let anchor = anchor.map(|node| node.borrow().handle);
-            let attachment_changed = bridge.registry.borrow_mut()
-                .insert_tracking_attachments(parent, node, anchor)
-                .map_err(|e| host_error(&ctx, e))?;
-            if attachment_changed {
-                bridge.sync_geometry_attachment(&ctx)?;
-            }
-            Ok::<(), rquickjs::Error>(())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("removeNode", Func::from(move |ctx: Ctx<'js>, parent: Class<'js, NativeNode>, node: Class<'js, NativeNode>| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_turn(&ctx)?;
-            let parent = parent.borrow().handle;
-            let node = node.borrow().handle;
-            let attachment_changed = bridge.registry.borrow_mut()
-                .remove_tracking_attachments(parent, node)
-                .map_err(|e| host_error(&ctx, e))?;
-            if attachment_changed {
-                bridge.sync_geometry_attachment(&ctx)?;
-            }
-            Ok::<(), rquickjs::Error>(())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("installStylesheet", Func::from(move |ctx: Ctx<'js>, name: String, css: String, target: Opt<Value<'js>>| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_creation(&ctx)?;
-            if let Some(target) = target.0.filter(|value| !value.is_undefined()) {
-                let handle = target.as_object().and_then(|object| object.as_class::<NativeNode>())
-                    .ok_or_else(|| Exception::throw_type(&ctx, "invalid native stylesheet target"))?
-                    .borrow().handle;
-                let registry = bridge.registry.borrow();
-                registry.native(handle).map_err(|error| host_error(&ctx, error))?;
-                if !registry.attached(handle.token()) {
-                    return Err(Exception::throw_reference(&ctx, "native stylesheet target is detached"));
-                }
-            }
-            let name = stylesheet_name(&ctx, &bridge.registry.borrow().stylesheet_prefix(), &name)?;
-            {
-                let mut stylesheets = bridge.stylesheets.borrow_mut();
-                if let Some((_, installed)) = stylesheets.iter_mut().find(|(candidate, _)| candidate == &name) {
-                    *installed = css.clone();
-                } else {
-                    stylesheets.push((name.clone(), css.clone()));
-                }
-            }
-            if !bridge.stylesheet_install_deferred.get() {
-                bridge.host.install_stylesheet(&name, &css);
-            }
-            Ok::<(), rquickjs::Error>(())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("removeStylesheet", Func::from(move |ctx: Ctx<'js>, name: String| {
-            let Some(bridge) = weak.upgrade() else { return Ok(()); };
-            if bridge.disposed.get() { return Ok(()); }
-            bridge.require_turn(&ctx)?;
-            let name = stylesheet_name(&ctx, &bridge.registry.borrow().stylesheet_prefix(), &name)?;
-            let index = { bridge.stylesheets.borrow().iter().position(|(candidate, _)| candidate == &name) };
-            if let Some(index) = index {
-                bridge.stylesheets.borrow_mut().remove(index);
-                bridge.host.remove_stylesheet(&name);
-            }
-            Ok::<(), rquickjs::Error>(())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("focus", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>, reveal: Opt<bool>| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_turn(&ctx)?;
-            let handle = node.borrow().handle;
-            let native = bridge.registry.borrow().native(handle).map_err(|e| host_error(&ctx, e))?;
-            bridge.host.focus_with_reveal(native, reveal.0.unwrap_or(false));
-            Ok::<(), rquickjs::Error>(())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("trapFocus", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>, wrap: bool, auto_focus: bool, restore: bool| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_creation(&ctx)?;
-            let handle = node.borrow().handle;
-            let native = bridge.registry.borrow().native(handle).map_err(|e| host_error(&ctx, e))?;
-            let id = bridge.focus_traps.borrow_mut().reserve(&ctx)?;
-            let cancel = {
-                let weak = Rc::downgrade(&bridge);
-                rquickjs::Function::new(ctx.clone(), move || {
-                    if let Some(bridge) = weak.upgrade() {
-                        let trap = bridge.focus_traps.borrow_mut().take(id);
-                        drop(trap);
-                    }
-                })?
-            };
-            let mut options = zgui::view::FocusTrapOptions::default();
-            options.wrap = wrap;
-            options.auto_focus = auto_focus;
-            options.restore = restore;
-            let native_id = bridge.host.push_focus_trap(native, options);
-            let trap = zgui::view::FocusTrap::new(bridge.host.clone(), native, native_id);
-            bridge.focus_traps.borrow_mut().add(id, handle, trap);
-            Ok::<rquickjs::Function<'js>, rquickjs::Error>(cancel)
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("lockScroll", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_creation(&ctx)?;
-            let handle = node.borrow().handle;
-            bridge.registry.borrow().native(handle).map_err(|e| host_error(&ctx, e))?;
-            let id = bridge.scroll_locks.borrow_mut().reserve(&ctx)?;
-            let cancel = {
-                let weak = Rc::downgrade(&bridge);
-                rquickjs::Function::new(ctx.clone(), move || {
-                    if let Some(bridge) = weak.upgrade() { bridge.scroll_locks.borrow_mut().take(id); }
-                })?
-            };
-            bridge.scroll_locks.borrow_mut().add(id, handle);
-            Ok::<rquickjs::Function<'js>, rquickjs::Error>(cancel)
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("scrollTo", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>, left: Option<f64>, top: Option<f64>, behavior: Opt<String>| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_turn(&ctx)?;
-            let handle = node.borrow().handle;
-            let native = bridge.registry.borrow().native(handle).map_err(|e| host_error(&ctx, e))?;
-            let scale = valid_host_scale(&ctx, bridge.host.scale())?;
-            let behavior = parse_scroll_behavior(&ctx, behavior.0.as_deref())?;
-            let current = if left.is_none() || top.is_none() {
-                Some(bridge.host.scroll_position(native).offset)
-            } else {
-                None
-            };
-            let x = match left {
-                Some(v) => zgui::geom::DevicePx(css_to_device(&ctx, v, scale, "left")?),
-                None => current.expect("current offset sampled").x,
-            };
-            let y = match top {
-                Some(v) => zgui::geom::DevicePx(css_to_device(&ctx, v, scale, "top")?),
-                None => current.expect("current offset sampled").y,
-            };
-            bridge.host.scroll_to(
-                native,
-                zgui::view::ScrollTarget::Offset(zgui::geom::Point::new(x, y)),
-                behavior,
-            );
-            Ok::<(), rquickjs::Error>(())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("scrollBy", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>, left: Option<f64>, top: Option<f64>, behavior: Opt<String>| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_turn(&ctx)?;
-            let handle = node.borrow().handle;
-            let native = bridge.registry.borrow().native(handle).map_err(|e| host_error(&ctx, e))?;
-            let scale = valid_host_scale(&ctx, bridge.host.scale())?;
-            let behavior = parse_scroll_behavior(&ctx, behavior.0.as_deref())?;
-            let dx = css_to_device(&ctx, left.unwrap_or(0.0), scale, "left")?;
-            let dy = css_to_device(&ctx, top.unwrap_or(0.0), scale, "top")?;
-            bridge.host.scroll_to(
-                native,
-                zgui::view::ScrollTarget::By(zgui::geom::Point::new(
-                    zgui::geom::DevicePx(dx),
-                    zgui::geom::DevicePx(dy),
-                )),
-                behavior,
-            );
-            Ok::<(), rquickjs::Error>(())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("scrollIntoView", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>, block: Opt<String>, behavior: Opt<String>| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_turn(&ctx)?;
-            let handle = node.borrow().handle;
-            let native = bridge.registry.borrow().native(handle).map_err(|e| host_error(&ctx, e))?;
-            let target = match block.0.as_deref().unwrap_or("nearest") {
-                "nearest" => zgui::view::ScrollTarget::IntoView,
-                "start" => zgui::view::ScrollTarget::IntoViewStart,
-                "center" => zgui::view::ScrollTarget::IntoViewCenter,
-                "end" => zgui::view::ScrollTarget::IntoViewEnd,
-                other => return Err(Exception::throw_type(&ctx, &format!("unsupported scrollIntoView block: {other}"))),
-            };
-            let behavior = parse_scroll_behavior(&ctx, behavior.0.as_deref())?;
-            bridge.host.scroll_to(native, target, behavior);
-            Ok::<(), rquickjs::Error>(())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("getSelection", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>| -> rquickjs::Result<Value<'js>> {
-            let bridge = owner(&weak, &ctx)?;
-            let handle = node.borrow().handle;
-            let native = {
-                let registry = bridge.registry.borrow();
-                registry.require_editable(handle).map_err(|e| host_error(&ctx, e))?;
-                registry.native(handle).map_err(|e| host_error(&ctx, e))?
-            };
-            let Some(range) = bridge.host.selection(native) else {
-                return Ok(Value::new_null(ctx.clone()));
-            };
-            let text = bridge.host.editable_text(native).unwrap_or_default();
-            let object = Object::new(ctx.clone())?;
-            object.set("start", events::utf8_byte_to_utf16(&text, range.start))?;
-            object.set("end", events::utf8_byte_to_utf16(&text, range.end))?;
-            Ok(object.into_value())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("setSelection", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>, start: Value<'js>, end: Opt<Value<'js>>| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_turn(&ctx)?;
-            let handle = node.borrow().handle;
-            let native = {
-                let registry = bridge.registry.borrow();
-                registry.require_editable(handle).map_err(|e| host_error(&ctx, e))?;
-                registry.native(handle).map_err(|e| host_error(&ctx, e))?
-            };
-            let start_u16 = parse_selection_offset(&ctx, &start, "start")?;
-            let end_u16 = match end.0 {
-                None => start_u16,
-                Some(ref val) if val.is_undefined() => start_u16,
-                Some(ref val) => parse_selection_offset(&ctx, val, "end")?,
-            }
-            .max(start_u16);
-            let text = bridge.host.editable_text(native).unwrap_or_default();
-            let start_byte = events::utf16_to_utf8_byte(&text, start_u16);
-            let end_byte = events::utf16_to_utf8_byte(&text, end_u16).max(start_byte);
-            bridge.host.set_selection(native, start_byte..end_byte);
-            Ok::<(), rquickjs::Error>(())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("selectAll", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_turn(&ctx)?;
-            let handle = node.borrow().handle;
-            let native = {
-                let registry = bridge.registry.borrow();
-                registry.require_editable(handle).map_err(|e| host_error(&ctx, e))?;
-                registry.native(handle).map_err(|e| host_error(&ctx, e))?
-            };
-            bridge.host.select_all(native);
-            Ok::<(), rquickjs::Error>(())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("getDocumentSelection", Func::from(move |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
-            let bridge = owner(&weak, &ctx)?;
-            let Some(snapshot) = bridge.host.document_selection() else {
-                return Ok(Value::new_null(ctx.clone()));
-            };
-            let handles = {
-                let registry = bridge.registry.borrow();
-                let Some(container) = registry.handle_for_native(snapshot.container) else {
-                    return Ok(Value::new_null(ctx.clone()));
-                };
-                let Some(anchor) = registry.handle_for_native(snapshot.anchor_node) else {
-                    return Ok(Value::new_null(ctx.clone()));
-                };
-                let Some(focus) = registry.handle_for_native(snapshot.focus_node) else {
-                    return Ok(Value::new_null(ctx.clone()));
-                };
-                (container, anchor, focus)
-            };
-            let anchor_text = bridge.host.node_text(snapshot.anchor_node).unwrap_or_default();
-            let focus_text = bridge.host.node_text(snapshot.focus_node).unwrap_or_default();
-            let anchor_obj = Object::new(ctx.clone())?;
-            anchor_obj.set("node", bridge.wrap(&ctx, handles.1)?)?;
-            anchor_obj.set("offset", events::utf8_byte_to_utf16(&anchor_text, snapshot.anchor_offset))?;
-            let focus_obj = Object::new(ctx.clone())?;
-            focus_obj.set("node", bridge.wrap(&ctx, handles.2)?)?;
-            focus_obj.set("offset", events::utf8_byte_to_utf16(&focus_text, snapshot.focus_offset))?;
-            let out = Object::new(ctx.clone())?;
-            out.set("container", bridge.wrap(&ctx, handles.0)?)?;
-            out.set("anchor", anchor_obj)?;
-            out.set("focus", focus_obj)?;
-            out.set("text", snapshot.text)?;
-            out.set("isCollapsed", snapshot.is_collapsed)?;
-            Ok(out.into_value())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set(
-            "setDocumentSelection",
-            Func::from(move |
-                ctx: Ctx<'js>,
-                container: Class<'js, NativeNode>,
-                anchor_node: Class<'js, NativeNode>,
-                anchor_offset: Value<'js>,
-                focus_node: Opt<Class<'js, NativeNode>>,
-                focus_offset: Opt<Value<'js>>,
-            | {
-                let bridge = owner(&weak, &ctx)?;
-                bridge.require_turn(&ctx)?;
-                let container_handle = container.borrow().handle;
-                let anchor_handle = anchor_node.borrow().handle;
-                let focus_handle = focus_node
-                    .0
-                    .as_ref()
-                    .map(|node| node.borrow().handle)
-                    .unwrap_or(anchor_handle);
-                let (container_native, anchor_native, focus_native) = {
-                    let registry = bridge.registry.borrow();
-                    (
-                        registry.native(container_handle).map_err(|e| host_error(&ctx, e))?,
-                        registry.native(anchor_handle).map_err(|e| host_error(&ctx, e))?,
-                        registry.native(focus_handle).map_err(|e| host_error(&ctx, e))?,
-                    )
-                };
-                let anchor_u16 = parse_selection_offset(&ctx, &anchor_offset, "anchor.offset")?;
-                let focus_u16 = match focus_offset.0 {
-                    None => anchor_u16,
-                    Some(ref val) if val.is_undefined() => anchor_u16,
-                    Some(ref val) => parse_selection_offset(&ctx, val, "focus.offset")?,
-                };
-                let anchor_text = bridge.host.node_text(anchor_native).unwrap_or_default();
-                let focus_text = bridge.host.node_text(focus_native).unwrap_or_default();
-                let anchor_byte = events::utf16_to_utf8_byte(&anchor_text, anchor_u16);
-                let focus_byte = events::utf16_to_utf8_byte(&focus_text, focus_u16);
-                bridge.host.set_document_selection(
-                    container_native,
-                    (anchor_native, anchor_byte),
-                    (focus_native, focus_byte),
-                );
-                Ok::<(), rquickjs::Error>(())
-            }),
-        )?;
-        let weak = Rc::downgrade(self);
-        api.set("clearDocumentSelection", Func::from(move |ctx: Ctx<'js>| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_turn(&ctx)?;
-            bridge.host.clear_document_selection();
-            Ok::<(), rquickjs::Error>(())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("selectDocumentAll", Func::from(move |ctx: Ctx<'js>, container: Class<'js, NativeNode>| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_turn(&ctx)?;
-            let handle = container.borrow().handle;
-            let native = bridge.registry.borrow().native(handle).map_err(|e| host_error(&ctx, e))?;
-            bridge.host.select_document_all(native);
-            Ok::<(), rquickjs::Error>(())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("registerDismissLayer", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>, callback: rquickjs::Function<'js>, options: Object<'js>| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_creation(&ctx)?;
-            let handle = node.borrow().handle;
-            let options = dismiss_options(&ctx, &bridge, options)?;
-            let native = bridge.registry.borrow().native(handle).map_err(|e| host_error(&ctx, e))?;
-            let id = bridge.dismissals.borrow_mut().reserve(&ctx)?;
-            let callback_id = bridge.events.borrow_mut().register_dismiss(&ctx, callback)?;
-            bridge.dismissals.borrow_mut().add(id, handle, native, options, callback_id, bridge.event_dispatcher.clone());
-            let update = {
-                let weak = Rc::downgrade(&bridge);
-                Func::from(move |ctx: Ctx<'js>, options: Object<'js>| {
-                    let bridge = owner(&weak, &ctx)?;
-                    bridge.require_creation(&ctx)?;
-                    let options = dismiss_options(&ctx, &bridge, options)?;
-                    bridge.dismissals.borrow_mut().update(&ctx, id, options)
-                })
-            };
-            let dispose = {
-                let weak = Rc::downgrade(&bridge);
-                Func::from(move || {
-                    if let Some(bridge) = weak.upgrade()
-                        && let Some(callback) = bridge.dismissals.borrow_mut().take(id)
-                    {
-                        bridge.events.borrow_mut().remove_callback(callback);
-                    }
-                    Ok::<(), rquickjs::Error>(())
-                })
-            };
-            let lease = Object::new(ctx.clone())?;
-            lease.set("update", update)?;
-            lease.set("dispose", dispose)?;
-            Ok::<Object<'js>, rquickjs::Error>(lease)
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("getWindowRect", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>| -> rquickjs::Result<Value<'js>> {
-            let bridge = owner(&weak, &ctx)?;
-            let handle = node.borrow().handle;
-            let native = bridge.registry.borrow().native(handle).map_err(|e| host_error(&ctx, e))?;
-            let Some(bounds) = bridge.host.window_box(native) else {
-                return Ok(Value::new_null(ctx.clone()));
-            };
-            let scale = f64::from(bridge.host.scale());
-            if !scale.is_finite() || scale <= 0.0 {
-                return Err(Exception::throw_range(&ctx, "native window scale must be finite and positive"));
-            }
-            let values = [
-                ("x", f64::from(bounds.origin.x.0) / scale),
-                ("y", f64::from(bounds.origin.y.0) / scale),
-                ("width", f64::from(bounds.size.width.0) / scale),
-                ("height", f64::from(bounds.size.height.0) / scale),
-            ];
-            if values.iter().any(|(_, value)| !value.is_finite()) {
-                return Err(Exception::throw_range(&ctx, "native window bounds must be finite"));
-            }
-            let object = Object::new(ctx.clone())?;
-            for (name, value) in values { object.set(name, value)?; }
-            Ok(object.into_value())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("getLayoutMetrics", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>| -> rquickjs::Result<Value<'js>> {
-            let bridge = owner(&weak, &ctx)?;
-            let handle = node.borrow().handle;
-            let (native, kind, test_id, attached) = bridge
-                .registry
-                .borrow()
-                .node_metadata(handle)
-                .map_err(|e| host_error(&ctx, e))?;
-            if !attached {
-                return Ok(Value::new_null(ctx.clone()));
-            }
-            let Some(metrics) = bridge.host.layout_metrics(native) else {
-                return Ok(Value::new_null(ctx.clone()));
-            };
-            let scale = f64::from(bridge.host.scale());
-            if !scale.is_finite() || scale <= 0.0 {
-                return Err(Exception::throw_range(&ctx, "native window scale must be finite and positive"));
-            }
-            let to_css = |px: zgui::geom::DevicePx| -> f64 { f64::from(px.0) / scale };
-            let nums = [
-                to_css(metrics.border_box.origin.x),
-                to_css(metrics.border_box.origin.y),
-                to_css(metrics.border_box.size.width),
-                to_css(metrics.border_box.size.height),
-                to_css(metrics.content_box.origin.x),
-                to_css(metrics.content_box.origin.y),
-                to_css(metrics.content_box.size.width),
-                to_css(metrics.content_box.size.height),
-                to_css(metrics.padding.top),
-                to_css(metrics.padding.right),
-                to_css(metrics.padding.bottom),
-                to_css(metrics.padding.left),
-                to_css(metrics.border.top),
-                to_css(metrics.border.right),
-                to_css(metrics.border.bottom),
-                to_css(metrics.border.left),
-                to_css(metrics.margin.top),
-                to_css(metrics.margin.right),
-                to_css(metrics.margin.bottom),
-                to_css(metrics.margin.left),
-                to_css(metrics.content_size.width),
-                to_css(metrics.content_size.height),
-            ];
-            if nums.iter().any(|value| !value.is_finite()) {
-                return Err(Exception::throw_range(&ctx, "native layout metrics must be finite"));
-            }
-            let make_rect = |x: f64, y: f64, width: f64, height: f64| -> rquickjs::Result<Object<'js>> {
-                let obj = Object::new(ctx.clone())?;
-                obj.set("x", x)?;
-                obj.set("y", y)?;
-                obj.set("width", width)?;
-                obj.set("height", height)?;
-                Ok(obj)
-            };
-            let make_edges = |top: f64, right: f64, bottom: f64, left: f64| -> rquickjs::Result<Object<'js>> {
-                let obj = Object::new(ctx.clone())?;
-                obj.set("top", top)?;
-                obj.set("right", right)?;
-                obj.set("bottom", bottom)?;
-                obj.set("left", left)?;
-                Ok(obj)
-            };
-            let content_size = Object::new(ctx.clone())?;
-            content_size.set("width", nums[20])?;
-            content_size.set("height", nums[21])?;
-            let out = Object::new(ctx.clone())?;
-            out.set("kind", kind)?;
-            match test_id {
-                Some(id) => out.set("testId", id)?,
-                None => out.set("testId", Value::new_null(ctx.clone()))?,
-            }
-            out.set("borderBox", make_rect(nums[0], nums[1], nums[2], nums[3])?)?;
-            out.set("contentBox", make_rect(nums[4], nums[5], nums[6], nums[7])?)?;
-            out.set("padding", make_edges(nums[8], nums[9], nums[10], nums[11])?)?;
-            out.set("border", make_edges(nums[12], nums[13], nums[14], nums[15])?)?;
-            out.set("margin", make_edges(nums[16], nums[17], nums[18], nums[19])?)?;
-            out.set("contentSize", content_size)?;
-            out.set("scrollOverflowX", metrics.scroll_overflow_x)?;
-            out.set("scrollOverflowY", metrics.scroll_overflow_y)?;
-            out.set("textTruncated", metrics.text_truncated)?;
-            out.set("visible", metrics.visible)?;
-            out.set("display", metrics.display)?;
-            out.set("position", metrics.position)?;
-            Ok(out.into_value())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("getTextContent", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>| {
-            let bridge = owner(&weak, &ctx)?;
-            let handle = node.borrow().handle;
-            let (dom, native) = {
-                let registry = bridge.registry.borrow();
-                let native = registry.native(handle).map_err(|e| host_error(&ctx, e))?;
-                (registry.dom_handle(), native)
-            };
-            Ok::<String, rquickjs::Error>(dom.text_content(native))
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("isAnimating", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>| {
-            let bridge = owner(&weak, &ctx)?;
-            let handle = node.borrow().handle;
-            let native = bridge.registry.borrow().native(handle).map_err(|e| host_error(&ctx, e))?;
-            Ok::<bool, rquickjs::Error>(bridge.host.running_animations(native) != 0)
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("precedes", Func::from(move |ctx: Ctx<'js>, first: Class<'js, NativeNode>, second: Class<'js, NativeNode>| {
-            let bridge = owner(&weak, &ctx)?;
-            let first = bridge.registry.borrow().native(first.borrow().handle).map_err(|e| host_error(&ctx, e))?;
-            let second = bridge.registry.borrow().native(second.borrow().handle).map_err(|e| host_error(&ctx, e))?;
-            Ok::<bool, rquickjs::Error>(bridge.host.precedes(first, second))
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("setTransformOverride", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>, value: Value<'js>| {
-            let bridge = owner(&weak, &ctx)?;
-            let handle = node.borrow().handle;
-            let (dom, native) = {
-                let registry = bridge.registry.borrow();
-                (registry.dom_handle(), registry.native(handle).map_err(|e| host_error(&ctx, e))?)
-            };
-            let override_ = if value.is_null() || value.is_undefined() {
-                None
-            } else {
-                let obj = value.into_object().ok_or_else(|| {
-                    Exception::throw_type(&ctx, "setTransformOverride requires { x, y, scale } or null")
-                })?;
-                let x: f64 = obj.get("x").map_err(|_| Exception::throw_type(&ctx, "transform override x must be a number"))?;
-                let y: f64 = obj.get("y").map_err(|_| Exception::throw_type(&ctx, "transform override y must be a number"))?;
-                let scale: f64 = obj.get("scale").map_err(|_| Exception::throw_type(&ctx, "transform override scale must be a number"))?;
-                let Some(override_) = zgui::vocab::TransformOverride::new(
-                    x as f32,
-                    y as f32,
-                    scale as f32,
-                ) else {
-                    return Err(Exception::throw_range(
-                        &ctx,
-                        "transform override x, y must be finite f32 numbers and scale must be a finite positive f32 number",
-                    ));
-                };
-                Some(override_)
-            };
-            dom.set_transform_override(native, override_);
-            Ok::<(), rquickjs::Error>(())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("clearRoot", Func::from(move |ctx: Ctx<'js>, root: Class<'js, NativeNode>| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_turn(&ctx)?;
-            let root = root.borrow().handle;
-            let mut registry = bridge.registry.borrow_mut();
-            if root != registry.root() { return Err(Exception::throw_type(&ctx, "clearRoot requires the mount root")); }
-            let mut attachment_changed = false;
-            while let Some(child) = registry.first_child(root).map_err(|e| host_error(&ctx, e))? {
-                attachment_changed |= registry.remove_tracking_attachments(root, child).map_err(|e| host_error(&ctx, e))?;
-            }
-            drop(registry);
-            if attachment_changed {
-                bridge.sync_geometry_attachment(&ctx)?;
-            }
-            Ok::<(), rquickjs::Error>(())
-        }))?;
-        let weak = Rc::downgrade(self);
-        api.set("observeGeometry", Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>, name: String, callback: rquickjs::Function<'js>, on_attachment: Opt<rquickjs::Function<'js>>| {
-            let bridge = owner(&weak, &ctx)?;
-            bridge.require_creation(&ctx)?;
-            let handle = node.borrow().handle;
-            let native = bridge.registry.borrow().native(handle).map_err(|e| host_error(&ctx, e))?;
-            let what = geometry::Geometry::kind(&ctx, &name)?;
-            let id = bridge.geometry.borrow_mut().reserve(&ctx)?;
-            let cancel = {
-                let weak = Rc::downgrade(&bridge);
-                rquickjs::Function::new(ctx.clone(), move || {
-                    if let Some(bridge) = weak.upgrade()
-                        && let Some(owner_token) = bridge.geometry.borrow_mut().cancel(id)
-                    {
-                        bridge.registry.borrow_mut().remove_attachment_watch(owner_token);
-                    }
-                })?
-            };
-            bridge.geometry.borrow_mut().add(&ctx, id, handle, native, what, callback, bridge.geometry_dispatcher.clone());
-            if let Some(on_attachment) = on_attachment.0 {
-                let attached = {
-                    let mut registry = bridge.registry.borrow_mut();
-                    let attached = registry.attached(handle.token());
-                    registry.add_attachment_watch(handle.token());
-                    attached
-                };
-                bridge.geometry.borrow_mut().track_attachment(&ctx, id, handle, attached, on_attachment.clone());
-                if let Err(error) = on_attachment.call::<_, Value>((attached,)) {
-                    if let Some(owner_token) = bridge.geometry.borrow_mut().cancel(id) {
-                        bridge.registry.borrow_mut().remove_attachment_watch(owner_token);
-                    }
-                    return Err(error);
-                }
-            }
-            bridge.wake();
-            Ok::<rquickjs::Function<'js>, rquickjs::Error>(cancel)
-        }))?;
-        for (name, query) in [
-            ("getParentNode", NodeRegistry::parent as fn(&NodeRegistry, Handle) -> Result<Option<Handle>, BridgeError>),
-            ("getFirstChild", NodeRegistry::first_child),
-            ("getNextSibling", NodeRegistry::next_sibling),
-        ] {
-            let weak = Rc::downgrade(self);
-            api.set(name, Func::from(move |ctx: Ctx<'js>, node: Class<'js, NativeNode>| {
-                let bridge = owner(&weak, &ctx)?;
-                let handle = node.borrow().handle;
-                let result = query(&bridge.registry.borrow(), handle).map_err(|e| host_error(&ctx, e))?;
-                result.map(|handle| bridge.wrap(&ctx, handle)).transpose()
-            }))?;
-        }
-        Ok(api)
+        Ok(v8::Array::new_with_elements(ctx, &out).into())
     }
 }
 
 impl Drop for UiBridge {
-    fn drop(&mut self) { self.dispose(); }
+    fn drop(&mut self) {
+        self.dispose();
+    }
 }
 
-fn valid_host_scale(ctx: &Ctx<'_>, scale: f32) -> rquickjs::Result<f64> {
+fn valid_host_scale(ctx: &mut S<'_, '_>, scale: f32) -> JsResult<f64> {
     let scale = f64::from(scale);
     if !scale.is_finite() || scale <= 0.0 {
-        return Err(Exception::throw_range(ctx, "native window scale must be finite and positive"));
+        return Err(throw_range_error(
+            ctx,
+            "native window scale must be finite and positive",
+        ));
     }
     Ok(scale)
 }
 
-fn css_to_device(ctx: &Ctx<'_>, css_px: f64, scale: f64, name: &str) -> rquickjs::Result<f32> {
+fn css_to_device(ctx: &mut S<'_, '_>, css_px: f64, scale: f64, name: &str) -> JsResult<f32> {
     if !css_px.is_finite() {
-        return Err(Exception::throw_range(ctx, &format!("scroll {name} offset must be finite")));
+        return Err(throw_range_error(
+            ctx,
+            &format!("scroll {name} offset must be finite"),
+        ));
     }
     let device = css_px * scale;
     if !device.is_finite() || device.abs() > f64::from(f32::MAX) {
-        return Err(Exception::throw_range(ctx, &format!("scroll {name} offset exceeds device range")));
+        return Err(throw_range_error(
+            ctx,
+            &format!("scroll {name} offset exceeds device range"),
+        ));
     }
     Ok(device as f32)
 }
 
-fn parse_scroll_behavior(ctx: &Ctx<'_>, value: Option<&str>) -> rquickjs::Result<zgui::view::ScrollBehavior> {
+fn parse_scroll_behavior(
+    ctx: &mut S<'_, '_>,
+    value: Option<&str>,
+) -> JsResult<zgui::view::ScrollBehavior> {
     match value.unwrap_or("instant") {
         "instant" => Ok(zgui::view::ScrollBehavior::Instant),
         "smooth" => Ok(zgui::view::ScrollBehavior::Smooth),
-        other => Err(Exception::throw_type(ctx, &format!("unsupported scroll behavior: {other}"))),
+        other => Err(throw_type_error(
+            ctx,
+            &format!("unsupported scroll behavior: {other}"),
+        )),
     }
 }
 
-fn stylesheet_name(ctx: &Ctx<'_>, prefix: &str, key: &str) -> rquickjs::Result<String> {
+fn stylesheet_name(ctx: &mut S<'_, '_>, prefix: &str, key: &str) -> JsResult<String> {
     validate_stylesheet_name(ctx, key)?;
     Ok(format!("{prefix}{key}"))
 }
@@ -2624,59 +2216,67 @@ fn stylesheet_name(ctx: &Ctx<'_>, prefix: &str, key: &str) -> rquickjs::Result<S
 /// # Errors
 ///
 /// Throws a JavaScript type error for a name outside the allowed ASCII alphabet or length.
-pub fn validate_stylesheet_name(ctx: &Ctx<'_>, name: &str) -> rquickjs::Result<()> {
-    let valid = !name.is_empty() && name.len() <= 128 && name.bytes().all(|byte|
-        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'));
-    if !valid { return Err(Exception::throw_type(ctx, "stylesheet names use 1-128 ASCII bytes from [a-zA-Z0-9_.:-]")); }
+pub fn validate_stylesheet_name(ctx: &mut S<'_, '_>, name: &str) -> JsResult<()> {
+    let valid = !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-'));
+    if !valid {
+        return Err(throw_type_error(
+            ctx,
+            "stylesheet names use 1-128 ASCII bytes from [a-zA-Z0-9_.:-]",
+        ));
+    }
     Ok(())
 }
 
-// Read a bounded unsigned JS array length directly instead of rquickjs::Array::len/iter,
-// whose signed-integer assumption overflows or rejects valid arrays near u32 bounds.
-fn bounded_array_len<'js>(ctx: &Ctx<'js>, array: &rquickjs::Array<'js>, limit: usize, error_msg: &str) -> rquickjs::Result<usize> {
-    let length = array.as_object().get::<_, u32>("length")? as usize;
-    if length > limit {
-        return Err(Exception::throw_range(ctx, error_msg));
-    }
-    Ok(length)
-}
-
-fn scalar_relation_handle<'js>(ctx: &Ctx<'js>, name: &str, value: Value<'js>) -> rquickjs::Result<Option<Handle>> {
-    if value.is_null() || value.is_undefined() {
+fn scalar_relation_handle(
+    ctx: &mut S<'_, '_>,
+    name: &str,
+    value: Value<'_>,
+) -> JsResult<Option<Handle>> {
+    if value.is_null_or_undefined() {
         return Ok(None);
     }
-    if value.is_array() {
-        return Err(Exception::throw_type(
-            ctx,
-            &format!("{name} requires a native element node, null, or undefined"),
-        ));
-    }
-    let handle = value
-        .as_object()
-        .and_then(|object| object.as_class::<NativeNode>())
-        .map(|class| class.borrow().handle)
-        .ok_or_else(|| {
-            Exception::throw_type(
-                ctx,
-                &format!("{name} requires a native element node, null, or undefined"),
-            )
-        })?;
-    Ok(Some(handle))
+    let node = js::brand_with_message::<NativeNode>(
+        ctx,
+        value,
+        Brand::NativeNode,
+        &format!("{name} requires a native element node, null, or undefined"),
+    )?;
+    Ok(Some(node.handle))
 }
 
-fn relation_handles<'js>(ctx: &Ctx<'js>, value: Value<'js>, limit: usize) -> rquickjs::Result<Vec<Handle>> {
-    let node = |ctx: &Ctx<'js>, value: Value<'js>| -> rquickjs::Result<Handle> {
-        value.as_object()
-            .and_then(|object| object.as_class::<NativeNode>())
-            .map(|class| class.borrow().handle)
-            .ok_or_else(|| Exception::throw_type(ctx, "accessibility relations accept only native nodes or arrays of them"))
+fn relation_handles<'js>(
+    ctx: &mut S<'js, '_>,
+    value: Value<'js>,
+    limit: usize,
+) -> JsResult<Vec<Handle>> {
+    let node = |ctx: &mut S<'js, '_>, value: Value<'js>| -> JsResult<Handle> {
+        Ok(js::brand_with_message::<NativeNode>(
+            ctx,
+            value,
+            Brand::NativeNode,
+            "accessibility relations accept only native nodes or arrays of them",
+        )?
+        .handle)
     };
-    if value.is_null() || value.is_undefined() { return Ok(Vec::new()); }
-    if value.is_array() {
-        let array = value.as_array().expect("checked array");
-        let length = bounded_array_len(ctx, array, limit, "accessibility relations exceed the session node limit")?;
-        let mut handles = Vec::with_capacity(length);
-        for index in 0..length { handles.push(node(ctx, array.get::<Value>(index)?)?); }
+    if value.is_null() || value.is_undefined() {
+        return Ok(Vec::new());
+    }
+    if let Ok(array) = Array::try_from(value) {
+        let length = js::bounded_array_len(
+            ctx,
+            array,
+            limit,
+            "accessibility relations exceed the session node limit",
+        )?;
+        let mut handles = Vec::with_capacity(length as usize);
+        for index in 0..length {
+            let value = js::index(ctx, array, index)?;
+            handles.push(node(ctx, value)?);
+        }
         return Ok(handles);
     }
     Ok(vec![node(ctx, value)?])
@@ -2741,40 +2341,33 @@ fn prop_name_from_id(id: u32) -> Option<&'static str> {
     })
 }
 
-fn owner(weak: &Weak<UiBridge>, ctx: &Ctx<'_>) -> rquickjs::Result<Rc<UiBridge>> {
-    weak.upgrade().ok_or_else(|| Exception::throw_reference(ctx, "native session no longer exists"))
-}
-fn dismiss_options<'js>(ctx: &Ctx<'js>, bridge: &UiBridge, value: Object<'js>) -> rquickjs::Result<dismiss::Options> {
-    let layer: String = value.get("layer")?;
-    let outside: bool = value.get("dismissOnOutsidePress")?;
-    let escape: bool = value.get("dismissOnEscape")?;
-    let exclude: Option<Class<'js, NativeNode>> = value.get("exclude")?;
-    let leaving: bool = value.get("leaving")?;
-    bridge.require_creation(ctx)?;
-    let band = overlay_layer(ctx, &layer)?;
-    let exclude = exclude.map(|node| {
-        let handle = node.borrow().handle;
-        bridge.registry.borrow().native(handle).map(|native| (handle, native)).map_err(|e| host_error(ctx, e))
-    }).transpose()?;
-    Ok(dismiss::Options { band, outside, escape, exclude, leaving })
+fn owner(weak: &Weak<UiBridge>, ctx: &mut S<'_, '_>) -> JsResult<Rc<UiBridge>> {
+    weak.upgrade()
+        .ok_or_else(|| throw_reference_error(ctx, "native session no longer exists"))
 }
 
-fn overlay_layer(ctx: &Ctx<'_>, layer: &str) -> rquickjs::Result<zgui::view::OverlayLayer> {
+fn overlay_layer(ctx: &mut S<'_, '_>, layer: &str) -> JsResult<zgui::view::OverlayLayer> {
     match layer {
         "content" => Ok(zgui::view::OverlayLayer::Content),
         "popover" => Ok(zgui::view::OverlayLayer::Popover),
         "modal" => Ok(zgui::view::OverlayLayer::Modal),
         "toast" => Ok(zgui::view::OverlayLayer::Toast),
-        _ => Err(Exception::throw_type(ctx, "unsupported native overlay layer")),
+        _ => Err(throw_type_error(ctx, "unsupported native overlay layer")),
     }
 }
 
-fn parse_selection_offset(ctx: &Ctx<'_>, value: &Value<'_>, name: &str) -> rquickjs::Result<usize> {
-    let Some(number) = value.as_number() else {
-        return Err(Exception::throw_type(ctx, &format!("selection {name} offset must be a finite number")));
+fn parse_selection_offset(ctx: &mut S<'_, '_>, value: Value<'_>, name: &str) -> JsResult<usize> {
+    let Some(number) = js::as_number(value) else {
+        return Err(throw_type_error(
+            ctx,
+            &format!("selection {name} offset must be a finite number"),
+        ));
     };
     if !number.is_finite() {
-        return Err(Exception::throw_range(ctx, &format!("selection {name} offset must be a finite number")));
+        return Err(throw_range_error(
+            ctx,
+            &format!("selection {name} offset must be a finite number"),
+        ));
     }
     if number <= 0.0 {
         return Ok(0);
@@ -2782,8 +2375,8 @@ fn parse_selection_offset(ctx: &Ctx<'_>, value: &Value<'_>, name: &str) -> rquic
     Ok(number.trunc().min(usize::MAX as f64) as usize)
 }
 
-fn host_error(ctx: &Ctx<'_>, error: BridgeError) -> rquickjs::Error {
-    Exception::throw_type(ctx, &error.to_string())
+fn host_error(ctx: &mut S<'_, '_>, error: BridgeError) -> PendingException {
+    throw_type_error(ctx, &error.to_string())
 }
 
 #[cfg(test)]
@@ -2797,14 +2390,262 @@ mod group_tests {
     use zgui_dom::Document;
     use zgui_view_dom::DocumentDom;
 
+    fn test_bridge(session: u64) -> (Rc<UiBridge>, zgui::view::NodeId) {
+        let backend = Rc::new(DocumentDom::new(Rc::new(RefCell::new(Document::new()))));
+        let root = backend.root_node();
+        let bridge = UiBridge::new(
+            NodeRegistry::new(DomHandle::from_rc(backend), root, session, 1, 64),
+            HostHandle::new(StubHost::default()),
+            HostPort::queued(),
+        );
+        (bridge, root)
+    }
+
+    #[test]
+    fn runtime_can_drop_before_a_bridge_with_only_a_root_wrapper() {
+        let (bridge, native) = test_bridge(1);
+        {
+            let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
+            engine
+                .with_context(|ctx| {
+                    let root = bridge.root(ctx)?;
+                    let node = decode_native_node(ctx, root.into())?;
+                    assert_eq!(bridge.resolve_native_node(ctx, &node)?, native);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(bridge.wrapper_count(), 1);
+        }
+        assert_eq!(bridge.wrapper_count(), 0);
+        bridge.dispose();
+    }
+
+    #[test]
+    fn api_and_install_release_all_v8_roots_before_isolate_disposal() {
+        for (installed, cleanup_panics) in [(false, false), (true, false), (true, true)] {
+            let document = Rc::new(RefCell::new(Document::new()));
+            let backend = Rc::new(DocumentDom::new(document.clone()));
+            let root = backend.root_node();
+            let bridge = UiBridge::new(
+                NodeRegistry::new(DomHandle::from_rc(backend.clone()), root, 1, 1, 64),
+                HostHandle::new(StubHost::default()),
+                HostPort::queued(),
+            );
+            let (peer, _) = test_bridge(2);
+            let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
+            engine
+                .with_context(|ctx| {
+                    peer.root(ctx)?;
+                    let global = ctx.get_current_context().global(ctx);
+                    if installed {
+                        bridge.install(ctx)?;
+                    } else {
+                        put!(ctx, global, "__zgui", bridge.api(ctx)?)?;
+                    }
+                    put!(ctx, global, "apiAgain", bridge.api(ctx)?)?;
+                    put!(ctx, global, "root", bridge.root(ctx)?)
+                })
+                .unwrap();
+            bridge
+                .run_turn(engine.turn(), |_, js| {
+                    js.evaluate_script(
+                        r#"
+                const node = apiAgain.createElement('box');
+                __zgui.insertNode(root, node, null);
+                if (apiAgain.getFirstChild(root) !== node) throw Error('wrapper identity');
+                __zgui.setEventInvoker((fn, event) => fn(event));
+                apiAgain.setProperty(node, 'onClick', () => {});
+                apiAgain.setProperty(node, 'onDrop', () => {});
+                apiAgain.observeGeometry(node, 'borderBox', () => {}, () => {});
+                apiAgain.observeGeometry(node, 'borderSize', () => {});
+                apiAgain.subscribeReducedMotion(() => {});
+                apiAgain.subscribeCapsLock(() => {});
+                apiAgain.subscribeBackgroundBlurMode(() => {});
+                apiAgain.subscribeBackgroundBlurSupported(() => {});
+                'mounted'
+            "#,
+                    )
+                })
+                .unwrap();
+            assert_eq!(bridge.callback_count(), 4);
+            assert_eq!(bridge.background_blur_subscriber_count(), 2);
+            // Listener removal and observation lease release both borrow the document.
+            let held = cleanup_panics.then(|| document.borrow_mut());
+            drop(engine);
+            drop(held);
+            assert_eq!(backend.handler_count(), usize::from(cleanup_panics));
+            assert!(backend.observed_nodes().is_empty());
+            assert_eq!(peer.wrapper_count(), 0);
+            assert_eq!(bridge.wrapper_count(), 0);
+            assert_eq!(bridge.callback_count(), 0);
+            assert_eq!(bridge.background_blur_subscriber_count(), 0);
+            assert_eq!(bridge.caps_lock_subscriber_count(), 0);
+            assert!(bridge.reduced_motion_subscribers.borrow().is_empty());
+            assert!(bridge.event_invoker.borrow().is_none());
+            bridge.dispose();
+        }
+    }
+
+    #[test]
+    fn grouped_callback_panic_retires_peers_even_when_host_handles_the_diagnostic() {
+        let document = Rc::new(DocumentDom::new(Rc::new(RefCell::new(Document::new()))));
+        document.set_attribute_hook(Rc::new(|_, name, _| {
+            assert_ne!(name.as_str(), "data-zgui-source", "native attribute panic");
+        }));
+        let root = document.root_node();
+        let bridge = UiBridge::new(
+            NodeRegistry::new(DomHandle::from_rc(document), root, 1, 1, 64),
+            HostHandle::new(StubHost::default()),
+            HostPort::queued(),
+        );
+        let (peer, _) = test_bridge(1);
+        let group = Rc::new(BridgeGroup::new());
+        group.add(&bridge);
+        group.add(&peer);
+        let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
+        engine.with_context(|s| bridge.install(s)).unwrap();
+        let result = group
+            .run(engine.turn(), |js| {
+                let result = js.evaluate_script(
+                    r#"
+                    const node = __zgui.createElement('image');
+                    try { __zgui.setProperty(node, 'data-zgui-source', 'x'); } catch (_) {}
+                    'not reached'
+                    "#,
+                );
+                Ok::<_, js_runtime::Diagnostic>(result)
+            })
+            .unwrap();
+        assert_eq!(
+            result.unwrap_err().kind,
+            js_runtime::DiagnosticKind::Interrupted
+        );
+        assert!(bridge.is_disposed());
+        assert!(peer.is_disposed());
+        assert_eq!(bridge.live_count(), 0);
+    }
+
+    #[test]
+    fn native_decoder_rejects_forgery_and_wrong_brand_and_resolves_only_owned_live_nodes() {
+        let (bridge, root_native) = test_bridge(1);
+        let (foreign, _) = test_bridge(2);
+        let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
+        engine
+            .with_context(|ctx| {
+                let global = ctx.get_current_context().global(ctx);
+                bridge.install(ctx)?;
+                put!(ctx, global, "root", bridge.root(ctx)?)
+            })
+            .unwrap();
+        bridge
+            .run_turn(engine.turn(), |_, js| {
+                js.evaluate_script(
+                    r#"
+            globalThis.child = __zgui.createElement('box');
+            __zgui.insertNode(root, child, null);
+            globalThis.forged = Object.assign(Object.create(Object.getPrototypeOf(root)), root);
+            globalThis.scene = __zgui.createCanvasScene();
+            'mounted'
+        "#,
+                )
+            })
+            .unwrap();
+        let (root, child) = engine
+            .with_context(|ctx| {
+                let global = ctx.get_current_context().global(ctx);
+                let root = get_prop(ctx, global, "root")?;
+                let root = try_decode_native_node(ctx, root)?.expect("authentic root wrapper");
+                let child = get_prop(ctx, global, "child")?;
+                let child = decode_native_node(ctx, child)?;
+                assert_eq!(
+                    bridge.resolve_owned_native_node(&root).unwrap(),
+                    root_native
+                );
+                assert_ne!(bridge.resolve_native_node(ctx, &child)?, root_native);
+                {
+                    v8::tc_scope!(let tc, ctx);
+                    let object = v8::Object::new(tc);
+                    let number = v8::Integer::new(tc, 42);
+                    for value in [object.into(), number.into()] {
+                        assert!(try_decode_native_node(tc, value)?.is_none());
+                        assert!(!tc.has_caught());
+                    }
+                }
+                {
+                    v8::tc_scope!(let tc, ctx);
+                    assert!(foreign.resolve_native_node(tc, &root).is_err());
+                    assert_exception(tc.exception(), tc, "ReferenceError");
+                }
+                for key in ["forged", "scene"] {
+                    let value = get_prop(ctx, global, key)?;
+                    v8::tc_scope!(let tc, ctx);
+                    assert!(decode_native_node(tc, value).is_err());
+                    assert_exception(tc.exception(), tc, "TypeError");
+                }
+                Ok((root, child))
+            })
+            .unwrap();
+        bridge
+            .run_turn(engine.turn(), |_, js| {
+                js.evaluate_script("__zgui.removeNode(root, child); 'removed'")
+            })
+            .unwrap();
+        engine
+            .with_context(|ctx| {
+                {
+                    v8::tc_scope!(let tc, ctx);
+                    assert!(bridge.resolve_native_node(tc, &child).is_err());
+                    assert_exception(tc.exception(), tc, "ReferenceError");
+                }
+                bridge.dispose();
+                v8::tc_scope!(let tc, ctx);
+                assert!(bridge.resolve_native_node(tc, &root).is_err());
+                assert_exception(tc.exception(), tc, "ReferenceError");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn assert_exception(value: Option<Value<'_>>, s: &mut S<'_, '_>, name: &str) {
+        let object = Object::try_from(value.expect("JavaScript exception")).expect("Error object");
+        assert_eq!(object.get_constructor_name().to_rust_string_lossy(s), name);
+    }
+
+    #[test]
+    fn retained_static_api_never_routes_to_a_replacement_bridge() {
+        let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
+        let (bridge, _) = test_bridge(1);
+        engine.with_context(|s| bridge.install(s)).unwrap();
+        engine
+            .evaluate_script("globalThis.oldApi = __zgui; 'retained'")
+            .unwrap();
+        drop(bridge);
+        let (replacement, _) = test_bridge(2);
+        engine.with_context(|s| replacement.install(s)).unwrap();
+        engine.evaluate_script(r#"
+            try { oldApi.getCapsLock(); throw Error('retired API still dispatches'); }
+            catch (e) {
+                if (!(e instanceof ReferenceError) || e.message !== 'bridge has been disposed') throw e;
+            }
+            if (__zgui.getCapsLock() !== false) throw Error('replacement API is unavailable');
+            'ok'
+        "#).unwrap();
+    }
+
     #[test]
     fn notification_turn_updates_two_regions_and_a_fault_revokes_both() {
         let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
         let group = Rc::new(BridgeGroup::new());
-        group.run(engine.turn(), |js| js.evaluate_script("globalThis.__zgui = 'legacy'")).unwrap();
+        group
+            .run(engine.turn(), |js| {
+                js.evaluate_script("globalThis.__zgui = 'legacy'")
+            })
+            .unwrap();
 
         let mut region = |id, api, root_key| {
-            let document = Document::with_id(zgui_dom::DocumentId::new(id).expect("distinct fixture document"));
+            let document = Document::with_id(
+                zgui_dom::DocumentId::new(id).expect("distinct fixture document"),
+            );
             let backend = Rc::new(DocumentDom::new(Rc::new(RefCell::new(document))));
             let dom = DomHandle::from_rc(backend.clone());
             let root = dom.create_element(ElementName::new("column"));
@@ -2815,15 +2656,21 @@ mod group_tests {
                 HostPort::queued(),
             );
             group.add(&bridge);
-            engine.with_context(|ctx| {
-                ctx.globals().set(api, bridge.api(&ctx)?)?;
-                ctx.globals().set(root_key, bridge.root(&ctx)?)
-            }).unwrap();
+            engine
+                .with_context(|ctx| {
+                    let global = ctx.get_current_context().global(ctx);
+                    put!(ctx, global, api, bridge.api(ctx)?)?;
+                    put!(ctx, global, root_key, bridge.root(ctx)?)
+                })
+                .unwrap();
             (bridge, backend, root)
         };
         let (left, left_backend, left_root) = region(0, "left", "leftRoot");
         let (right, _, _) = region(1, "right", "rightRoot");
-        group.run(engine.turn(), |js| js.evaluate_script(r#"
+        group
+            .run(engine.turn(), |js| {
+                js.evaluate_script(
+                    r#"
             if (__zgui !== 'legacy') throw Error('region API changed the global');
             const a = left.createTextNode('a');
             const b = right.createTextNode('b');
@@ -2838,14 +2685,28 @@ mod group_tests {
                 right.removeNode(rightRoot, b);
             });
             'mounted';
-        "#)).unwrap();
-        let text = engine.evaluate_script("left.getTextContent(leftRoot) + ':' + right.getTextContent(rightRoot)").expect("read both mounted trees");
+        "#,
+                )
+            })
+            .unwrap();
+        let text = engine
+            .evaluate_script(
+                "left.getTextContent(leftRoot) + ':' + right.getTextContent(rightRoot)",
+            )
+            .expect("read both mounted trees");
         assert_eq!(text, "a:b", "each region mounted its own text");
 
-        left_backend.deliver(left_root, ObservedValue::BorderSize(Size::new(DevicePx(20.0), DevicePx(20.0))));
-        assert!(left.flush_notification(engine.turn(), |js, cb| {
-            js.with_context(|ctx| cb.call(&ctx))
-        }).expect("deliver the left region's observation"), "the left observation was queued");
+        left_backend.deliver(
+            left_root,
+            ObservedValue::BorderSize(Size::new(DevicePx(20.0), DevicePx(20.0))),
+        );
+        assert!(
+            left.flush_notification(engine.turn(), |js, cb| {
+                js.with_context(|ctx| cb.call(ctx))
+            })
+            .expect("deliver the left region's observation"),
+            "the left observation was queued"
+        );
         engine.evaluate_script(r#"
             for (const [bridge, root, removed] of [[left, leftRoot, a], [right, rightRoot, b]]) {
                 if (bridge.getTextContent(root) !== '') throw Error('region retained removed text');
@@ -2856,16 +2717,40 @@ mod group_tests {
             'detached';
         "#).expect("both registries finalized their detachments");
 
-        let err = right.run_turn(engine.turn(), |_, js| js.evaluate_script(r#"
+        let err = right
+            .run_turn(engine.turn(), |_, js| {
+                js.evaluate_script(
+                    r#"
             left.createTextNode('unattached');
             right.insertNode(rightRoot, right.createTextNode('attached'), null);
             throw Error('region turn failed');
-        "#)).unwrap_err();
-        assert!(err.message.contains("region turn failed"), "the original failure survived: {err}");
-        assert!(left.is_disposed() && right.is_disposed(), "a single failing turn retired both bridges");
-        assert_eq!((left.live_count(), right.live_count()), (0, 0), "fault retained native nodes");
-        assert_eq!((left.wrapper_count(), right.wrapper_count()), (0, 0), "fault retained JS wrappers");
-        assert_eq!(left.callback_count(), 0, "fault retained geometry callbacks");
+        "#,
+                )
+            })
+            .unwrap_err();
+        assert!(
+            err.message.contains("region turn failed"),
+            "the original failure survived: {err}"
+        );
+        assert!(
+            left.is_disposed() && right.is_disposed(),
+            "a single failing turn retired both bridges"
+        );
+        assert_eq!(
+            (left.live_count(), right.live_count()),
+            (0, 0),
+            "fault retained native nodes"
+        );
+        assert_eq!(
+            (left.wrapper_count(), right.wrapper_count()),
+            (0, 0),
+            "fault retained JS wrappers"
+        );
+        assert_eq!(
+            left.callback_count(),
+            0,
+            "fault retained geometry callbacks"
+        );
     }
 
     #[test]
@@ -2881,10 +2766,13 @@ mod group_tests {
             HostHandle::from_rc(Rc::new(StubHost::default())),
             HostPort::queued(),
         );
-        engine.with_context(|ctx| {
-            ctx.globals().set("__zgui", bridge.api(&ctx)?)?;
-            ctx.globals().set("root", bridge.root(&ctx)?)
-        }).expect("install bridge");
+        engine
+            .with_context(|ctx| {
+                let global = ctx.get_current_context().global(ctx);
+                bridge.install(ctx)?;
+                put!(ctx, global, "root", bridge.root(ctx)?)
+            })
+            .expect("install bridge");
 
         assert_eq!(bridge.run_turn(engine.turn(), |_, js| js.evaluate_script(r#"
             const panel = __zgui.createElement("box"), child = __zgui.createElement("control");
@@ -2895,18 +2783,36 @@ mod group_tests {
             String(threw)
         "#)).unwrap(), "true");
 
-        let child_native = engine.with_context(|ctx| {
-            let child: Class<NativeNode> = ctx.globals().get("__child")?;
-            bridge.resolve_native_node(&ctx, &child)
-        }).unwrap();
+        let child_native = engine
+            .with_context(|ctx| {
+                let global = ctx.get_current_context().global(ctx);
+                let child = get_prop(ctx, global, "__child")?;
+                let child = decode_native_node(ctx, child)?;
+                bridge.resolve_native_node(ctx, &child)
+            })
+            .unwrap();
         assert!(bridge.is_native_node_effectively_inert(child_native));
         {
             let idx = backend.live_index_of(child_native).unwrap();
             let doc = document.borrow();
             let key = doc.store().key_of(idx);
             assert!(doc.store().is_effectively_inert(key));
-            assert!(!doc.store().core(idx).ui_state().contains(zgui::vocab::UiState::DISABLED));
-            assert!(doc.store().columns().semantics.get(key).and_then(|s| s.as_deref()).unwrap().flags.contains(zgui::vocab::SemanticFlags::HIDDEN));
+            assert!(
+                !doc.store()
+                    .core(idx)
+                    .ui_state()
+                    .contains(zgui::vocab::UiState::DISABLED)
+            );
+            assert!(
+                doc.store()
+                    .columns()
+                    .semantics
+                    .get(key)
+                    .and_then(|s| s.as_deref())
+                    .unwrap()
+                    .flags
+                    .contains(zgui::vocab::SemanticFlags::HIDDEN)
+            );
         }
 
         bridge.run_turn(engine.turn(), |_, js| js.evaluate_script(
@@ -2918,13 +2824,18 @@ mod group_tests {
 
     #[test]
     fn bridge_turn_batches_writes_passively_and_preserves_untouched_surfaces() {
-        let mut engine = JsRuntime::new(RuntimeLimits::default())
-            .expect("create JS runtime");
+        let mut engine = JsRuntime::new(RuntimeLimits::default()).expect("create JS runtime");
         let doc_a = Rc::new(RefCell::new(Document::new()));
         let dom_a = Rc::new(DocumentDom::new(Rc::clone(&doc_a)));
         let root_a = dom_a.root_node();
         let bridge_a = UiBridge::new(
-            NodeRegistry::new(DomHandle::from_rc(Rc::clone(&dom_a) as Rc<dyn zgui::view::Dom>), root_a, 1, 1, 32),
+            NodeRegistry::new(
+                DomHandle::from_rc(Rc::clone(&dom_a) as Rc<dyn zgui::view::Dom>),
+                root_a,
+                1,
+                1,
+                32,
+            ),
             HostHandle::from_rc(Rc::new(StubHost::default())),
             HostPort::queued(),
         );
@@ -2933,7 +2844,13 @@ mod group_tests {
         let dom_b = Rc::new(DocumentDom::new(Rc::clone(&doc_b)));
         let root_b = dom_b.root_node();
         let bridge_b = UiBridge::new(
-            NodeRegistry::new(DomHandle::from_rc(Rc::clone(&dom_b) as Rc<dyn zgui::view::Dom>), root_b, 1, 1, 32),
+            NodeRegistry::new(
+                DomHandle::from_rc(Rc::clone(&dom_b) as Rc<dyn zgui::view::Dom>),
+                root_b,
+                1,
+                1,
+                32,
+            ),
             HostHandle::from_rc(Rc::new(StubHost::default())),
             HostPort::queued(),
         );
@@ -2943,8 +2860,9 @@ mod group_tests {
         group.add(&bridge_b);
         engine
             .with_context(|ctx| {
-                ctx.globals().set("__zgui", bridge_a.api(&ctx)?)?;
-                ctx.globals().set("rootA", bridge_a.root(&ctx)?)
+                let global = ctx.get_current_context().global(ctx);
+                bridge_a.install(ctx)?;
+                put!(ctx, global, "rootA", bridge_a.root(ctx)?)
             })
             .expect("install bridge");
         doc_a.borrow().take_redraw_request();
@@ -2954,8 +2872,14 @@ mod group_tests {
         group
             .run(engine.turn(), |js| js.evaluate_script("'ok'"))
             .expect("read-only turn");
-        assert!(!doc_a.borrow().redraw_requested(), "read-only turn must not request redraw on A");
-        assert!(!doc_b.borrow().redraw_requested(), "read-only turn must not request redraw on B");
+        assert!(
+            !doc_a.borrow().redraw_requested(),
+            "read-only turn must not request redraw on A"
+        );
+        assert!(
+            !doc_b.borrow().redraw_requested(),
+            "read-only turn must not request redraw on B"
+        );
 
         // Mutating only surface A defers close_batch until turn completion and keeps B untouched.
         let saw_mid_turn_redraw = Cell::new(true);
@@ -2991,22 +2915,32 @@ mod group_tests {
 
     #[test]
     fn integer_ids_and_binary_canvas_fast_paths() {
-        use std::rc::Rc;
         use js_runtime::{JsRuntime, RuntimeLimits};
-        use zgui::view::{DocumentId, Dom as _, DomHandle, ElementName, HostHandle, stub::{StubDom, StubHost}};
+        use std::rc::Rc;
+        use zgui::view::{
+            DocumentId, Dom as _, DomHandle, ElementName, HostHandle,
+            stub::{StubDom, StubHost},
+        };
 
         let mut engine = JsRuntime::new(RuntimeLimits::default()).expect("js runtime");
         let dom = Rc::new(StubDom::new(DocumentId::new(1).expect("doc id")));
         let root = dom.create_element(ElementName::new("box"));
         let bridge = UiBridge::new(
-            NodeRegistry::new(DomHandle::from_rc(Rc::clone(&dom) as Rc<dyn zgui::view::Dom>), root, 1, 1, 64),
+            NodeRegistry::new(
+                DomHandle::from_rc(Rc::clone(&dom) as Rc<dyn zgui::view::Dom>),
+                root,
+                1,
+                1,
+                64,
+            ),
             HostHandle::from_rc(Rc::new(StubHost::default())),
             HostPort::queued(),
         );
         engine
             .with_context(|ctx| {
-                bridge.install(&ctx)?;
-                ctx.globals().set("root", bridge.root(&ctx)?)
+                let global = ctx.get_current_context().global(ctx);
+                bridge.install(ctx)?;
+                put!(ctx, global, "root", bridge.root(ctx)?)
             })
             .expect("install");
 

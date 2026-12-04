@@ -46,7 +46,9 @@ fn mixed_children_moves_and_list_reordering_preserve_native_identity() {
     let mut reg = native.registry(2, 1, 100);
     let root = reg.root();
     reg.begin_turn();
-    let nodes: Vec<_> = (0..32).map(|i| reg.create_text(&i.to_string()).unwrap()).collect();
+    let nodes: Vec<_> = (0..32)
+        .map(|i| reg.create_text(&i.to_string()).unwrap())
+        .collect();
     for &n in &nodes {
         reg.insert(root, n, None).unwrap();
     }
@@ -89,8 +91,16 @@ fn snapshots_bound_attached_preorder_without_retaining_detached_subtrees() {
     let snap = reg.snapshot(4);
     assert!(!snap.truncated);
     assert_eq!(
-        snap.nodes.iter().map(|n| (n.token, n.parent)).collect::<Vec<_>>(),
-        vec![(0, None), (branch.token(), Some(0)), (text.token(), Some(branch.token())), (sibling.token(), Some(0))]
+        snap.nodes
+            .iter()
+            .map(|n| (n.token, n.parent))
+            .collect::<Vec<_>>(),
+        vec![
+            (0, None),
+            (branch.token(), Some(0)),
+            (text.token(), Some(branch.token())),
+            (sibling.token(), Some(0))
+        ]
     );
     assert!(reg.snapshot(0).truncated && reg.snapshot(0).nodes.is_empty());
     let limited = reg.snapshot(2);
@@ -100,10 +110,24 @@ fn snapshots_bound_attached_preorder_without_retaining_detached_subtrees() {
     reg.begin_turn();
     reg.remove(root, branch).unwrap();
     assert!(native.dom.is_live(snap.nodes[2].native));
-    assert_eq!(reg.snapshot(2).nodes.iter().map(|n| n.token).collect::<Vec<_>>(), vec![0, sibling.token()]);
+    assert_eq!(
+        reg.snapshot(2)
+            .nodes
+            .iter()
+            .map(|n| n.token)
+            .collect::<Vec<_>>(),
+        vec![0, sibling.token()]
+    );
     reg.insert(root, branch, None).unwrap();
     reg.finish_turn();
-    assert_eq!(reg.snapshot(4).nodes.iter().map(|n| n.token).collect::<Vec<_>>(), vec![0, sibling.token(), branch.token(), text.token()]);
+    assert_eq!(
+        reg.snapshot(4)
+            .nodes
+            .iter()
+            .map(|n| n.token)
+            .collect::<Vec<_>>(),
+        vec![0, sibling.token(), branch.token(), text.token()]
+    );
     reg.dispose();
     assert!(!reg.snapshot(0).truncated);
     native.backend.end_frame();
@@ -113,18 +137,30 @@ fn snapshots_bound_attached_preorder_without_retaining_detached_subtrees() {
 fn invalid_topology_host_boundary_foreign_handles_and_turn_limits_leave_trees_unchanged() {
     let native = NativeDoc::new();
     let rust_sibling = native.dom.create_element(ElementName::new("row"));
-    native.dom.insert(native.backend.root_node(), rust_sibling, None);
+    native
+        .dom
+        .insert(native.backend.root_node(), rust_sibling, None);
     let rust_child = native.dom.create_text("host owned");
     native.dom.insert(native.mount, rust_child, None);
     let before = native.count();
 
     let mut reg = native.registry(1, 1, 100);
     let root = reg.root();
-    assert_eq!((reg.parent(root).unwrap(), reg.next_sibling(root).unwrap(), reg.first_child(root).unwrap()), (None, None, None));
+    assert_eq!(
+        (
+            reg.parent(root).unwrap(),
+            reg.next_sibling(root).unwrap(),
+            reg.first_child(root).unwrap()
+        ),
+        (None, None, None)
+    );
     assert_eq!(reg.create_text("outside"), Err(BridgeError::TurnNotActive));
 
     reg.begin_turn();
-    assert!(matches!(reg.create_element("script"), Err(BridgeError::UnsupportedTag(_))));
+    assert!(matches!(
+        reg.create_element("script"),
+        Err(BridgeError::UnsupportedTag(_))
+    ));
     let parent = reg.create_element("column").unwrap();
     let child = reg.create_element("box").unwrap();
     let other = reg.create_element("stack").unwrap();
@@ -135,10 +171,16 @@ fn invalid_topology_host_boundary_foreign_handles_and_turn_limits_leave_trees_un
     reg.insert(other, text, None).unwrap();
     assert_eq!(reg.insert(child, parent, None), Err(BridgeError::Cycle));
     assert_eq!(reg.insert(child, child, None), Err(BridgeError::Cycle));
-    assert_eq!(reg.insert(parent, child, Some(text)), Err(BridgeError::InvalidAnchor));
+    assert_eq!(
+        reg.insert(parent, child, Some(text)),
+        Err(BridgeError::InvalidAnchor)
+    );
     assert_eq!(reg.remove(other, child), Err(BridgeError::WrongParent));
     assert_eq!(reg.insert(text, child, None), Err(BridgeError::TextParent));
-    assert_eq!(reg.insert(child, root, None), Err(BridgeError::RootBoundary));
+    assert_eq!(
+        reg.insert(child, root, None),
+        Err(BridgeError::RootBoundary)
+    );
     assert_eq!(reg.remove(root, root), Err(BridgeError::RootBoundary));
 
     // Foreign session, generation, and document handles rejected before native access.
@@ -146,11 +188,26 @@ fn invalid_topology_host_boundary_foreign_handles_and_turn_limits_leave_trees_un
     let foreign_session = native.registry(2, 1, 10);
     let foreign_gen = native.registry(1, 2, 10);
     let foreign_doc = other_doc.registry(1, 1, 10);
-    assert_eq!(reg.native(foreign_session.root()), Err(BridgeError::WrongSession));
-    assert_eq!(reg.parent(foreign_gen.root()), Err(BridgeError::WrongGeneration));
-    assert_eq!(reg.is_text(foreign_doc.root()), Err(BridgeError::WrongDocument));
-    assert_eq!(reg.insert(root, foreign_doc.root(), None), Err(BridgeError::WrongDocument));
-    assert_eq!(reg.insert(root, child, Some(foreign_session.root())), Err(BridgeError::WrongSession));
+    assert_eq!(
+        reg.native(foreign_session.root()),
+        Err(BridgeError::WrongSession)
+    );
+    assert_eq!(
+        reg.parent(foreign_gen.root()),
+        Err(BridgeError::WrongGeneration)
+    );
+    assert_eq!(
+        reg.is_text(foreign_doc.root()),
+        Err(BridgeError::WrongDocument)
+    );
+    assert_eq!(
+        reg.insert(root, foreign_doc.root(), None),
+        Err(BridgeError::WrongDocument)
+    );
+    assert_eq!(
+        reg.insert(root, child, Some(foreign_session.root())),
+        Err(BridgeError::WrongSession)
+    );
 
     assert_eq!(reg.first_child(root).unwrap(), Some(parent));
     assert_eq!(reg.next_sibling(parent).unwrap(), Some(other));
@@ -158,12 +215,19 @@ fn invalid_topology_host_boundary_foreign_handles_and_turn_limits_leave_trees_un
     native.assert_children(&reg, parent, &[child]);
     native.assert_children(&reg, other, &[text]);
     reg.finish_turn();
-    assert_eq!(reg.replace_text(text, "outside"), Err(BridgeError::TurnNotActive));
+    assert_eq!(
+        reg.replace_text(text, "outside"),
+        Err(BridgeError::TurnNotActive)
+    );
     let invalidated: HashSet<_> = reg.dispose().into_iter().collect();
     assert!(invalidated.contains(&root) && invalidated.contains(&parent));
     assert_eq!(reg.native(root), Err(BridgeError::Disposed));
     native.backend.end_frame();
-    assert!(native.dom.is_live(native.mount) && native.dom.is_live(rust_sibling) && native.dom.is_live(rust_child));
+    assert!(
+        native.dom.is_live(native.mount)
+            && native.dom.is_live(rust_sibling)
+            && native.dom.is_live(rust_child)
+    );
     assert_eq!(native.count(), before);
 
     // Node limit check leaves no orphans.
@@ -210,7 +274,10 @@ fn removal_rescue_reparenting_orphans_and_external_reclamation_maintain_liveness
     reg.insert(second, first, None).unwrap();
     let branch_native = reg.native(branch).unwrap();
     let invalid: HashSet<_> = reg.finish_turn().into_iter().collect();
-    assert_eq!(invalid, HashSet::from([branch, discarded, leaf, first, second]));
+    assert_eq!(
+        invalid,
+        HashSet::from([branch, discarded, leaf, first, second])
+    );
     assert_eq!(reg.native(branch), Err(BridgeError::StaleHandle));
     assert!(native.dom.is_live(branch_native));
     native.backend.end_frame();
@@ -224,7 +291,10 @@ fn removal_rescue_reparenting_orphans_and_external_reclamation_maintain_liveness
     native.backend.end_frame();
     assert_eq!(reg.native(survivor_text), Err(BridgeError::StaleHandle));
     reg.begin_turn();
-    assert_eq!(reg.replace_text(survivor_text, "late"), Err(BridgeError::StaleHandle));
+    assert_eq!(
+        reg.replace_text(survivor_text, "late"),
+        Err(BridgeError::StaleHandle)
+    );
     reg.abort_turn();
     native.backend.end_frame();
     assert_eq!(native.count(), baseline);
@@ -260,7 +330,11 @@ fn aborted_construction_reclaims_attached_preexisting_and_never_linked_nodes_acr
         assert_eq!(reg.create_text("late"), Err(BridgeError::Disposed));
         native.backend.end_frame();
         assert!(native_nodes.iter().all(|&n| !native.dom.is_live(n)));
-        assert_eq!(native.count(), baseline, "orphan growth after generation {generation}");
+        assert_eq!(
+            native.count(),
+            baseline,
+            "orphan growth after generation {generation}"
+        );
     }
 }
 
@@ -270,7 +344,10 @@ fn leaf_self_cycle_is_rejected_while_leaf_inserts_skip_ancestor_walks() {
     let mut reg = native.registry(91, 1, 100);
     reg.begin_turn();
     let empty_box = reg.create_element("box").unwrap();
-    assert_eq!(reg.insert(empty_box, empty_box, None), Err(BridgeError::Cycle));
+    assert_eq!(
+        reg.insert(empty_box, empty_box, None),
+        Err(BridgeError::Cycle)
+    );
     let child = reg.create_element("box").unwrap();
     reg.insert(empty_box, child, None).unwrap();
     assert_eq!(reg.insert(child, empty_box, None), Err(BridgeError::Cycle));
@@ -293,7 +370,8 @@ fn static_text_leaf_and_compiled_templates_defer_internal_wrappers_and_preserve_
     assert_eq!(fx.backend.text_content(fx.root), "Hello");
     assert_eq!(fx.backend.classes(fx.child(0)), vec!["title"]);
 
-    fx.script(r#"
+    fx.script(
+        r#"
         const t1 = __zgui.getFirstChild(leaf);
         const t2 = __zgui.getFirstChild(leaf);
         if (t1 !== t2 || !__zgui.isTextNode(t1) || __zgui.getParentNode(t1) !== leaf) {
@@ -301,12 +379,14 @@ fn static_text_leaf_and_compiled_templates_defer_internal_wrappers_and_preserve_
         }
         __zgui.replaceText(t1, 'World');
         'leaf-updated'
-    "#);
+    "#,
+    );
     assert_eq!(fx.bridge.wrapper_count(), 3);
     assert_eq!(fx.backend.text_content(fx.root), "World");
 
     // 2. Compiled static subtree template: 4 nodes created, only 2 exposed initially.
-    fx.script(r#"
+    fx.script(
+        r#"
         globalThis.tplId = __zgui.compileTemplate({
             n: [
                 { t: 1, p: -1, a: ['class', 'row', 'data-kind', 'item'] },
@@ -322,7 +402,8 @@ fn static_text_leaf_and_compiled_templates_defer_internal_wrappers_and_preserve_
         globalThis.row = row;
         globalThis.idEl = idEl;
         'tpl-mounted'
-    "#);
+    "#,
+    );
     // Live nodes: 2 (leaf+text) + 4 (template) + 1 ('42') = 7.
     assert_eq!(fx.bridge.live_count(), 7);
     // Wrappers: 3 (root+leaf+text) + 2 (row+idEl) + 1 ('42') = 6 (badge & 'static-badge' still unwrapped!).
@@ -330,7 +411,8 @@ fn static_text_leaf_and_compiled_templates_defer_internal_wrappers_and_preserve_
     assert_eq!(fx.backend.text_content(fx.root), "World42static-badge");
 
     // Lazily traversing to internal template nodes wraps them on demand with stable === identity.
-    fx.script(r#"
+    fx.script(
+        r#"
         const badge1 = __zgui.getNextSibling(idEl);
         const badge2 = __zgui.getNextSibling(__zgui.getFirstChild(row));
         if (badge1 !== badge2 || __zgui.getParentNode(badge1) !== row) {
@@ -341,7 +423,8 @@ fn static_text_leaf_and_compiled_templates_defer_internal_wrappers_and_preserve_
             throw Error('lazy internal text wrapper mismatch');
         }
         'lazy-checked'
-    "#);
+    "#,
+    );
     assert_eq!(fx.bridge.wrapper_count(), 8);
 
     // Validation boundaries: childless parent, wrong-kind prop, and atomic NodeLimit check.
@@ -372,4 +455,61 @@ fn static_text_leaf_and_compiled_templates_defer_internal_wrappers_and_preserve_
         'atomic-limit'
     "#);
     assert_eq!(bounded.bridge.live_count(), 0);
+}
+
+#[test]
+fn template_getter_exceptions_propagate_and_duplicate_exposures_share_one_wrapper() {
+    let mut fx = super::common::BridgeFixture::new(94, 8);
+    fx.script(
+        r#"
+        const marker = { message: 'STYLE_VALUE_INVALID: application exception' };
+        for (const compile of [
+            () => __zgui.compileTemplate({ get n() { throw marker; } }),
+            () => __zgui.compileTemplate({
+                n: [{ t: 0, p: -1, a: ['style', { get opacity() { throw marker; } }] }],
+                e: [0],
+            }),
+        ]) {
+            try { compile(); throw Error('template swallowed a getter exception'); }
+            catch (error) { if (error !== marker) throw error; }
+        }
+        const id = __zgui.compileTemplate({
+            n: [{ t: 0, p: -1 }, { t: -1, p: 0, x: 'internal' }],
+            e: [0, 0],
+        });
+        const [first, second] = __zgui.instantiateTemplate(id);
+        if (first !== second) throw Error('duplicate exposure lost wrapper identity');
+        __zgui.insertNode(root, first, null);
+        if (__zgui.getFirstChild(root) !== first) throw Error('query lost wrapper identity');
+        'mounted'
+    "#,
+    );
+    assert_eq!(fx.backend.text_content(fx.root), "internal");
+    assert_eq!(fx.bridge.wrapper_count(), 2);
+    assert!(fx.bridge.take_style_diagnostics().is_empty());
+}
+
+#[test]
+fn template_getter_termination_retires_the_turn_without_a_style_diagnostic() {
+    let mut fx = super::common::BridgeFixture::new(95, 8);
+    let error = fx
+        .try_script(
+            r#"
+        try {
+            __zgui.compileTemplate({
+                n: [{ t: 0, p: -1, a: ['style', { get opacity() { for (;;) {} } }] }],
+                e: [0],
+            });
+        } catch (_) {}
+        'not reached'
+    "#,
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, js_runtime::DiagnosticKind::Interrupted);
+    assert!(fx.bridge.is_disposed());
+    assert!(fx.bridge.take_style_diagnostics().is_empty());
+    assert_eq!(
+        fx.engine.evaluate_script("'recovered'").unwrap(),
+        "recovered"
+    );
 }

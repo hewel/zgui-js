@@ -1,5 +1,6 @@
 //! Session-owned clipboard requests routed through the platform `Clipboard` contract.
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::{HashMap, VecDeque},
     path::PathBuf,
@@ -8,9 +9,9 @@ use std::{
 };
 
 use host_services::fs::FileMode;
-use rquickjs::{
-    Array, Ctx, Exception, Object, TypedArray, Value,
-    function::{Func, Opt},
+use js_runtime::{
+    JsResult, v8,
+    v8_helpers::{alloc_string, get_prop, throw_range_error, throw_type_error},
 };
 use zgui::platform::{
     Clipboard, ClipboardData, ClipboardError, ClipboardFormat, ClipboardKind, ClipboardSerial,
@@ -20,7 +21,8 @@ use zgui::platform::{
 use super::{
     MAX_DIRECT_IMAGE_BYTES, Mode, Work,
     coordinator::{ClockTag, ImagePool, PromiseSlot, Settled, SlotSpec},
-    data_property, owner, service_error,
+    expect_array, expect_object, install_fn, optional_string, owner, read_uint8_array, set_prop,
+    string_to_utf8, throw_service_error,
 };
 
 const MAX_CLIPBOARD_REQUESTS: usize = 64;
@@ -100,156 +102,151 @@ impl ClipboardState {
 }
 
 impl Work {
-    pub(super) fn install_clipboard<'js>(
+    pub(super) fn install_clipboard<'s>(
         self: &Rc<Self>,
-        services: &Object<'js>,
-    ) -> rquickjs::Result<()> {
-        let weak = Rc::downgrade(self);
-        services.prop(
-            "readClipboardText",
-            data_property(Func::from(move |ctx: Ctx<'js>, extra: Opt<Value<'js>>| {
-                if extra.0.is_some() {
-                    return Err(Exception::throw_type(
-                        &ctx,
-                        "readClipboardText takes no arguments",
-                    ));
+        s: &mut v8::PinScope<'s, '_>,
+        services: v8::Local<'s, v8::Object>,
+    ) -> JsResult<()> {
+        for (name, kind, no_args_error) in [
+            (
+                "readClipboardText",
+                ClipboardRequestKind::ReadText,
+                Some("readClipboardText takes no arguments"),
+            ),
+            (
+                "readClipboardImage",
+                ClipboardRequestKind::ReadImage,
+                Some("readClipboardImage takes no arguments"),
+            ),
+            (
+                "readClipboardSystemEntries",
+                ClipboardRequestKind::ReadFiles,
+                None,
+            ),
+        ] {
+            let weak = Rc::downgrade(self);
+            install_fn(s, services, name, move |s, args| {
+                if args.length() != 0
+                    && let Some(message) = no_args_error
+                {
+                    return Err(throw_type_error(s, message));
                 }
-                owner(&weak, &ctx)?.start_clipboard_read(&ctx, ClipboardRequestKind::ReadText)
-            })),
-        )?;
+                Ok(owner(&weak, s)?.start_clipboard_read(s, kind)?.into())
+            })?;
+        }
         let weak = Rc::downgrade(self);
-        services.prop(
-            "readClipboardImage",
-            data_property(Func::from(move |ctx: Ctx<'js>, extra: Opt<Value<'js>>| {
-                if extra.0.is_some() {
-                    return Err(Exception::throw_type(
-                        &ctx,
-                        "readClipboardImage takes no arguments",
-                    ));
-                }
-                owner(&weak, &ctx)?.start_clipboard_read(&ctx, ClipboardRequestKind::ReadImage)
-            })),
-        )?;
-        let weak = Rc::downgrade(self);
-        services.prop(
-            "readClipboardSystemEntries",
-            data_property(Func::from(move |ctx: Ctx<'js>| {
-                owner(&weak, &ctx)?.start_clipboard_read(&ctx, ClipboardRequestKind::ReadFiles)
-            })),
-        )?;
-        let weak = Rc::downgrade(self);
-        services.prop(
+        install_fn(
+            s,
+            services,
             "writeClipboardSystemEntries",
-            data_property(Func::from(
-                move |ctx: Ctx<'js>, entries: Array<'js>, options: Opt<Option<Object<'js>>>| {
-                    owner(&weak, &ctx)?.start_clipboard_write_files(
-                        &ctx,
-                        entries,
-                        options.0.flatten(),
-                    )
-                },
-            )),
+            move |s, args| {
+                let entries = expect_array(s, args.get(0))?;
+                let options = args.get(1);
+                let options = if options.is_null_or_undefined() {
+                    None
+                } else {
+                    Some(expect_object(s, options)?)
+                };
+                Ok(owner(&weak, s)?
+                    .start_clipboard_write_files(s, entries, options)?
+                    .into())
+            },
         )?;
         let weak = Rc::downgrade(self);
-        services.prop(
-            "writeClipboardText",
-            data_property(Func::from(
-                move |ctx: Ctx<'js>,
-                      text: Opt<Value<'js>>,
-                      options: Opt<Value<'js>>,
-                      extra: Opt<Value<'js>>| {
-                    if extra.0.is_some() {
-                        return Err(Exception::throw_type(
-                            &ctx,
-                            "writeClipboardText accepts at most two arguments",
-                        ));
-                    }
-                    let text = text.0.ok_or_else(|| {
-                        Exception::throw_type(&ctx, "writeClipboardText requires a text string")
-                    })?;
-                    owner(&weak, &ctx)?.start_clipboard_write_text(&ctx, text, options.0)
-                },
-            )),
-        )?;
+        install_fn(s, services, "writeClipboardText", move |s, args| {
+            match args.length() {
+                0 => {
+                    return Err(throw_type_error(
+                        s,
+                        "writeClipboardText requires a text string",
+                    ));
+                }
+                1..=2 => {}
+                _ => {
+                    return Err(throw_type_error(
+                        s,
+                        "writeClipboardText accepts at most two arguments",
+                    ));
+                }
+            }
+            Ok(owner(&weak, s)?
+                .start_clipboard_write_text(s, args.get(0), args.get(1))?
+                .into())
+        })?;
         let weak = Rc::downgrade(self);
-        services.prop(
-            "writeClipboardImage",
-            data_property(Func::from(
-                move |ctx: Ctx<'js>,
-                      source: Opt<Value<'js>>,
-                      options: Opt<Value<'js>>,
-                      extra: Opt<Value<'js>>| {
-                    if extra.0.is_some() {
-                        return Err(Exception::throw_type(
-                            &ctx,
-                            "writeClipboardImage accepts at most two arguments",
-                        ));
-                    }
-                    let source = source.0.ok_or_else(|| {
-                        Exception::throw_type(
-                            &ctx,
-                            "writeClipboardImage requires a Uint8Array or ImageHandle",
-                        )
-                    })?;
-                    owner(&weak, &ctx)?.start_clipboard_write_image(&ctx, source, options.0)
-                },
-            )),
-        )
+        install_fn(s, services, "writeClipboardImage", move |s, args| {
+            match args.length() {
+                0 => {
+                    return Err(throw_type_error(
+                        s,
+                        "writeClipboardImage requires a Uint8Array or ImageHandle",
+                    ));
+                }
+                1..=2 => {}
+                _ => {
+                    return Err(throw_type_error(
+                        s,
+                        "writeClipboardImage accepts at most two arguments",
+                    ));
+                }
+            }
+            Ok(owner(&weak, s)?
+                .start_clipboard_write_image(s, args.get(0), args.get(1))?
+                .into())
+        })
     }
 
-    fn require_clipboard_read(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-        self.require_creation(ctx)?;
+    fn require_clipboard_read(&self, s: &mut v8::PinScope<'_, '_>) -> JsResult<()> {
+        self.require_creation(s)?;
         if self.clipboard.allow_read || self.in_user_gesture() {
             return Ok(());
         }
-        let error = service_error(
-            ctx,
+        Err(throw_service_error(
+            s,
             "E_CAPABILITY",
             "clipboard read requires capabilities.clipboard.read or an active user gesture",
-        )?;
-        Err(ctx.throw(error.into_value()))
+        ))
     }
 
-    fn enqueue_clipboard_request<'js>(
+    fn enqueue_clipboard_request<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        s: &mut v8::PinScope<'s, '_>,
         kind: ClipboardRequestKind,
         op: impl FnOnce(u64) -> ClipboardOp,
-    ) -> rquickjs::Result<Object<'js>> {
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
         if self.clipboard.active.borrow().len() >= MAX_CLIPBOARD_REQUESTS {
-            return Err(Exception::throw_range(
-                ctx,
+            return Err(throw_range_error(
+                s,
                 "concurrent clipboard request limit reached",
             ));
         }
-        let id = self.id(ctx)?;
+        let id = self.id(s)?;
         let weak = Rc::downgrade(self);
         let spec = SlotSpec::host_request(ClockTag::Virtual).with_on_cancel(move |_| {
             if let Some(work) = weak.upgrade() {
                 work.cleanup_clipboard_id(id);
             }
         });
-        let (slot, _, object) =
-            self.admit_slot_request(ctx, spec, "clipboard request cancelled")?;
+        let (slot, _, object) = self.admit_slot_request(s, spec, "clipboard request cancelled")?;
         self.clipboard.active.borrow_mut().insert(id, (kind, slot));
         self.clipboard.ops.borrow_mut().push_back(op(id));
         (self.wake)();
         Ok(object)
     }
 
-    fn start_clipboard_read<'js>(
+    fn start_clipboard_read<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        s: &mut v8::PinScope<'s, '_>,
         kind: ClipboardRequestKind,
-    ) -> rquickjs::Result<Object<'js>> {
-        self.require_clipboard_read(ctx)?;
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        self.require_clipboard_read(s)?;
         let format = match kind {
             ClipboardRequestKind::ReadText => ClipboardFormat::Text,
             ClipboardRequestKind::ReadImage => ClipboardFormat::Image,
             ClipboardRequestKind::ReadFiles => {
                 if !self.fs.allows_system_read() {
-                    return Err(super::fs::throw_file_error(
-                        ctx,
+                    return Err(throw_service_error(
+                        s,
                         "E_CAPABILITY",
                         "requires capabilities.systemFiles.read",
                     ));
@@ -258,145 +255,125 @@ impl Work {
             }
             ClipboardRequestKind::Write => unreachable!(),
         };
-        self.enqueue_clipboard_request(ctx, kind, |id| ClipboardOp::Read { id, format })
+        self.enqueue_clipboard_request(s, kind, |id| ClipboardOp::Read { id, format })
     }
 
-    fn start_clipboard_write_text<'js>(
+    fn start_clipboard_write_text<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        value: Value<'js>,
-        options: Option<Value<'js>>,
-    ) -> rquickjs::Result<Object<'js>> {
-        self.require_creation(ctx)?;
-        let string = value
-            .into_string()
-            .ok_or_else(|| Exception::throw_type(ctx, "clipboard text must be a string"))?
-            .to_cstring()?;
-        if string.len() > MAX_CLIPBOARD_TEXT_BYTES {
-            return Err(Exception::throw_range(
-                ctx,
-                "clipboard text exceeds 8 MiB limit",
-            ));
+        s: &mut v8::PinScope<'s, '_>,
+        value: v8::Local<'s, v8::Value>,
+        options: v8::Local<'s, v8::Value>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        self.require_creation(s)?;
+        let string = v8::Local::<v8::String>::try_from(value)
+            .map_err(|_| throw_type_error(s, "clipboard text must be a string"))?;
+        let len = string.utf8_length(s);
+        if len > MAX_CLIPBOARD_TEXT_BYTES {
+            return Err(throw_range_error(s, "clipboard text exceeds 8 MiB limit"));
         }
-        // SAFETY: QuickJS owns `string`'s `len` initialized bytes for the CString's lifetime.
-        let raw = unsafe { std::slice::from_raw_parts(string.as_ptr().cast::<u8>(), string.len()) };
-        let text = std::str::from_utf8(raw)
-            .map_err(|_| Exception::throw_type(ctx, "clipboard text contains invalid UTF-8"))?
-            .to_owned();
-        let write_options = parse_write_options(ctx, options)?;
-        self.enqueue_clipboard_request(ctx, ClipboardRequestKind::Write, |id| ClipboardOp::Write {
+        // Clipboard MIME payloads are length-delimited, including any embedded NUL.
+        let text = string_to_utf8(s, string, len)?;
+        let write_options = parse_write_options(s, options)?;
+        self.enqueue_clipboard_request(s, ClipboardRequestKind::Write, |id| ClipboardOp::Write {
             id,
             data: ClipboardData::Text(text.into()),
             options: write_options,
         })
     }
 
-    fn start_clipboard_write_image<'js>(
+    fn start_clipboard_write_image<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        source: Value<'js>,
-        options: Option<Value<'js>>,
-    ) -> rquickjs::Result<Object<'js>> {
-        self.require_creation(ctx)?;
-        let write_options = parse_write_options(ctx, options)?;
-        let bytes = self.image_source_bytes(ctx, source)?;
+        s: &mut v8::PinScope<'s, '_>,
+        source: v8::Local<'s, v8::Value>,
+        options: v8::Local<'s, v8::Value>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        self.require_creation(s)?;
+        let write_options = parse_write_options(s, options)?;
+        let handle;
+        let bytes = if let Ok(view) = v8::Local::<v8::Uint8Array>::try_from(source) {
+            Cow::Owned(clipboard_image_bytes(s, view)?)
+        } else {
+            handle = self.image_handle_bytes(s, source)?;
+            Cow::Borrowed(handle.as_ref())
+        };
         if !bytes.starts_with(&PNG_SIGNATURE) {
-            let error = service_error(
-                ctx,
+            return Err(throw_service_error(
+                s,
                 "UnsupportedFormat",
                 "clipboard image bytes must be PNG-encoded",
-            )?;
-            return Err(ctx.throw(error.into_value()));
+            ));
         }
-        self.enqueue_clipboard_request(ctx, ClipboardRequestKind::Write, |id| ClipboardOp::Write {
+        self.enqueue_clipboard_request(s, ClipboardRequestKind::Write, |id| ClipboardOp::Write {
             id,
             data: ClipboardData::Image {
                 media_type: "image/png".into(),
-                bytes: bytes.as_ref().into(),
+                bytes: bytes.into_owned(),
             },
             options: write_options,
         })
     }
 
-    pub(super) fn image_source_bytes(
+    pub(super) fn image_source_bytes<'s>(
         &self,
-        ctx: &Ctx<'_>,
-        source: Value<'_>,
-    ) -> rquickjs::Result<Arc<[u8]>> {
-        if let Ok(view) = TypedArray::<u8>::from_value(source.clone()) {
-            let raw = view.as_raw().ok_or_else(|| {
-                Exception::throw_type(
-                    ctx,
-                    "clipboard image bytes view is detached or out of bounds",
-                )
-            })?;
-            let len = raw.len();
-            if len == 0 || len > MAX_DIRECT_IMAGE_BYTES as usize {
-                return Err(Exception::throw_range(
-                    ctx,
-                    "clipboard image bytes must be between 1 byte and 8 MiB",
-                ));
-            }
-            // SAFETY: `view` keeps the backing ArrayBuffer alive while copied into `Arc<[u8]>`.
-            Ok(Arc::from(unsafe { raw.as_ref() }))
-        } else if let Some(handle) = source.into_object() {
-            let src_val: Value = handle.get("src")?;
-            let src = src_val
-                .into_string()
-                .ok_or_else(|| {
-                    Exception::throw_type(ctx, "expected a Uint8Array or live ImageHandle")
-                })?
-                .to_string()?;
-            self.image_blobs.lookup(&src).ok_or_else(|| {
-                let err = service_error(
-                    ctx,
-                    "InvalidState",
-                    "image handle is released or does not belong to this session",
-                );
-                match err {
-                    Ok(obj) => ctx.throw(obj.into_value()),
-                    Err(e) => e,
-                }
-            })
+        s: &mut v8::PinScope<'s, '_>,
+        source: v8::Local<'s, v8::Value>,
+    ) -> JsResult<Arc<[u8]>> {
+        if let Ok(view) = v8::Local::<v8::Uint8Array>::try_from(source) {
+            Ok(Arc::from(clipboard_image_bytes(s, view)?))
         } else {
-            Err(Exception::throw_type(
-                ctx,
-                "expected a Uint8Array or live ImageHandle",
-            ))
+            self.image_handle_bytes(s, source)
         }
     }
 
-    fn start_clipboard_write_files<'js>(
+    fn image_handle_bytes<'s>(
+        &self,
+        s: &mut v8::PinScope<'s, '_>,
+        source: v8::Local<'s, v8::Value>,
+    ) -> JsResult<Arc<[u8]>> {
+        let invalid = |s: &mut v8::PinScope<'_, '_>| {
+            throw_type_error(s, "expected a Uint8Array or live ImageHandle")
+        };
+        let handle = v8::Local::<v8::Object>::try_from(source).map_err(|_| invalid(s))?;
+        let src = get_prop(s, handle, "src")?;
+        let src = v8::Local::<v8::String>::try_from(src).map_err(|_| invalid(s))?;
+        let len = src.utf8_length(s);
+        let src = string_to_utf8(s, src, len)?;
+        self.image_blobs.lookup(&src).ok_or_else(|| {
+            throw_service_error(
+                s,
+                "InvalidState",
+                "image handle is released or does not belong to this session",
+            )
+        })
+    }
+
+    fn start_clipboard_write_files<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        entries: Array<'js>,
-        options: Option<Object<'js>>,
-    ) -> rquickjs::Result<Object<'js>> {
-        self.require_creation(ctx)?;
-        let cut = match options
-            .as_ref()
-            .map(|object| object.get::<_, Option<String>>("action"))
-            .transpose()?
-            .flatten()
-            .as_deref()
-        {
+        s: &mut v8::PinScope<'s, '_>,
+        entries: v8::Local<'s, v8::Array>,
+        options: Option<v8::Local<'s, v8::Object>>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        self.require_creation(s)?;
+        let action = if let Some(options) = options {
+            let action = get_prop(s, options, "action")?;
+            optional_string(s, action)?
+        } else {
+            None
+        };
+        let cut = match action.as_deref() {
             None | Some("copy") => false,
             Some("cut") => true,
-            _ => {
-                return Err(Exception::throw_type(
-                    ctx,
-                    "clipboard action must be copy or cut",
-                ));
-            }
+            _ => return Err(throw_type_error(s, "clipboard action must be copy or cut")),
         };
-        let options = parse_write_options(ctx, options.map(Object::into_value))?;
+        let options = options.map_or_else(|| v8::undefined(s).into(), Into::into);
+        let options = parse_write_options(s, options)?;
         let mode = if cut {
             FileMode::ReadWrite
         } else {
             FileMode::Read
         };
-        let paths = self.clipboard_system_paths(ctx, entries, mode)?;
-        self.enqueue_clipboard_request(ctx, ClipboardRequestKind::Write, |id| ClipboardOp::Write {
+        let paths = self.clipboard_system_paths(s, entries, mode)?;
+        self.enqueue_clipboard_request(s, ClipboardRequestKind::Write, |id| ClipboardOp::Write {
             id,
             data: ClipboardData::FileSelection { paths, cut },
             options,
@@ -481,7 +458,7 @@ impl Work {
                 ClipboardResult::Text(Some(text.as_str().to_owned()))
             }
             (ClipboardRequestKind::ReadImage, Ok(ClipboardData::Image { bytes, .. })) => {
-                ClipboardResult::Image(Some(Arc::from(bytes.as_ref())))
+                ClipboardResult::Image(Some(Arc::from(bytes)))
             }
             (
                 ClipboardRequestKind::ReadText,
@@ -520,34 +497,35 @@ impl Work {
             .push_back(ClipboardCompletion { id, result: mapped });
     }
 
-    pub(crate) fn settle_clipboard<'js>(
+    pub(crate) fn settle_clipboard<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        s: &mut v8::PinScope<'s, '_>,
         completion: ClipboardCompletion,
-    ) -> rquickjs::Result<()> {
+    ) -> JsResult<()> {
         if self.mode.get() != Mode::Mounted {
             return Ok(());
         }
         let Some((_, slot)) = self.clipboard.active.borrow_mut().remove(&completion.id) else {
             return Ok(());
         };
-        self.settle_slot_with(ctx, slot, |work, ctx, _| match completion.result {
-            ClipboardResult::Void => Ok(Settled::Resolve(Value::new_undefined(ctx.clone()))),
-            ClipboardResult::Text(Some(text)) => Ok(Settled::Resolve(
-                js_runtime::alloc_string(ctx, &text)?.into_value(),
-            )),
+        self.settle_slot_with(s, slot, |work, s, _| match completion.result {
+            ClipboardResult::Void => Ok(Settled::Resolve(v8::undefined(s).into())),
+            ClipboardResult::Text(Some(text)) => {
+                Ok(Settled::Resolve(alloc_string(s, &text)?.into()))
+            }
             ClipboardResult::Text(None) | ClipboardResult::Image(None) => {
-                Ok(Settled::Resolve(Value::new_null(ctx.clone())))
+                Ok(Settled::Resolve(v8::null(s).into()))
             }
             ClipboardResult::Files { paths, cut } => {
                 if paths.is_empty() {
-                    return Ok(Settled::Resolve(Value::new_null(ctx.clone())));
+                    return Ok(Settled::Resolve(v8::null(s).into()));
                 }
-                let entries = work.redeem_system_paths(ctx, &paths)?;
-                let value = Object::new(ctx.clone())?;
-                value.prop("action", data_property(if cut { "cut" } else { "copy" }))?;
-                value.prop("entries", data_property(entries))?;
-                Ok(Settled::Resolve(value.into_value()))
+                let entries = work.redeem_system_paths(s, &paths)?;
+                let value = v8::Object::new(s);
+                let action = alloc_string(s, if cut { "cut" } else { "copy" })?;
+                set_prop(s, value, "action", action.into())?;
+                set_prop(s, value, "entries", entries.into())?;
+                Ok(Settled::Resolve(value.into()))
             }
             ClipboardResult::Image(Some(bytes)) => {
                 if !(1..=MAX_DIRECT_IMAGE_BYTES as usize).contains(&bytes.len()) {
@@ -562,8 +540,8 @@ impl Work {
                         message: "session direct image budget exceeded".into(),
                     });
                 }
-                let handle = work.lease_encoded_image(ctx, ImagePool::Direct, bytes)?;
-                Ok(Settled::Resolve(handle.into_value()))
+                let handle = work.lease_encoded_image(s, ImagePool::Direct, bytes)?;
+                Ok(Settled::Resolve(handle.into()))
             }
             ClipboardResult::Err { code, message } => Ok(Settled::Reject { code, message }),
         })?;
@@ -571,29 +549,41 @@ impl Work {
     }
 }
 
-fn parse_write_options(
-    ctx: &Ctx<'_>,
-    options: Option<Value<'_>>,
-) -> rquickjs::Result<ClipboardWriteOptions> {
-    let Some(value) = options else {
-        return Ok(ClipboardWriteOptions::default());
-    };
-    if value.is_undefined() || value.is_null() {
+fn clipboard_image_bytes(
+    s: &mut v8::PinScope<'_, '_>,
+    view: v8::Local<'_, v8::Uint8Array>,
+) -> JsResult<Vec<u8>> {
+    let bytes = read_uint8_array(
+        s,
+        view,
+        MAX_DIRECT_IMAGE_BYTES as usize,
+        "clipboard image bytes",
+    )?;
+    if bytes.is_empty() {
+        return Err(throw_range_error(
+            s,
+            "clipboard image bytes must be between 1 byte and 8 MiB",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn parse_write_options<'s>(
+    s: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> JsResult<ClipboardWriteOptions> {
+    if value.is_null_or_undefined() {
         return Ok(ClipboardWriteOptions::default());
     }
-    let object = value
-        .into_object()
-        .ok_or_else(|| Exception::throw_type(ctx, "clipboard write options must be an object"))?;
-    let secret_val: Value = object.get("secret")?;
-    let secret = if secret_val.is_undefined() {
+    let object = v8::Local::<v8::Object>::try_from(value)
+        .map_err(|_| throw_type_error(s, "clipboard write options must be an object"))?;
+    let value = get_prop(s, object, "secret")?;
+    let secret = if value.is_undefined() {
         false
-    } else if let Some(b) = secret_val.as_bool() {
-        b
     } else {
-        return Err(Exception::throw_type(
-            ctx,
-            "clipboard write options.secret must be a boolean",
-        ));
+        v8::Local::<v8::Boolean>::try_from(value)
+            .map(|flag| flag.is_true())
+            .map_err(|_| throw_type_error(s, "clipboard write options.secret must be a boolean"))?
     };
     Ok(if secret {
         ClipboardWriteOptions::SECRET

@@ -9,21 +9,25 @@ use super::common::{BridgeFixture, device_rect};
 #[test]
 fn window_rect_scales_snapshots_and_rejects_nonfinite_values() {
     let mut fx = BridgeFixture::new(71, 100);
-    fx.script(r#"
+    fx.script(
+        r#"
         const a = __zgui.createElement('box');
         __zgui.insertNode(root, a, null);
         if (__zgui.getWindowRect(a) !== null) throw Error('unanswered layout read is not null');
         'mounted'
-    "#);
+    "#,
+    );
     let a = fx.child(0);
     fx.host.set_scale(1.75);
-    fx.host.set_border_box(a, device_rect(87.5, -17.5, 350.0, 70.0));
+    fx.host
+        .set_border_box(a, device_rect(87.5, -17.5, 350.0, 70.0));
     fx.script(r#"
         globalThis.saved = __zgui.getWindowRect(a);
         if (saved.x !== 50 || saved.y !== -10 || saved.width !== 200 || saved.height !== 40) throw Error('wrong rect');
         'scaled'
     "#);
-    fx.host.set_border_box(a, device_rect(175.0, 0.0, 175.0, 35.0));
+    fx.host
+        .set_border_box(a, device_rect(175.0, 0.0, 175.0, 35.0));
     fx.script(r#"
         const rect = __zgui.getWindowRect(a);
         if (rect.x !== 100 || rect.width !== 100 || saved.x !== 50) throw Error('not an owned snapshot');
@@ -71,7 +75,9 @@ fn precedes_is_animating_text_queries_and_focus_reveal_reflect_live_host_state()
         'moved'
     "#);
     fx.host.set_tree_order(vec![fx.root, b, c, a]);
-    fx.script("if (!__zgui.precedes(c, a) || __zgui.precedes(a, b)) throw Error('reordered'); 'ok'");
+    fx.script(
+        "if (!__zgui.precedes(c, a) || __zgui.precedes(a, b)) throw Error('reordered'); 'ok'",
+    );
 
     // isAnimating reflects live running counts.
     fx.host.set_running_animations(a, 2);
@@ -86,7 +92,10 @@ fn precedes_is_animating_text_queries_and_focus_reveal_reflect_live_host_state()
     assert_eq!(fx.host.focused().get_untracked(), Some(a));
     assert!(fx.host.scroll_commands().is_empty());
     fx.script("__zgui.focus(a, true); 'revealed'");
-    assert_eq!(fx.host.scroll_commands(), [(a, ScrollTarget::IntoView, ScrollBehavior::Instant)]);
+    assert_eq!(
+        fx.host.scroll_commands(),
+        [(a, ScrollTarget::IntoView, ScrollBehavior::Instant)]
+    );
 
     // text queries return owned Unicode snapshots and observe native edits.
     fx.script(r#"
@@ -103,14 +112,17 @@ fn precedes_is_animating_text_queries_and_focus_reveal_reflect_live_host_state()
     "#);
     let first = fx.backend.children(a)[0];
     fx.dom.set_text(first, "Native change");
-    fx.script("if (__zgui.getTextContent(a) !== 'Native change') throw Error('cached JS text'); 'native'");
+    fx.script(
+        "if (__zgui.getTextContent(a) !== 'Native change') throw Error('cached JS text'); 'native'",
+    );
     fx.bridge.dispose();
 }
 
 #[test]
 fn background_blur_capability_seeds_notifies_unsubscribes_and_disposes_cleanly() {
     let mut fx = BridgeFixture::new(78, 32);
-    fx.bridge.seed_background_blur_mode(BackgroundBlurMode::Region);
+    fx.bridge
+        .seed_background_blur_mode(BackgroundBlurMode::Region);
     fx.script(r#"
         if (__zgui.getBackgroundBlurSupported() !== true) throw Error('expected seeded true');
         globalThis.__blurEvents = [];
@@ -123,22 +135,33 @@ fn background_blur_capability_seeds_notifies_unsubscribes_and_disposes_cleanly()
     // Unchanged mode skips dispatch; transitions notify subscribers.
     fx.bridge
         .run_turn(fx.engine.turn(), |_, js| {
-            js.with_context(|ctx| fx.bridge.dispatch_background_blur_mode(&ctx, BackgroundBlurMode::Region))
+            js.with_context(|ctx| {
+                fx.bridge
+                    .dispatch_background_blur_mode(ctx, BackgroundBlurMode::Region)
+            })
         })
         .unwrap();
-    fx.bridge.seed_background_blur_mode(BackgroundBlurMode::None);
+    fx.bridge
+        .seed_background_blur_mode(BackgroundBlurMode::None);
     fx.bridge
         .run_turn(fx.engine.turn(), |_, js| {
-            js.with_context(|ctx| fx.bridge.dispatch_background_blur_mode(&ctx, BackgroundBlurMode::Region))
+            js.with_context(|ctx| {
+                fx.bridge
+                    .dispatch_background_blur_mode(ctx, BackgroundBlurMode::Region)
+            })
         })
         .unwrap();
 
     fx.script("__unsub1(); 'unsub'");
     assert_eq!(fx.bridge.background_blur_subscriber_count(), 1);
-    fx.bridge.seed_background_blur_mode(BackgroundBlurMode::Shape);
+    fx.bridge
+        .seed_background_blur_mode(BackgroundBlurMode::Shape);
     fx.bridge
         .run_turn(fx.engine.turn(), |_, js| {
-            js.with_context(|ctx| fx.bridge.dispatch_background_blur_mode(&ctx, BackgroundBlurMode::None))
+            js.with_context(|ctx| {
+                fx.bridge
+                    .dispatch_background_blur_mode(ctx, BackgroundBlurMode::None)
+            })
         })
         .unwrap();
 

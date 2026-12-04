@@ -2,7 +2,8 @@
 //! `onDragLeave`, `onDrop`) owned by [`UiBridge`].
 use std::collections::HashMap;
 
-use rquickjs::{Ctx, Exception, Function, Persistent, Value};
+use crate::js::{Function, Global, L, S, Value};
+use js_runtime::{JsResult, v8, v8_helpers::throw_type_error};
 use zgui::view::NodeId;
 
 use crate::registry::Handle;
@@ -42,27 +43,26 @@ impl DndEventKind {
 }
 
 /// Persistent DnD callbacks keyed by `(NodeId, DndEventKind)` and indexed by owner token.
-/// Drop before dropping the owning QuickJS runtime.
 #[derive(Default)]
 pub(crate) struct DndListeners {
-    by_node: HashMap<(NodeId, DndEventKind), Persistent<Function<'static>>>,
+    by_node: HashMap<(NodeId, DndEventKind), Global<v8::Function>>,
     by_owner: HashMap<u64, (NodeId, u8)>,
 }
 
 impl DndListeners {
     pub(crate) fn set<'js>(
         &mut self,
-        ctx: &Ctx<'js>,
+        ctx: &mut S<'js, '_>,
         owner: Handle,
         native: NodeId,
         kind: DndEventKind,
         value: Value<'js>,
-    ) -> rquickjs::Result<()> {
+    ) -> JsResult<()> {
         let callback = if value.is_null() || value.is_undefined() {
             None
         } else {
-            Some(value.into_function().ok_or_else(|| {
-                Exception::throw_type(
+            Some(Function::try_from(value).map_err(|_| {
+                throw_type_error(
                     ctx,
                     "native DnD event properties accept only Function, null, or undefined",
                 )
@@ -79,7 +79,7 @@ impl DndListeners {
                 if let Some(cb) = callback {
                     debug_assert_eq!(prev_native, native);
                     *entry.get_mut() = (native, mask | bit);
-                    self.by_node.insert((native, kind), Persistent::save(ctx, cb));
+                    self.by_node.insert((native, kind), Global::new(ctx, cb));
                 } else {
                     let next_mask = mask & !bit;
                     if next_mask == 0 {
@@ -92,15 +92,22 @@ impl DndListeners {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 if let Some(cb) = callback {
                     entry.insert((native, bit));
-                    self.by_node.insert((native, kind), Persistent::save(ctx, cb));
+                    self.by_node.insert((native, kind), Global::new(ctx, cb));
                 }
             }
         }
         Ok(())
     }
 
-    pub(crate) fn callback(&self, native: NodeId, kind: DndEventKind) -> Option<Persistent<Function<'static>>> {
-        self.by_node.get(&(native, kind)).cloned()
+    pub(crate) fn callback<'js>(
+        &self,
+        ctx: &mut S<'js, '_>,
+        native: NodeId,
+        kind: DndEventKind,
+    ) -> Option<Function<'js>> {
+        self.by_node
+            .get(&(native, kind))
+            .map(|callback| L::new(ctx, callback))
     }
 
     pub(crate) fn remove_owner(&mut self, token: u64) {

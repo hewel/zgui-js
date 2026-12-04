@@ -80,21 +80,31 @@ impl fmt::Display for BridgeError {
             Self::WrongDocument => f.write_str("node belongs to another native document"),
             Self::StaleHandle => f.write_str("native node handle is stale"),
             Self::Disposed => f.write_str("node registry has been disposed"),
-            Self::TurnNotActive => f.write_str("native mutation requires an active structural turn"),
+            Self::TurnNotActive => {
+                f.write_str("native mutation requires an active structural turn")
+            }
             Self::UnsupportedTag(tag) => write!(f, "unsupported native element: {tag}"),
             Self::NodeLimit => f.write_str("native node allocation limit reached"),
-            Self::RootBoundary => f.write_str("the host-owned root cannot be detached or reparented"),
+            Self::RootBoundary => {
+                f.write_str("the host-owned root cannot be detached or reparented")
+            }
             Self::NotText => f.write_str("node is not a text node"),
             Self::TextParent => f.write_str("text nodes cannot contain children"),
-            Self::EditableParent => f.write_str("editable controls cannot contain reconciled children"),
-            Self::NotEditable => f.write_str("value, defaultValue, and readOnly require a field or editor"),
+            Self::EditableParent => {
+                f.write_str("editable controls cannot contain reconciled children")
+            }
+            Self::NotEditable => {
+                f.write_str("value, defaultValue, and readOnly require a field or editor")
+            }
             Self::NotField => f.write_str("secure requires a field"),
             Self::NotImage => f.write_str("src requires an image element"),
             Self::ImageParent => f.write_str("image elements cannot contain reconciled children"),
             Self::NotVector => f.write_str("drawing properties require a vector element"),
             Self::VectorParent => f.write_str("vector elements cannot contain reconciled children"),
             Self::WrongParent => f.write_str("node is not a child of the supplied parent"),
-            Self::InvalidAnchor => f.write_str("insertion anchor is not a child of the supplied parent"),
+            Self::InvalidAnchor => {
+                f.write_str("insertion anchor is not a child of the supplied parent")
+            }
             Self::Cycle => f.write_str("insertion would create a topology cycle"),
         }
     }
@@ -173,8 +183,14 @@ impl Kind {
             Self::Root => "root",
             Self::Field | Self::Editor | Self::Image | Self::Vector | Self::Text => self.tag(),
             Self::Portal => "portal",
-            Self::Box | Self::Row | Self::Column | Self::Stack | Self::TextElement
-            | Self::Label | Self::Scroll | Self::Control => "element",
+            Self::Box
+            | Self::Row
+            | Self::Column
+            | Self::Stack
+            | Self::TextElement
+            | Self::Label
+            | Self::Scroll
+            | Self::Control => "element",
         }
     }
 }
@@ -318,7 +334,11 @@ impl NodeRegistry {
     /// omitted by the limit. Native IDs remain valid only while their nodes live.
     /// This does not mutate the tree or enter JavaScript.
     pub fn snapshot(&self, max_nodes: usize) -> Snapshot {
-        let mut snapshot = Snapshot { nodes: Vec::new(), truncated: false, metadata_revision: self.metadata_revision };
+        let mut snapshot = Snapshot {
+            nodes: Vec::new(),
+            truncated: false,
+            metadata_revision: self.metadata_revision,
+        };
         if self.disposed {
             return snapshot;
         }
@@ -359,20 +379,32 @@ impl NodeRegistry {
     }
 
     /// Revision of project-owned metadata, independent of native DOM/layout state.
-    pub fn metadata_revision(&self) -> u64 { self.metadata_revision }
+    pub fn metadata_revision(&self) -> u64 {
+        self.metadata_revision
+    }
 
     /// Diagnostic metadata follows handle lifetime; it is not a native attribute.
-    pub fn set_test_id(&mut self, handle: Handle, value: Option<String>) -> Result<(), BridgeError> {
+    pub fn set_test_id(
+        &mut self,
+        handle: Handle,
+        value: Option<String>,
+    ) -> Result<(), BridgeError> {
         self.check_turn()?;
         if self.validate(handle)?.test_id != value {
-            self.records.get_mut(&handle.token).expect("validated record").test_id = value;
+            self.records
+                .get_mut(&handle.token)
+                .expect("validated record")
+                .test_id = value;
             self.metadata_revision += 1;
         }
         Ok(())
     }
 
     pub(crate) fn enable_large_children_warnings(&mut self) {
-        assert!(self.live_count() == 0, "enable child diagnostics before creating bridge nodes");
+        assert!(
+            self.live_count() == 0,
+            "enable child diagnostics before creating bridge nodes"
+        );
         self.large_children = Some(Box::default());
     }
 
@@ -398,7 +430,12 @@ impl NodeRegistry {
         // A subtree can be built detached and attached later without another
         // insertion at the large parent. Only inspect threshold candidates.
         let watch = self.large_children.as_ref()?;
-        let parent = watch.parents.iter().copied().filter(|&token| self.attached(token)).min()?;
+        let parent = watch
+            .parents
+            .iter()
+            .copied()
+            .filter(|&token| self.attached(token))
+            .min()?;
         let record = &self.records[&parent];
         let sources = &mut self.large_children.as_mut()?.sources;
         let source = sources.remove(&parent).or_else(|| {
@@ -418,7 +455,9 @@ impl NodeRegistry {
         })
     }
 
-    pub(crate) fn dom_handle(&self) -> DomHandle { self.dom.clone() }
+    pub(crate) fn dom_handle(&self) -> DomHandle {
+        self.dom.clone()
+    }
 
     pub(crate) fn stylesheet_prefix(&self) -> String {
         format!("zgui-js-{}-{}-", self.root.session, self.root.generation)
@@ -426,7 +465,9 @@ impl NodeRegistry {
 
     /// Editor-owned descendants retarget to the nearest public control wrapper.
     pub(crate) fn event_handle(&self, mut native: NodeId) -> Option<Handle> {
-        if self.disposed || native.document() != self.root.document { return None; }
+        if self.disposed || native.document() != self.root.document {
+            return None;
+        }
         loop {
             if let Some(&token) = self.native_tokens.get(&native) {
                 let handle = self.handle(token);
@@ -438,7 +479,9 @@ impl NodeRegistry {
 
     /// Exact reverse lookup for a live native node owned by this bridge's mount region.
     pub(crate) fn handle_for_native(&self, native: NodeId) -> Option<Handle> {
-        if self.disposed || native.document() != self.root.document { return None; }
+        if self.disposed || native.document() != self.root.document {
+            return None;
+        }
         let &token = self.native_tokens.get(&native)?;
         let handle = self.handle(token);
         self.validate(handle).ok().map(|_| handle)
@@ -572,7 +615,8 @@ impl NodeRegistry {
         let marker = self.dom.create_marker();
         let handle = self.register(native, Kind::Portal);
         self.records.get_mut(&handle.token).unwrap().portal_count = 1;
-        self.portals.insert(handle.token, PortalRecord { marker, layer });
+        self.portals
+            .insert(handle.token, PortalRecord { marker, layer });
         Ok(handle)
     }
 
@@ -607,18 +651,27 @@ impl NodeRegistry {
     }
 
     pub(crate) fn require_field(&self, node: Handle) -> Result<(), BridgeError> {
-        if self.validate(node)?.kind == Kind::Field { Ok(()) }
-        else { Err(BridgeError::NotField) }
+        if self.validate(node)?.kind == Kind::Field {
+            Ok(())
+        } else {
+            Err(BridgeError::NotField)
+        }
     }
 
     pub(crate) fn require_image(&self, node: Handle) -> Result<(), BridgeError> {
-        if self.validate(node)?.kind == Kind::Image { Ok(()) }
-        else { Err(BridgeError::NotImage) }
+        if self.validate(node)?.kind == Kind::Image {
+            Ok(())
+        } else {
+            Err(BridgeError::NotImage)
+        }
     }
 
     pub(crate) fn require_vector(&self, node: Handle) -> Result<(), BridgeError> {
-        if self.validate(node)?.kind == Kind::Vector { Ok(()) }
-        else { Err(BridgeError::NotVector) }
+        if self.validate(node)?.kind == Kind::Vector {
+            Ok(())
+        } else {
+            Err(BridgeError::NotVector)
+        }
     }
 
     pub fn insert(
@@ -627,7 +680,8 @@ impl NodeRegistry {
         node: Handle,
         anchor: Option<Handle>,
     ) -> Result<(), BridgeError> {
-        self.insert_tracking_attachments(parent, node, anchor).map(|_| ())
+        self.insert_tracking_attachments(parent, node, anchor)
+            .map(|_| ())
     }
 
     pub(crate) fn insert_tracking_attachments(
@@ -708,7 +762,13 @@ impl NodeRegistry {
         self.unlink(node.token);
         let previous = anchor
             .and_then(|handle| self.records[&handle.token].previous)
-            .or_else(|| if anchor.is_none() { self.records[&parent.token].last } else { None });
+            .or_else(|| {
+                if anchor.is_none() {
+                    self.records[&parent.token].last
+                } else {
+                    None
+                }
+            });
         if let Some(previous) = previous {
             self.records.get_mut(&previous).unwrap().next = Some(node.token);
         } else {
@@ -915,12 +975,36 @@ impl NodeRegistry {
         let mut invalidated = Vec::new();
         for index in 0..self.pending.len() {
             let token = self.pending[index];
-            if self.records.get(&token).is_some_and(|record| record.pending_detach && record.parent.is_none()) {
+            if self
+                .records
+                .get(&token)
+                .is_some_and(|record| record.pending_detach && record.parent.is_none())
+            {
                 self.invalidate_tree(token, &mut invalidated);
             }
         }
         self.pending.clear();
         self.retire_portal_parking();
+        invalidated
+    }
+
+    /// Reclaims a detached allocation that was never published to JavaScript.
+    pub(crate) fn discard_unpublished(&mut self, root: Handle) -> Vec<Handle> {
+        let Some(record) = self.records.get(&root.token) else {
+            return Vec::new();
+        };
+        if root.token == self.root.token || record.parent.is_some() {
+            return Vec::new();
+        }
+        let native = record.native;
+        let mount = self.records[&self.root.token].native;
+        if self.dom.is_live(native) && self.dom.is_live(mount) {
+            // Detaching a never-linked node alone won't schedule native frame collection.
+            self.dom.insert(mount, native, None);
+            self.dom.detach(native);
+        }
+        let mut invalidated = Vec::new();
+        self.invalidate_tree(root.token, &mut invalidated);
         invalidated
     }
 
@@ -959,7 +1043,8 @@ impl NodeRegistry {
             self.dom.detach(self.records[&token].native);
         }
         if let Some(parking) = self.portal_parking.take()
-            && self.dom.is_live(parking) && self.dom.is_live(root_native)
+            && self.dom.is_live(parking)
+            && self.dom.is_live(root_native)
         {
             self.dom.insert(root_native, parking, None);
             self.dom.detach(parking);
@@ -967,7 +1052,11 @@ impl NodeRegistry {
         if let Some(cleanup) = cleanup {
             self.dom.detach(cleanup);
         }
-        let handles = self.records.keys().map(|&token| self.handle(token)).collect();
+        let handles = self
+            .records
+            .keys()
+            .map(|&token| self.handle(token))
+            .collect();
         self.records.clear();
         self.native_tokens.clear();
         self.portals.clear();
@@ -1000,7 +1089,10 @@ impl NodeRegistry {
         if self.disposed {
             return Err(BridgeError::Disposed);
         }
-        let record = self.records.get(&handle.token).ok_or(BridgeError::StaleHandle)?;
+        let record = self
+            .records
+            .get(&handle.token)
+            .ok_or(BridgeError::StaleHandle)?;
         if record.native.document() != handle.document || !self.dom.is_live(record.native) {
             return Err(BridgeError::StaleHandle);
         }
@@ -1008,11 +1100,13 @@ impl NodeRegistry {
     }
 
     fn related(&self, token: Option<u64>) -> Result<Option<Handle>, BridgeError> {
-        token.map(|token| {
-            let handle = self.handle(token);
-            self.validate(handle)?;
-            Ok(handle)
-        }).transpose()
+        token
+            .map(|token| {
+                let handle = self.handle(token);
+                self.validate(handle)?;
+                Ok(handle)
+            })
+            .transpose()
     }
 
     fn check_turn(&self) -> Result<(), BridgeError> {
@@ -1070,39 +1164,59 @@ impl NodeRegistry {
     }
 
     fn placement_native(&self, token: u64) -> NodeId {
-        self.portals.get(&token).map_or(self.records[&token].native, |portal| portal.marker)
+        self.portals
+            .get(&token)
+            .map_or(self.records[&token].native, |portal| portal.marker)
     }
 
     pub(crate) fn attached(&self, token: u64) -> bool {
         let mut current = Some(token);
         while let Some(token) = current {
-            if token == 0 { return true; }
+            if token == 0 {
+                return true;
+            }
             current = self.records[&token].parent;
         }
         false
     }
 
     fn sync_single_portal(&self, token: u64, attached: bool, moved: bool) {
-        let Some(portal) = self.portals.get(&token) else { return; };
+        let Some(portal) = self.portals.get(&token) else {
+            return;
+        };
         let native = self.records[&token].native;
-        if !self.dom.is_live(native) { return; }
+        if !self.dom.is_live(native) {
+            return;
+        }
         let parking = self.portal_parking.expect("portals have a parking root");
         let root = self.records[&0].native;
-        let parent = if attached { self.dom.overlay_root(root, portal.layer) } else { parking };
+        let parent = if attached {
+            self.dom.overlay_root(root, portal.layer)
+        } else {
+            parking
+        };
         if self.dom.parent(native) != Some(parent) || (attached && moved) {
             self.dom.insert(parent, native, None);
         }
     }
 
     fn sync_portals(&self, moved: Option<u64>) {
-        if self.portals.is_empty() { return; }
+        if self.portals.is_empty() {
+            return;
+        }
         let parking = self.portal_parking.expect("portals have a parking root");
         let root = self.records[&0].native;
         for (&token, portal) in &self.portals {
             let native = self.records[&token].native;
-            if !self.dom.is_live(native) { continue; }
+            if !self.dom.is_live(native) {
+                continue;
+            }
             let attached = self.attached(token);
-            let parent = if attached { self.dom.overlay_root(root, portal.layer) } else { parking };
+            let parent = if attached {
+                self.dom.overlay_root(root, portal.layer)
+            } else {
+                parking
+            };
             if self.dom.parent(native) != Some(parent) || (attached && moved == Some(token)) {
                 self.dom.insert(parent, native, None);
             }
@@ -1110,7 +1224,9 @@ impl NodeRegistry {
     }
 
     fn retire_portal_parking(&mut self) {
-        if !self.portals.is_empty() { return; }
+        if !self.portals.is_empty() {
+            return;
+        }
         if let Some(parking) = self.portal_parking.take() {
             let root = self.records[&0].native;
             if self.dom.is_live(parking) && self.dom.is_live(root) {

@@ -24,7 +24,8 @@ fn scroll_leases_nest_bound_stop_fault_and_follow_node_removal() {
     fx.engine.evaluate_script("{ let ok=false; try{__zgui.lockScroll(root);}catch(e){ok=e instanceof TypeError;} if(!ok) throw Error('outside'); } 'ok'").unwrap();
     assert!(!fx.host.scrolling_frozen());
 
-    fx.script(r#"
+    fx.script(
+        r#"
         const a = __zgui.createElement('box');
         const b = __zgui.createElement('box');
         __zgui.insertNode(root, a, null);
@@ -32,7 +33,8 @@ fn scroll_leases_nest_bound_stop_fault_and_follow_node_removal() {
         globalThis.outer = __zgui.lockScroll(a);
         globalThis.inner = __zgui.lockScroll(b);
         'mounted'
-    "#);
+    "#,
+    );
     assert_eq!(fx.bridge.scroll_lock_count(), 2);
     assert!(fx.host.scrolling_frozen());
     fx.script("inner(); inner(); 'released'");
@@ -52,22 +54,31 @@ fn scroll_leases_nest_bound_stop_fault_and_follow_node_removal() {
 
     // Limit enforcement & slot reuse.
     let mut bounded = BridgeFixture::new(86, 2);
-    bounded.script(r#"
+    bounded.script(
+        r#"
         globalThis.first = __zgui.lockScroll(root);
         globalThis.second = __zgui.lockScroll(root);
         let ok = false;
         try { __zgui.lockScroll(root); } catch (e) { ok = e instanceof RangeError; }
         if (!ok) throw Error('exceeded limit');
         first(); globalThis.third = __zgui.lockScroll(root); first(); 'reused'
-    "#);
+    "#,
+    );
     assert_eq!(bounded.bridge.scroll_lock_count(), 2);
     bounded.bridge.dispose();
     assert!(!bounded.host.scrolling_frozen());
-    bounded.engine.evaluate_script("second(); third(); 'post-dispose'").unwrap();
+    bounded
+        .engine
+        .evaluate_script("second(); third(); 'post-dispose'")
+        .unwrap();
 
     // Faulted turn & implicit drop both unfreeze the host.
     let mut faulted = BridgeFixture::new(88, 100);
-    assert!(faulted.try_script("__zgui.lockScroll(root); throw Error('abort');").is_err());
+    assert!(
+        faulted
+            .try_script("__zgui.lockScroll(root); throw Error('abort');")
+            .is_err()
+    );
     assert_eq!(faulted.bridge.scroll_lock_count(), 0);
     assert!(!faulted.host.scrolling_frozen());
     let host = {
@@ -85,28 +96,73 @@ fn scroll_leases_share_a_window_across_sessions_and_isolate_distinct_windows() {
     let doc = Rc::new(RefCell::new(Document::new()));
     let backend = Rc::new(DocumentDom::new(doc.clone()));
     let host = Rc::new(StubHost::default());
-    let mut second = BridgeFixture::on(doc.clone(), backend.clone(), host.clone(), 93, 1, 100, BridgeOptions::default());
-    let mut first = BridgeFixture::on(doc.clone(), backend.clone(), host.clone(), 94, 1, 100, BridgeOptions::default());
+    let mut second = BridgeFixture::on(
+        doc.clone(),
+        backend.clone(),
+        host.clone(),
+        93,
+        1,
+        100,
+        BridgeOptions::default(),
+    );
+    let mut first = BridgeFixture::on(
+        doc.clone(),
+        backend.clone(),
+        host.clone(),
+        94,
+        1,
+        100,
+        BridgeOptions::default(),
+    );
     second.script(LEASE);
     first.script(LEASE);
     assert!(host.scrolling_frozen());
 
     first.script("__zgui.removeNode(root, a); 'removed'");
-    assert_eq!((first.bridge.scroll_lock_count(), second.bridge.scroll_lock_count()), (0, 1));
+    assert_eq!(
+        (
+            first.bridge.scroll_lock_count(),
+            second.bridge.scroll_lock_count()
+        ),
+        (0, 1)
+    );
     assert!(host.scrolling_frozen(), "peer lease keeps window frozen");
 
     first.script("globalThis.finalHold = __zgui.lockScroll(root); 'held'");
     first.bridge.dispose();
-    assert!(host.scrolling_frozen(), "disposing one owner preserves peer hold");
+    assert!(
+        host.scrolling_frozen(),
+        "disposing one owner preserves peer hold"
+    );
     second.bridge.dispose();
     assert!(!host.scrolling_frozen());
 
     // Faulted peer does not disturb active peer.
-    let mut peer = BridgeFixture::on(doc.clone(), backend.clone(), host.clone(), 95, 1, 100, BridgeOptions::default());
-    let mut faulted = BridgeFixture::on(doc, backend, host.clone(), 96, 1, 100, BridgeOptions::default());
+    let mut peer = BridgeFixture::on(
+        doc.clone(),
+        backend.clone(),
+        host.clone(),
+        95,
+        1,
+        100,
+        BridgeOptions::default(),
+    );
+    let mut faulted = BridgeFixture::on(
+        doc,
+        backend,
+        host.clone(),
+        96,
+        1,
+        100,
+        BridgeOptions::default(),
+    );
     peer.script(LEASE);
     faulted.script(LEASE);
-    assert!(faulted.try_script("__zgui.lockScroll(root); throw Error('abort');").is_err());
+    assert!(
+        faulted
+            .try_script("__zgui.lockScroll(root); throw Error('abort');")
+            .is_err()
+    );
     assert!(host.scrolling_frozen());
     peer.script("release(); 'released'");
     assert!(!host.scrolling_frozen());
@@ -125,7 +181,8 @@ fn scroll_leases_share_a_window_across_sessions_and_isolate_distinct_windows() {
 fn programmatic_scroll_converts_css_to_device_px_and_validates_arguments() {
     let mut fx = BridgeFixture::new(99, 100);
     fx.host.set_scale(2.0);
-    fx.script(r#"
+    fx.script(
+        r#"
         const scroller = __zgui.createElement('scroll');
         const child = __zgui.createElement('box');
         __zgui.insertNode(scroller, child, null);
@@ -133,7 +190,8 @@ fn programmatic_scroll_converts_css_to_device_px_and_validates_arguments() {
         globalThis.__scroller = scroller;
         globalThis.__child = child;
         'mounted'
-    "#);
+    "#,
+    );
     let scroller = fx.child(0);
     let child = fx.backend.children(scroller)[0];
     fx.host.set_scroll_position(
@@ -144,7 +202,8 @@ fn programmatic_scroll_converts_css_to_device_px_and_validates_arguments() {
             scrollport: Size::new(DevicePx(400.0), DevicePx(300.0)),
         },
     );
-    fx.script(r#"
+    fx.script(
+        r#"
         __zgui.scrollTo(__scroller, null, 120, 'instant');
         __zgui.scrollTo(__scroller, 25, 50, 'smooth');
         __zgui.scrollBy(__scroller, 10, -15, 'instant');
@@ -163,13 +222,26 @@ fn programmatic_scroll_converts_css_to_device_px_and_validates_arguments() {
             if (!threw) throw Error('expected invalid scroll call to throw');
         }
         'ok'
-    "#);
+    "#,
+    );
     assert_eq!(
         fx.host.scroll_commands(),
         vec![
-            (scroller, ScrollTarget::Offset(Point::new(DevicePx(30.0), DevicePx(240.0))), ScrollBehavior::Instant),
-            (scroller, ScrollTarget::Offset(Point::new(DevicePx(50.0), DevicePx(100.0))), ScrollBehavior::Smooth),
-            (scroller, ScrollTarget::By(Point::new(DevicePx(20.0), DevicePx(-30.0))), ScrollBehavior::Instant),
+            (
+                scroller,
+                ScrollTarget::Offset(Point::new(DevicePx(30.0), DevicePx(240.0))),
+                ScrollBehavior::Instant
+            ),
+            (
+                scroller,
+                ScrollTarget::Offset(Point::new(DevicePx(50.0), DevicePx(100.0))),
+                ScrollBehavior::Smooth
+            ),
+            (
+                scroller,
+                ScrollTarget::By(Point::new(DevicePx(20.0), DevicePx(-30.0))),
+                ScrollBehavior::Instant
+            ),
             (child, ScrollTarget::IntoView, ScrollBehavior::Instant),
             (child, ScrollTarget::IntoViewStart, ScrollBehavior::Smooth),
             (child, ScrollTarget::IntoViewCenter, ScrollBehavior::Instant),

@@ -7,13 +7,16 @@ use std::{
     sync::{Arc, Mutex, atomic::Ordering},
 };
 
-use rquickjs::{Array, Ctx, Exception, Object, Value, function::Func};
+use js_runtime::{
+    JsResult, v8,
+    v8_helpers::{alloc_string, throw_error, throw_range_error},
+};
 use zgui::app::{FontFamilyInfo, Fonts};
 
 use super::{
     Work,
     coordinator::{ClockTag, PromiseSlot, SlotSpec},
-    data_property, owner,
+    install_fn, owner, set_array_index, set_prop,
 };
 use crate::assets::AssetSource;
 
@@ -66,33 +69,29 @@ impl FontsState {
 }
 
 impl Work {
-    pub(super) fn install_fonts<'js>(
+    pub(super) fn install_fonts<'s>(
         self: &Rc<Self>,
-        services: &Object<'js>,
-    ) -> rquickjs::Result<()> {
+        s: &mut v8::PinScope<'s, '_>,
+        services: v8::Local<'s, v8::Object>,
+    ) -> JsResult<()> {
         let weak = Rc::downgrade(self);
-        services.prop(
-            "listFontFamilies",
-            data_property(Func::from(move |ctx: Ctx<'js>| {
-                let work = owner(&weak, &ctx)?;
-                work.start_list_font_families(&ctx)
-            })),
-        )?;
-        Ok(())
+        install_fn(s, services, "listFontFamilies", move |s, _| {
+            Ok(owner(&weak, s)?.start_list_font_families(s)?.into())
+        })
     }
 
-    fn start_list_font_families<'js>(
+    fn start_list_font_families<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-    ) -> rquickjs::Result<Object<'js>> {
-        self.require_creation(ctx)?;
+        s: &mut v8::PinScope<'s, '_>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        self.require_creation(s)?;
         if self.fonts.active.borrow().len() >= MAX_PENDING_FONT_REQUESTS {
-            return Err(Exception::throw_range(
-                ctx,
+            return Err(throw_range_error(
+                s,
                 "font enumeration request limit reached",
             ));
         }
-        let id = self.id(ctx)?;
+        let id = self.id(s)?;
         let clock = if self.fonts.live_async {
             ClockTag::WallClock
         } else {
@@ -110,7 +109,7 @@ impl Work {
             }
         });
         let (slot, cancelled, request) =
-            self.admit_slot_request(ctx, spec, "font enumeration request cancelled")?;
+            self.admit_slot_request(s, spec, "font enumeration request cancelled")?;
         self.fonts.active.borrow_mut().insert(id, slot);
 
         let fonts = self.fonts.fonts.clone();
@@ -136,10 +135,7 @@ impl Work {
                 .is_err()
             {
                 self.slots.drop_silently(slot, &self.images);
-                return Err(Exception::throw_internal(
-                    ctx,
-                    "failed to spawn font enumeration worker",
-                ));
+                return Err(throw_error(s, "failed to spawn font enumeration worker"));
             }
         } else {
             // Deterministic preview mode uses shipped in-memory fonts without spawning threads.
@@ -154,43 +150,47 @@ impl Work {
         Ok(request)
     }
 
-    pub(crate) fn settle_font_completion<'js>(
+    pub(crate) fn settle_font_completion<'s>(
         &self,
-        ctx: &Ctx<'js>,
+        s: &mut v8::PinScope<'s, '_>,
         completion: FontCompletion,
-    ) -> rquickjs::Result<()> {
+    ) -> JsResult<()> {
         let Some(slot) = self.fonts.active.borrow_mut().remove(&completion.id) else {
             return Ok(());
         };
-        self.resolve_slot_with(ctx, slot, |ctx| {
-            build_font_families(ctx, &completion.families)
+        self.resolve_slot_with(s, slot, |s| {
+            Ok(build_font_families(s, &completion.families)?.into())
         })?;
         Ok(())
     }
 }
 
-fn build_font_families<'js>(
-    ctx: &Ctx<'js>,
+fn build_font_families<'s>(
+    s: &mut v8::PinScope<'s, '_>,
     entries: &[FontFamilyInfo],
-) -> rquickjs::Result<Value<'js>> {
-    let families = Array::new(ctx.clone())?;
-    for (fam_idx, entry) in entries.iter().enumerate() {
-        let fam_idx = u32::try_from(fam_idx)
-            .map_err(|_| Exception::throw_range(ctx, "too many font families"))?;
-        let faces = Array::new(ctx.clone())?;
-        for (face_idx, face) in entry.faces.iter().enumerate() {
-            let face_idx = u32::try_from(face_idx)
-                .map_err(|_| Exception::throw_range(ctx, "too many font faces"))?;
-            let face_obj = Object::new(ctx.clone())?;
-            face_obj.prop("weight", data_property(f64::from(face.weight)))?;
-            face_obj.prop("style", data_property(face.style.as_css_str()))?;
-            face_obj.prop("stretch", data_property(f64::from(face.stretch)))?;
-            faces.as_object().prop(face_idx, data_property(face_obj))?;
+) -> JsResult<v8::Local<'s, v8::Array>> {
+    let len =
+        i32::try_from(entries.len()).map_err(|_| throw_range_error(s, "too many font families"))?;
+    let families = v8::Array::new(s, len);
+    for (fam_idx, entry) in (0..).zip(entries) {
+        let len = i32::try_from(entry.faces.len())
+            .map_err(|_| throw_range_error(s, "too many font faces"))?;
+        let faces = v8::Array::new(s, len);
+        for (face_idx, face) in (0..).zip(&entry.faces) {
+            let face_obj = v8::Object::new(s);
+            let weight = v8::Number::new(s, f64::from(face.weight));
+            let style = alloc_string(s, face.style.as_css_str())?;
+            let stretch = v8::Number::new(s, f64::from(face.stretch));
+            set_prop(s, face_obj, "weight", weight.into())?;
+            set_prop(s, face_obj, "style", style.into())?;
+            set_prop(s, face_obj, "stretch", stretch.into())?;
+            set_array_index(s, faces, face_idx, face_obj.into())?;
         }
-        let fam_obj = Object::new(ctx.clone())?;
-        fam_obj.prop("family", data_property(entry.family.as_str()))?;
-        fam_obj.prop("faces", data_property(faces))?;
-        families.as_object().prop(fam_idx, data_property(fam_obj))?;
+        let fam_obj = v8::Object::new(s);
+        let family = alloc_string(s, &entry.family)?;
+        set_prop(s, fam_obj, "family", family.into())?;
+        set_prop(s, fam_obj, "faces", faces.into())?;
+        set_array_index(s, families, fam_idx, fam_obj.into())?;
     }
-    Ok(families.into_value())
+    Ok(families)
 }

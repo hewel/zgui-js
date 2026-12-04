@@ -4,7 +4,7 @@ use crate::{
     test_package::Fixture,
     work::{Work, WorkSession},
 };
-use js_runtime::{JsRuntime, RuntimeLimits};
+use js_runtime::{JsRuntime, PendingException, RuntimeLimits, v8, v8_helpers::alloc_string};
 use std::{sync::Arc, time::Duration};
 use zgui::{
     platform::{SurfaceId, VirtualClock, WakeReason, Waker},
@@ -39,7 +39,10 @@ fn assets(latency: u32) -> Value {
 
 impl Harness {
     fn new(definition: FixtureDefinition) -> Self {
-        let package = Fixture::new("export const hostApiVersion = 1; export function mount() { return () => {}; }", "");
+        let package = Fixture::new(
+            "export const hostApiVersion = 1; export function mount() { return () => {}; }",
+            "",
+        );
         let clock = Arc::new(VirtualClock::new());
         let env = Environment::new(clock.clone(), Some(1000), 7);
         let runtime = FixtureRuntime::new(definition, env.clone());
@@ -47,33 +50,58 @@ impl Harness {
         let capabilities = Arc::new(pkg.manifest.capabilities.clone());
         let work = Work::new(
             WorkSession {
-                package: Some(pkg), capabilities, generation: 7, assets: AssetSource::Fixture(runtime.clone()),
-                fonts: zgui::app::Fonts::shipped_only(), offscreen_capture_supported: false,
-                resolved: Default::default(), launch: Default::default(),
+                package: Some(pkg),
+                capabilities,
+                generation: 7,
+                assets: AssetSource::Fixture(runtime.clone()),
+                fonts: zgui::app::Fonts::shipped_only(),
+                offscreen_capture_supported: false,
+                resolved: Default::default(),
+                launch: Default::default(),
             },
             HostHandle::from_rc(Rc::new(StubHost::default())),
             SurfaceId::new(7),
             Arc::new(NoWake),
         );
         let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
-        engine.with_context(|ctx| {
-            env.install(&ctx)?;
-            work.install(&ctx)?;
-            ctx.eval::<(), _>("globalThis.seen = []; globalThis.errors = [];")
-        }).unwrap();
+        engine
+            .with_context(|s| {
+                env.install(s)?;
+                work.install(s)
+            })
+            .unwrap();
+        engine
+            .evaluate_script("globalThis.seen = []; globalThis.errors = []; 'initialized'")
+            .unwrap();
         work.mounting();
         work.mounted();
-        Self { work, engine, runtime, clock, _package: package }
+        Self {
+            work,
+            engine,
+            runtime,
+            clock,
+            _package: package,
+        }
     }
 
     fn script(&mut self, source: &str) -> String {
-        self.engine.with_context(|ctx| ctx.eval::<rquickjs::Coerced<String>, _>(source)).unwrap().0
+        self.engine
+            .with_context(|s| {
+                let source = alloc_string(s, source)?;
+                let script = v8::Script::compile(s, source, None).ok_or(PendingException)?;
+                let value = script.run(s).ok_or(PendingException)?;
+                let text = value.to_string(s).ok_or(PendingException)?;
+                Ok(text.to_rust_string_lossy(s))
+            })
+            .unwrap()
     }
 
     fn deliver(&mut self) {
         for _ in 0..512 {
             if let Some(completion) = self.work.next_completion() {
-                self.engine.with_context(|ctx| self.work.settle(&ctx, completion)).unwrap();
+                self.engine
+                    .with_context(|s| self.work.settle(s, completion))
+                    .unwrap();
             } else {
                 assert!(self.engine.pump_jobs().diagnostics.is_empty());
                 return;
@@ -85,18 +113,35 @@ impl Harness {
 }
 
 impl Drop for Harness {
-    fn drop(&mut self) { self.work.finish_stop(); }
+    fn drop(&mut self) {
+        self.work.finish_stop();
+    }
 }
 
 #[test]
 fn sticky_contract_failures_and_finalize_enforce_unacknowledged_errors() {
     for (services, source, expected) in [
-        (json!({}), "__zguiServices.readTextAsset('test.txt')", "E_FIXTURE_MISSING_SERVICE"),
-        (json!({"assets": assets(0)}), "__zguiServices.readTextAsset('../test.txt')", "E_FIXTURE_CONTRACT"),
-        (json!({"images": {"blobs": {}}}), "__zguiServices.registerImageAsset('test.txt')", "E_FIXTURE_CONTRACT"),
+        (
+            json!({}),
+            "__zguiServices.readTextAsset('test.txt')",
+            "E_FIXTURE_MISSING_SERVICE",
+        ),
+        (
+            json!({"assets": assets(0)}),
+            "__zguiServices.readTextAsset('../test.txt')",
+            "E_FIXTURE_CONTRACT",
+        ),
+        (
+            json!({"images": {"blobs": {}}}),
+            "__zguiServices.registerImageAsset('test.txt')",
+            "E_FIXTURE_CONTRACT",
+        ),
     ] {
         let mut h = Harness::new(definition(services, json!([])));
-        assert_eq!(h.script(&format!("try {{ {source}; 'ok' }} catch (e) {{ e.code }}")), expected);
+        assert_eq!(
+            h.script(&format!("try {{ {source}; 'ok' }} catch (e) {{ e.code }}")),
+            expected
+        );
         assert_eq!(h.work.contract_failure().unwrap().code, expected);
         assert_eq!(h.runtime.finalize().unwrap_err().code, expected);
         assert!(h.work.image_blobs().is_empty());
@@ -104,15 +149,30 @@ fn sticky_contract_failures_and_finalize_enforce_unacknowledged_errors() {
 
     // Injected errors fail finalize until explicitly acknowledged with matching error code.
     let mut h = Harness::new(definition(json!({"assets": assets(0)}), json!([])));
-    h.runtime.emit("assets.state", &json!({"assets":{"test.txt":{"error":{"code":"Io","message":"injected"}}}})).unwrap();
+    h.runtime
+        .emit(
+            "assets.state",
+            &json!({"assets":{"test.txt":{"error":{"code":"Io","message":"injected"}}}}),
+        )
+        .unwrap();
     h.script("__zguiServices.readTextAsset('test.txt').promise.catch(e => errors.push(e.code));");
     h.runtime.release_due().unwrap();
     h.deliver();
     assert_eq!(h.script("errors.join(',')"), "Io");
-    assert_eq!(h.runtime.finalize().unwrap_err().code, "E_FIXTURE_UNEXPECTED_ERROR");
-    h.runtime.assert_calls("assets", "readTextAsset", 1, None).unwrap();
-    assert!(h.runtime.finalize().is_err(), "count-only assertion must not acknowledge error");
-    h.runtime.assert_calls("assets", "readTextAsset", 1, Some("Io")).unwrap();
+    assert_eq!(
+        h.runtime.finalize().unwrap_err().code,
+        "E_FIXTURE_UNEXPECTED_ERROR"
+    );
+    h.runtime
+        .assert_calls("assets", "readTextAsset", 1, None)
+        .unwrap();
+    assert!(
+        h.runtime.finalize().is_err(),
+        "count-only assertion must not acknowledge error"
+    );
+    h.runtime
+        .assert_calls("assets", "readTextAsset", 1, Some("Io"))
+        .unwrap();
     h.runtime.finalize().unwrap();
 }
 
@@ -133,9 +193,14 @@ fn virtual_clock_cancellation_retires_pending_and_selected_requests() {
     h.runtime.release_due().unwrap();
     let selected = h.work.next_completion().unwrap();
     h.script("r2.cancel(); r2.cancel();");
-    h.engine.with_context(|ctx| h.work.settle(&ctx, selected)).unwrap();
+    h.engine
+        .with_context(|s| h.work.settle(s, selected))
+        .unwrap();
     h.deliver();
-    assert_eq!(h.script("seen.length + ':' + errors.join(',')"), "0:Cancelled,Cancelled");
+    assert_eq!(
+        h.script("seen.length + ':' + errors.join(',')"),
+        "0:Cancelled,Cancelled"
+    );
     assert_eq!(h.work.counts(), (0, 0, 0));
     h.runtime.finalize().unwrap();
 }
@@ -159,8 +224,14 @@ fn fixture_fs_merges_identical_seeds_accepts_top_level_grants_and_rejects_confli
         }),
         json!([]),
     );
-    let runtime = FixtureRuntime::new(merged, Environment::new(Arc::new(VirtualClock::new()), Some(0), 0));
-    assert!(runtime.contract_failure().is_none() && runtime.fs().is_dir_no_follow(Path::new("/sys-only")));
+    let runtime = FixtureRuntime::new(
+        merged,
+        Environment::new(Arc::new(VirtualClock::new()), Some(0), 0),
+    );
+    assert!(
+        runtime.contract_failure().is_none()
+            && runtime.fs().is_dir_no_follow(Path::new("/sys-only"))
+    );
     assert_eq!(runtime.fs().list_grants().len(), 2);
 
     for bad_services in [
@@ -172,7 +243,13 @@ fn fixture_fs_merges_identical_seeds_accepts_top_level_grants_and_rejects_confli
             "grants": [{ "token": "dup", "kind": "system-dir", "path": "/work", "mode": "read", "label": "work", "createdMs": 1 }]
         }),
     ] {
-        let def: FixtureDefinition = serde_json::from_value(json!({"schemaVersion": 1, "id": "conflict", "events": [], "services": bad_services})).unwrap();
-        assert!(def.validate().is_err(), "conflict should fail validation: {bad_services}");
+        let def: FixtureDefinition = serde_json::from_value(
+            json!({"schemaVersion": 1, "id": "conflict", "events": [], "services": bad_services}),
+        )
+        .unwrap();
+        assert!(
+            def.validate().is_err(),
+            "conflict should fail validation: {bad_services}"
+        );
     }
 }

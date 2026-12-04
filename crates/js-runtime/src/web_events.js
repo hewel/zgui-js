@@ -49,7 +49,7 @@ Object(function installEventGlobals(scheduleAbortTimeout) {
     return options;
   };
 
-  // Reuse QuickJS-NG's intrinsic DOMException if already installed; otherwise install a spec-aligned one.
+  // Reuse an intrinsic DOMException when present; otherwise install one.
   let DOMExceptionCtor =
     typeof globalThis.DOMException === "function" ? globalThis.DOMException : null;
   if (DOMExceptionCtor === null) {

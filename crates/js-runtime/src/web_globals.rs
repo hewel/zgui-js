@@ -1,15 +1,23 @@
-//! Web primitives in every QuickJS context, including compute workers.
+//! Web primitives in every V8 context, including compute workers.
 
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     rc::Rc,
 };
 
-use rquickjs::{
-    Array, Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, TypedArray, Value,
-    class::Trace, function::Opt,
+use crate::{
+    Brand, new_branded, read_brand,
+    v8_helpers::{
+        JsResult, PendingException, alloc_bytes, alloc_string, eval, fixed_buffer, new_closure,
+        set_prop, string_value, throw_error, throw_range_error, throw_type_error, with_uint8_array,
+    },
 };
 use url::{Url, form_urlencoded, quirks};
+use v8::{
+    Array, ArrayBufferView, Function, FunctionCallbackArguments, Local, Object, PinScope,
+    Uint8Array, Value,
+};
 
 /// Domain separation tag XORed with the run seed for deterministic virtual-time `crypto`.
 pub const CRYPTO_STREAM_TAG: u64 = 0x6372_7970_746f_5f76;
@@ -37,12 +45,9 @@ pub fn fill_splitmix64_bytes(state: &mut u64, dest: &mut [u8]) {
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 fn fill_os_random(mut dest: &mut [u8]) -> Result<(), String> {
-    unsafe extern "C" {
-        fn getrandom(buf: *mut core::ffi::c_void, buflen: usize, flags: u32) -> isize;
-    }
     while !dest.is_empty() {
         // SAFETY: `dest` is a valid mutable byte slice of length `dest.len()`.
-        let n = unsafe { getrandom(dest.as_mut_ptr().cast(), dest.len(), 0) };
+        let n = unsafe { libc::getrandom(dest.as_mut_ptr().cast(), dest.len(), 0) };
         if n > 0 {
             let written = usize::try_from(n).unwrap_or(0);
             if written == 0 || written > dest.len() {
@@ -67,7 +72,9 @@ fn fill_os_random(_dest: &mut [u8]) -> Result<(), String> {
     Err("OS CSPRNG is unsupported on this platform".into())
 }
 
+#[derive(Default)]
 enum CryptoSource {
+    #[default]
     OsCsprng,
     Deterministic(Rc<Cell<u64>>),
 }
@@ -86,34 +93,34 @@ impl CryptoSource {
     }
 }
 
-#[derive(JsLifetime)]
-struct CryptoState {
-    source: Rc<RefCell<CryptoSource>>,
-}
-
 type AbortTimeoutScheduler =
-    dyn for<'js> Fn(&Ctx<'js>, Function<'js>, f64) -> rquickjs::Result<()>;
+    dyn for<'s, 'i> Fn(&mut PinScope<'s, 'i>, Local<'s, Function>, f64) -> JsResult<()>;
 
-#[derive(JsLifetime)]
-struct AbortTimeoutState {
-    scheduler: Rc<RefCell<Option<Box<AbortTimeoutScheduler>>>>,
+#[derive(Default)]
+pub(crate) struct WebGlobalsSlot {
+    source: CryptoSource,
+    scheduler: Option<Rc<AbortTimeoutScheduler>>,
 }
 
-#[derive(Trace, JsLifetime)]
-#[rquickjs::class]
 struct NativeUrl {
-    #[qjs(skip_trace)]
     url: Url,
+    revision: u64,
 }
 
-#[derive(Trace, JsLifetime)]
-#[rquickjs::class]
+impl NativeUrl {
+    fn commit_query(&mut self, url: Url) -> u64 {
+        self.url = url;
+        // Keep every revision exactly representable as a JavaScript number.
+        self.revision = (self.revision + 1) & ((1 << 53) - 1);
+        self.revision
+    }
+}
+
 struct NativeTextDecoder {
     fatal: bool,
     ignore_bom: bool,
     seen_bom: bool,
     streaming: bool,
-    #[qjs(skip_trace)]
     pending: [u8; 3],
     pending_len: u8,
 }
@@ -262,10 +269,8 @@ const SEARCH: u8 = 9;
 const HASH: u8 = 10;
 const MAX_PARAM_PAIRS: u32 = 65_536;
 
-pub(super) fn install<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
-    // Each bootstrap script's completion value is its installer function.
-    let initialize: Function<'js> = ctx.eval(include_str!("web_url.js"))?;
-    let component = Object::new(ctx.clone())?;
+pub(crate) fn install(s: &mut PinScope<'_, '_>) -> JsResult<()> {
+    let component = Object::new(s);
     for (name, id) in [
         ("href", HREF),
         ("origin", ORIGIN),
@@ -279,112 +284,166 @@ pub(super) fn install<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<()> {
         ("search", SEARCH),
         ("hash", HASH),
     ] {
-        component.set(name, id)?;
+        let id = v8::Integer::new(s, i32::from(id));
+        set_prop(s, component, name, id.into())?;
     }
-    initialize.call::<_, ()>((
-        Function::new(ctx.clone(), parse_url)?,
-        Function::new(ctx.clone(), can_parse_url)?,
-        Function::new(ctx.clone(), get_url)?,
-        Function::new(ctx.clone(), set_url)?,
-        Function::new(ctx.clone(), parse_params)?,
-        Function::new(ctx.clone(), serialize_params)?,
-        component,
-    ))?;
-    let initialize: Function<'js> = ctx.eval(include_str!("web_text.js"))?;
-    initialize.call::<_, ()>((
-        Function::new(ctx.clone(), encode_utf8)?,
-        Function::new(ctx.clone(), create_decoder)?,
-        Function::new(ctx.clone(), decode_utf8)?,
-    ))?;
-
-    let timeout_scheduler: Rc<RefCell<Option<Box<AbortTimeoutScheduler>>>> =
-        Rc::new(RefCell::new(None));
-    let _ = ctx.store_userdata(AbortTimeoutState {
-        scheduler: Rc::clone(&timeout_scheduler),
-    });
-    let schedule_abort = Function::new(
-        ctx.clone(),
-        move |ctx: Ctx<'js>, callback: Function<'js>, ms: f64| -> rquickjs::Result<bool> {
-            let borrowed = timeout_scheduler.borrow();
-            let Some(scheduler) = borrowed.as_deref() else {
-                return Ok(false);
-            };
-            scheduler(&ctx, callback, ms)?;
-            Ok(true)
-        },
+    let parse_url_fn = binding(s, |s, args| parse_url(s, args, false))?;
+    let can_parse_url = binding(s, |s, args| parse_url(s, args, true))?;
+    let get_url = binding(s, get_url)?;
+    let set_url = binding(s, set_url)?;
+    let url_revision = binding(s, url_revision)?;
+    let url_query_pairs = binding(s, url_query_pairs)?;
+    let parse_params = binding(s, parse_params)?;
+    let serialize_params = binding(s, serialize_params)?;
+    let max_pairs = v8::Integer::new_from_unsigned(s, MAX_PARAM_PAIRS);
+    installer(
+        s,
+        include_str!("web_url.js"),
+        &[
+            parse_url_fn.into(),
+            can_parse_url.into(),
+            get_url.into(),
+            set_url.into(),
+            url_revision.into(),
+            url_query_pairs.into(),
+            parse_params.into(),
+            serialize_params.into(),
+            component.into(),
+            max_pairs.into(),
+        ],
     )?;
-    let initialize: Function<'js> = ctx.eval(include_str!("web_events.js"))?;
-    let dom_exception: Value<'js> = initialize.call((schedule_abort,))?;
 
-    let crypto_source = Rc::new(RefCell::new(CryptoSource::OsCsprng));
-    let _ = ctx.store_userdata(CryptoState {
-        source: Rc::clone(&crypto_source),
-    });
-    let fill_source = Rc::clone(&crypto_source);
-    let fill_fn = Function::new(
-        ctx.clone(),
-        move |ctx: Ctx<'js>, bytes: TypedArray<'js, u8>| -> rquickjs::Result<()> {
-            fill_random_bytes(&ctx, &fill_source, bytes)
-        },
-    )?;
-    let uuid_source = crypto_source;
-    let uuid_fn = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<String> {
-        generate_random_uuid(&ctx, &uuid_source)
+    let encode = binding(s, |s, args| {
+        let text = string_value(s, args.get(0))?;
+        Ok(alloc_bytes(s, text.as_bytes())?.into())
     })?;
-    let initialize: Function<'js> = ctx.eval(include_str!("web_crypto.js"))?;
-    initialize.call::<_, ()>((dom_exception, fill_fn, uuid_fn))?;
+    let decoder = binding(s, |s, args| {
+        let decoder = NativeTextDecoder::new(args.get(0).is_true(), args.get(1).is_true());
+        Ok(new_branded(s, Brand::TextDecoder, RefCell::new(decoder))?.into())
+    })?;
+    let decode = binding(s, decode_utf8)?;
+    installer(
+        s,
+        include_str!("web_text.js"),
+        &[encode.into(), decoder.into(), decode.into()],
+    )?;
+
+    let schedule = binding(s, |s, args| {
+        let scheduler = s
+            .get_slot::<WebGlobalsSlot>()
+            .and_then(|state| state.scheduler.clone());
+        let scheduled = if let Some(scheduler) = scheduler {
+            let callback = Local::<Function>::try_from(args.get(0))
+                .map_err(|_| throw_type_error(s, "expected an abort callback"))?;
+            let ms = args.get(1).number_value(s).ok_or(PendingException)?;
+            scheduler(s, callback, ms)?;
+            true
+        } else {
+            false
+        };
+        Ok(v8::Boolean::new(s, scheduled).into())
+    })?;
+    let dom_exception = installer(s, include_str!("web_events.js"), &[schedule.into()])?;
+
+    let fill = binding(s, fill_random_bytes)?;
+    let uuid = binding(s, |s, _| generate_random_uuid(s))?;
+    installer(
+        s,
+        include_str!("web_crypto.js"),
+        &[dom_exception, fill.into(), uuid.into()],
+    )?;
     Ok(())
+}
+
+pub(crate) fn installer<'s>(
+    s: &mut PinScope<'s, '_>,
+    text: &str,
+    arguments: &[Local<'s, Value>],
+) -> JsResult<Local<'s, Value>> {
+    let f = Local::<Function>::try_from(eval(s, text)?)
+        .map_err(|_| throw_error(s, "web installer is not a function"))?;
+    let receiver = v8::undefined(s);
+    f.call(s, receiver.into(), arguments)
+        .ok_or(PendingException)
+}
+
+pub(crate) fn binding<'s>(
+    s: &mut PinScope<'s, '_>,
+    f: impl for<'a, 'i> Fn(
+        &mut PinScope<'a, 'i>,
+        FunctionCallbackArguments<'a>,
+    ) -> JsResult<Local<'a, Value>>
+    + 'static,
+) -> JsResult<Local<'s, Function>> {
+    new_closure(s, move |s, args, mut rv| {
+        if let Ok(value) = f(s, args) {
+            rv.set(value);
+        }
+    })
 }
 
 /// Switches this context's `globalThis.crypto` byte source to a deterministic
 /// `splitmix64-v1` stream (used strictly in virtual-time preview and preflight).
-pub fn set_deterministic_crypto(ctx: &Ctx<'_>, state: Rc<Cell<u64>>) -> rquickjs::Result<()> {
-    let Some(crypto) = ctx.userdata::<CryptoState>() else {
-        return Err(Exception::throw_internal(
-            ctx,
-            "web globals crypto state is not initialized",
-        ));
+pub fn set_deterministic_crypto(s: &mut PinScope<'_, '_>, state: Rc<Cell<u64>>) -> JsResult<()> {
+    let Some(web) = s.get_slot_mut::<WebGlobalsSlot>() else {
+        return Err(throw_error(s, "web globals are not initialized"));
     };
-    *crypto.source.borrow_mut() = CryptoSource::Deterministic(state);
+    web.source = CryptoSource::Deterministic(state);
     Ok(())
 }
 
-#[allow(unsafe_code)]
-fn fill_random_bytes<'js>(
-    ctx: &Ctx<'js>,
-    source: &RefCell<CryptoSource>,
-    bytes: TypedArray<'js, u8>,
-) -> rquickjs::Result<()> {
-    let Some(mut raw) = bytes.as_raw() else {
-        return Err(Exception::throw_type(
-            ctx,
-            "crypto.getRandomValues cannot write to a detached ArrayBuffer",
-        ));
-    };
-    if raw.len() > MAX_RANDOM_BYTES {
-        return Err(Exception::throw_range(
-            ctx,
+fn fill_random_bytes<'s>(
+    s: &mut PinScope<'s, '_>,
+    args: FunctionCallbackArguments<'s>,
+) -> JsResult<Local<'s, Value>> {
+    let view = Local::<ArrayBufferView>::try_from(args.get(0))
+        .map_err(|_| throw_type_error(s, "expected a TypedArray view"))?;
+    let len = view.byte_length();
+    if len > MAX_RANDOM_BYTES {
+        return Err(throw_range_error(
+            s,
             "crypto.getRandomValues byteLength exceeds 65536 bytes",
         ));
     }
-    // SAFETY: `web_crypto.js` validates a fixed, non-shared, non-detached `ArrayBuffer`
-    // before invoking this helper, and no JS runs while `slice` is borrowed.
-    let slice = unsafe { raw.as_mut() };
-    source
-        .borrow()
-        .fill_bytes(slice)
-        .map_err(|msg| Exception::throw_internal(ctx, &msg))
+    let buffer = view.buffer(s).ok_or(PendingException)?;
+    if buffer.is_immutable() {
+        return Err(throw_type_error(
+            s,
+            "crypto.getRandomValues cannot write to an immutable ArrayBuffer",
+        ));
+    }
+    let store = fixed_buffer(s, buffer, "crypto.getRandomValues")?;
+    let start = view.byte_offset();
+    let source = &s
+        .get_slot::<WebGlobalsSlot>()
+        .expect("web globals installed")
+        .source;
+    // Chunk lengths are multiples of the PRNG word size except for the last piece.
+    let mut scratch = [0; 1024];
+    let result = store[start..start + len]
+        .chunks(scratch.len())
+        .try_for_each(|cells| {
+            let random = &mut scratch[..cells.len()];
+            source.fill_bytes(random)?;
+            for (cell, &byte) in cells.iter().zip(random.iter()) {
+                cell.set(byte);
+            }
+            Ok(())
+        });
+    result.map_err(|msg: String| throw_error(s, &msg))?;
+    Ok(v8::undefined(s).into())
 }
 
-fn generate_random_uuid(ctx: &Ctx<'_>, source: &RefCell<CryptoSource>) -> rquickjs::Result<String> {
+fn generate_random_uuid<'s>(s: &mut PinScope<'s, '_>) -> JsResult<Local<'s, Value>> {
     let mut bytes = [0u8; 16];
-    source
-        .borrow()
+    s.get_slot::<WebGlobalsSlot>()
+        .expect("web globals installed")
+        .source
         .fill_bytes(&mut bytes)
-        .map_err(|msg| Exception::throw_internal(ctx, &msg))?;
+        .map_err(|msg| throw_error(s, &msg))?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Ok(format_uuid_v4(&bytes))
+    Ok(alloc_string(s, &format_uuid_v4(&bytes))?.into())
 }
 
 fn format_uuid_v4(bytes: &[u8; 16]) -> String {
@@ -403,49 +462,48 @@ fn format_uuid_v4(bytes: &[u8; 16]) -> String {
     String::from_utf8(out.to_vec()).expect("hex ASCII UUID is valid UTF-8")
 }
 
-pub fn set_abort_timeout_scheduler<'js>(
-    ctx: &Ctx<'js>,
-    scheduler: impl for<'a> Fn(&Ctx<'a>, Function<'a>, f64) -> rquickjs::Result<()> + 'static,
-) -> rquickjs::Result<()> {
-    let Some(state) = ctx.userdata::<AbortTimeoutState>() else {
-        return Err(Exception::throw_internal(
-            ctx,
-            "web globals abort timeout state is not initialized",
-        ));
+/// Install the host timer integration used by `AbortSignal.timeout`.
+pub fn set_abort_timeout_scheduler(
+    s: &mut PinScope<'_, '_>,
+    scheduler: impl for<'a, 'i> Fn(&mut PinScope<'a, 'i>, Local<'a, Function>, f64) -> JsResult<()>
+    + 'static,
+) -> JsResult<()> {
+    let Some(web) = s.get_slot_mut::<WebGlobalsSlot>() else {
+        return Err(throw_error(s, "web globals are not initialized"));
     };
-    *state.scheduler.borrow_mut() = Some(Box::new(scheduler));
+    web.scheduler = Some(Rc::new(scheduler));
     Ok(())
 }
 
-fn encode_utf8(ctx: Ctx<'_>, input: String) -> rquickjs::Result<TypedArray<'_, u8>> {
-    crate::alloc_bytes(&ctx, input.as_bytes())
-}
-
-fn create_decoder(
-    ctx: Ctx<'_>,
-    fatal: bool,
-    ignore_bom: bool,
-) -> rquickjs::Result<Class<'_, NativeTextDecoder>> {
-    Class::instance(ctx, NativeTextDecoder::new(fatal, ignore_bom))
-}
-
-#[allow(unsafe_code)]
-fn decode_utf8<'js>(
-    ctx: Ctx<'js>,
-    decoder: Class<'js, NativeTextDecoder>,
-    bytes: TypedArray<'js, u8>,
-    stream: bool,
-) -> rquickjs::Result<rquickjs::String<'js>> {
-    let decoded = {
-        // SAFETY: No JavaScript or QuickJS API is invoked while `slice` borrows `bytes`,
-        // and `web_text.js` rejects resizable/growable backing buffers prior to entry.
-        let slice = unsafe { bytes.as_bytes() }.unwrap_or(&[]);
-        decoder.borrow_mut().decode_chunk(slice, stream)
+fn decode_utf8<'s>(
+    s: &mut PinScope<'s, '_>,
+    args: FunctionCallbackArguments<'s>,
+) -> JsResult<Local<'s, Value>> {
+    let decoder = read_brand::<RefCell<NativeTextDecoder>>(s, args.get(0), Brand::TextDecoder)?;
+    let view = Local::<Uint8Array>::try_from(args.get(1))
+        .map_err(|_| throw_type_error(s, "expected a Uint8Array"))?;
+    let stream = args.get(2).is_true();
+    let decoded = if view.has_buffer()
+        && let Some(store) = view.get_backing_store()
+        && store.is_shared()
+    {
+        if store.is_resizable_by_user_javascript() {
+            return Err(throw_type_error(s, "Expected a fixed-length buffer"));
+        }
+        // V8's CopyContents uses atomic reads for shared storage. Never borrow
+        // shared backing memory as a Rust slice while another agent can mutate it.
+        let mut bytes = vec![0; view.byte_length()];
+        if view.copy_contents(&mut bytes) != bytes.len() {
+            return Err(throw_type_error(s, "could not read TextDecoder input"));
+        }
+        decoder.borrow_mut().decode_chunk(&bytes, stream)
+    } else {
+        with_uint8_array(s, view, usize::MAX, "TextDecoder input", |bytes| {
+            Ok(decoder.borrow_mut().decode_chunk(bytes, stream))
+        })?
     };
-    match decoded {
-        Ok(text) => crate::alloc_string(&ctx, &text),
-        Err(()) => Err(Exception::throw_type(&ctx, "Invalid UTF-8 data")),
-    }
+    let text = decoded.map_err(|()| throw_type_error(s, "Invalid UTF-8 data"))?;
+    Ok(alloc_string(s, &text)?.into())
 }
 
 fn parse(input: &str, base: Option<&str>) -> Option<Url> {
@@ -456,29 +514,38 @@ fn parse(input: &str, base: Option<&str>) -> Option<Url> {
     Url::options().base_url(base.as_ref()).parse(input).ok()
 }
 
-fn can_parse_url(input: String, base: Opt<String>) -> bool {
-    parse(&input, base.0.as_deref()).is_some()
+fn parse_url<'s>(
+    s: &mut PinScope<'s, '_>,
+    args: FunctionCallbackArguments<'s>,
+    test: bool,
+) -> JsResult<Local<'s, Value>> {
+    let input = string_value(s, args.get(0))?;
+    let base = if args.length() > 1 {
+        Some(string_value(s, args.get(1))?)
+    } else {
+        None
+    };
+    let parsed = parse(&input, base.as_deref());
+    if test {
+        Ok(v8::Boolean::new(s, parsed.is_some()).into())
+    } else if let Some(url) = parsed {
+        let native = NativeUrl { url, revision: 0 };
+        Ok(new_branded(s, Brand::Url, RefCell::new(native))?.into())
+    } else {
+        Ok(v8::null(s).into())
+    }
 }
 
-fn parse_url<'js>(
-    ctx: Ctx<'js>,
-    input: String,
-    base: Opt<String>,
-) -> rquickjs::Result<Option<Class<'js, NativeUrl>>> {
-    parse(&input, base.0.as_deref())
-        .map(|url| Class::instance(ctx, NativeUrl { url }))
-        .transpose()
-}
-
-fn get_url<'js>(
-    ctx: Ctx<'js>,
-    url: Class<'js, NativeUrl>,
-    key: u8,
-) -> rquickjs::Result<Value<'js>> {
-    let url = &url.borrow().url;
+fn get_url<'s>(
+    s: &mut PinScope<'s, '_>,
+    args: FunctionCallbackArguments<'s>,
+) -> JsResult<Local<'s, Value>> {
+    let native = read_brand::<RefCell<NativeUrl>>(s, args.get(0), Brand::Url)?;
+    let key = args.get(1).uint32_value(s).ok_or(PendingException)? as u8;
+    let url = &native.borrow().url;
     let value = match key {
         HREF => quirks::href(url),
-        ORIGIN => return quirks::origin(url).into_js(&ctx),
+        ORIGIN => return Ok(alloc_string(s, &quirks::origin(url))?.into()),
         PROTOCOL => quirks::protocol(url),
         USERNAME => quirks::username(url),
         PASSWORD => quirks::password(url),
@@ -488,23 +555,38 @@ fn get_url<'js>(
         PATHNAME => quirks::pathname(url),
         SEARCH => quirks::search(url),
         HASH => quirks::hash(url),
-        _ => return Err(Exception::throw_internal(&ctx, "unknown URL component")),
+        _ => return Err(throw_error(s, "unknown URL component")),
     };
-    value.into_js(&ctx)
+    Ok(alloc_string(s, value)?.into())
 }
 
-fn set_url<'js>(
-    ctx: Ctx<'js>,
-    url: Class<'js, NativeUrl>,
-    key: u8,
-    value: String,
-) -> rquickjs::Result<()> {
-    let url = &mut url.borrow_mut().url;
-    let _ = match key {
-        HREF => {
-            return quirks::set_href(url, &value)
-                .map_err(|_| Exception::throw_type(&ctx, "Invalid URL"));
+fn set_url<'s>(
+    s: &mut PinScope<'s, '_>,
+    args: FunctionCallbackArguments<'s>,
+) -> JsResult<Local<'s, Value>> {
+    let native = read_brand::<RefCell<NativeUrl>>(s, args.get(0), Brand::Url)?;
+    let key = args.get(1).uint32_value(s).ok_or(PendingException)? as u8;
+    let value = string_value(s, args.get(2))?;
+    if matches!(key, HREF | SEARCH) {
+        let candidate = if key == HREF {
+            Url::parse(&value).map_err(|_| throw_type_error(s, "Invalid URL"))?
+        } else {
+            let mut candidate = native.borrow().url.clone();
+            quirks::set_search(&mut candidate, &value);
+            candidate
+        };
+        if candidate
+            .query_pairs()
+            .nth(MAX_PARAM_PAIRS as usize)
+            .is_some()
+        {
+            return Err(too_many_params(s));
         }
+        let revision = native.borrow_mut().commit_query(candidate);
+        return Ok(v8::Number::new(s, revision as f64).into());
+    }
+    let url = &mut native.borrow_mut().url;
+    let _ = match key {
         PROTOCOL => quirks::set_protocol(url, &value),
         USERNAME => quirks::set_username(url, &value),
         PASSWORD => quirks::set_password(url, &value),
@@ -513,51 +595,92 @@ fn set_url<'js>(
         PORT => quirks::set_port(url, &value),
         PATHNAME => {
             quirks::set_pathname(url, &value);
-            return Ok(());
-        }
-        SEARCH => {
-            quirks::set_search(url, &value);
-            return Ok(());
+            Ok(())
         }
         HASH => {
             quirks::set_hash(url, &value);
-            return Ok(());
+            Ok(())
         }
-        _ => {
-            return Err(Exception::throw_internal(
-                &ctx,
-                "unknown writable URL component",
-            ));
-        }
+        _ => return Err(throw_error(s, "unknown writable URL component")),
     };
-    Ok(())
+    Ok(v8::undefined(s).into())
 }
 
-fn parse_params(ctx: Ctx<'_>, query: String) -> rquickjs::Result<Array<'_>> {
-    let pairs = Array::new(ctx.clone())?;
-    for (i, (key, value)) in form_urlencoded::parse(query.as_bytes()).enumerate() {
-        let pair = Array::new(ctx.clone())?;
-        pair.set(0, key.as_ref())?;
-        pair.set(1, value.as_ref())?;
-        pairs.set(i, pair)?;
+fn url_revision<'s>(
+    s: &mut PinScope<'s, '_>,
+    args: FunctionCallbackArguments<'s>,
+) -> JsResult<Local<'s, Value>> {
+    let native = read_brand::<RefCell<NativeUrl>>(s, args.get(0), Brand::Url)?;
+    let revision = native.borrow().revision;
+    Ok(v8::Number::new(s, revision as f64).into())
+}
+
+fn url_query_pairs<'s>(
+    s: &mut PinScope<'s, '_>,
+    args: FunctionCallbackArguments<'s>,
+) -> JsResult<Local<'s, Value>> {
+    let native = read_brand::<RefCell<NativeUrl>>(s, args.get(0), Brand::Url)?;
+    query_pairs_array(s, native.borrow().url.query_pairs())
+}
+
+fn parse_params<'s>(
+    s: &mut PinScope<'s, '_>,
+    args: FunctionCallbackArguments<'s>,
+) -> JsResult<Local<'s, Value>> {
+    let query = string_value(s, args.get(0))?;
+    query_pairs_array(s, form_urlencoded::parse(query.as_bytes()))
+}
+
+fn too_many_params(s: &mut PinScope<'_, '_>) -> PendingException {
+    throw_range_error(s, "too many URLSearchParams pairs")
+}
+
+fn query_pairs_array<'s, 'query>(
+    s: &mut PinScope<'s, '_>,
+    query: impl Iterator<Item = (Cow<'query, str>, Cow<'query, str>)>,
+) -> JsResult<Local<'s, Value>> {
+    let pairs = Array::new(s, 0);
+    for (index, (key, value)) in query.enumerate() {
+        if index >= MAX_PARAM_PAIRS as usize {
+            return Err(too_many_params(s));
+        }
+        v8::scope!(let s, s);
+        let key = alloc_string(s, &key)?;
+        let value = alloc_string(s, &value)?;
+        let pair = Array::new_with_elements(s, &[key.into(), value.into()]);
+        let index = alloc_string(s, &index.to_string())?;
+        if pairs.create_data_property(s, index.into(), pair.into()) != Some(true) {
+            return Err(PendingException);
+        }
     }
-    Ok(pairs)
+    Ok(pairs.into())
 }
 
-fn serialize_params(pairs: Array<'_>) -> rquickjs::Result<String> {
-    let len: u32 = pairs.as_object().get("length")?;
-    if len > MAX_PARAM_PAIRS {
-        return Err(Exception::throw_range(
-            pairs.ctx(),
-            "too many URLSearchParams pairs",
-        ));
+fn serialize_params<'s>(
+    s: &mut PinScope<'s, '_>,
+    args: FunctionCallbackArguments<'s>,
+) -> JsResult<Local<'s, Value>> {
+    let pairs = Local::<Array>::try_from(args.get(0))
+        .map_err(|_| throw_type_error(s, "expected URLSearchParams pairs"))?;
+    let len = pairs.length();
+    let extra = args.get(1);
+    let count = len.saturating_add(u32::from(!extra.is_undefined()));
+    if count > MAX_PARAM_PAIRS {
+        return Err(too_many_params(s));
     }
     let mut query = form_urlencoded::Serializer::new(String::new());
-    for index in 0..len as usize {
-        let pair: Array = pairs.get(index)?;
-        let key: String = pair.get(0)?;
-        let value: String = pair.get(1)?;
-        query.append_pair(&key, &value);
+    for index in 0..count {
+        v8::scope!(let s, s);
+        let pair = if index == len {
+            extra
+        } else {
+            pairs.get_index(s, index).ok_or(PendingException)?
+        };
+        let pair = Local::<Array>::try_from(pair)
+            .map_err(|_| throw_type_error(s, "expected a URLSearchParams pair"))?;
+        let key = pair.get_index(s, 0).ok_or(PendingException)?;
+        let value = pair.get_index(s, 1).ok_or(PendingException)?;
+        query.append_pair(&string_value(s, key)?, &string_value(s, value)?);
     }
-    Ok(query.finish())
+    Ok(alloc_string(s, &query.finish())?.into())
 }

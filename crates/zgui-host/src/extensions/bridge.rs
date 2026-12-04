@@ -3,13 +3,16 @@
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
-    rc::{Rc, Weak},
+    rc::Rc,
 };
 
-use rquickjs::{
-    Array, Ctx, Exception, Function, Module, Object, Persistent, Promise, Value,
-    function::Func,
-    object::Property,
+use js_runtime::{
+    JsResult, PendingException, new_closure, register_teardown_hook,
+    v8::{self, Function, FunctionCallbackArguments, Global, Local, Object, PinScope, Value},
+    v8_helpers::{
+        alloc_string, caller_module_names, import_module, parse_json_bytes, set_method, set_prop,
+        set_readonly_prop, throw_error, throw_range_error, throw_reference_error, throw_type_error,
+    },
 };
 
 use super::{
@@ -17,6 +20,20 @@ use super::{
     provider::{SharedRuntimeRegistry, is_forbidden_shared_specifier},
 };
 use crate::handoff::{SessionHandoffSnapshot, SessionHandoffStore};
+
+const MAX_CALLER_FRAMES: usize = 256;
+
+/// A missing or truncated frame could hide an extension caller in an overlay generation.
+pub(crate) fn base_shell_referrer(s: &mut PinScope<'_, '_>, overlay_active: bool) -> Option<String> {
+    let names = caller_module_names(s, MAX_CALLER_FRAMES);
+    if (overlay_active
+        && (names.is_empty() || names.len() >= MAX_CALLER_FRAMES || names.iter().any(Option::is_none)))
+        || names.iter().flatten().any(|name| name.starts_with("zgui-ext://"))
+    {
+        return None;
+    }
+    Some(names.into_iter().flatten().next().unwrap_or_default())
+}
 
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -81,22 +98,30 @@ impl OverlayStatusSnapshot {
     }
 }
 
-struct GateReset(Rc<Cell<bool>>);
-impl Drop for GateReset {
+struct GateReset<'a>(&'a Cell<bool>);
+impl Drop for GateReset<'_> {
     fn drop(&mut self) {
         self.0.set(false);
     }
+}
+
+type CommitCallbacks = RefCell<Vec<(u64, Global<Function>)>>;
+
+#[derive(Clone, Copy)]
+enum CommitEvent {
+    Before,
+    Committed,
 }
 
 pub(crate) struct ShellHostBridge {
     overlay: Option<Rc<VerifiedOverlay>>,
     shared_runtime: Rc<RefCell<SharedRuntimeRegistry>>,
     approved_load_gate: Rc<Cell<bool>>,
-    handoff: RefCell<SessionHandoffStore>,
+    handoff: SessionHandoffStore,
     status: RefCell<OverlayStatusSnapshot>,
-    shared_module_objects: RefCell<BTreeMap<String, Persistent<Object<'static>>>>,
-    before_commit_callbacks: RefCell<Vec<(u64, Persistent<Function<'static>>)>>,
-    committed_callbacks: RefCell<Vec<(u64, Persistent<Function<'static>>)>>,
+    shared_module_objects: RefCell<BTreeMap<String, Global<Object>>>,
+    before_commit_callbacks: CommitCallbacks,
+    committed_callbacks: CommitCallbacks,
     next_cb_id: Cell<u64>,
     committed: Cell<bool>,
     notified_committed: Cell<bool>,
@@ -122,7 +147,7 @@ impl ShellHostBridge {
             overlay,
             shared_runtime,
             approved_load_gate,
-            handoff: RefCell::new(SessionHandoffStore::new(incoming_handoff)),
+            handoff: SessionHandoffStore::new(incoming_handoff),
             status: RefCell::new(status),
             shared_module_objects: RefCell::new(BTreeMap::new()),
             before_commit_callbacks: RefCell::new(Vec::new()),
@@ -146,377 +171,355 @@ impl ShellHostBridge {
     }
 
     pub(crate) fn set_incoming_handoff(&self, snapshot: Option<SessionHandoffSnapshot>) {
-        self.handoff.borrow_mut().set_incoming(snapshot);
+        self.handoff.set_incoming(snapshot);
     }
 
-    pub(crate) fn capture_handoff(&self, ctx: &Ctx<'_>) -> Option<SessionHandoffSnapshot> {
-        self.handoff.borrow().capture(ctx)
+    pub(crate) fn capture_handoff(&self, s: &mut PinScope<'_, '_>) -> Option<SessionHandoffSnapshot> {
+        self.handoff.capture(s)
     }
 
-    pub(crate) fn invoke_before_commit(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-        let cbs: Vec<Persistent<Function<'static>>> = self
-            .before_commit_callbacks
-            .borrow()
-            .iter()
-            .map(|(_, cb)| cb.clone())
-            .collect();
-        for cb in cbs {
-            let func = cb.restore(ctx)?;
-            let _: Value<'_> = func.call(())?;
-        }
-        Ok(())
+    pub(crate) fn invoke_before_commit(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+        invoke_callbacks(s, &self.before_commit_callbacks, &[])
     }
 
-    pub(crate) fn invoke_session_committed(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    pub(crate) fn invoke_session_committed(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
         if self.notified_committed.replace(true) {
             return Ok(());
         }
-        let status_val = status_to_js(ctx, &self.status.borrow())?;
-        let cbs: Vec<Persistent<Function<'static>>> = self
-            .committed_callbacks
-            .borrow()
-            .iter()
-            .map(|(_, cb)| cb.clone())
-            .collect();
-        for cb in cbs {
-            let func = cb.restore(ctx)?;
-            let _: Value<'_> = func.call((status_val.clone(),))?;
-        }
-        Ok(())
+        let status = status_to_js(s, &self.status.borrow())?;
+        invoke_callbacks(s, &self.committed_callbacks, &[status])
     }
 
-    /// Must be called before `JsRuntime` drops so no `Persistent` roots outlive QuickJS.
+    fn commit_callbacks(&self, event: CommitEvent) -> &CommitCallbacks {
+        match event {
+            CommitEvent::Before => &self.before_commit_callbacks,
+            CommitEvent::Committed => &self.committed_callbacks,
+        }
+    }
+
+    /// Release JS roots on explicit disposal, even if the session cannot re-enter JS.
     pub(crate) fn clear_roots(&self) {
-        self.handoff.borrow_mut().clear_all();
+        self.handoff.clear_all();
         self.shared_module_objects.borrow_mut().clear();
         self.before_commit_callbacks.borrow_mut().clear();
         self.committed_callbacks.borrow_mut().clear();
     }
 
-    pub(crate) fn install<'js>(self: &Rc<Self>, ctx: &Ctx<'js>) -> rquickjs::Result<()> {
-        let obj = Object::new(ctx.clone())?;
+    pub(crate) fn install(self: &Rc<Self>, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+        self.handoff.register_teardown(s)?;
+        let weak = Rc::downgrade(self);
+        register_teardown_hook(s, move || {
+            if let Some(bridge) = weak.upgrade() {
+                bridge.clear_roots();
+            }
+        })?;
 
-        let b = Rc::downgrade(self);
-        obj.prop(
-            "listApprovedEntries",
-            Property::from(Func::from(move |ctx: Ctx<'js>| list_entries(&b, ctx))).enumerable(),
-        )?;
-
-        let b = Rc::downgrade(self);
-        obj.prop(
-            "loadApprovedEntry",
-            Property::from(Func::from(move |ctx: Ctx<'js>, entry_id: String| {
-                load_approved_entry(&b, ctx, entry_id)
-            }))
-            .enumerable(),
-        )?;
-
-        let b = Rc::downgrade(self);
-        obj.prop(
-            "registerSharedRuntimeModules",
-            Property::from(Func::from(move |ctx: Ctx<'js>, table: Object<'js>| {
-                register_shared_runtime_modules(&b, ctx, table)
-            }))
-            .enumerable(),
-        )?;
-
-        let b = Rc::downgrade(self);
-        obj.prop(
-            "registerSessionHandoff",
-            Property::from(Func::from(move |ctx: Ctx<'js>, cb: Function<'js>| {
-                register_session_handoff(&b, ctx, cb)
-            }))
-            .enumerable(),
-        )?;
-
-        let b = Rc::downgrade(self);
-        obj.prop(
-            "takeSessionHandoff",
-            Property::from(Func::from(move |ctx: Ctx<'js>| take_session_handoff(&b, ctx))).enumerable(),
-        )?;
-
-        let b = Rc::downgrade(self);
-        obj.prop(
-            "onSessionCommitted",
-            Property::from(Func::from(move |ctx: Ctx<'js>, cb: Function<'js>| {
-                subscribe_committed(&b, ctx, cb)
-            }))
-            .enumerable(),
-        )?;
-
-        let b = Rc::downgrade(self);
-        obj.prop(
-            "onBeforeCommit",
-            Property::from(Func::from(move |ctx: Ctx<'js>, cb: Function<'js>| {
-                subscribe_before_commit(&b, ctx, cb)
-            }))
-            .enumerable(),
-        )?;
-
-        let b = Rc::downgrade(self);
-        obj.prop(
-            "getOverlayStatus",
-            Property::from(Func::from(move |ctx: Ctx<'js>| get_overlay_status(&b, ctx))).enumerable(),
-        )?;
-
-        if let Ok(object_ctor) = ctx.globals().get::<_, Object<'js>>("Object")
-            && let Ok(freeze) = object_ctor.get::<_, Function<'js>>("freeze")
-        {
-            let _: Value<'js> = freeze.call((obj.clone(),))?;
+        let obj = Object::new(s);
+        self.shell_method(s, obj, "listApprovedEntries", |s, bridge, _, _| {
+            list_entries(s, bridge).map(Into::into)
+        })?;
+        self.shell_method(s, obj, "loadApprovedEntry", |s, bridge, args, referrer| {
+            let entry_id = string_arg(s, args.get(0), "extension entry ID")?;
+            let bridge = require_bridge(s, bridge)?;
+            load_approved_entry(s, bridge, referrer, &entry_id)
+        })?;
+        self.shell_method(s, obj, "registerSharedRuntimeModules", |s, bridge, args, _| {
+            let table = Local::<Object>::try_from(args.get(0))
+                .map_err(|_| throw_type_error(s, "shared runtime table must be an object"))?;
+            let bridge = require_bridge(s, bridge)?;
+            register_shared_runtime_modules(s, bridge, table)?;
+            Ok(v8::undefined(s).into())
+        })?;
+        self.shell_method(s, obj, "registerSessionHandoff", |s, bridge, args, _| {
+            let cb = function_arg(s, args.get(0))?;
+            let bridge = require_bridge(s, bridge)?;
+            let id = bridge.handoff.reserve_capture_id(s)?;
+            let weak = Rc::downgrade(bridge);
+            let unsubscribe = new_closure(s, move |_, _, _| {
+                if let Some(bridge) = weak.upgrade() {
+                    bridge.handoff.unregister_capture(id);
+                }
+            })?;
+            bridge.handoff.register_capture(id, Global::new(s, cb));
+            Ok(unsubscribe.into())
+        })?;
+        self.shell_method(s, obj, "takeSessionHandoff", |s, bridge, _, _| {
+            match bridge {
+                Some(bridge) => bridge.handoff.take_incoming(s),
+                None => Ok(v8::null(s).into()),
+            }
+        })?;
+        for (name, event) in [
+            ("onBeforeCommit", CommitEvent::Before),
+            ("onSessionCommitted", CommitEvent::Committed),
+        ] {
+            self.shell_method(s, obj, name, move |s, bridge, args, _| {
+                let cb = function_arg(s, args.get(0))?;
+                let bridge = require_bridge(s, bridge)?;
+                subscribe_commit(s, bridge, event, cb).map(Into::into)
+            })?;
         }
-        ctx.globals().set("__zguiShellHost", obj)?;
+        self.shell_method(s, obj, "getOverlayStatus", |s, bridge, _, _| {
+            match bridge {
+                Some(bridge) => status_to_js(s, &bridge.status.borrow()),
+                None => Ok(v8::null(s).into()),
+            }
+        })?;
 
-        let b = Rc::downgrade(self);
-        ctx.globals().prop(
-            "__zguiSharedRuntimeGet",
-            Property::from(Func::from(move |ctx: Ctx<'js>, specifier: String| {
-                get_shared_runtime_module(&b, ctx, specifier)
-            })),
-        )?;
-        Ok(())
+        let frozen = obj.set_integrity_level(s, v8::IntegrityLevel::Frozen);
+        property_result(s, frozen)?;
+        let globals = s.get_current_context().global(s);
+        set_readonly_prop(s, globals, "__zguiShellHost", obj.into())?;
+
+        let weak = Rc::downgrade(self);
+        let shared_get = new_closure(s, move |s, args, mut rv| {
+            let result = (|| {
+                let specifier = string_arg(s, args.get(0), "shared module specifier")?;
+                let bridge = weak.upgrade();
+                let bridge = require_bridge(s, bridge.as_ref())?;
+                get_shared_runtime_module(s, bridge, &specifier)
+            })();
+            if let Ok(obj) = result {
+                rv.set(obj.into());
+            }
+        })?;
+        let key = alloc_string(s, "__zguiSharedRuntimeGet")?;
+        let defined = globals.define_own_property(
+            s,
+            key.into(),
+            shared_get.into(),
+            v8::PropertyAttribute::READ_ONLY
+                | v8::PropertyAttribute::DONT_DELETE
+                | v8::PropertyAttribute::DONT_ENUM,
+        );
+        property_result(s, defined)
+    }
+
+    fn shell_method<'s>(
+        self: &Rc<Self>,
+        s: &mut PinScope<'s, '_>,
+        obj: Local<'s, Object>,
+        name: &str,
+        f: impl for<'a, 'i> Fn(
+            &mut PinScope<'a, 'i>,
+            Option<&Rc<Self>>,
+            FunctionCallbackArguments<'a>,
+            &str,
+        ) -> JsResult<Local<'a, Value>> + 'static,
+    ) -> JsResult<()> {
+        let weak = Rc::downgrade(self);
+        let overlay_active = self.overlay.is_some();
+        let callback = new_closure(s, move |s, args, mut rv| {
+            let Some(referrer) = base_shell_referrer(s, overlay_active) else {
+                throw_type_error(
+                    s,
+                    "E_CAPABILITY: @hewel/zgui/shell-host is restricted to the base shell",
+                );
+                return;
+            };
+            if let Ok(result) = f(s, weak.upgrade().as_ref(), args, &referrer) {
+                rv.set(result);
+            }
+        })?;
+        set_method(s, obj, name, callback)
     }
 }
 
-fn list_entries<'js>(weak: &Weak<ShellHostBridge>, ctx: Ctx<'js>) -> rquickjs::Result<Array<'js>> {
-    reject_if_extension_caller(&ctx)?;
-    let arr = Array::new(ctx.clone())?;
-    let Some(bridge) = weak.upgrade() else {
-        return Ok(arr);
-    };
-    let Some(overlay) = &bridge.overlay else {
-        return Ok(arr);
-    };
-    for (idx, entry) in overlay.entries_by_id.values().enumerate() {
-        let item = Object::new(ctx.clone())?;
-        item.set("entryId", entry.entry_id.as_str())?;
-        item.set("extensionId", entry.extension_id.as_str())?;
-        item.set("version", entry.version.as_str())?;
-        item.set("kind", entry.kind.as_str())?;
-        item.set("bundle", entry.bundle.as_str())?;
-        item.set("canonicalSpecifier", entry.canonical_specifier.as_str())?;
-        arr.set(idx, item)?;
-    }
-    Ok(arr)
+fn require_bridge<'a>(
+    s: &mut PinScope<'_, '_>,
+    bridge: Option<&'a Rc<ShellHostBridge>>,
+) -> JsResult<&'a Rc<ShellHostBridge>> {
+    bridge.ok_or_else(|| throw_reference_error(s, "session disposed"))
 }
 
-fn load_approved_entry<'js>(
-    weak: &Weak<ShellHostBridge>,
-    ctx: Ctx<'js>,
-    entry_id: String,
-) -> rquickjs::Result<Promise<'js>> {
-    reject_if_extension_caller(&ctx)?;
-    let Some(bridge) = weak.upgrade() else {
-        return Err(Exception::throw_reference(&ctx, "session disposed"));
+fn string_arg(s: &mut PinScope<'_, '_>, value: Local<'_, Value>, label: &str) -> JsResult<String> {
+    let value = Local::<v8::String>::try_from(value)
+        .map_err(|_| throw_type_error(s, &format!("{label} must be a string")))?;
+    Ok(value.to_rust_string_lossy(s))
+}
+
+fn function_arg<'s>(s: &mut PinScope<'s, '_>, value: Local<'s, Value>) -> JsResult<Local<'s, Function>> {
+    Local::try_from(value).map_err(|_| throw_type_error(s, "callback must be a function"))
+}
+
+fn property_result(s: &mut PinScope<'_, '_>, result: Option<bool>) -> JsResult<()> {
+    match result {
+        Some(true) => Ok(()),
+        Some(false) => Err(throw_type_error(s, "cannot define shell-host property")),
+        None => Err(PendingException),
+    }
+}
+
+fn list_entries<'s>(
+    s: &mut PinScope<'s, '_>,
+    bridge: Option<&Rc<ShellHostBridge>>,
+) -> JsResult<Local<'s, v8::Array>> {
+    let Some(overlay) = bridge.and_then(|bridge| bridge.overlay.as_deref()) else {
+        return Ok(v8::Array::new(s, 0));
     };
-    let Some(overlay) = &bridge.overlay else {
-        return Err(Exception::throw_reference(&ctx, "no extension overlay is active"));
-    };
-    let Some(entry) = overlay.entries_by_id.get(&entry_id) else {
-        return Err(Exception::throw_reference(
-            &ctx,
-            &format!("unapproved extension entry: {entry_id:?}"),
-        ));
-    };
+    let mut items = Vec::with_capacity(overlay.entries_by_id.len());
+    for entry in overlay.entries_by_id.values() {
+        let item = Object::new(s);
+        for (key, text) in [
+            ("entryId", &entry.entry_id),
+            ("extensionId", &entry.extension_id),
+            ("version", &entry.version),
+            ("kind", &entry.kind),
+            ("bundle", &entry.bundle),
+            ("canonicalSpecifier", &entry.canonical_specifier),
+        ] {
+            let value = alloc_string(s, text)?;
+            set_prop(s, item, key, value.into())?;
+        }
+        items.push(item.into());
+    }
+    Ok(v8::Array::new_with_elements(s, &items))
+}
+
+fn load_approved_entry<'s>(
+    s: &mut PinScope<'s, '_>,
+    bridge: &ShellHostBridge,
+    referrer: &str,
+    entry_id: &str,
+) -> JsResult<Local<'s, Value>> {
+    let overlay = bridge.overlay.as_ref()
+        .ok_or_else(|| throw_reference_error(s, "no extension overlay is active"))?;
+    let entry = overlay.entries_by_id.get(entry_id).ok_or_else(|| {
+        throw_reference_error(s, &format!("unapproved extension entry: {entry_id:?}"))
+    })?;
     bridge.approved_load_gate.set(true);
-    let _guard = GateReset(Rc::clone(&bridge.approved_load_gate));
-    Module::import(&ctx, entry.canonical_specifier.as_bytes())
+    let _guard = GateReset(&bridge.approved_load_gate);
+    // The helper resolves and links here; evaluation can only run after this gate closes.
+    import_module(s, referrer, &entry.canonical_specifier).map(Into::into)
 }
 
-fn register_shared_runtime_modules<'js>(
-    weak: &Weak<ShellHostBridge>,
-    ctx: Ctx<'js>,
-    table: Object<'js>,
-) -> rquickjs::Result<()> {
-    reject_if_extension_caller(&ctx)?;
-    let Some(bridge) = weak.upgrade() else {
-        return Err(Exception::throw_reference(&ctx, "session disposed"));
-    };
-    let mut staged_objects = Vec::new();
-    let mut staged_exports = Vec::new();
-    for entry in table.props::<String, Object<'js>>() {
-        let (specifier, module_obj) = entry?;
+fn own_enumerable_keys<'s>(s: &mut PinScope<'s, '_>, obj: Local<'s, Object>) -> JsResult<Local<'s, v8::Array>> {
+    let args = v8::GetPropertyNamesArgsBuilder::new()
+        .mode(v8::KeyCollectionMode::OwnOnly)
+        .property_filter(v8::PropertyFilter::ONLY_ENUMERABLE | v8::PropertyFilter::SKIP_SYMBOLS)
+        .index_filter(v8::IndexFilter::IncludeIndices)
+        .key_conversion(v8::KeyConversionMode::ConvertToString)
+        .build();
+    obj.get_own_property_names(s, args).ok_or(PendingException)
+}
+
+fn key_at<'s>(s: &mut PinScope<'s, '_>, keys: Local<'s, v8::Array>, index: u32) -> JsResult<Local<'s, v8::String>> {
+    let key = keys.get_index(s, index).ok_or(PendingException)?;
+    Ok(Local::try_from(key).expect("V8 returned own property keys as strings"))
+}
+
+fn register_shared_runtime_modules<'s>(
+    s: &mut PinScope<'s, '_>,
+    bridge: &ShellHostBridge,
+    table: Local<'s, Object>,
+) -> JsResult<()> {
+    let specifiers = own_enumerable_keys(s, table)?;
+    let mut staged = Vec::new();
+    for i in 0..specifiers.length() {
+        let key = key_at(s, specifiers, i)?;
+        let specifier = key.to_rust_string_lossy(s);
+        let module_obj = table.get(s, key.into()).ok_or(PendingException)?;
+        let module_obj = Local::<Object>::try_from(module_obj)
+            .map_err(|_| throw_type_error(s, "shared runtime module must be an object"))?;
         if is_forbidden_shared_specifier(&specifier) {
-            return Err(Exception::throw_type(
-                &ctx,
-                &format!("cannot register forbidden shared module specifier {specifier:?}"),
-            ));
+            return Err(throw_type_error(s, &format!(
+                "cannot register forbidden shared module specifier {specifier:?}"
+            )));
         }
-        let sanitized = Object::new(ctx.clone())?;
-        let mut keys = Vec::new();
-        for prop in module_obj.props::<String, Value<'js>>() {
-            let (key, val) = prop?;
-            if specifier == "@hewel/zgui"
-                && matches!(key.as_str(), "SessionLockSurface" | "requestSessionLock")
-            {
+        let exports = own_enumerable_keys(s, module_obj)?;
+        let sanitized = Object::new(s);
+        let mut names = Vec::new();
+        for i in 0..exports.length() {
+            let key = key_at(s, exports, i)?;
+            let name = key.to_rust_string_lossy(s);
+            let value = module_obj.get(s, key.into()).ok_or(PendingException)?;
+            if specifier == "@hewel/zgui" && matches!(name.as_str(), "SessionLockSurface" | "requestSessionLock") {
                 continue;
             }
-            sanitized.set(key.as_str(), val)?;
-            keys.push(key);
+            let defined = sanitized.create_data_property(s, key.into(), value);
+            property_result(s, defined)?;
+            names.push(name);
         }
-        keys.sort();
-        keys.dedup();
-        staged_objects.push((specifier.clone(), Persistent::save(&ctx, sanitized)));
-        staged_exports.push((specifier, keys));
+        names.sort();
+        names.dedup();
+        staged.push((specifier, names, sanitized));
     }
     let mut shared = bridge.shared_runtime.borrow_mut();
-    let mut stored_objs = bridge.shared_module_objects.borrow_mut();
-    for (specifier, keys) in staged_exports {
-        shared
-            .register_module_exports(&specifier, keys)
-            .map_err(|msg| Exception::throw_type(&ctx, &msg))?;
-    }
-    for (specifier, obj) in staged_objects {
-        stored_objs.insert(specifier, obj);
+    let mut objects = bridge.shared_module_objects.borrow_mut();
+    for (specifier, names, object) in staged {
+        shared.register_module_exports(&specifier, names)
+            .map_err(|message| throw_type_error(s, &message))?;
+        objects.insert(specifier, Global::new(s, object));
     }
     Ok(())
 }
 
-fn register_session_handoff<'js>(
-    weak: &Weak<ShellHostBridge>,
-    ctx: Ctx<'js>,
-    cb: Function<'js>,
-) -> rquickjs::Result<Function<'js>> {
-    reject_if_extension_caller(&ctx)?;
-    let Some(bridge) = weak.upgrade() else {
-        return Err(Exception::throw_reference(&ctx, "session disposed"));
-    };
-    let id = bridge.handoff.borrow_mut().register_capture(&ctx, cb)?;
-    let weak_bridge = Rc::downgrade(&bridge);
-    Function::new(ctx, move || {
-        if let Some(bridge) = weak_bridge.upgrade() {
-            bridge.handoff.borrow_mut().unregister_capture(id);
-        }
-    })
-}
-
-fn take_session_handoff<'js>(weak: &Weak<ShellHostBridge>, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    reject_if_extension_caller(&ctx)?;
-    let Some(bridge) = weak.upgrade() else {
-        return Ok(Value::new_null(ctx));
-    };
-    bridge.handoff.borrow_mut().take_incoming(&ctx)
-}
-
-fn subscribe_committed<'js>(
-    weak: &Weak<ShellHostBridge>,
-    ctx: Ctx<'js>,
-    cb: Function<'js>,
-) -> rquickjs::Result<Function<'js>> {
-    reject_if_extension_caller(&ctx)?;
-    let Some(bridge) = weak.upgrade() else {
-        return Err(Exception::throw_reference(&ctx, "session disposed"));
-    };
-    let id = next_id(&ctx, &bridge.next_cb_id)?;
-    if bridge.committed.get() {
-        let status_val = status_to_js(&ctx, &bridge.status.borrow())?;
-        let _: Value<'js> = cb.call((status_val,))?;
+fn subscribe_commit<'s>(
+    s: &mut PinScope<'s, '_>,
+    bridge: &Rc<ShellHostBridge>,
+    event: CommitEvent,
+    cb: Local<'s, Function>,
+) -> JsResult<Local<'s, Function>> {
+    let id = bridge.next_cb_id.get();
+    let next = id.checked_add(1)
+        .ok_or_else(|| throw_range_error(s, "callback identifiers exhausted"))?;
+    bridge.next_cb_id.set(next);
+    if matches!(event, CommitEvent::Committed) && bridge.committed.get() {
+        let status = status_to_js(s, &bridge.status.borrow())?;
+        let receiver = v8::undefined(s);
+        cb.call(s, receiver.into(), &[status]).ok_or(PendingException)?;
     }
-    bridge
-        .committed_callbacks
-        .borrow_mut()
-        .push((id, Persistent::save(&ctx, cb)));
-    let weak_bridge = Rc::downgrade(&bridge);
-    Function::new(ctx, move || {
-        if let Some(bridge) = weak_bridge.upgrade() {
-            bridge
-                .committed_callbacks
-                .borrow_mut()
-                .retain(|(cid, _)| *cid != id);
+    let weak = Rc::downgrade(bridge);
+    let unsubscribe = new_closure(s, move |_, _, _| {
+        if let Some(bridge) = weak.upgrade() {
+            bridge.commit_callbacks(event).borrow_mut().retain(|(cid, _)| *cid != id);
         }
-    })
+    })?;
+    let callback = Global::new(s, cb);
+    bridge.commit_callbacks(event).borrow_mut().push((id, callback));
+    Ok(unsubscribe)
 }
 
-fn subscribe_before_commit<'js>(
-    weak: &Weak<ShellHostBridge>,
-    ctx: Ctx<'js>,
-    cb: Function<'js>,
-) -> rquickjs::Result<Function<'js>> {
-    reject_if_extension_caller(&ctx)?;
-    let Some(bridge) = weak.upgrade() else {
-        return Err(Exception::throw_reference(&ctx, "session disposed"));
-    };
-    let id = next_id(&ctx, &bridge.next_cb_id)?;
-    bridge
-        .before_commit_callbacks
-        .borrow_mut()
-        .push((id, Persistent::save(&ctx, cb)));
-    let weak_bridge = Rc::downgrade(&bridge);
-    Function::new(ctx, move || {
-        if let Some(bridge) = weak_bridge.upgrade() {
-            bridge
-                .before_commit_callbacks
-                .borrow_mut()
-                .retain(|(cid, _)| *cid != id);
-        }
-    })
+fn invoke_callbacks<'s>(
+    s: &mut PinScope<'s, '_>,
+    callbacks: &CommitCallbacks,
+    args: &[Local<'s, Value>],
+) -> JsResult<()> {
+    // Callbacks can unsubscribe or register more callbacks; take a local snapshot.
+    let callbacks: Vec<_> = callbacks.borrow().iter().map(|(_, cb)| Local::new(s, cb)).collect();
+    let receiver = v8::undefined(s);
+    for cb in callbacks {
+        cb.call(s, receiver.into(), args).ok_or(PendingException)?;
+    }
+    Ok(())
 }
 
-fn get_overlay_status<'js>(weak: &Weak<ShellHostBridge>, ctx: Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-    reject_if_extension_caller(&ctx)?;
-    let Some(bridge) = weak.upgrade() else {
-        return Ok(Value::new_null(ctx));
-    };
-    status_to_js(&ctx, &bridge.status.borrow())
-}
-
-fn get_shared_runtime_module<'js>(
-    weak: &Weak<ShellHostBridge>,
-    ctx: Ctx<'js>,
-    specifier: String,
-) -> rquickjs::Result<Object<'js>> {
-    let Some(bridge) = weak.upgrade() else {
-        return Err(Exception::throw_reference(&ctx, "session disposed"));
-    };
-    if is_forbidden_shared_specifier(&specifier) {
-        return Err(Exception::throw_type(
-            &ctx,
-            &format!("forbidden shared runtime module {specifier:?}"),
-        ));
+fn get_shared_runtime_module<'s>(
+    s: &mut PinScope<'s, '_>,
+    bridge: &ShellHostBridge,
+    specifier: &str,
+) -> JsResult<Local<'s, Object>> {
+    if is_forbidden_shared_specifier(specifier) {
+        return Err(throw_type_error(s, &format!("forbidden shared runtime module {specifier:?}")));
     }
     let objs = bridge.shared_module_objects.borrow();
-    let Some(saved) = objs.get(&specifier) else {
-        return Err(Exception::throw_reference(
-            &ctx,
-            &format!("shared runtime module {specifier:?} is not registered"),
-        ));
-    };
-    saved.clone().restore(&ctx)
+    let saved = objs.get(specifier).ok_or_else(|| {
+        throw_reference_error(s, &format!("shared runtime module {specifier:?} is not registered"))
+    })?;
+    Ok(Local::new(s, saved))
 }
 
-fn next_id(ctx: &Ctx<'_>, counter: &Cell<u64>) -> rquickjs::Result<u64> {
-    let id = counter.get();
-    let next = id
-        .checked_add(1)
-        .ok_or_else(|| Exception::throw_range(ctx, "callback identifiers exhausted"))?;
-    counter.set(next);
-    Ok(id)
-}
-
-fn status_to_js<'js>(ctx: &Ctx<'js>, status: &OverlayStatusSnapshot) -> rquickjs::Result<Value<'js>> {
-    let json = serde_json::to_string(status)
-        .map_err(|err| Exception::throw_internal(ctx, &format!("serialize overlay status: {err}")))?;
-    ctx.json_parse(json)
-}
-
-fn reject_if_extension_caller(ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-    for depth in 0..8 {
-        if let Some(atom) = ctx.script_or_module_name(depth)
-            && let Ok(name) = atom.to_string()
-            && name.starts_with("zgui-ext://")
-        {
-            return Err(Exception::throw_type(
-                ctx,
-                "E_CAPABILITY: @hewel/zgui/shell-host is restricted to the base shell",
-            ));
-        }
-    }
-    Ok(())
+fn status_to_js<'s>(s: &mut PinScope<'s, '_>, status: &OverlayStatusSnapshot) -> JsResult<Local<'s, Value>> {
+    let json = serde_json::to_vec(status)
+        .map_err(|err| throw_error(s, &format!("serialize overlay status: {err}")))?;
+    parse_json_bytes(s, &json)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use js_runtime::{JsRuntime, RuntimeLimits, VerifiedModulePayload, VerifiedModuleProvider};
+    use js_runtime::v8_helpers::get_prop;
     use std::fs;
 
     struct ShimBaseProvider;
@@ -534,7 +537,23 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zgui-bridge-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("dist")).unwrap();
-        let ext_src = "import * as zgui from '@hewel/zgui'; export const sameRender = zgui.renderApp; export const hasLock = typeof zgui.SessionLockSurface; export const hasReqLock = typeof zgui.requestSessionLock; export const hasRender = typeof zgui.renderApp; export function probePrivileged() { return globalThis.__zguiShellHost.listApprovedEntries(); }\n";
+        let ext_src = r#"
+import * as zgui from '@hewel/zgui';
+globalThis.probeLoadGate();
+export const sameRender = zgui.renderApp;
+export const hasLock = typeof zgui.SessionLockSurface;
+export const hasReqLock = typeof zgui.requestSessionLock;
+export const hasRender = typeof zgui.renderApp;
+export function probePrivileged() { return globalThis.__zguiShellHost.listApprovedEntries(); }
+export function probeNested() {
+    let call = new Function("return globalThis.__zguiShellHost.listApprovedEntries()");
+    for (let depth = 1; depth < 10; depth++) {
+        call = new Function("next", "return () => next()")(call);
+    }
+    return call();
+}
+export function probeEval() { return eval("globalThis.__zguiShellHost.listApprovedEntries()"); }
+"#;
         let named_lock_src = "import { SessionLockSurface } from '@hewel/zgui'; export const x = SessionLockSurface;\n";
         fs::write(dir.join("dist/widget.mjs"), ext_src).unwrap();
         fs::write(dir.join("dist/named-lock.mjs"), named_lock_src).unwrap();
@@ -598,14 +617,25 @@ mod tests {
 
         let mut rt = JsRuntime::new(RuntimeLimits::default()).unwrap();
         rt.set_module_provider(provider);
-        rt.with_context(|ctx| bridge.install(&ctx)).unwrap();
+        rt.with_context(|s| bridge.install(s)).unwrap();
         let base_src = r#"
 export const refRender = () => "ok";
+export function probeDepth(depth) {
+    return depth === 0 ? globalThis.__zguiShellHost.listApprovedEntries() : probeDepth(depth - 1);
+}
+if (probeDepth(0).length !== 2) throw Error("missing approved entries");
+if (Reflect.set(globalThis, "__zguiShellHost", null) || Reflect.deleteProperty(globalThis, "__zguiShellHost")) {
+    throw Error("shell-host global could be replaced");
+}
 globalThis.__zguiShellHost.registerSharedRuntimeModules({
     "@hewel/zgui": { renderApp: refRender, SessionLockSurface: () => null, requestSessionLock: () => null }
 });
 export let loadedMod = null;
 export let namedLockErr = null;
+export let directImportErr = null;
+globalThis.probeLoadGate = () => {
+    import("zgui-ext://acme/widget/dist/widget.mjs").catch(e => { directImportErr = String(e); });
+};
 globalThis.__zguiShellHost.loadApprovedEntry("acme/widget:main").then(m => { loadedMod = m; });
 globalThis.__zguiShellHost.loadApprovedEntry("acme/widget:named-lock").catch(e => { namedLockErr = String(e); });
 "#;
@@ -613,16 +643,21 @@ globalThis.__zguiShellHost.loadApprovedEntry("acme/widget:named-lock").catch(e =
         let jobs = rt.pump_jobs();
         assert!(jobs.diagnostics.is_empty(), "{:?}", jobs.diagnostics);
 
-        let (has_lock, has_req_lock, has_render, named_lock_err): (String, String, String, String) = rt
-            .with_module(|_ctx, m| {
-                let loaded: Object<'_> = m.get("loadedMod")?;
-                let same: bool = loaded.get::<_, Function<'_>>("sameRender")? == m.get::<_, Function<'_>>("refRender")?;
+        let (has_lock, has_req_lock, has_render, named_lock_err, direct_import_err) = rt
+            .with_module(|s, m| {
+                let loaded = Local::<Object>::try_from(get_prop(s, m, "loadedMod")?).unwrap();
+                let same = get_prop(s, loaded, "sameRender")?.strict_equals(get_prop(s, m, "refRender")?);
                 assert!(same, "shared runtime reference identity must be preserved");
+                let mut text = |obj, name| -> JsResult<String> {
+                    let value = Local::<v8::String>::try_from(get_prop(s, obj, name)?).unwrap();
+                    Ok(value.to_rust_string_lossy(s))
+                };
                 Ok((
-                    loaded.get("hasLock")?,
-                    loaded.get("hasReqLock")?,
-                    loaded.get("hasRender")?,
-                    m.get("namedLockErr")?,
+                    text(loaded, "hasLock")?,
+                    text(loaded, "hasReqLock")?,
+                    text(loaded, "hasRender")?,
+                    text(m, "namedLockErr")?,
+                    text(m, "directImportErr")?,
                 ))
             })
             .unwrap();
@@ -630,17 +665,80 @@ globalThis.__zguiShellHost.loadApprovedEntry("acme/widget:named-lock").catch(e =
         assert_eq!(has_req_lock, "undefined", "requestSessionLock must be stripped from extension @hewel/zgui");
         assert_eq!(has_render, "function");
         assert!(named_lock_err.contains("SessionLockSurface"), "unexpected named lock error: {named_lock_err}");
+        assert!(direct_import_err.contains("direct import of zgui-ext:// is forbidden"), "{direct_import_err}");
 
-        let err = rt
-            .with_module(|_ctx, m| {
-                let loaded: Object<'_> = m.get("loadedMod")?;
-                let probe: Function<'_> = loaded.get("probePrivileged")?;
-                probe.call::<_, ()>(())
-            })
-            .expect_err("extension call to __zguiShellHost must throw");
+        for export in ["probePrivileged", "probeNested", "probeEval"] {
+            let err = rt
+                .with_module(|s, m| {
+                    let loaded = Local::<Object>::try_from(get_prop(s, m, "loadedMod")?).unwrap();
+                    let probe = Local::<Function>::try_from(get_prop(s, loaded, export)?).unwrap();
+                    let receiver = v8::undefined(s);
+                    probe.call(s, receiver.into(), &[]).ok_or(PendingException)?;
+                    Ok(())
+                })
+                .expect_err("extension call to __zguiShellHost must throw");
+            assert!(err.message.contains("E_CAPABILITY"), "{export}: {}", err.message);
+        }
+
+        let err = rt.with_module(|s, m| {
+            let probe = Local::<Function>::try_from(get_prop(s, m, "probeDepth")?).unwrap();
+            let receiver = v8::undefined(s);
+            let depth = v8::Integer::new(s, MAX_CALLER_FRAMES as i32 - 1);
+            probe.call(s, receiver.into(), &[depth.into()]).ok_or(PendingException)?;
+            Ok(())
+        }).expect_err("a saturated stack must fail closed");
         assert!(err.message.contains("E_CAPABILITY"), "{}", err.message);
 
-        bridge.clear_roots();
+        let err = rt.evaluate_script("__zguiShellHost.listApprovedEntries(); 'allowed'")
+            .expect_err("an unverified script must fail closed");
+        assert!(err.message.contains("E_CAPABILITY"), "{}", err.message);
+        let err = rt.with_context(|s| {
+            let global = s.get_current_context().global(s);
+            let host = Local::<Object>::try_from(get_prop(s, global, "__zguiShellHost")?).unwrap();
+            let list = Local::<Function>::try_from(get_prop(s, host, "listApprovedEntries")?).unwrap();
+            list.call(s, host.into(), &[]).ok_or(PendingException)?;
+            Ok(())
+        }).expect_err("no JS caller frames must fail closed");
+        assert!(err.message.contains("E_CAPABILITY"), "{}", err.message);
+
+        drop(rt);
+        assert!(bridge.shared_module_objects.borrow().is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_replaces_and_consumes_serializer_without_consuming_incoming_twice() {
+        let bridge = ShellHostBridge::new(
+            1,
+            None,
+            Rc::new(RefCell::new(SharedRuntimeRegistry::new(&[]))),
+            Rc::new(Cell::new(false)),
+            Some(SessionHandoffSnapshot { json: r#"{"generation":0}"#.into() }),
+            false,
+            None,
+        );
+        let mut rt = JsRuntime::new(RuntimeLimits::default()).unwrap();
+        rt.with_context(|s| bridge.install(s)).unwrap();
+        let incoming = rt.evaluate_script(r#"
+            const host = __zguiShellHost;
+            const cancelOld = host.registerSessionHandoff(() => ({generation: -1}));
+            host.registerSessionHandoff(() => {
+                host.registerSessionHandoff(() => ({generation: 2}));
+                return {generation: 1};
+            });
+            cancelOld();
+            JSON.stringify([host.takeSessionHandoff(), host.takeSessionHandoff()]);
+        "#).unwrap();
+        assert_eq!(incoming, r#"[{"generation":0},null]"#);
+        for expected in [r#"{"generation":1}"#, r#"{"generation":2}"#] {
+            let snapshot = rt.with_context(|s| Ok(bridge.capture_handoff(s))).unwrap().unwrap();
+            assert_eq!(snapshot.json, expected);
+        }
+        assert!(rt.with_context(|s| Ok(bridge.capture_handoff(s))).unwrap().is_none());
+
+        rt.evaluate_script("host.registerSessionHandoff(() => 3); 'registered'").unwrap();
+        drop(rt);
+        let mut fresh = JsRuntime::new(RuntimeLimits::default()).unwrap();
+        assert!(fresh.with_context(|s| Ok(bridge.capture_handoff(s))).unwrap().is_none());
     }
 }

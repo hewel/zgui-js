@@ -1,7 +1,11 @@
 //! Bounded in-memory JSON handoff channel (`<= 64 KiB`) preserved only across normal generation transitions.
-use std::collections::BTreeSet;
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeSet,
+    rc::Rc,
+};
 
-use rquickjs::{Ctx, Exception, Function, Persistent, Value};
+use js_runtime::{JsResult, register_teardown_hook, v8, v8_helpers};
 
 pub(crate) const MAX_HANDOFF_BYTES: usize = 64 * 1024;
 const MAX_HANDOFF_DEPTH: usize = 32;
@@ -12,80 +16,96 @@ pub(crate) struct SessionHandoffSnapshot {
     pub(crate) json: String,
 }
 
+type Capture = (u64, v8::Global<v8::Function>);
+
 pub(crate) struct SessionHandoffStore {
-    incoming: Option<String>,
-    captures: Vec<(u64, Persistent<Function<'static>>)>,
-    next_id: u64,
+    incoming: RefCell<Option<String>>,
+    capture: Rc<RefCell<Option<Capture>>>,
+    next_id: Cell<u64>,
 }
 
 impl SessionHandoffStore {
     pub(crate) fn new(incoming: Option<SessionHandoffSnapshot>) -> Self {
         Self {
-            incoming: incoming.map(|s| s.json),
-            captures: Vec::new(),
-            next_id: 1,
+            incoming: RefCell::new(incoming.map(|snapshot| snapshot.json)),
+            capture: Rc::default(),
+            next_id: Cell::new(1),
         }
     }
 
-    pub(crate) fn register_capture<'js>(
-        &mut self,
-        ctx: &Ctx<'js>,
-        callback: Function<'js>,
-    ) -> rquickjs::Result<u64> {
-        let id = self.next_id;
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .ok_or_else(|| Exception::throw_range(ctx, "handoff registrations exhausted"))?;
-        self.captures.push((id, Persistent::save(ctx, callback)));
+    pub(crate) fn register_teardown(&self, s: &mut v8::PinScope<'_, '_>) -> JsResult<()> {
+        let capture = Rc::downgrade(&self.capture);
+        register_teardown_hook(s, move || {
+            if let Some(capture) = capture.upgrade() {
+                capture.borrow_mut().take();
+            }
+        })
+    }
+
+    pub(crate) fn reserve_capture_id(&self, s: &mut v8::PinScope<'_, '_>) -> JsResult<u64> {
+        let id = self.next_id.get();
+        let next = id.checked_add(1).ok_or_else(|| {
+            v8_helpers::throw_range_error(s, "handoff registrations exhausted")
+        })?;
+        self.next_id.set(next);
         Ok(id)
     }
 
-    pub(crate) fn unregister_capture(&mut self, id: u64) {
-        self.captures.retain(|(entry_id, _)| *entry_id != id);
+    pub(crate) fn register_capture(&self, id: u64, callback: v8::Global<v8::Function>) {
+        *self.capture.borrow_mut() = Some((id, callback));
     }
 
-    pub(crate) fn set_incoming(&mut self, snapshot: Option<SessionHandoffSnapshot>) {
-        self.incoming = snapshot.map(|s| s.json);
+    pub(crate) fn unregister_capture(&self, id: u64) {
+        let mut capture = self.capture.borrow_mut();
+        if capture.as_ref().is_some_and(|(entry_id, _)| *entry_id == id) {
+            capture.take();
+        }
     }
 
-    pub(crate) fn take_incoming<'js>(&mut self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
-        let Some(json) = self.incoming.take() else {
-            return Ok(Value::new_null(ctx.clone()));
+    pub(crate) fn set_incoming(&self, snapshot: Option<SessionHandoffSnapshot>) {
+        *self.incoming.borrow_mut() = snapshot.map(|s| s.json);
+    }
+
+    pub(crate) fn take_incoming<'s>(
+        &self,
+        s: &mut v8::PinScope<'s, '_>,
+    ) -> JsResult<v8::Local<'s, v8::Value>> {
+        let Some(json) = self.incoming.borrow_mut().take() else {
+            return Ok(v8::null(s).into());
         };
-        ctx.json_parse(json)
+        v8_helpers::parse_json_bytes(s, json.as_bytes())
     }
 
-    /// Invokes the latest registered handoff serializer on a normal generation handoff.
-    /// Rejects non-JSON, circular structures, depth > 32, or UTF-8 size > 64 KiB.
-    pub(crate) fn capture(&self, ctx: &Ctx<'_>) -> Option<SessionHandoffSnapshot> {
-        let (_, callback) = self.captures.last()?;
-        let func = callback.clone().restore(ctx).ok()?;
-        let value: Value<'_> = match func.call(()) {
-            Ok(v) => v,
-            Err(err) => {
-                eprintln!("session-handoff-capture-error: {err}");
-                return None;
+    /// Consume the outgoing serializer before calling JS, which may register another one.
+    pub(crate) fn capture(&self, s: &mut v8::PinScope<'_, '_>) -> Option<SessionHandoffSnapshot> {
+        let (_, callback) = self.capture.borrow_mut().take()?;
+        let func = v8::Local::new(s, callback);
+        v8::tc_scope!(let tc, s);
+        let receiver = v8::undefined(tc);
+        let Some(value) = func.call(tc, receiver.into(), &[]) else {
+            if tc.has_terminated() {
+                let _ = tc.rethrow();
+            } else {
+                eprintln!("session-handoff-capture-error: serializer threw");
             }
+            return None;
         };
-        if value.is_null() || value.is_undefined() {
+        if value.is_null_or_undefined() {
             return None;
         }
-        let json_str = match ctx.json_stringify(value) {
-            Ok(Some(js_str)) => match js_str.to_string() {
-                Ok(s) => s,
-                Err(err) => {
-                    eprintln!("session-handoff-utf8-error: {err}");
-                    return None;
-                }
-            },
-            Ok(None) => return None,
-            Err(err) => {
-                eprintln!("session-handoff-stringify-error: {err}");
-                return None;
+        let Some(json) = v8::json::stringify(tc, value) else {
+            if tc.has_terminated() {
+                let _ = tc.rethrow();
+            } else if tc.has_caught() {
+                eprintln!("session-handoff-stringify-error: value could not be serialized");
             }
+            return None;
         };
-        validate_handoff_json(json_str).map_or_else(
+        if json.utf8_length(tc) > MAX_HANDOFF_BYTES {
+            eprintln!("session-handoff-rejected: session handoff exceeds 64 KiB limit");
+            return None;
+        }
+        validate_handoff_json(json.to_rust_string_lossy(tc)).map_or_else(
             |reason| {
                 eprintln!("session-handoff-rejected: {reason}");
                 None
@@ -94,14 +114,9 @@ impl SessionHandoffStore {
         )
     }
 
-    /// Releases every JS Persistent root before QuickJS drops.
-    pub(crate) fn clear_roots(&mut self) {
-        self.captures.clear();
-        self.incoming = None;
-    }
-
-    pub(crate) fn clear_all(&mut self) {
-        self.clear_roots();
+    pub(crate) fn clear_all(&self) {
+        self.capture.borrow_mut().take();
+        self.incoming.borrow_mut().take();
     }
 }
 

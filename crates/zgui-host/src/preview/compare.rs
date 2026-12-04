@@ -309,7 +309,8 @@ fn compatibility(baseline:&Source,actual:&Source)->Vec<Value> {
         }
     }
     for path in ["/application/id","/capabilityRevision","/hostRootStyleDigest","/clock","/random","/fonts","/profileDigest","/fixture","/scenario",
-        "/resourcePublication","/inputPolicy","/dependencies/cargoLockDigest","/dependencies/bunLockDigest","/dependencies/quickJsEngineRevision",
+        "/resourcePublication","/inputPolicy","/dependencies/cargoLockDigest","/dependencies/bunLockDigest",
+        "/dependencies/jsEngine","/dependencies/jsEngineVersion","/dependencies/jsEngineAbi",
         "/host/profile","/host/rustc","/host/target"] {
         equal_required(&mut issues,path,baseline.environment.pointer(path),actual.environment.pointer(path));
     }

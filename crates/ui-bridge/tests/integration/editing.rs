@@ -3,14 +3,19 @@ use zgui::{
     view::{
         AttrName, DiscardCommands, ElementName, EventControl, EventCx, NodeId, UiState, ViewHost,
     },
-    vocab::{EventKind, Modifiers, Payload, Phase, Role, SemanticFlags, Timestamp, ValueChange, ValueEvent},
+    vocab::{
+        EventKind, Modifiers, Payload, Phase, Role, SemanticFlags, Timestamp, ValueChange,
+        ValueEvent,
+    },
 };
 
 use super::common::{BridgeFixture, registrations};
 
 fn editing(tag: &str) -> (BridgeFixture, NodeId) {
     let mut fx = BridgeFixture::new(61, 100);
-    fx.script(&format!("const node = __zgui.createElement('{tag}'); __zgui.insertNode(root, node, null); 'mounted'"));
+    fx.script(&format!(
+        "const node = __zgui.createElement('{tag}'); __zgui.insertNode(root, node, null); 'mounted'"
+    ));
     let node = fx.child(0);
     (fx, node)
 }
@@ -103,16 +108,35 @@ fn editor_owned_descendants_stay_opaque_retarget_events_and_reclaim_on_remove() 
         let wrappers_before = fx.bridge.wrapper_count();
         for (kind, current, phase, change) in [
             (EventKind::Input, node, Phase::Target, ValueChange::Input),
-            (EventKind::Change, fx.root, Phase::Bubble, ValueChange::Committed),
+            (
+                EventKind::Change,
+                fx.root,
+                Phase::Bubble,
+                ValueChange::Committed,
+            ),
         ] {
             let listener = registrations(&fx.backend, current)
                 .into_iter()
                 .find(|l| l.kind == kind)
                 .unwrap();
-            let payload = Payload::Value(ValueEvent { value: "é🙂".into(), selection: 2..6, kind: change });
+            let payload = Payload::Value(ValueEvent {
+                value: "é🙂".into(),
+                selection: 2..6,
+                kind: change,
+            });
             let control = EventControl::new();
             let mut sink = DiscardCommands;
-            let mut event = EventCx::new(kind, internal, current, phase, Modifiers::NONE, Timestamp::ORIGIN, &payload, &control, &mut sink);
+            let mut event = EventCx::new(
+                kind,
+                internal,
+                current,
+                phase,
+                Modifiers::NONE,
+                Timestamp::ORIGIN,
+                &payload,
+                &control,
+                &mut sink,
+            );
             fx.backend.handler(listener.id).unwrap()(&mut event);
             fx.flush();
         }
@@ -132,18 +156,35 @@ fn editor_owned_descendants_stay_opaque_retarget_events_and_reclaim_on_remove() 
 
 #[test]
 fn readonly_placeholder_and_secure_preserve_semantics_and_boundaries() {
-    for (tag, role, native_role) in [("field", "textInput", Role::TextInput), ("editor", "multilineTextInput", Role::MultilineTextInput)] {
+    for (tag, role, native_role) in [
+        ("field", "textInput", Role::TextInput),
+        ("editor", "multilineTextInput", Role::MultilineTextInput),
+    ] {
         let (mut fx, node) = editing(tag);
         fx.dom.set_ui_state(node, UiState::HOVER, true);
         fx.script(&format!("__zgui.setProperty(node, 'role', '{role}'); __zgui.setProperty(node, 'ariaLabel', 'Draft'); __zgui.setProperty(node, 'disabled', true); __zgui.setProperty(node, 'readOnly', true); __zgui.setProperty(node, 'placeholder', 'Search…'); 'set'"));
-        assert!(fx.backend.ui_state(node).contains(UiState::READ_ONLY | UiState::DISABLED | UiState::HOVER));
+        assert!(
+            fx.backend
+                .ui_state(node)
+                .contains(UiState::READ_ONLY | UiState::DISABLED | UiState::HOVER)
+        );
         let sem = fx.backend.semantics(node).unwrap();
-        assert_eq!((sem.role, sem.label.as_deref(), sem.placeholder.as_deref()), (native_role, Some("Draft"), Some("Search…")));
-        assert!(sem.flags.contains(SemanticFlags::READ_ONLY | SemanticFlags::DISABLED));
+        assert_eq!(
+            (sem.role, sem.label.as_deref(), sem.placeholder.as_deref()),
+            (native_role, Some("Draft"), Some("Search…"))
+        );
+        assert!(
+            sem.flags
+                .contains(SemanticFlags::READ_ONLY | SemanticFlags::DISABLED)
+        );
         for empty in ["false", "null", "undefined"] {
             fx.script(&format!("__zgui.setProperty(node, 'readOnly', true); __zgui.setProperty(node, 'readOnly', {empty}); 'clear'"));
             assert!(!fx.backend.ui_state(node).contains(UiState::READ_ONLY));
-            assert!(fx.backend.ui_state(node).contains(UiState::DISABLED | UiState::HOVER));
+            assert!(
+                fx.backend
+                    .ui_state(node)
+                    .contains(UiState::DISABLED | UiState::HOVER)
+            );
         }
         fx.script("__zgui.setProperty(node, 'disabled', false); __zgui.setProperty(node, 'role', null); __zgui.setProperty(node, 'ariaLabel', null); __zgui.setProperty(node, 'placeholder', undefined); 'cleared'");
         assert_eq!(fx.backend.semantics(node), None);
@@ -156,7 +197,12 @@ fn readonly_placeholder_and_secure_preserve_semantics_and_boundaries() {
     ] {
         let (mut fx, node) = editing("field");
         fx.script(script);
-        assert_eq!(fx.backend.attribute(node, AttrName::new("secure")).as_deref(), Some(""));
+        assert_eq!(
+            fx.backend
+                .attribute(node, AttrName::new("secure"))
+                .as_deref(),
+            Some("")
+        );
         assert_eq!(fx.host.value(node).as_deref(), Some("synthetic"));
         fx.script("__zgui.setProperty(node, 'secure', null); __zgui.setProperty(node, 'secure', false); for (const bad of ['yes', 1]) { let ok=false; try{__zgui.setProperty(node,'secure',bad);}catch(e){ok=e instanceof TypeError;} if(!ok) throw Error('bad'); } 'ok'");
         assert_eq!(fx.backend.attribute(node, AttrName::new("secure")), None);

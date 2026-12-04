@@ -17,6 +17,10 @@
     "artifactDigests",
     "buildId"
   ],
+  "dependentRequired": {
+    "bytecodeFormat": ["engineAbi"],
+    "engineAbi": ["bytecodeFormat"]
+  },
   "properties": {
     "schemaVersion": { "const": 2 },
     "hostApiVersion": { "const": 1 },
@@ -27,8 +31,8 @@
     },
     "entry": { "$ref": "#/$defs/path" },
     "sourceMap": { "$ref": "#/$defs/path" },
-    "bytecodeFormat": { "const": "qjs-bytecode-v1" },
-    "quickjsAbi": { "type": "string", "minLength": 1 },
+    "bytecodeFormat": { "const": "v8-codecache-v1" },
+    "engineAbi": { "type": "string", "minLength": 1 },
     "chunks": {
       "type": "array",
       "maxItems": 256,

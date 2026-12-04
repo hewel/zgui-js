@@ -806,6 +806,7 @@ fn standalone_normal_dependencies_exclude_interactive_crates() {
         "zgui-view",
         "zgui-view-dom",
         "zgui-elements",
+        "v8",
         "rquickjs",
         "rquickjs-core",
         "rquickjs-sys",

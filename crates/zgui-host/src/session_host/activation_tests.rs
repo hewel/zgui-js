@@ -7,6 +7,7 @@ use crate::{
     session::{ResourceCounts, SessionModule},
     test_package::{Fixture, capture_app, no_retry},
 };
+use js_runtime::{PendingException, v8, v8_helpers};
 use std::{
     sync::{
         Arc, Mutex,
@@ -518,15 +519,24 @@ fn revocations_denials_interleaved_surfaces_timeout_lock_and_pure_shell_teardown
     rig.send(bar, SurfaceEvent::Pointer { action: PointerAction::Released, event: PointerEvent::mouse(bar_pos).with_button(PointerButton::Primary), modifiers: Modifiers::NONE, timestamp: ts });
     rig.settle();
     assert!(rig.cx.log.take_records().is_empty());
+    let session = rig.session();
+    let set_drag = |mode: &str| {
+        session.engine.borrow_mut().as_mut().unwrap().with_module(|s, module| {
+            let set = crate::session::module_function(s, module, "setDrag")?;
+            let mode = v8_helpers::alloc_string(s, mode)?;
+            let receiver = v8::undefined(s);
+            set.call(s, receiver.into(), &[mode.into()]).ok_or(PendingException)?;
+            Ok(())
+        }).unwrap();
+    };
     for mode in ["internal", "outbound"] {
-        rig.session().engine.borrow_mut().as_mut().unwrap().evaluate_script(&format!("globalThis.__dragMode = '{mode}'")).ok();
-        rig.session().engine.borrow_mut().as_mut().unwrap().with_module(|_, m| m.get::<_, rquickjs::Function>("setDrag")?.call::<_, ()>((mode,))).unwrap();
+        set_drag(mode);
         if mode == "outbound" { rig.cx.headless.offscreen(bar).unwrap().set_live_press(true); }
         rig.click_with_grant(bar, "bar-btn", 204);
         if mode == "outbound" { rig.cx.headless.offscreen(bar).unwrap().set_live_press(false); }
         assert!(rig.cx.log.take_records().is_empty(), "{mode} drag must revoke grant");
     }
-    rig.session().engine.borrow_mut().as_mut().unwrap().with_module(|_, m| m.get::<_, rquickjs::Function>("setDrag")?.call::<_, ()>(("none",))).unwrap();
+    set_drag("none");
 
     // Focus bar-btn, test queue-time CapsLock/NumLock snapshot, repeat denial, and IME preedit denial.
     rig.click_with_grant(bar, "bar-btn", 206);

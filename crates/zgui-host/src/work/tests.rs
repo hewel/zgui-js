@@ -7,14 +7,38 @@ use zgui::view::stub::StubHost;
 mod wave41;
 
 const DEADLINE: Duration = Duration::from_secs(5);
-const EMPTY_APP: &str = "export const hostApiVersion = 1; export function mount() { return () => {}; }";
+const EMPTY_APP: &str =
+    "export const hostApiVersion = 1; export function mount() { return () => {}; }";
 
 fn work_assets() -> Fixture {
     Fixture::with_assets(
         EMPTY_APP,
         &[],
-        &[("text.txt", "owned asset: héllo\n".as_bytes()), ("invalid.txt", &[0xff])],
+        &[
+            ("text.txt", "owned asset: héllo\n".as_bytes()),
+            ("invalid.txt", &[0xff]),
+        ],
     )
+}
+
+fn eval<'s>(s: &mut v8::PinScope<'s, '_>, source: &str) -> JsResult<v8::Local<'s, v8::Value>> {
+    let source = alloc_string(s, source)?;
+    let name = alloc_string(s, "<eval>")?;
+    let origin = v8::ScriptOrigin::new(
+        s,
+        name.into(),
+        0,
+        0,
+        false,
+        0,
+        None,
+        false,
+        false,
+        false,
+        None,
+    );
+    let script = v8::Script::compile(s, source, Some(&origin)).ok_or(PendingException)?;
+    script.run(s).ok_or(PendingException)
 }
 
 // StubHost only supplies registration IDs. These tests explicitly model native
@@ -43,17 +67,30 @@ impl Session {
     fn from_work(session: WorkSession) -> Self {
         let host = Rc::new(StubHost::default());
         let (waker, wakes) = channel_waker();
-        let work = Work::new(session, HostHandle::from_rc(host.clone()), SurfaceId::new(7), waker);
+        let work = Work::new(
+            session,
+            HostHandle::from_rc(host.clone()),
+            SurfaceId::new(7),
+            waker,
+        );
         let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
-        engine.with_context(|ctx| work.install(&ctx)).unwrap();
-        Self { work, engine, host, wakes }
+        engine.with_context(|s| work.install(s)).unwrap();
+        Self {
+            work,
+            engine,
+            host,
+            wakes,
+        }
     }
 
     fn script(&mut self, source: &str) -> String {
         self.engine
-            .with_context(|ctx| ctx.eval::<rquickjs::Coerced<String>, _>(source))
+            .with_context(|s| {
+                let value = eval(s, source)?;
+                let text = value.to_string(s).ok_or(PendingException)?;
+                Ok(text.to_rust_string_lossy(s))
+            })
             .unwrap()
-            .0
     }
 
     fn id(&mut self, name: &str) -> u64 {
@@ -76,42 +113,37 @@ impl Session {
 
     fn settle(&mut self, completion: Completion) {
         self.engine
-            .with_context(|ctx| self.work.settle(&ctx, completion))
+            .with_context(|s| self.work.settle(s, completion))
             .unwrap();
     }
 
     fn invoke_next(&mut self) -> Result<(), Diagnostic> {
-        let call = self.work.next_call().expect("scheduled callback is ready");
-        self.engine.with_context(|ctx| {
-            let callback = call.callback.restore(&ctx)?;
-            match call.arguments {
-                Arguments::Timer => callback.call::<_, ()>(()),
-                Arguments::Frame(timestamp) => callback.call::<_, ()>((timestamp,)),
-            }
-        })
+        let invoked = self
+            .engine
+            .with_context(|s| self.work.step_phase(WorkPhase::ScheduledCalls, s))?;
+        assert!(invoked, "scheduled callback is ready");
+        Ok(())
     }
 
     fn jobs(&mut self) {
         let pump = self.engine.pump_jobs();
         assert!(pump.diagnostics.is_empty(), "{:?}", pump.diagnostics);
         assert!(
-            !pump.has_pending_jobs,
+            !self.engine.checkpoint_due(),
             "finite test Promise chain did not drain"
         );
-        assert!(!pump.budget_exhausted);
     }
 
     fn root_token(&mut self) -> Rc<()> {
         let token = Rc::new(());
         let retained = token.clone();
         self.engine
-            .with_context(|ctx| {
-                ctx.globals().set(
-                    "rootToken",
-                    Func::from(move || {
-                        drop(retained.clone());
-                    }),
-                )
+            .with_context(|s| {
+                let callback = new_closure(s, move |_, _, _| {
+                    let _token = &retained;
+                })?;
+                let global = s.get_current_context().global(s);
+                set_method(s, global, "rootToken", callback)
             })
             .unwrap();
         token
@@ -119,11 +151,13 @@ impl Session {
 
     fn collect(&mut self) {
         self.engine
-            .with_context(|ctx| {
-                ctx.run_gc();
+            .with_context(|s| {
+                s.low_memory_notification();
                 Ok(())
             })
             .unwrap();
+        // The checkpoint sweeps native callback captures once V8 clears their weak handles.
+        self.jobs();
     }
 }
 
@@ -463,10 +497,10 @@ fn console_formatting_surfaces_own_error_message_and_stack_without_calling_gette
     let getter_ref = &session.work;
     let formatted_plain = session
         .engine
-        .with_context(|ctx| {
-            let err: Value<'_> = ctx.eval("new TypeError('reactive boom')")?;
-            let getter = getter_ref.error_stack_getter(&ctx);
-            format_console_line(&ctx, &[err], getter.as_ref())
+        .with_context(|s| {
+            let err = eval(s, "new TypeError('reactive boom')")?;
+            let getter = getter_ref.error_stack_getter(s);
+            format_console_line(s, &[err], getter)
         })
         .unwrap();
     assert!(
@@ -484,8 +518,9 @@ fn console_formatting_surfaces_own_error_message_and_stack_without_calling_gette
 
     let (formatted_hostile, hits, has_exc) = session
         .engine
-        .with_context(|ctx| {
-            ctx.eval::<(), _>(
+        .with_context(|s| {
+            v8::tc_scope!(let tc, s);
+            eval(tc,
                 r#"
                 globalThis.__consoleHits = 0;
                 const e = new Error('hidden');
@@ -496,12 +531,13 @@ fn console_formatting_surfaces_own_error_message_and_stack_without_calling_gette
                 globalThis.__hostileErr = e;
                 "#,
             )?;
-            let err: Value<'_> = ctx.globals().get("__hostileErr")?;
-            let getter = getter_ref.error_stack_getter(&ctx);
-            let line = format_console_line(&ctx, &[err], getter.as_ref())?;
-            let hits: i32 = ctx.globals().get("__consoleHits")?;
-            let has_exc = ctx.has_exception();
-            Ok((line, hits, has_exc))
+            let global = tc.get_current_context().global(tc);
+            let err = get_prop(tc, global, "__hostileErr")?;
+            let getter = getter_ref.error_stack_getter(tc);
+            let line = format_console_line(tc, &[err], getter)?;
+            let hits = get_prop(tc, global, "__consoleHits")?;
+            let hits = expect_i32(tc, hits)?;
+            Ok((line, hits, tc.has_caught()))
         })
         .unwrap();
     assert_eq!(formatted_hostile, "<exception>");
@@ -535,7 +571,11 @@ fn set_interval_rearms_single_in_flight_supports_cross_cancellation_and_abort_ti
         "TypeError,TypeError"
     );
     session.collect();
-    assert_eq!(Rc::strong_count(&token), 1, "preflight rejection retained closure");
+    assert_eq!(
+        Rc::strong_count(&token),
+        1,
+        "preflight rejection retained closure"
+    );
     assert_eq!(session.work.counts(), (0, 0, 0));
 
     session.work.mounted();
@@ -588,7 +628,7 @@ fn set_interval_rearms_single_in_flight_supports_cross_cancellation_and_abort_ti
     assert!(
         session
             .engine
-            .with_context(|ctx| session.work.step_phase(WorkPhase::ScheduledCalls, &ctx))
+            .with_context(|s| session.work.step_phase(WorkPhase::ScheduledCalls, s))
             .unwrap()
     );
     assert_eq!(session.script("ticks"), "1");
@@ -600,7 +640,7 @@ fn set_interval_rearms_single_in_flight_supports_cross_cancellation_and_abort_ti
     assert!(
         session
             .engine
-            .with_context(|ctx| session.work.step_phase(WorkPhase::ScheduledCalls, &ctx))
+            .with_context(|s| session.work.step_phase(WorkPhase::ScheduledCalls, s))
             .unwrap()
     );
     assert_eq!(session.script("ticks"), "2");
@@ -631,7 +671,7 @@ fn set_interval_rearms_single_in_flight_supports_cross_cancellation_and_abort_ti
     assert!(
         !session
             .engine
-            .with_context(|ctx| session.work.step_phase(WorkPhase::ScheduledCalls, &ctx))
+            .with_context(|s| session.work.step_phase(WorkPhase::ScheduledCalls, s))
             .unwrap()
     );
     assert_eq!(session.script("readyCancelled"), "0");
@@ -653,7 +693,7 @@ fn set_interval_rearms_single_in_flight_supports_cross_cancellation_and_abort_ti
     assert!(
         session
             .engine
-            .with_context(|ctx| session.work.step_phase(WorkPhase::ScheduledCalls, &ctx))
+            .with_context(|s| session.work.step_phase(WorkPhase::ScheduledCalls, s))
             .unwrap()
     );
     assert_eq!(session.script("timeoutSeen"), "true:true:TimeoutError:23");
@@ -663,6 +703,9 @@ fn set_interval_rearms_single_in_flight_supports_cross_cancellation_and_abort_ti
     session.script("clearTimeout(); clearTimeout(undefined); clearInterval(null); globalThis.keepAlive = setInterval(() => {}, 1000); 'alive'");
     assert_eq!(session.work.counts(), (1, 0, 0));
     let leaked = session.work.finish_stop();
-    assert_eq!(leaked.timers, 0, "parked keep-alive interval must not cause E_TEARDOWN");
+    assert_eq!(
+        leaked.timers, 0,
+        "parked keep-alive interval must not cause E_TEARDOWN"
+    );
     assert_eq!(session.work.counts(), (0, 0, 0));
 }

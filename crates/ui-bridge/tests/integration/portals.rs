@@ -36,8 +36,14 @@ fn portal_content_escapes_its_source_and_keeps_logical_order() {
     registry.insert(root, right, Some(portal)).unwrap();
     registry.insert(root, portal, Some(left)).unwrap();
     assert_eq!(registry.first_child(root).unwrap(), Some(portal));
-    assert_eq!(registry.insert(portal, root, None), Err(BridgeError::RootBoundary));
-    assert_eq!(registry.insert(left, portal, None), Err(BridgeError::TextParent));
+    assert_eq!(
+        registry.insert(portal, root, None),
+        Err(BridgeError::RootBoundary)
+    );
+    assert_eq!(
+        registry.insert(left, portal, None),
+        Err(BridgeError::TextParent)
+    );
 
     assert!(registry.finish_turn().is_empty());
     native.backend.end_frame();
@@ -104,7 +110,10 @@ fn disconnected_unopened_and_same_turn_removed_portals_manage_parking_and_cleanu
     // Node limit enforced on portal creation.
     let mut zero = native.registry(5, 1, 0);
     zero.begin_turn();
-    assert_eq!(zero.create_portal(OverlayLayer::Modal), Err(BridgeError::NodeLimit));
+    assert_eq!(
+        zero.create_portal(OverlayLayer::Modal),
+        Err(BridgeError::NodeLimit)
+    );
     assert_eq!(native.count(), baseline);
 }
 
@@ -136,7 +145,10 @@ fn shared_bands_and_nested_portals_isolate_sessions_and_retire_unless_rescued() 
     assert_eq!(native.backend.text_content(band), "AB");
 
     first.begin_turn();
-    assert_eq!(first.insert(first.root(), p2, None), Err(BridgeError::WrongSession));
+    assert_eq!(
+        first.insert(first.root(), p2, None),
+        Err(BridgeError::WrongSession)
+    );
     first.finish_turn();
     first.dispose();
     native.backend.end_frame();
@@ -169,7 +181,12 @@ fn shared_bands_and_nested_portals_isolate_sessions_and_retire_unless_rescued() 
         if rescued {
             assert!(!invalid.contains(&inner));
             assert_eq!(reg.native(inner).unwrap(), inner_native);
-            assert_eq!(native.backend.text_content(native.backend.overlay_layer(OverlayLayer::Toast)), "nested");
+            assert_eq!(
+                native
+                    .backend
+                    .text_content(native.backend.overlay_layer(OverlayLayer::Toast)),
+                "nested"
+            );
         } else {
             assert!(invalid.contains(&inner) && invalid.contains(&text));
         }
@@ -197,7 +214,10 @@ fn js_portal_seam_validates_layers_stop_state_and_fault_cleanup() {
         'mounted'
     "#);
     let snapshot = fx.bridge.snapshot(100);
-    assert_eq!(snapshot.nodes.iter().map(|n| n.kind).collect::<Vec<_>>(), ["root", "portal", "text"]);
+    assert_eq!(
+        snapshot.nodes.iter().map(|n| n.kind).collect::<Vec<_>>(),
+        ["root", "portal", "text"]
+    );
     assert_eq!(fx.dom.parent(snapshot.nodes[1].native), Some(band));
     assert!(snapshot.nodes.iter().all(|n| n.native != band));
 

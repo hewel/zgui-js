@@ -55,6 +55,20 @@ test("manifest text, worker declarations, and bytecode formats agree with packag
   const publish = await publisher(t);
   for (const { value, valid } of cases.bytecodeFormats)
     checkSchema(value, props.bytecodeFormat, valid);
+  const sourceManifest = await publish({});
+  checkSchema(sourceManifest, schema);
+  const bytecodeManifest = { ...sourceManifest, entry: "app.v8bc" };
+  const bytecodeFormat = "v8-codecache-v1";
+  const engineAbi = "v8-codecache-v1:fixture";
+  checkSchema({ ...bytecodeManifest, bytecodeFormat, engineAbi }, schema);
+  checkSchema({ ...bytecodeManifest, bytecodeFormat }, schema, false);
+  checkSchema({ ...bytecodeManifest, engineAbi }, schema, false);
+  checkSchema({ ...bytecodeManifest, bytecodeFormat, engineAbi: "" }, schema, false);
+  checkSchema(
+    { ...bytecodeManifest, bytecodeFormat, engineAbi, quickjsAbi: engineAbi },
+    schema,
+    false,
+  );
   for (const { value, valid } of cases.manifestText) {
     checkSchema(value, props.id, valid);
     checkSchema(value, props.window.properties.title, valid);

@@ -1,14 +1,19 @@
 //! Generation-owned shell requests and monitor subscriptions. No platform work runs inside JS.
 use std::{cell::{Cell, RefCell}, collections::BTreeMap, rc::{Rc, Weak}, sync::{Arc, atomic::{AtomicU64, Ordering}}};
 
-use rquickjs::{Array, Class, Ctx, Exception, Function, Object, Persistent, Value, function::Func, object::Property};
+use js_runtime::{
+    JsResult, PendingException, new_closure, register_teardown_hook,
+    v8::{self, Array, Function, Global, Local, Object, PinScope, Value},
+    v8_helpers::{alloc_string, get_prop, parse_json_bytes, set_method, set_prop, set_readonly_prop,
+        throw_range_error, throw_reference_error, throw_type_error},
+};
 use serde::{Deserialize, Serialize};
-use ui_bridge::{NativeNode, UiBridge};
+use ui_bridge::{UiBridge, try_decode_native_node};
 use zgui::{geom::{Css, CssPx, Edges, Point, Rect, Size}, platform::{ExclusiveZone, InputRect, InputRegion, KeyboardInteractivity, Layer, LayerPlacement, MonitorInfo, MonitorTarget, SessionLockState, WakeReason, Waker}, runtime::{BlurRegistration, BlurSlot}, view::DocumentId};
 use zgui::platform::BackgroundBlurMode;
 use zgui_dom::NodeKey;
 
-use crate::{assets::{ContractFailure, MAX_SAFE_ID}, session::Session, work::service_error};
+use crate::{assets::{ContractFailure, MAX_SAFE_ID}, extensions::bridge::base_shell_referrer, session::Session, work::service_error};
 
 mod popup;
 mod window;
@@ -148,7 +153,7 @@ pub(crate) struct LayerSpec {
 
 struct WantedLayer {
     spec: LayerSpec,
-    attach: Persistent<Function<'static>>,
+    attach: Global<Function>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -159,7 +164,7 @@ pub(crate) struct LockSpec {
 
 struct WantedLock {
     spec: LockSpec,
-    attach: Persistent<Function<'static>>,
+    attach: Global<Function>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +187,7 @@ pub(crate) struct ShellConfig {
     pub(crate) authority: Authority,
     pub(crate) window_authority: Authority,
     pub(crate) lock_authority: Authority,
+    pub(crate) overlay_active: bool,
     pub(crate) lock_state: SessionLockState,
     pub(crate) contract: ContractPolicy,
 }
@@ -201,22 +207,23 @@ pub(crate) struct Shell {
     failure: RefCell<Option<ContractFailure>>,
     life: Cell<Lifecycle>,
     monitors: RefCell<Vec<Monitor>>,
-    subscriptions: RefCell<BTreeMap<u32, Persistent<Function<'static>>>>,
+    subscriptions: Subscribers<u32>,
     reduced_motion: Cell<bool>,
-    motion_subscribers: RefCell<BTreeMap<u32, Persistent<Function<'static>>>>,
+    motion_subscribers: Subscribers<u32>,
     background_blur_mode: Cell<BackgroundBlurMode>,
-    blur_support_subscribers: RefCell<BTreeMap<u32, Persistent<Function<'static>>>>,
-    blur_mode_subscribers: RefCell<BTreeMap<u32, Persistent<Function<'static>>>>,
+    blur_support_subscribers: Subscribers<u32>,
+    blur_mode_subscribers: Subscribers<u32>,
     layers: RefCell<BTreeMap<u32, WantedLayer>>,
     popups: RefCell<BTreeMap<u32, WantedPopup>>,
     windows: RefCell<BTreeMap<u32, WantedWindow>>,
     blur_targets: RefCell<BTreeMap<u32, AttachedBlurTarget>>,
     next_id: Cell<u32>,
     lock_authority: Authority,
+    overlay_active: bool,
     lock_fenced: Cell<bool>,
     lock_state: Cell<SessionLockState>,
     lock_command: Cell<Option<LockCommand>>,
-    lock_subscriptions: RefCell<BTreeMap<u64, Persistent<Function<'static>>>>,
+    lock_subscriptions: Subscribers<u64>,
     lock_surfaces: RefCell<BTreeMap<u32, WantedLock>>,
     in_cleanup: Cell<bool>,
     cleanup_jobs: Cell<bool>,
@@ -225,27 +232,74 @@ pub(crate) struct Shell {
     waker: Arc<dyn Waker>,
 }
 
-type PreferenceSubscribers = RefCell<BTreeMap<u32, Persistent<Function<'static>>>>;
+type Subscribers<Id> = RefCell<BTreeMap<Id, Global<Function>>>;
 
-fn notify_preference<'js>(
-    ctx: &Ctx<'js>,
-    subscribers: &PreferenceSubscribers,
-    value: impl rquickjs::IntoJs<'js> + Copy,
-) -> rquickjs::Result<()> {
+fn scoped_callback<'s, Id: Ord>(
+    s: &mut PinScope<'s, '_>,
+    subscribers: &Subscribers<Id>,
+    id: Id,
+) -> Option<Local<'s, Function>> {
+    subscribers.borrow().get(&id).map(|callback| Local::new(s, callback))
+}
+
+fn call<'s>(
+    s: &mut PinScope<'s, '_>,
+    callback: Local<'s, Function>,
+    args: &[Local<'s, Value>],
+) -> JsResult<()> {
+    let receiver = v8::undefined(s).into();
+    callback.call(s, receiver, args).ok_or(PendingException)?;
+    Ok(())
+}
+
+fn notify_preference<'s, Id: Copy + Ord>(
+    s: &mut PinScope<'s, '_>,
+    subscribers: &Subscribers<Id>,
+    value: Local<'s, Value>,
+) -> JsResult<()> {
     let ids: Vec<_> = subscribers.borrow().keys().copied().collect();
     for id in ids {
-        let callback = subscribers.borrow().get(&id).cloned();
-        if let Some(callback) = callback {
-            callback.restore(ctx)?.call::<_, ()>((value,))?;
+        if let Some(callback) = scoped_callback(s, subscribers, id) {
+            call(s, callback, &[value])?;
         }
     }
     Ok(())
 }
 
+fn host_method<'s>(
+    s: &mut PinScope<'s, '_>,
+    api: Local<'s, Object>,
+    name: &str,
+    f: impl for<'a, 'i> Fn(
+        &mut PinScope<'a, 'i>,
+        v8::FunctionCallbackArguments<'a>,
+        v8::ReturnValue<'a, Value>,
+    ) -> JsResult<()> + 'static,
+) -> JsResult<()> {
+    let callback = new_closure(s, move |s, args, rv| {
+        let _ = f(s, args, rv);
+    })?;
+    set_method(s, api, name, callback)
+}
+
+fn function<'s>(
+    s: &mut PinScope<'s, '_>,
+    value: Local<'s, Value>,
+    message: &str,
+) -> JsResult<Local<'s, Function>> {
+    Local::<Function>::try_from(value).map_err(|_| throw_type_error(s, message))
+}
+
+fn throw_service<T>(s: &mut PinScope<'_, '_>, code: &str, message: &str) -> JsResult<T> {
+    let error = service_error(s, code, message)?;
+    s.throw_exception(error.into());
+    Err(PendingException)
+}
+
 impl Shell {
     /// Fixes generation authority before preflight; creation opens only for mount.
     pub(crate) fn new(config: ShellConfig, waker: Arc<dyn Waker>) -> Rc<Self> {
-        let ShellConfig { generation, authority, window_authority, lock_authority, lock_state, contract } = config;
+        let ShellConfig { generation, authority, window_authority, lock_authority, overlay_active, lock_state, contract } = config;
         Rc::new(Self { generation, authority, window_authority, contract, failure: RefCell::new(None), life: Cell::new(Lifecycle::Loading),
             monitors: RefCell::new(Vec::new()), subscriptions: RefCell::new(BTreeMap::new()),
             reduced_motion: Cell::new(false), motion_subscribers: RefCell::new(BTreeMap::new()),
@@ -255,7 +309,7 @@ impl Shell {
             layers: RefCell::new(BTreeMap::new()),
             popups: RefCell::new(BTreeMap::new()), windows: RefCell::new(BTreeMap::new()),
             blur_targets: RefCell::new(BTreeMap::new()),
-            lock_authority, lock_fenced: Cell::new(false), lock_state: Cell::new(lock_state),
+            lock_authority, overlay_active, lock_fenced: Cell::new(false), lock_state: Cell::new(lock_state),
             lock_command: Cell::new(None), lock_subscriptions: RefCell::new(BTreeMap::new()),
             lock_dirty: Cell::new(false),
             lock_surfaces: RefCell::new(BTreeMap::new()), in_cleanup: Cell::new(false),
@@ -328,14 +382,9 @@ impl Shell {
         !self.lock_fenced.get() && !self.lock_subscriptions.borrow().is_empty()
     }
 
-    pub(crate) fn dispatch_lock_state(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-        let ids: Vec<_> = self.lock_subscriptions.borrow().keys().copied().collect();
-        let state = self.lock_state.get().as_str();
-        for id in ids {
-            let callback = self.lock_subscriptions.borrow().get(&id).cloned();
-            if let Some(callback) = callback { callback.restore(ctx)?.call::<_, ()>((state,))?; }
-        }
-        Ok(())
+    pub(crate) fn dispatch_lock_state(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+        let state = alloc_string(s, self.lock_state.get().as_str())?;
+        notify_preference(s, &self.lock_subscriptions, state.into())
     }
 
     pub(crate) fn lock_specs(&self) -> BTreeMap<u32, LockSpec> {
@@ -350,11 +399,15 @@ impl Shell {
         self.layers.borrow().iter().map(|(&id, layer)| (id, layer.spec.clone())).collect()
     }
 
-    pub(crate) fn attach(&self, id: u32) -> Option<Persistent<Function<'static>>> {
-        self.layers.borrow().get(&id).map(|layer| layer.attach.clone())
-            .or_else(|| self.popups.borrow().get(&id).map(|wanted| wanted.attach.clone()))
-            .or_else(|| self.windows.borrow().get(&id).map(|wanted| wanted.attach.clone()))
-            .or_else(|| self.lock_surfaces.borrow().get(&id).map(|wanted| wanted.attach.clone()))
+    pub(crate) fn attach<'s>(
+        &self,
+        s: &mut PinScope<'s, '_>,
+        id: u32,
+    ) -> Option<Local<'s, Function>> {
+        self.layers.borrow().get(&id).map(|layer| Local::new(s, &layer.attach))
+            .or_else(|| self.popups.borrow().get(&id).map(|wanted| Local::new(s, &wanted.attach)))
+            .or_else(|| self.windows.borrow().get(&id).map(|wanted| Local::new(s, &wanted.attach)))
+            .or_else(|| self.lock_surfaces.borrow().get(&id).map(|wanted| Local::new(s, &wanted.attach)))
     }
 
     pub(crate) fn owns(&self, id: u32) -> bool { self.layers.borrow().contains_key(&id) }
@@ -431,88 +484,99 @@ impl Shell {
         self.reduced_motion.set(reduced);
     }
 
-    pub(crate) fn dispatch_reduced_motion(&self, ctx: &Ctx<'_>, reduced: bool) -> rquickjs::Result<()> {
-        notify_preference(ctx, &self.motion_subscribers, reduced)
+    pub(crate) fn dispatch_reduced_motion(&self, s: &mut PinScope<'_, '_>, reduced: bool) -> JsResult<()> {
+        let value = v8::Boolean::new(s, reduced);
+        notify_preference(s, &self.motion_subscribers, value.into())
     }
 
     pub(crate) fn seed_background_blur_mode(&self, mode: BackgroundBlurMode) {
         self.background_blur_mode.set(mode);
     }
 
-    pub(crate) fn dispatch_background_blur_mode(&self, ctx: &Ctx<'_>, previous: BackgroundBlurMode) -> rquickjs::Result<()> {
+    pub(crate) fn dispatch_background_blur_mode(&self, s: &mut PinScope<'_, '_>, previous: BackgroundBlurMode) -> JsResult<()> {
         let mode = self.background_blur_mode.get();
         if mode != previous {
-            notify_preference(ctx, &self.blur_mode_subscribers, mode.as_str())?;
+            let value = alloc_string(s, mode.as_str())?;
+            notify_preference(s, &self.blur_mode_subscribers, value.into())?;
             if mode.is_supported() != previous.is_supported() {
-                notify_preference(ctx, &self.blur_support_subscribers, mode.is_supported())?;
+                let value = v8::Boolean::new(s, mode.is_supported());
+                notify_preference(s, &self.blur_support_subscribers, value.into())?;
             }
         }
         Ok(())
     }
 
-    fn blur_subscribers(&self, kind: BlurSubscriptionKind) -> &PreferenceSubscribers {
+    fn blur_subscribers(&self, kind: BlurSubscriptionKind) -> &Subscribers<u32> {
         match kind {
             BlurSubscriptionKind::Supported => &self.blur_support_subscribers,
             BlurSubscriptionKind::Mode => &self.blur_mode_subscribers,
         }
     }
 
-    pub(crate) fn dispatch_monitors(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    pub(crate) fn dispatch_monitors(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
         let ids: Vec<_> = self.subscriptions.borrow().keys().copied().collect();
         for id in ids {
-            let callback = self.subscriptions.borrow().get(&id).cloned();
-            if let Some(callback) = callback { callback.restore(ctx)?.call::<_, ()>((self.monitor_array(ctx)?,))?; }
+            if let Some(callback) = scoped_callback(s, &self.subscriptions, id) {
+                let initial = self.monitor_array(s)?;
+                call(s, callback, &[initial])?;
+            }
         }
         Ok(())
     }
 
-    fn monitor_array<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+    fn monitor_array<'s>(&self, s: &mut PinScope<'s, '_>) -> JsResult<Local<'s, Value>> {
         let json = serde_json::to_vec(&*self.monitors.borrow()).expect("monitor snapshots serialize");
-        ctx.json_parse(json)
+        parse_json_bytes(s, &json)
     }
 
-    fn require_authority(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    fn require_authority(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
         if self.authority == Authority::Allowed { return Ok(()); }
-        self.capability_error(ctx, "shell surfaces require capabilities.shellSurfaces")
+        self.capability_error(s, "shell surfaces require capabilities.shellSurfaces")
     }
 
-    fn require_window_authority(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    fn require_window_authority(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
         if self.window_authority == Authority::Allowed { return Ok(()); }
-        self.capability_error(ctx, "window surfaces require a primary window or capabilities.shellSurfaces")
+        self.capability_error(s, "window surfaces require a primary window or capabilities.shellSurfaces")
     }
 
-    fn require_lock_authority(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    fn require_lock_authority(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
         if self.lock_authority == Authority::Allowed { return Ok(()); }
-        self.capability_error(ctx, "session lock requires capabilities.sessionLock and backend support")
+        self.capability_error(s, "session lock requires capabilities.sessionLock and backend support")
     }
 
-    fn capability_error(&self, ctx: &Ctx<'_>, message: &str) -> rquickjs::Result<()> {
+    fn require_lock_caller(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+        if base_shell_referrer(s, self.overlay_active).is_some() { return Ok(()); }
+        self.capability_error(s, "session lock APIs are restricted to the base shell")
+    }
+
+    fn capability_error(&self, s: &mut PinScope<'_, '_>, message: &str) -> JsResult<()> {
         if self.contract == ContractPolicy::Sticky {
             self.failure.borrow_mut().get_or_insert_with(|| ContractFailure { code: "E_CAPABILITY", message: message.into() });
         }
-        Err(ctx.throw(service_error(ctx, "E_CAPABILITY", message)?.into_value()))
+        throw_service(s, "E_CAPABILITY", message)
     }
 
-    fn require_active(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    fn require_active(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
         if self.life.get() == Lifecycle::Active { Ok(()) }
-        else { Err(Exception::throw_type(ctx, "shell work is unavailable during preflight or disposal")) }
+        else { Err(throw_type_error(s, "shell work is unavailable during preflight or disposal")) }
     }
 
-    fn require_creation(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-        self.require_active(ctx)?;
-        if self.cleanup_in_progress() { return Err(Exception::throw_type(ctx, "shell work is unavailable during disposal")); }
+    fn require_creation(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+        self.require_active(s)?;
+        if self.cleanup_in_progress() { return Err(throw_type_error(s, "shell work is unavailable during disposal")); }
         Ok(())
     }
 
-    fn require_lock_command(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-        self.require_lock_authority(ctx)?;
-        if self.lock_fenced.get() { return self.capability_error(ctx, "session lock authority has been revoked"); }
-        self.require_creation(ctx)
+    fn require_lock_command(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+        self.require_lock_caller(s)?;
+        self.require_lock_authority(s)?;
+        if self.lock_fenced.get() { return self.capability_error(s, "session lock authority has been revoked"); }
+        self.require_creation(s)
     }
 
-    fn id(&self, ctx: &Ctx<'_>) -> rquickjs::Result<u32> {
+    fn id(&self, s: &mut PinScope<'_, '_>) -> JsResult<u32> {
         let id = self.next_id.get();
-        self.next_id.set(id.checked_add(1).ok_or_else(|| Exception::throw_range(ctx, "shell identifiers exhausted"))?);
+        self.next_id.set(id.checked_add(1).ok_or_else(|| throw_range_error(s, "shell identifiers exhausted"))?);
         Ok(id)
     }
 
@@ -521,129 +585,172 @@ impl Shell {
     }
 
     /// Install the session-level bridge independently of all native documents.
-    pub(crate) fn install<'js>(self: &Rc<Self>, ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
-        let api = Object::new(ctx.clone())?;
-        let generation = self.generation as f64;
-        api.prop("getSessionGeneration", Property::from(Func::from(move || generation)))?;
+    pub(crate) fn install<'s>(self: &Rc<Self>, s: &mut PinScope<'s, '_>) -> JsResult<Local<'s, Object>> {
         let weak = Rc::downgrade(self);
-        api.set("subscribeMonitors", Func::from(move |ctx: Ctx<'js>, callback: Function<'js>| {
-            let shell = owner(&weak, &ctx)?;
-            shell.require_creation(&ctx)?;
-            if shell.subscriptions.borrow().len() >= MAX_SUBSCRIPTIONS {
-                return Err(Exception::throw_range(&ctx, "monitor subscription limit reached"));
+        register_teardown_hook(s, move || {
+            if let Some(shell) = weak.upgrade() {
+                shell.clear();
             }
-            let id = shell.id(&ctx)?;
-            let initial = shell.monitor_array(&ctx)?;
-            shell.subscriptions.borrow_mut().insert(id, Persistent::save(&ctx, callback.clone()));
-            if let Err(error) = callback.call::<_, ()>((initial,)) {
+        })?;
+        let api = Object::new(s);
+        let generation = self.generation as f64;
+        let get_generation = new_closure(s, move |s, _, mut rv| rv.set(v8::Number::new(s, generation).into()))?;
+        // This entry was defined as non-enumerable, non-writable, and non-configurable.
+        let key = alloc_string(s, "getSessionGeneration")?;
+        if !api.define_own_property(s, key.into(), get_generation.into(),
+            v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_DELETE | v8::PropertyAttribute::DONT_ENUM,
+        ).ok_or(PendingException)? {
+            return Err(throw_type_error(s, "cannot define getSessionGeneration"));
+        }
+        let weak = Rc::downgrade(self);
+        host_method(s, api, "subscribeMonitors", move |s, args, mut rv| {
+            let callback = function(s, args.get(0), "monitor subscriber must be a function")?;
+            let shell = owner(&weak, s)?;
+            shell.require_creation(s)?;
+            if shell.subscriptions.borrow().len() >= MAX_SUBSCRIPTIONS {
+                return Err(throw_range_error(s, "monitor subscription limit reached"));
+            }
+            let id = shell.id(s)?;
+            let initial = shell.monitor_array(s)?;
+            let weak = weak.clone();
+            let unsubscribe = new_closure(s, move |_, _, _| {
+                if let Some(shell) = weak.upgrade() { shell.subscriptions.borrow_mut().remove(&id); }
+            })?;
+            let callback_root = Global::new(s, callback);
+            shell.subscriptions.borrow_mut().insert(id, callback_root);
+            if let Err(error) = call(s, callback, &[initial]) {
                 shell.subscriptions.borrow_mut().remove(&id);
                 return Err(error);
             }
-            let weak = weak.clone();
-            Function::new(ctx, move || { if let Some(shell) = weak.upgrade() { shell.subscriptions.borrow_mut().remove(&id); } })
-        }))?;
+            rv.set(unsubscribe.into());
+            Ok(())
+        })?;
         let weak = Rc::downgrade(self);
-        api.set("getReducedMotion", Func::from(move |ctx: Ctx<'js>| -> rquickjs::Result<bool> {
-            Ok(owner(&weak, &ctx)?.reduced_motion.get())
-        }))?;
+        host_method(s, api, "getReducedMotion", move |s, _, mut rv| {
+            let reduced = owner(&weak, s)?.reduced_motion.get();
+            rv.set(v8::Boolean::new(s, reduced).into());
+            Ok(())
+        })?;
         let weak = Rc::downgrade(self);
-        api.set("subscribeReducedMotion", Func::from(move |ctx: Ctx<'js>, callback: Function<'js>| {
-            let shell = owner(&weak, &ctx)?;
-            shell.require_creation(&ctx)?;
+        host_method(s, api, "subscribeReducedMotion", move |s, args, mut rv| {
+            let callback = function(s, args.get(0), "reduced-motion subscriber must be a function")?;
+            let shell = owner(&weak, s)?;
+            shell.require_creation(s)?;
             if shell.motion_subscribers.borrow().len() >= MAX_SUBSCRIPTIONS {
-                return Err(Exception::throw_range(&ctx, "reduced-motion subscription limit reached"));
+                return Err(throw_range_error(s, "reduced-motion subscription limit reached"));
             }
-            let id = shell.id(&ctx)?;
-            shell.motion_subscribers.borrow_mut().insert(id, Persistent::save(&ctx, callback));
+            let id = shell.id(s)?;
             let weak = weak.clone();
-            Function::new(ctx, move || {
+            let unsubscribe = new_closure(s, move |_, _, _| {
                 if let Some(shell) = weak.upgrade() {
                     shell.motion_subscribers.borrow_mut().remove(&id);
                 }
-            })
-        }))?;
+            })?;
+            shell.motion_subscribers.borrow_mut().insert(id, Global::new(s, callback));
+            rv.set(unsubscribe.into());
+            Ok(())
+        })?;
         let weak = Rc::downgrade(self);
-        api.set("getBackgroundBlurSupported", Func::from(move |ctx: Ctx<'js>| -> rquickjs::Result<bool> {
-            Ok(owner(&weak, &ctx)?.background_blur_mode.get().is_supported())
-        }))?;
+        host_method(s, api, "getBackgroundBlurSupported", move |s, _, mut rv| {
+            let supported = owner(&weak, s)?.background_blur_mode.get().is_supported();
+            rv.set(v8::Boolean::new(s, supported).into());
+            Ok(())
+        })?;
         let weak = Rc::downgrade(self);
-        api.set("getBackgroundBlurMode", Func::from(move |ctx: Ctx<'js>| -> rquickjs::Result<&'static str> {
-            Ok(owner(&weak, &ctx)?.background_blur_mode.get().as_str())
-        }))?;
+        host_method(s, api, "getBackgroundBlurMode", move |s, _, mut rv| {
+            let mode = owner(&weak, s)?.background_blur_mode.get().as_str();
+            rv.set(alloc_string(s, mode)?.into());
+            Ok(())
+        })?;
         for (name, kind) in [
             ("subscribeBackgroundBlurSupported", BlurSubscriptionKind::Supported),
             ("subscribeBackgroundBlurMode", BlurSubscriptionKind::Mode),
         ] {
             let weak = Rc::downgrade(self);
-            api.set(name, Func::from(move |ctx: Ctx<'js>, callback: Function<'js>| {
-                let shell = owner(&weak, &ctx)?;
-                shell.require_creation(&ctx)?;
-                let mut subs = shell.blur_subscribers(kind).borrow_mut();
-                if subs.len() >= MAX_SUBSCRIPTIONS {
-                    return Err(Exception::throw_range(&ctx, "background-blur subscription limit reached"));
+            host_method(s, api, name, move |s, args, mut rv| {
+                let callback = function(s, args.get(0), "background-blur subscriber must be a function")?;
+                let shell = owner(&weak, s)?;
+                shell.require_creation(s)?;
+                let subs = shell.blur_subscribers(kind);
+                if subs.borrow().len() >= MAX_SUBSCRIPTIONS {
+                    return Err(throw_range_error(s, "background-blur subscription limit reached"));
                 }
-                let id = shell.id(&ctx)?;
-                subs.insert(id, Persistent::save(&ctx, callback));
+                let id = shell.id(s)?;
                 let weak = weak.clone();
-                Function::new(ctx, move || {
+                let unsubscribe = new_closure(s, move |_, _, _| {
                     if let Some(shell) = weak.upgrade() {
                         shell.blur_subscribers(kind).borrow_mut().remove(&id);
                     }
-                })
-            }))?;
+                })?;
+                subs.borrow_mut().insert(id, Global::new(s, callback));
+                rv.set(unsubscribe.into());
+                Ok(())
+            })?;
         }
         let weak = Rc::downgrade(self);
-        api.set("openLayer", Func::from(move |ctx: Ctx<'js>, name: Value<'js>, data: Value<'js>, attach: Value<'js>| {
-            let shell = owner(&weak, &ctx)?;
-            shell.require_authority(&ctx)?;
-            shell.require_creation(&ctx)?;
-            let name = string(&ctx, &name, "shell surface name")?;
-            if name == "main" || !valid_name(&name) { return Err(Exception::throw_type(&ctx, "invalid or reserved shell surface name")); }
-            let (placement, size) = placement(&ctx, data)?;
-            let attach = attach.into_function().ok_or_else(|| Exception::throw_type(&ctx, "shell surface content must be a function"))?;
+        host_method(s, api, "openLayer", move |s, args, mut rv| {
+            let shell = owner(&weak, s)?;
+            shell.require_authority(s)?;
+            shell.require_creation(s)?;
+            let name = string(s, args.get(0), "shell surface name")?;
+            if name == "main" || !valid_name(&name) { return Err(throw_type_error(s, "invalid or reserved shell surface name")); }
+            let (placement, size) = placement(s, args.get(1))?;
+            let attach = function(s, args.get(2), "shell surface content must be a function")?;
             if shell.layers.borrow().len() + shell.popups.borrow().len() + shell.windows.borrow().len() >= MAX_LAYERS {
-                return Err(Exception::throw_range(&ctx, "shell surface limit reached"));
+                return Err(throw_range_error(s, "shell surface limit reached"));
             }
-            if shell.name_is_taken(&name) { return Err(duplicate_name(&ctx)); }
-            let id = shell.id(&ctx)?;
-            shell.layers.borrow_mut().insert(id, WantedLayer { spec: LayerSpec { name, placement, size, input: InputRegion::Full, blur: DesiredBlur::None }, attach: Persistent::save(&ctx, attach) });
+            if shell.name_is_taken(&name) { return Err(duplicate_name(s)); }
+            let id = shell.id(s)?;
+            shell.layers.borrow_mut().insert(id, WantedLayer { spec: LayerSpec { name, placement, size, input: InputRegion::Full, blur: DesiredBlur::None }, attach: Global::new(s, attach) });
             shell.changed();
-            Ok(id)
-        }))?;
+            rv.set(v8::Integer::new_from_unsigned(s, id).into());
+            Ok(())
+        })?;
         let weak = Rc::downgrade(self);
-        api.set("updateLayer", Func::from(move |ctx: Ctx<'js>, id: Value<'js>, data: Value<'js>| {
-            let shell = owner(&weak, &ctx)?;
-            shell.require_authority(&ctx)?;
-            shell.require_active(&ctx)?;
-            let id = layer_id(&ctx, &id)?;
-            let (placement, size) = placement(&ctx, data)?;
+        host_method(s, api, "updateLayer", move |s, args, _| {
+            let shell = owner(&weak, s)?;
+            shell.require_authority(s)?;
+            shell.require_active(s)?;
+            let id = layer_id(s, args.get(0))?;
+            let (placement, size) = placement(s, args.get(1))?;
             let mut layers = shell.layers.borrow_mut();
-            let layer = layers.get_mut(&id).ok_or_else(|| Exception::throw_reference(&ctx, "shell surface is no longer owned"))?;
-            if layer.spec.placement.monitor != placement.monitor { return Err(Exception::throw_type(&ctx, "changing an output requires a new shell surface")); }
-            if layer.spec.placement.namespace != placement.namespace { return Err(Exception::throw_type(&ctx, "changing a layer namespace requires a new shell surface")); }
+            let Some(layer) = layers.get_mut(&id) else {
+                drop(layers);
+                return Err(throw_reference_error(s, "shell surface is no longer owned"));
+            };
+            if layer.spec.placement.monitor != placement.monitor {
+                drop(layers);
+                return Err(throw_type_error(s, "changing an output requires a new shell surface"));
+            }
+            if layer.spec.placement.namespace != placement.namespace {
+                drop(layers);
+                return Err(throw_type_error(s, "changing a layer namespace requires a new shell surface"));
+            }
             if layer.spec.placement != placement || layer.spec.size != size {
                 layer.spec.placement = placement;
                 layer.spec.size = size;
+                drop(layers);
                 shell.changed();
             }
-            Ok::<(), rquickjs::Error>(())
-        }))?;
+            Ok(())
+        })?;
         let weak = Rc::downgrade(self);
-        api.set("closeLayer", Func::from(move |ctx: Ctx<'js>, id: Value<'js>| {
-            let shell = owner(&weak, &ctx)?;
-            shell.require_authority(&ctx)?;
-            if shell.life.get() != Lifecycle::Stopping { shell.require_active(&ctx)?; }
-            if shell.layers.borrow_mut().remove(&layer_id(&ctx, &id)?).is_some() { shell.changed(); }
-            Ok::<(), rquickjs::Error>(())
-        }))?;
+        host_method(s, api, "closeLayer", move |s, args, _| {
+            let shell = owner(&weak, s)?;
+            shell.require_authority(s)?;
+            if shell.life.get() != Lifecycle::Stopping { shell.require_active(s)?; }
+            let id = layer_id(s, args.get(0))?;
+            if shell.layers.borrow_mut().remove(&id).is_some() { shell.changed(); }
+            Ok(())
+        })?;
         let weak = Rc::downgrade(self);
-        api.set("setInputRegion", Func::from(move |ctx: Ctx<'js>, id: Value<'js>, data: Value<'js>| {
-            let shell = owner(&weak, &ctx)?;
-            shell.require_authority(&ctx)?;
+        host_method(s, api, "setInputRegion", move |s, args, _| {
+            let shell = owner(&weak, s)?;
+            shell.require_authority(s)?;
             if shell.life.get() == Lifecycle::Stopping { return Ok(()); }
-            shell.require_active(&ctx)?;
-            let id = layer_id(&ctx, &id)?;
-            let input = input_region(&ctx, data)?;
+            shell.require_active(s)?;
+            let id = layer_id(s, args.get(0))?;
+            let input = input_region(s, args.get(1))?;
             let mut layers = shell.layers.borrow_mut();
             if let Some(layer) = layers.get_mut(&id) {
                 if layer.spec.input != input { layer.spec.input = input; shell.changed(); }
@@ -653,71 +760,67 @@ impl Shell {
             let mut popups = shell.popups.borrow_mut();
             let Some(popup) = popups.get_mut(&id) else { return Ok(()); };
             if popup.spec.input != input { popup.spec.input = input; shell.changed(); }
-            Ok::<(), rquickjs::Error>(())
-        }))?;
+            Ok(())
+        })?;
         let weak = Rc::downgrade(self);
-        api.set("setBlurRegion", Func::from(move |ctx: Ctx<'js>, id: Value<'js>, data: Value<'js>| {
-            let shell = owner(&weak, &ctx)?;
+        host_method(s, api, "setBlurRegion", move |s, args, _| {
+            let shell = owner(&weak, s)?;
             if shell.authority == Authority::Denied && shell.window_authority == Authority::Denied {
-                shell.require_authority(&ctx)?;
+                shell.require_authority(s)?;
             }
             if shell.life.get() == Lifecycle::Stopping { return Ok(()); }
-            shell.require_active(&ctx)?;
-            let id = layer_id(&ctx, &id)?;
+            shell.require_active(s)?;
+            let id = layer_id(s, args.get(0))?;
             if shell.owns_lock(id) {
-                return Err(Exception::throw_type(&ctx, "session lock surfaces do not support blurRegion"));
+                return Err(throw_type_error(s, "session lock surfaces do not support blurRegion"));
             }
             enum BlurOwner { Layer, Popup, Window }
             let target = if shell.owns(id) {
-                shell.require_authority(&ctx)?;
+                shell.require_authority(s)?;
                 BlurOwner::Layer
             } else if shell.owns_popup(id) {
-                shell.require_authority(&ctx)?;
+                shell.require_authority(s)?;
                 BlurOwner::Popup
             } else if shell.owns_window(id) {
-                shell.require_window_authority(&ctx)?;
+                shell.require_window_authority(s)?;
                 BlurOwner::Window
             } else {
-                return Err(Exception::throw_reference(&ctx, "shell surface is no longer owned"));
+                return Err(throw_reference_error(s, "shell surface is no longer owned"));
             };
-            // Snapshot mounted target before running any JS getters or handle lookups with zero
-            // RefCell borrows held.
+            // JS getters can close the surface or replace its mounted document.
             let initial_target = shell.blur_target(id);
-            let blur = blur_region(&ctx, data, initial_target.as_ref())?;
+            let blur = blur_region(s, args.get(1), initial_target.as_ref())?;
             if shell.life.get() == Lifecycle::Stopping {
                 return Ok(());
             }
-            shell.require_active(&ctx)?;
+            shell.require_active(s)?;
             let current_target = shell.blur_target(id);
             if let DesiredBlur::Nodes { document, .. } = &blur {
                 let same_instance = current_target
                     .as_ref()
                     .is_some_and(|live| live.document == *document && !live.bridge.is_disposed());
                 if !same_instance {
-                    return Err(Exception::throw_reference(
-                        &ctx,
-                        "shell surface mount instance is no longer active",
-                    ));
+                    return Err(throw_reference_error(s, "shell surface mount instance is no longer active"));
                 }
             }
             let updated = match target {
                 BlurOwner::Layer => {
                     let mut layers = shell.layers.borrow_mut();
-                    let layer = layers.get_mut(&id).ok_or_else(|| Exception::throw_reference(&ctx, "shell surface is no longer owned"))?;
+                    let layer = layers.get_mut(&id).ok_or_else(|| throw_reference_error(s, "shell surface is no longer owned"))?;
                     let changed = layer.spec.blur != blur;
                     if changed { layer.spec.blur = blur.clone(); }
                     changed
                 }
                 BlurOwner::Popup => {
                     let mut popups = shell.popups.borrow_mut();
-                    let popup = popups.get_mut(&id).ok_or_else(|| Exception::throw_reference(&ctx, "shell surface is no longer owned"))?;
+                    let popup = popups.get_mut(&id).ok_or_else(|| throw_reference_error(s, "shell surface is no longer owned"))?;
                     let changed = popup.spec.blur != blur;
                     if changed { popup.spec.blur = blur.clone(); }
                     changed
                 }
                 BlurOwner::Window => {
                     let mut windows = shell.windows.borrow_mut();
-                    let window = windows.get_mut(&id).ok_or_else(|| Exception::throw_reference(&ctx, "shell surface is no longer owned"))?;
+                    let window = windows.get_mut(&id).ok_or_else(|| throw_reference_error(s, "shell surface is no longer owned"))?;
                     let changed = window.spec.blur != blur;
                     if changed { window.spec.blur = blur.clone(); }
                     changed
@@ -730,126 +833,139 @@ impl Shell {
             } else if updated {
                 shell.changed();
             }
-            Ok::<(), rquickjs::Error>(())
-        }))?;
-        self.install_popup(&api)?;
-        self.install_window(&api)?;
-        self.install_lock(&api)?;
-        ctx.globals().set("__zguiShell", api.clone())?;
+            Ok(())
+        })?;
+        self.install_popup(s, api)?;
+        self.install_window(s, api)?;
+        self.install_lock(s, api)?;
+        let global = s.get_current_context().global(s);
+        set_prop(s, global, "__zguiShell", api.into())?;
         Ok(api)
     }
 
     /// Exposes generation-wide stylesheet operations without looking up a mount region.
-    pub(crate) fn install_stylesheet_api<'js>(self: &Rc<Self>, api: &Object<'js>, session: &Rc<Session>) -> rquickjs::Result<()> {
+    pub(crate) fn install_stylesheet_api<'s>(
+        self: &Rc<Self>,
+        s: &mut PinScope<'s, '_>,
+        api: Local<'s, Object>,
+        session: &Rc<Session>,
+    ) -> JsResult<()> {
         let weak = Rc::downgrade(self);
         let session = Rc::downgrade(session);
         let install = session.clone();
-        api.set("installStylesheet", Func::from(move |ctx: Ctx<'js>, name: String, css: String| {
-            let shell = owner(&weak, &ctx)?;
-            shell.require_creation(&ctx)?;
-            let key = shell.stylesheet_key(&ctx, &name)?;
-            let session = install.upgrade().ok_or_else(|| Exception::throw_reference(&ctx, "shell session is disposed"))?;
+        host_method(s, api, "installStylesheet", move |s, args, _| {
+            let name = string(s, args.get(0), "stylesheet name")?;
+            let css = string(s, args.get(1), "stylesheet CSS")?;
+            let shell = owner(&weak, s)?;
+            shell.require_creation(s)?;
+            let key = shell.stylesheet_key(s, &name)?;
+            let session = install.upgrade().ok_or_else(|| throw_reference_error(s, "shell session is disposed"))?;
             if let Err(diagnostic) = session.install_shell_stylesheet(key, css) {
                 let message = format!("stylesheet {name} rejected: {diagnostic}");
-                return Err(ctx.throw(service_error(&ctx, "E_STYLE_PROFILE", &message)?.into_value()));
+                return throw_service(s, "E_STYLE_PROFILE", &message);
             }
             Ok(())
-        }))?;
+        })?;
         let weak = Rc::downgrade(self);
-        api.set("removeStylesheet", Func::from(move |ctx: Ctx<'js>, name: String| {
-            let shell = owner(&weak, &ctx)?;
-            if shell.life.get() != Lifecycle::Stopping { shell.require_active(&ctx)?; }
-            let key = shell.stylesheet_key(&ctx, &name)?;
+        host_method(s, api, "removeStylesheet", move |s, args, _| {
+            let name = string(s, args.get(0), "stylesheet name")?;
+            let shell = owner(&weak, s)?;
+            if shell.life.get() != Lifecycle::Stopping { shell.require_active(s)?; }
+            let key = shell.stylesheet_key(s, &name)?;
             // During Session::drop, retirement itself still clears the tracked sheets.
             if let Some(session) = session.upgrade() { session.remove_shell_stylesheet(&key); }
-            Ok::<(), rquickjs::Error>(())
-        }))
+            Ok(())
+        })
     }
 
-    fn stylesheet_key(&self, ctx: &Ctx<'_>, name: &str) -> rquickjs::Result<String> {
-        ui_bridge::validate_stylesheet_name(ctx, name)?;
+    fn stylesheet_key(&self, s: &mut PinScope<'_, '_>, name: &str) -> JsResult<String> {
+        ui_bridge::validate_stylesheet_name(s, name)?;
         // A staged successor can share the primary window with its predecessor.
         Ok(format!("shell:{}:{name}", self.generation))
     }
 
-    fn install_lock<'js>(self: &Rc<Self>, api: &Object<'js>) -> rquickjs::Result<()> {
+    fn install_lock<'s>(self: &Rc<Self>, s: &mut PinScope<'s, '_>, api: Local<'s, Object>) -> JsResult<()> {
         let weak = Rc::downgrade(self);
-        api.set("requestSessionLock", Func::from(move |ctx: Ctx<'js>, callback: Value<'js>| {
-            let shell = owner(&weak, &ctx)?;
-            shell.require_lock_command(&ctx)?;
-            let callback = callback.into_function().ok_or_else(|| Exception::throw_type(&ctx, "session lock observer must be a function"))?;
+        host_method(s, api, "requestSessionLock", move |s, args, mut rv| {
+            let shell = owner(&weak, s)?;
+            shell.require_lock_command(s)?;
+            let callback = function(s, args.get(0), "session lock observer must be a function")?;
             if shell.lock_subscriptions.borrow().len() >= MAX_SUBSCRIPTIONS {
-                return Err(Exception::throw_range(&ctx, "session lock subscription limit reached"));
+                return Err(throw_range_error(s, "session lock subscription limit reached"));
             }
             let id = allocate_lock_id(&NEXT_LOCK_ID)
-                .ok_or_else(|| Exception::throw_range(&ctx, "session lock request identifiers exhausted"))?;
-            let handle = Object::new(ctx.clone())?;
-            handle.prop("id", Property::from(id as f64).enumerable())?;
+                .ok_or_else(|| throw_range_error(s, "session lock request identifiers exhausted"))?;
+            let handle = Object::new(s);
+            let id_value = v8::Number::new(s, id as f64);
+            set_readonly_prop(s, handle, "id", id_value.into())?;
             let unlock = weak.clone();
-            handle.set("unlock", Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-                let session = owner(&unlock, &ctx)?;
-                session.require_lock_command(&ctx)?;
+            host_method(s, handle, "unlock", move |s, _, _| {
+                let session = owner(&unlock, s)?;
+                session.require_lock_command(s)?;
                 if !session.lock_subscriptions.borrow().contains_key(&id) {
-                    return Err(Exception::throw_reference(&ctx, "session lock handle was unsubscribed"));
+                    return Err(throw_reference_error(s, "session lock handle was unsubscribed"));
                 }
                 if session.lock_state.get() != SessionLockState::Locked {
-                    return Err(Exception::throw_type(&ctx, "session is not locked"));
+                    return Err(throw_type_error(s, "session is not locked"));
                 }
                 session.lock_command.set(Some(LockCommand::Unlock));
                 session.waker.wake(WakeReason::AppWork);
-                Ok::<(), rquickjs::Error>(())
-            })?)?;
+                Ok(())
+            })?;
             let unsubscribe = weak.clone();
-            handle.set("unsubscribe", Function::new(ctx.clone(), move || {
+            let unsubscribe = new_closure(s, move |_, _, _| {
                 if let Some(shell) = unsubscribe.upgrade() { shell.lock_subscriptions.borrow_mut().remove(&id); }
-            })?)?;
-            shell.lock_subscriptions.borrow_mut().insert(id, Persistent::save(&ctx, callback.clone()));
-            if let Err(error) = callback.call::<_, ()>((shell.lock_state.get().as_str(),)) {
+            })?;
+            set_method(s, handle, "unsubscribe", unsubscribe)?;
+            let state = alloc_string(s, shell.lock_state.get().as_str())?;
+            shell.lock_subscriptions.borrow_mut().insert(id, Global::new(s, callback));
+            if let Err(error) = call(s, callback, &[state.into()]) {
                 shell.lock_subscriptions.borrow_mut().remove(&id);
                 return Err(error);
             }
             if shell.lock_command.get().is_none() { shell.lock_command.set(Some(LockCommand::Request)); }
             shell.waker.wake(WakeReason::AppWork);
-            Ok(handle)
-        }))?;
+            rv.set(handle.into());
+            Ok(())
+        })?;
         let weak = Rc::downgrade(self);
-        api.set("openLock", Func::from(move |ctx: Ctx<'js>, name: Value<'js>, monitor: Value<'js>, attach: Value<'js>| {
-            let shell = owner(&weak, &ctx)?;
-            shell.require_lock_command(&ctx)?;
-            let name = string(&ctx, &name, "lock surface name")?;
-            if name == "main" || !valid_name(&name) { return Err(Exception::throw_type(&ctx, "invalid or reserved shell surface name")); }
-            let monitor = string(&ctx, &monitor, "output name")?;
-            if monitor.is_empty() || monitor.len() > 256 { return Err(Exception::throw_type(&ctx, "invalid output name")); }
-            let attach = attach.into_function().ok_or_else(|| Exception::throw_type(&ctx, "lock surface content must be a function"))?;
-            if shell.name_is_taken(&name) { return Err(duplicate_name(&ctx)); }
+        host_method(s, api, "openLock", move |s, args, mut rv| {
+            let shell = owner(&weak, s)?;
+            shell.require_lock_command(s)?;
+            let name = string(s, args.get(0), "lock surface name")?;
+            if name == "main" || !valid_name(&name) { return Err(throw_type_error(s, "invalid or reserved shell surface name")); }
+            let monitor = string(s, args.get(1), "output name")?;
+            if monitor.is_empty() || monitor.len() > 256 { return Err(throw_type_error(s, "invalid output name")); }
+            let attach = function(s, args.get(2), "lock surface content must be a function")?;
+            if shell.name_is_taken(&name) { return Err(duplicate_name(s)); }
             let mut surfaces = shell.lock_surfaces.borrow_mut();
-            if surfaces.len() >= MAX_LAYERS { return Err(Exception::throw_range(&ctx, "lock surface limit reached")); }
+            if surfaces.len() >= MAX_LAYERS { return Err(throw_range_error(s, "lock surface limit reached")); }
             if surfaces.values().any(|wanted| wanted.spec.monitor == monitor) {
-                return Err(Exception::throw_type(&ctx, "output already owns a lock surface"));
+                return Err(throw_type_error(s, "output already owns a lock surface"));
             }
-            let id = shell.id(&ctx)?;
-            surfaces.insert(id, WantedLock { spec: LockSpec { name, monitor }, attach: Persistent::save(&ctx, attach) });
+            let id = shell.id(s)?;
+            surfaces.insert(id, WantedLock { spec: LockSpec { name, monitor }, attach: Global::new(s, attach) });
             if !shell.lock_dirty.replace(true) { shell.waker.wake(WakeReason::AppWork); }
-            Ok(id)
-        }))?;
+            rv.set(v8::Integer::new_from_unsigned(s, id).into());
+            Ok(())
+        })?;
         let weak = Rc::downgrade(self);
-        api.set("closeLock", Func::from(move |ctx: Ctx<'js>, id: Value<'js>| {
-            let shell = owner(&weak, &ctx)?;
-            shell.require_lock_authority(&ctx)?;
-            if shell.life.get() != Lifecycle::Stopping { shell.require_active(&ctx)?; }
-            if shell.lock_surfaces.borrow_mut().remove(&layer_id(&ctx, &id)?).is_some()
-                && !shell.lock_dirty.replace(true)
-            {
+        host_method(s, api, "closeLock", move |s, args, _| {
+            let shell = owner(&weak, s)?;
+            shell.require_lock_caller(s)?;
+            shell.require_lock_authority(s)?;
+            if shell.life.get() != Lifecycle::Stopping { shell.require_active(s)?; }
+            let id = layer_id(s, args.get(0))?;
+            if shell.lock_surfaces.borrow_mut().remove(&id).is_some() && !shell.lock_dirty.replace(true) {
                 shell.waker.wake(WakeReason::AppWork);
             }
-            Ok::<(), rquickjs::Error>(())
-        }))?;
-        Ok(())
+            Ok(())
+        })
     }
 }
 
-fn owner(weak: &Weak<Shell>, ctx: &Ctx<'_>) -> rquickjs::Result<Rc<Shell>> {
-    weak.upgrade().ok_or_else(|| Exception::throw_reference(ctx, "shell session is disposed"))
+fn owner(weak: &Weak<Shell>, s: &mut PinScope<'_, '_>) -> JsResult<Rc<Shell>> {
+    weak.upgrade().ok_or_else(|| throw_reference_error(s, "shell session is disposed"))
 }
 
 
@@ -862,60 +978,61 @@ pub(crate) fn valid_name(name: &str) -> bool {
         && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
-fn layer_id(ctx: &Ctx<'_>, value: &Value<'_>) -> rquickjs::Result<u32> {
-    let id = number(ctx, value, "shell surface ID")?;
+fn layer_id(s: &mut PinScope<'_, '_>, value: Local<'_, Value>) -> JsResult<u32> {
+    let id = number(s, value, "shell surface ID")?;
     if id.fract() != 0.0 || !(1.0..=f64::from(u32::MAX)).contains(&id) {
-        return Err(Exception::throw_range(ctx, "invalid shell surface ID"));
+        return Err(throw_range_error(s, "invalid shell surface ID"));
     }
     Ok(id as u32)
 }
 
-fn placement<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<(LayerPlacement, Size<CssPx, Css>)> {
-    let value = value.into_object().ok_or_else(|| Exception::throw_type(ctx, "layer placement requires an object"))?;
-    let output: Value = value.get("output")?;
+fn placement<'s>(s: &mut PinScope<'s, '_>, value: Local<'s, Value>) -> JsResult<(LayerPlacement, Size<CssPx, Css>)> {
+    let value = object(s, value, "layer placement requires an object")?;
+    let output = get_prop(s, value, "output")?;
     let monitor = if output.is_undefined() { None } else {
-        let name = string(ctx, &output, "output")?;
+        let name = string(s, output, "output")?;
         if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
-            return Err(Exception::throw_type(ctx, "invalid layer output ID"));
+            return Err(throw_type_error(s, "invalid layer output ID"));
         }
         Some(name)
     };
-    let raw_namespace: Value = value.get("namespace")?;
+    let raw_namespace = get_prop(s, value, "namespace")?;
     let namespace = if raw_namespace.is_undefined() { None } else {
-        let ns = string(ctx, &raw_namespace, "namespace")?;
+        let ns = string(s, raw_namespace, "namespace")?;
         if ns.is_empty() || ns.len() > MAX_LAYER_NAMESPACE_BYTES || ns.chars().any(char::is_control) {
-            return Err(Exception::throw_type(ctx, "invalid layer namespace"));
+            return Err(throw_type_error(s, "invalid layer namespace"));
         }
         Some(ns)
     };
-    let layer = match optional_string(ctx, &value, "layer", "top")?.as_str() {
+    let layer = match optional_string(s, value, "layer", "top")?.as_str() {
         "background" => Layer::Background, "bottom" => Layer::Bottom, "top" => Layer::Top, "overlay" => Layer::Overlay,
-        _ => return Err(Exception::throw_type(ctx, "invalid shell layer")),
+        _ => return Err(throw_type_error(s, "invalid shell layer")),
     };
-    let keyboard = match optional_string(ctx, &value, "keyboard", "none")?.as_str() {
+    let keyboard = match optional_string(s, value, "keyboard", "none")?.as_str() {
         "none" => KeyboardInteractivity::None, "on-demand" => KeyboardInteractivity::OnDemand, "exclusive" => KeyboardInteractivity::Exclusive,
-        _ => return Err(Exception::throw_type(ctx, "invalid layer keyboard interactivity")),
+        _ => return Err(throw_type_error(s, "invalid layer keyboard interactivity")),
     };
     let mut anchors = Edges::new(false, false, false, false);
-    let edges: Value = value.get("anchor")?;
+    let edges = get_prop(s, value, "anchor")?;
     if !edges.is_undefined() {
-        let edges = edges.into_array().ok_or_else(|| Exception::throw_type(ctx, "layer anchor requires an array"))?;
-        for index in 0..array_length(ctx, &edges, 4, "layer anchor limit exceeded")? {
-            let anchored = match string(ctx, &edges.get(index)?, "anchor edge")?.as_str() {
+        let edges = array(s, edges, "layer anchor requires an array")?;
+        for index in 0..array_length(s, edges, 4, "layer anchor limit exceeded")? {
+            let edge = edges.get_index(s, index).ok_or(PendingException)?;
+            let anchored = match string(s, edge, "anchor edge")?.as_str() {
                 "top" => &mut anchors.top, "right" => &mut anchors.right, "bottom" => &mut anchors.bottom, "left" => &mut anchors.left,
-                _ => return Err(Exception::throw_type(ctx, "unknown layer anchor edge")),
+                _ => return Err(throw_type_error(s, "unknown layer anchor edge")),
             };
-            if std::mem::replace(anchored, true) { return Err(Exception::throw_type(ctx, "duplicate layer anchor edge")); }
+            if std::mem::replace(anchored, true) { return Err(throw_type_error(s, "duplicate layer anchor edge")); }
         }
     }
     let stretch_x = anchors.left && anchors.right;
     let stretch_y = anchors.top && anchors.bottom;
     let min_width = if stretch_x { 0.0 } else { 1.0 };
     let min_height = if stretch_y { 0.0 } else { 1.0 };
-    let width = distance(ctx, &value, "width", min_width, min_width)?;
-    let height = distance(ctx, &value, "height", min_height, min_height)?;
-    let zone: Value = value.get("exclusiveZone")?;
-    let zone = if zone.is_undefined() { 0.0 } else { number(ctx, &zone, "exclusiveZone")? };
+    let width = distance(s, value, "width", min_width, min_width)?;
+    let height = distance(s, value, "height", min_height, min_height)?;
+    let zone = get_prop(s, value, "exclusiveZone")?;
+    let zone = if zone.is_undefined() { 0.0 } else { number(s, zone, "exclusiveZone")? };
     let exclusive_zone = if zone == -1.0 {
         ExclusiveZone::Ignore
     } else if zone == 0.0 {
@@ -923,13 +1040,13 @@ fn placement<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<(LayerP
     } else if (0.0..=f64::from(i32::MAX)).contains(&zone) {
         ExclusiveZone::Reserve(CssPx(zone as f32))
     } else {
-        return Err(Exception::throw_range(ctx, "exclusiveZone must be -1 or a nonnegative Wayland distance"));
+        return Err(throw_range_error(s, "exclusiveZone must be -1 or a nonnegative Wayland distance"));
     };
-    let margin: Value = value.get("margin")?;
+    let margin = get_prop(s, value, "margin")?;
     let margin = if margin.is_undefined() { Edges::new(CssPx(0.0), CssPx(0.0), CssPx(0.0), CssPx(0.0)) } else {
-        let margin = margin.into_object().ok_or_else(|| Exception::throw_type(ctx, "layer margin requires an object"))?;
-        Edges::new(distance(ctx, &margin, "top", 0.0, -16384.0)?, distance(ctx, &margin, "right", 0.0, -16384.0)?,
-            distance(ctx, &margin, "bottom", 0.0, -16384.0)?, distance(ctx, &margin, "left", 0.0, -16384.0)?)
+        let margin = object(s, margin, "layer margin requires an object")?;
+        Edges::new(distance(s, margin, "top", 0.0, -16384.0)?, distance(s, margin, "right", 0.0, -16384.0)?,
+            distance(s, margin, "bottom", 0.0, -16384.0)?, distance(s, margin, "left", 0.0, -16384.0)?)
     };
     let mut placement = LayerPlacement::new(layer)
         .with_anchors(anchors)
@@ -945,218 +1062,167 @@ fn placement<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<(LayerP
     Ok((placement, Size::new(width, height)))
 }
 
-fn distance(ctx: &Ctx<'_>, value: &Object<'_>, key: &str, default: f64, min: f64) -> rquickjs::Result<CssPx> {
-    let value: Value = value.get(key)?;
-    let n = if value.is_undefined() { default } else { number(ctx, &value, key)? };
+fn distance<'s>(s: &mut PinScope<'s, '_>, value: Local<'s, Object>, key: &str, default: f64, min: f64) -> JsResult<CssPx> {
+    let value = get_prop(s, value, key)?;
+    let n = if value.is_undefined() { default } else { number(s, value, key)? };
     if !(min..=16384.0).contains(&n) || n.fract() != 0.0 {
-        return Err(Exception::throw_range(ctx, &format!("invalid layer {key}: expected an integer in {min}..=16384")));
+        return Err(throw_range_error(s, &format!("invalid layer {key}: expected an integer in {min}..=16384")));
     }
     Ok(CssPx(n as f32))
 }
 
-fn input_region<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> rquickjs::Result<InputRegion> {
+fn input_region<'s>(s: &mut PinScope<'s, '_>, value: Local<'s, Value>) -> JsResult<InputRegion> {
     if value.is_string() {
-        return match string(ctx, &value, "input region")?.as_str() {
+        return match string(s, value, "input region")?.as_str() {
             "full" => Ok(InputRegion::Full), "empty" => Ok(InputRegion::Empty),
-            _ => Err(Exception::throw_type(ctx, "input region must be full, empty, or an array of rectangles")),
+            _ => Err(throw_type_error(s, "input region must be full, empty, or an array of rectangles")),
         };
     }
-    let array = value.into_array().ok_or_else(|| Exception::throw_type(ctx, "input region requires an array of rectangles"))?;
-    let len = array_length(ctx, &array, MAX_INPUT_RECTS, "input region rectangle limit exceeded")?;
-    let mut rects = Vec::with_capacity(len);
+    let array = array(s, value, "input region requires an array of rectangles")?;
+    let len = array_length(s, array, MAX_INPUT_RECTS, "input region rectangle limit exceeded")?;
+    let mut rects = Vec::with_capacity(len as usize);
     for index in 0..len {
-        let rect: Object = array.get(index)?;
-        let x = number(ctx, &rect.get("x")?, "rectangle x")?;
-        let y = number(ctx, &rect.get("y")?, "rectangle y")?;
-        let width = number(ctx, &rect.get("width")?, "rectangle width")?;
-        let height = number(ctx, &rect.get("height")?, "rectangle height")?;
-        if width < 0.0 || height < 0.0 { return Err(Exception::throw_range(ctx, "input rectangle dimensions must be nonnegative")); }
+        let value = array.get_index(s, index).ok_or(PendingException)?;
+        let rect = object(s, value, "input rectangle must be an object")?;
+        let x = number_prop(s, rect, "x", "rectangle x")?;
+        let y = number_prop(s, rect, "y", "rectangle y")?;
+        let width = number_prop(s, rect, "width", "rectangle width")?;
+        let height = number_prop(s, rect, "height", "rectangle height")?;
+        if width < 0.0 || height < 0.0 { return Err(throw_range_error(s, "input rectangle dimensions must be nonnegative")); }
         if width == 0.0 || height == 0.0 { continue; }
         let left = x.floor();
         let top = y.floor();
         let right = (x + width).ceil();
         let bottom = (y + height).ceil();
-        let (left, top, right, bottom) = (region_int(ctx, left)?, region_int(ctx, top)?, region_int(ctx, right)?, region_int(ctx, bottom)?);
-        let width = right.checked_sub(left).ok_or_else(|| Exception::throw_range(ctx, "input rectangle width exceeds protocol range"))?;
-        let height = bottom.checked_sub(top).ok_or_else(|| Exception::throw_range(ctx, "input rectangle height exceeds protocol range"))?;
+        let (left, top, right, bottom) = (region_int(s, left)?, region_int(s, top)?, region_int(s, right)?, region_int(s, bottom)?);
+        let width = right.checked_sub(left).ok_or_else(|| throw_range_error(s, "input rectangle width exceeds protocol range"))?;
+        let height = bottom.checked_sub(top).ok_or_else(|| throw_range_error(s, "input rectangle height exceeds protocol range"))?;
         if width > 0 && height > 0 { rects.push(InputRect { x: left, y: top, width, height }); }
     }
     Ok(if rects.is_empty() { InputRegion::Empty } else { InputRegion::Rects(rects) })
 }
 
-fn region_int(ctx: &Ctx<'_>, value: f64) -> rquickjs::Result<i32> {
+fn region_int(s: &mut PinScope<'_, '_>, value: f64) -> JsResult<i32> {
     if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value) {
-        return Err(Exception::throw_range(ctx, "input rectangle exceeds protocol coordinate range"));
+        return Err(throw_range_error(s, "input rectangle exceeds protocol coordinate range"));
     }
     Ok(value as i32)
 }
 
-fn blur_region<'js>(
-    ctx: &Ctx<'js>,
-    value: Value<'js>,
+fn blur_region<'s>(
+    s: &mut PinScope<'s, '_>,
+    value: Local<'s, Value>,
     target: Option<&AttachedBlurTarget>,
-) -> rquickjs::Result<DesiredBlur> {
+) -> JsResult<DesiredBlur> {
     if value.is_string() {
-        return match string(ctx, &value, "blur region")?.as_str() {
+        return match string(s, value, "blur region")?.as_str() {
             "none" => Ok(DesiredBlur::None),
             "full" => Ok(DesiredBlur::Full),
-            _ => Err(Exception::throw_type(
-                ctx,
+            _ => Err(throw_type_error(
+                s,
                 "blur region must be \"none\", \"full\", an array of rectangles/nodes, or { nodes, minOpacity? }",
             )),
         };
     }
-    if let Some(array) = value.as_array() {
-        let len = array_length(
-            ctx,
-            array,
-            MAX_BLUR_NODES.max(MAX_BLUR_RECTS),
-            "blur region entry limit exceeded",
-        )?;
+    if let Ok(array) = Local::<Array>::try_from(value) {
+        let len = array_length(s, array, MAX_BLUR_NODES, "blur region entry limit exceeded")?;
         if len == 0 {
             return Ok(DesiredBlur::None);
         }
-        // Snapshot all elements once before validating so getters cannot alter array length or
-        // observe half-validated state.
-        let mut items = Vec::with_capacity(len);
-        for index in 0..len {
-            items.push(array.get::<Value<'js>>(index)?);
+        // Read each entry once before validation; getters may mutate the array.
+        let items = snapshot_array(s, array, len)?;
+        if try_decode_native_node(s, items[0])?.is_some() {
+            return parse_blur_nodes(s, items, 0.5, target);
         }
-        let first_is_node = Class::<NativeNode>::from_value(&items[0]).is_ok();
-        if first_is_node {
-            if len > MAX_BLUR_NODES as usize {
-                return Err(Exception::throw_range(ctx, "blur region node limit exceeded"));
-            }
-            return parse_blur_nodes(ctx, items, 0.5, target);
+        if len > MAX_BLUR_RECTS {
+            return Err(throw_range_error(s, "blur region rectangle limit exceeded"));
         }
-        if len > MAX_BLUR_RECTS as usize {
-            return Err(Exception::throw_range(ctx, "blur region rectangle limit exceeded"));
-        }
-        return parse_blur_rects(ctx, items);
+        return parse_blur_rects(s, items);
     }
-    if Class::<NativeNode>::from_value(&value).is_ok() {
-        return Err(Exception::throw_type(
-            ctx,
-            "blur region requires \"none\", \"full\", an array, or { nodes, minOpacity? }",
-        ));
+    let message = "blur region requires \"none\", \"full\", an array, or { nodes, minOpacity? }";
+    if try_decode_native_node(s, value)?.is_some() {
+        return Err(throw_type_error(s, message));
     }
-    let Some(obj) = value.into_object() else {
-        return Err(Exception::throw_type(
-            ctx,
-            "blur region requires \"none\", \"full\", an array, or { nodes, minOpacity? }",
-        ));
-    };
-    let nodes_value: Value<'js> = obj.get("nodes")?;
-    let min_opacity_value: Value<'js> = obj.get("minOpacity")?;
-    let min_opacity = parse_min_opacity(ctx, &min_opacity_value)?;
-    let nodes_array = nodes_value
-        .into_array()
-        .ok_or_else(|| Exception::throw_type(ctx, "blur region nodes must be an array"))?;
-    let len = array_length(ctx, &nodes_array, MAX_BLUR_NODES, "blur region node limit exceeded")?;
-    let mut items = Vec::with_capacity(len);
-    for index in 0..len {
-        items.push(nodes_array.get::<Value<'js>>(index)?);
-    }
-    if items.is_empty() {
+    let obj = object(s, value, message)?;
+    let nodes_value = get_prop(s, obj, "nodes")?;
+    let min_opacity_value = get_prop(s, obj, "minOpacity")?;
+    let min_opacity = parse_min_opacity(s, min_opacity_value)?;
+    let nodes_array = array(s, nodes_value, "blur region nodes must be an array")?;
+    let len = array_length(s, nodes_array, MAX_BLUR_NODES, "blur region node limit exceeded")?;
+    if len == 0 {
         return Ok(DesiredBlur::None);
     }
-    parse_blur_nodes(ctx, items, min_opacity, target)
+    let items = snapshot_array(s, nodes_array, len)?;
+    parse_blur_nodes(s, items, min_opacity, target)
 }
 
-fn parse_min_opacity(ctx: &Ctx<'_>, value: &Value<'_>) -> rquickjs::Result<f64> {
+fn snapshot_array<'s>(s: &mut PinScope<'s, '_>, array: Local<'s, Array>, len: u32) -> JsResult<Vec<Local<'s, Value>>> {
+    (0..len).map(|index| array.get_index(s, index).ok_or(PendingException)).collect()
+}
+
+fn parse_min_opacity(s: &mut PinScope<'_, '_>, value: Local<'_, Value>) -> JsResult<f64> {
     if value.is_undefined() {
         return Ok(0.5);
     }
-    let Some(n) = value.as_number() else {
-        return Err(Exception::throw_type(
-            ctx,
-            "blur region minOpacity must be a finite number",
-        ));
-    };
-    if !n.is_finite() {
-        return Err(Exception::throw_type(
-            ctx,
-            "blur region minOpacity must be a finite number",
-        ));
-    }
+    let n = number(s, value, "blur region minOpacity")?;
     if !(0.0..=1.0).contains(&n) {
-        return Err(Exception::throw_range(
-            ctx,
-            "blur region minOpacity must be within [0, 1]",
-        ));
+        return Err(throw_range_error(s, "blur region minOpacity must be within [0, 1]"));
     }
     Ok(n)
 }
 
-fn parse_blur_nodes<'js>(
-    ctx: &Ctx<'js>,
-    items: Vec<Value<'js>>,
+fn parse_blur_nodes<'s>(
+    s: &mut PinScope<'s, '_>,
+    items: Vec<Local<'s, Value>>,
     min_opacity: f64,
     target: Option<&AttachedBlurTarget>,
-) -> rquickjs::Result<DesiredBlur> {
+) -> JsResult<DesiredBlur> {
     let mut branded = Vec::with_capacity(items.len());
     for item in items {
-        let node = Class::<NativeNode>::from_value(&item).map_err(|_| {
-            Exception::throw_type(ctx, "blur region node entries must be genuine native nodes")
+        let node = try_decode_native_node(s, item)?.ok_or_else(|| {
+            throw_type_error(s, "blur region node entries must be genuine native nodes")
         })?;
         branded.push(node);
     }
     let Some(target) = target else {
-        return Err(Exception::throw_reference(
-            ctx,
-            "blur region node targets require a mounted owning surface",
-        ));
+        return Err(throw_reference_error(s, "blur region node targets require a mounted owning surface"));
     };
     let mut nodes = Vec::with_capacity(branded.len());
     for node in branded {
-        let native_id = target
-            .bridge
-            .resolve_owned_native_node(&node)
-            .map_err(|msg| Exception::throw_reference(ctx, &msg))?;
+        let native_id = target.bridge.resolve_owned_native_node(&node)
+            .map_err(|msg| throw_reference_error(s, &msg))?;
         if native_id.document() != target.document {
-            return Err(Exception::throw_reference(
-                ctx,
-                "blur region node must belong to the owning surface",
-            ));
+            return Err(throw_reference_error(s, "blur region node must belong to the owning surface"));
         }
         let key = zgui_view_dom::id::to_document(native_id).ok_or_else(|| {
-            Exception::throw_reference(ctx, "blur region node handle is stale")
+            throw_reference_error(s, "blur region node handle is stale")
         })?;
         nodes.push(key);
     }
-    Ok(DesiredBlur::Nodes {
-        document: target.document,
-        nodes,
-        min_opacity,
-    })
+    Ok(DesiredBlur::Nodes { document: target.document, nodes, min_opacity })
 }
 
-fn parse_blur_rects<'js>(
-    ctx: &Ctx<'js>,
-    items: Vec<Value<'js>>,
-) -> rquickjs::Result<DesiredBlur> {
+fn parse_blur_rects<'s>(
+    s: &mut PinScope<'s, '_>,
+    items: Vec<Local<'s, Value>>,
+) -> JsResult<DesiredBlur> {
     let mut rects = Vec::with_capacity(items.len());
     for item in items {
-        if Class::<NativeNode>::from_value(&item).is_ok() {
-            return Err(Exception::throw_type(
-                ctx,
-                "blur region array cannot mix rectangles and native nodes",
-            ));
+        if try_decode_native_node(s, item)?.is_some() {
+            return Err(throw_type_error(s, "blur region array cannot mix rectangles and native nodes"));
         }
-        let rect = item
-            .into_object()
-            .ok_or_else(|| Exception::throw_type(ctx, "blur region entry must be a rectangle object"))?;
-        let x = number(ctx, &rect.get("x")?, "blur rectangle x")?;
-        let y = number(ctx, &rect.get("y")?, "blur rectangle y")?;
-        let width = number(ctx, &rect.get("width")?, "blur rectangle width")?;
-        let height = number(ctx, &rect.get("height")?, "blur rectangle height")?;
+        let rect = object(s, item, "blur region entry must be a rectangle object")?;
+        let x = number_prop(s, rect, "x", "blur rectangle x")?;
+        let y = number_prop(s, rect, "y", "blur rectangle y")?;
+        let width = number_prop(s, rect, "width", "blur rectangle width")?;
+        let height = number_prop(s, rect, "height", "blur rectangle height")?;
         if width < 0.0 || height < 0.0 {
-            return Err(Exception::throw_range(ctx, "blur rectangle dimensions must be nonnegative"));
+            return Err(throw_range_error(s, "blur rectangle dimensions must be nonnegative"));
         }
         let right_sum = x + width;
         let bottom_sum = y + height;
         if !right_sum.is_finite() || !bottom_sum.is_finite() {
-            return Err(Exception::throw_range(ctx, "blur rectangle edges must be finite"));
+            return Err(throw_range_error(s, "blur rectangle edges must be finite"));
         }
         let range = f64::from(i32::MIN)..=f64::from(i32::MAX);
         let left = x.floor();
@@ -1168,11 +1234,11 @@ fn parse_blur_rects<'js>(
             || !range.contains(&right)
             || !range.contains(&bottom)
         {
-            return Err(Exception::throw_range(ctx, "blur rectangle exceeds protocol coordinate range"));
+            return Err(throw_range_error(s, "blur rectangle exceeds protocol coordinate range"));
         }
         let (li, ti, ri, bi) = (left as i32, top as i32, right as i32, bottom as i32);
         if ri.checked_sub(li).is_none() || bi.checked_sub(ti).is_none() {
-            return Err(Exception::throw_range(ctx, "blur rectangle extent exceeds protocol range"));
+            return Err(throw_range_error(s, "blur rectangle extent exceeds protocol range"));
         }
         if width == 0.0 || height == 0.0 {
             continue;
@@ -1185,7 +1251,7 @@ fn parse_blur_rects<'js>(
             || !(xf + wf).is_finite()
             || !(yf + hf).is_finite()
         {
-            return Err(Exception::throw_range(ctx, "blur rectangle exceeds finite CSS pixel range"));
+            return Err(throw_range_error(s, "blur rectangle exceeds finite CSS pixel range"));
         }
         rects.push(Rect::new(
             Point::new(CssPx(xf), CssPx(yf)),
@@ -1199,23 +1265,40 @@ fn parse_blur_rects<'js>(
     })
 }
 
-fn array_length(ctx: &Ctx<'_>, array: &Array<'_>, max: u32, error: &str) -> rquickjs::Result<usize> {
-    let len: u32 = array.as_object().get("length")?;
-    if len > max { return Err(Exception::throw_range(ctx, error)); }
-    usize::try_from(len).map_err(|_| Exception::throw_range(ctx, error))
+fn array_length(s: &mut PinScope<'_, '_>, array: Local<'_, Array>, max: u32, error: &str) -> JsResult<u32> {
+    let len = array.length();
+    if len > max { return Err(throw_range_error(s, error)); }
+    Ok(len)
 }
 
-fn number(ctx: &Ctx<'_>, value: &Value<'_>, key: &str) -> rquickjs::Result<f64> {
-    value.as_number().filter(|value| value.is_finite()).ok_or_else(|| Exception::throw_type(ctx, &format!("{key} must be a finite number")))
+fn array<'s>(s: &mut PinScope<'s, '_>, value: Local<'s, Value>, message: &str) -> JsResult<Local<'s, Array>> {
+    Local::<Array>::try_from(value).map_err(|_| throw_type_error(s, message))
 }
 
-fn string(ctx: &Ctx<'_>, value: &Value<'_>, key: &str) -> rquickjs::Result<String> {
-    value.as_string().ok_or_else(|| Exception::throw_type(ctx, &format!("{key} must be a string")))?.to_string()
+fn object<'s>(s: &mut PinScope<'s, '_>, value: Local<'s, Value>, message: &str) -> JsResult<Local<'s, Object>> {
+    Local::<Object>::try_from(value).map_err(|_| throw_type_error(s, message))
 }
 
-fn optional_string(ctx: &Ctx<'_>, value: &Object<'_>, key: &str, default: &str) -> rquickjs::Result<String> {
-    let value: Value = value.get(key)?;
-    if value.is_undefined() { Ok(default.into()) } else { string(ctx, &value, key) }
+fn number(s: &mut PinScope<'_, '_>, value: Local<'_, Value>, key: &str) -> JsResult<f64> {
+    Local::<v8::Number>::try_from(value).ok().map(|value| value.value())
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| throw_type_error(s, &format!("{key} must be a finite number")))
+}
+
+fn number_prop<'s>(s: &mut PinScope<'s, '_>, obj: Local<'s, Object>, key: &str, label: &str) -> JsResult<f64> {
+    let value = get_prop(s, obj, key)?;
+    number(s, value, label)
+}
+
+fn string(s: &mut PinScope<'_, '_>, value: Local<'_, Value>, key: &str) -> JsResult<String> {
+    let value = Local::<v8::String>::try_from(value)
+        .map_err(|_| throw_type_error(s, &format!("{key} must be a string")))?;
+    Ok(value.to_rust_string_lossy(s))
+}
+
+fn optional_string<'s>(s: &mut PinScope<'s, '_>, value: Local<'s, Object>, key: &str, default: &str) -> JsResult<String> {
+    let value = get_prop(s, value, key)?;
+    if value.is_undefined() { Ok(default.into()) } else { string(s, value, key) }
 }
 
 #[cfg(test)]
@@ -1224,28 +1307,99 @@ mod tests {
 
     fn make_shell(generation: u64, auth: Authority, win: Authority, lock: Authority, lock_state: SessionLockState, contract: ContractPolicy) -> Rc<Shell> {
         let waker = zgui::platform::PlatformCx::waker(&zgui_platform_headless::Headless::new());
-        let shell = Shell::new(ShellConfig { generation, authority: auth, window_authority: win, lock_authority: lock, lock_state, contract }, waker);
+        let shell = Shell::new(ShellConfig { generation, authority: auth, window_authority: win, lock_authority: lock, overlay_active: false, lock_state, contract }, waker);
         shell.activate();
         shell
     }
 
-    fn with_shell<R>(shell: &Rc<Shell>, f: impl FnOnce(Ctx<'_>) -> R) -> R {
-        struct ClearOnDrop<'a>(&'a Shell);
-        impl Drop for ClearOnDrop<'_> { fn drop(&mut self) { self.0.clear(); } }
-        let rt = rquickjs::Runtime::new().unwrap();
-        let ctx = rquickjs::Context::full(&rt).unwrap();
-        let _clear = ClearOnDrop(shell);
-        ctx.with(|c| {
-            shell.install(&c).unwrap();
-            f(c)
-        })
+    fn with_shell<R>(shell: &Rc<Shell>, f: impl for<'s, 'i> FnOnce(&mut PinScope<'s, 'i>) -> JsResult<R>) -> R {
+        let mut rt = js_runtime::JsRuntime::new(js_runtime::RuntimeLimits::default()).unwrap();
+        let result = rt.with_context(|s| {
+            shell.install(s)?;
+            f(s)
+        });
+        drop(rt);
+        assert_eq!(shell.callback_count(), 0, "isolate teardown left shell callbacks rooted");
+        result.unwrap_or_else(|diagnostic| panic!("{diagnostic}"))
+    }
+
+    fn eval<'s>(s: &mut PinScope<'s, '_>, source: impl AsRef<str>) -> JsResult<Local<'s, Value>> {
+        let source = alloc_string(s, source.as_ref())?;
+        let script = v8::Script::compile(s, source, None).ok_or(PendingException)?;
+        script.run(s).ok_or(PendingException)
+    }
+
+    fn eval_id(s: &mut PinScope<'_, '_>, source: &str) -> JsResult<u32> {
+        let id = eval(s, source)?;
+        layer_id(s, id)
+    }
+
+    fn eval_string(s: &mut PinScope<'_, '_>, source: impl AsRef<str>) -> JsResult<String> {
+        let value = eval(s, source)?;
+        string(s, value, "script result")
+    }
+
+    fn expect_exception(s: &mut PinScope<'_, '_>, code: &str, name: &str) -> JsResult<()> {
+        let result = eval_string(s, format!("try {{ {code}; 'ok' }} catch (e) {{ e.code ?? e.name }}"))?;
+        assert_eq!(result, name, "{code}");
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_session_lock_calls_require_base_shell_provenance() {
+        let waker = zgui::platform::PlatformCx::waker(&zgui_platform_headless::Headless::new());
+        let shell = Shell::new(ShellConfig {
+            generation: 1, authority: Authority::Allowed, window_authority: Authority::Allowed,
+            lock_authority: Authority::Allowed, overlay_active: true,
+            lock_state: SessionLockState::Locked, contract: ContractPolicy::Sticky,
+        }, waker);
+        shell.activate();
+        let mut rt = js_runtime::JsRuntime::new(js_runtime::RuntimeLimits::default()).unwrap();
+        rt.with_context(|s| shell.install(s).map(|_| ())).unwrap();
+        rt.load_module("app.mjs", r#"
+            globalThis.lockHandle = __zguiShell.requestSessionLock(state => {
+                if (state !== "locked") throw Error("missing initial lock state");
+            });
+            globalThis.lockSurface = __zguiShell.openLock("base", "DP-1", () => {});
+        "#).unwrap();
+        assert_eq!(shell.take_lock_command(), Some(LockCommand::Request));
+
+        rt.load_module("zgui-ext://acme/widget/dist/widget.mjs", r#"
+            for (const [api, method, args] of [
+                [__zguiShell, "requestSessionLock", [() => {}]],
+                [__zguiShell, "openLock", ["extension", "DP-2", () => {}]],
+                [__zguiShell, "closeLock", [lockSurface]],
+                [lockHandle, "unlock", []],
+            ]) {
+                const call = () => api[method](...args);
+                let nested = new Function("api", "method", "args", "return () => api[method](...args)")(api, method, args);
+                for (let depth = 1; depth < 10; depth++) {
+                    nested = new Function("next", "return () => next()")(nested);
+                }
+                for (const invoke of [call, nested]) {
+                    try { invoke(); } catch (error) {
+                        if (error.code !== "E_CAPABILITY") throw error;
+                        continue;
+                    }
+                    throw Error(`extension ${method} was allowed`);
+                }
+            }
+        "#).unwrap();
+        assert_eq!(shell.failure().map(|f| f.code), Some("E_CAPABILITY"));
+        assert_eq!(shell.take_lock_command(), None);
+        assert_eq!(shell.callback_count(), 2, "denied calls changed lock subscriptions or surfaces");
+        assert_eq!(shell.lock_specs().into_values().map(|spec| spec.name).collect::<Vec<_>>(), ["base"]);
+
+        rt.load_module("cleanup.mjs", "__zguiShell.closeLock(lockSurface); lockHandle.unlock();").unwrap();
+        assert!(shell.lock_specs().is_empty());
+        assert_eq!(shell.take_lock_command(), Some(LockCommand::Unlock));
     }
 
     #[test]
     fn authority_gates_popups_windows_and_blur_with_sticky_errors() {
         let denied = make_shell(1, Authority::Denied, Authority::Denied, Authority::Allowed, SessionLockState::Locked, ContractPolicy::Sticky);
-        with_shell(&denied, |ctx| {
-            let lock_id = ctx.eval::<u32, _>("__zguiShell.openLock('lock-dp1', 'DP-1', () => {})").unwrap();
+        with_shell(&denied, |s| {
+            let lock_id = eval_id(s, "__zguiShell.openLock('lock-dp1', 'DP-1', () => {})")?;
             for call in [
                 "openPopup('menu', {}, () => {}, () => {})".to_owned(),
                 "updatePopup(1, {})".to_owned(),
@@ -1255,17 +1409,18 @@ mod tests {
                 "closeWindow(1)".to_owned(),
                 format!("setBlurRegion({lock_id}, 'full')"),
             ] {
-                let code = ctx.eval::<String, _>(format!("try {{ __zguiShell.{call}; 'ok' }} catch (e) {{ e.code ?? e.name }}")).unwrap();
+                let code = eval_string(s, format!("try {{ __zguiShell.{call}; 'ok' }} catch (e) {{ e.code ?? e.name }}"))?;
                 assert_eq!(code, "E_CAPABILITY", "{call}");
             }
             assert_eq!(denied.failure().map(|f| f.code), Some("E_CAPABILITY"));
             assert_eq!(denied.callback_count(), 1); // only openLock
+            Ok(())
         });
 
         // Window-only authority allows owned windows, rejects lock & unknown/closed IDs.
         let win_only = make_shell(2, Authority::Denied, Authority::Allowed, Authority::Allowed, SessionLockState::Locked, ContractPolicy::Throw);
-        with_shell(&win_only, |ctx| {
-            ctx.eval::<(), _>(r#"
+        with_shell(&win_only, |s| {
+            eval(s, r#"
                 const w = __zguiShell.openWindow('aux', { title: 'Aux', width: 320, height: 240, transparent: true }, () => {}, () => {});
                 const l = __zguiShell.openLock('lock-dp1', 'DP-1', () => {});
                 __zguiShell.setBlurRegion(w, 'full');
@@ -1274,7 +1429,7 @@ mod tests {
                 expectErr(() => __zguiShell.setBlurRegion(999, 'full'), 'ReferenceError');
                 __zguiShell.closeWindow(w);
                 expectErr(() => __zguiShell.setBlurRegion(w, 'none'), 'ReferenceError');
-            "#).unwrap();
+            "#).map(|_| ())
         });
     }
 
@@ -1289,16 +1444,19 @@ mod tests {
         let mut prev = 0.0;
         for generation in 1..=2 {
             let sh = make_shell(generation, Authority::Denied, Authority::Denied, Authority::Allowed, SessionLockState::Locked, ContractPolicy::Throw);
-            let (first, second) = with_shell(&sh, |ctx| {
-                let ids = ctx.eval::<Array, _>(r#"
+            let (first, second) = with_shell(&sh, |s| {
+                let ids = eval(s, r#"
                     const first = __zguiShell.requestSessionLock(() => {});
                     try { __zguiShell.requestSessionLock(() => { throw Error('boom'); }); throw Error('missed'); } catch (e) { if (e.message !== 'boom') throw e; }
                     const second = __zguiShell.requestSessionLock(() => {});
                     const id = first.id;
                     if (!Number.isSafeInteger(id) || Reflect.set(first, 'id', 0) || first.id !== id) throw Error('readonly');
                     first.unsubscribe(); second.unsubscribe(); [id, second.id]
-                "#).unwrap();
-                (ids.get::<f64>(0).unwrap(), ids.get::<f64>(1).unwrap())
+                "#)?;
+                let ids = array(s, ids, "lock ID pair must be an array")?;
+                let first = ids.get_index(s, 0).ok_or(PendingException)?;
+                let second = ids.get_index(s, 1).ok_or(PendingException)?;
+                Ok((number(s, first, "first ID")?, number(s, second, "second ID")?))
             });
             assert!(prev < first && second - first >= 2.0);
             prev = second;
@@ -1306,35 +1464,34 @@ mod tests {
 
         // Cleanup barrier & fencing block new lock commands while permitting surface/observer teardown.
         let sh = make_shell(3, Authority::Denied, Authority::Denied, Authority::Allowed, SessionLockState::Locked, ContractPolicy::Throw);
-        with_shell(&sh, |ctx| {
-            let state = ctx.eval::<String, _>("let s; globalThis.lock = __zguiShell.requestSessionLock(v => { s = v; }); s").unwrap();
+        with_shell(&sh, |s| {
+            let state = eval_string(s, "let state; globalThis.lock = __zguiShell.requestSessionLock(v => { state = v; }); state")?;
             assert_eq!(state, "locked");
             assert_eq!(sh.take_lock_command(), Some(LockCommand::Request));
             sh.with_cleanup(|| {
                 for code in ["lock.unlock()", "__zguiShell.requestSessionLock(() => {})"] {
-                    assert!(ctx.eval::<(), _>(code).is_err());
-                    ctx.catch();
+                    expect_exception(s, code, "TypeError")?;
                 }
-            });
+                Ok::<(), PendingException>(())
+            })?;
             sh.mark_cleanup_jobs_pending();
-            assert!(ctx.eval::<(), _>("lock.unlock()").is_err());
-            ctx.catch();
+            expect_exception(s, "lock.unlock()", "TypeError")?;
             assert_eq!(sh.take_lock_command(), None);
             sh.clear_cleanup_jobs_pending();
-            ctx.eval::<(), _>("lock.unlock()").unwrap();
+            eval(s, "lock.unlock()")?;
             assert_eq!(sh.take_lock_command(), Some(LockCommand::Unlock));
 
-            let id = ctx.eval::<u32, _>("lock.unlock(); __zguiShell.openLock('locker', 'DP-1', () => {})").unwrap();
+            let id = eval_id(s, "lock.unlock(); __zguiShell.openLock('locker', 'DP-1', () => {})")?;
             sh.fence_lock_authority();
             assert_eq!(sh.take_lock_command(), None);
             assert!(!sh.update_lock_state(SessionLockState::Finished) && !sh.update_lock_state(SessionLockState::Locked));
             for code in ["lock.unlock()", "__zguiShell.requestSessionLock(() => {})", "__zguiShell.openLock('locker', 'DP-1', () => {})"] {
-                assert!(ctx.eval::<(), _>(code).is_err());
-                ctx.catch();
+                expect_exception(s, code, "E_CAPABILITY")?;
             }
-            ctx.eval::<(), _>(format!("__zguiShell.closeLock({id}); lock.unsubscribe();")).unwrap();
+            eval(s, format!("__zguiShell.closeLock({id}); lock.unsubscribe();"))?;
             assert!(!sh.owns_lock(id));
             sh.clear();
+            Ok(())
         });
     }
 
@@ -1355,21 +1512,22 @@ mod tests {
         }
 
         let sh = make_shell(1, Authority::Allowed, Authority::Allowed, Authority::Denied, SessionLockState::Unlocked, ContractPolicy::Throw);
-        with_shell(&sh, |ctx| {
+        with_shell(&sh, |s| {
             // Exclusive zone sentinels & rejections.
             for (src, exp) in [("({exclusiveZone:-1})", ExclusiveZone::Ignore), ("({exclusiveZone:0})", ExclusiveZone::Avoid), ("({exclusiveZone:24})", ExclusiveZone::Reserve(CssPx(24.0)))] {
-                assert_eq!(placement(&ctx, ctx.eval(src).unwrap()).unwrap().0.exclusive_zone, exp);
+                let options = eval(s, src)?;
+                assert_eq!(placement(s, options)?.0.exclusive_zone, exp);
             }
-            for bad in ["-2", "-0.5", "Infinity", "NaN"] {
-                assert!(placement(&ctx, ctx.eval(format!("({{exclusiveZone:{bad}}})")).unwrap()).is_err());
-                ctx.catch();
+            for (bad, error) in [("-2", "RangeError"), ("-0.5", "RangeError"), ("Infinity", "TypeError"), ("NaN", "TypeError")] {
+                expect_exception(s, &format!("__zguiShell.openLayer('bad-zone', {{ exclusiveZone: {bad} }}, () => {{}})"), error)?;
             }
 
             // Unified table validation for popups (cycles, auto-height, geometryInsets), windows, blur rects, and immutable layer namespaces.
-            ctx.eval::<(), _>(r#"
+            eval(s, r#"
                 const s = __zguiShell;
                 const expectErr = (fn, pred = () => true, label = '') => {
-                    try { fn(); throw Error('accepted ' + label); } catch (e) { if (!pred(e)) throw Error(`${label}: ${e}`); }
+                    try { fn(); } catch (e) { if (pred(e)) return; throw Error(`${label}: ${e}`); }
+                    throw Error('accepted ' + label);
                 };
                 const popOpts = (parent, extra = {}) => ({
                     parent, width: 320, height: 180, anchorRect: { x: 0, y: 0, width: 20, height: 20 },
@@ -1424,7 +1582,10 @@ mod tests {
                 const sneaky = [{ x: 1, y: 2, width: 3, height: 4 }];
                 Object.defineProperty(sneaky, '0', { get() { if (sneaky.length < 20) sneaky.push({ x: 9, y: 9, width: 9, height: 9 }); return { x: 1, y: 2, width: 3, height: 4 }; } });
                 s.setBlurRegion(wid, sneaky);
-            "#).unwrap_or_else(|e| panic!("{e}: {:?}", ctx.catch()));
+                const closing = s.openWindow('closing', winOpts(), () => {}, () => {});
+                expectErr(() => s.updateWindow(closing, { ...winOpts(), get title() { s.closeWindow(closing); return 'closed'; } }),
+                    e => e instanceof ReferenceError, 'closed-in-getter');
+            "#)?;
 
             let bar = sh.specs().into_values().find(|s| s.name == "bar").unwrap();
             assert_eq!((bar.placement.namespace.as_deref(), bar.placement.layer), (Some("z-shell-bar"), Layer::Overlay));
@@ -1434,6 +1595,7 @@ mod tests {
             let win = sh.window_specs().into_values().next().unwrap();
             assert_eq!((win.title.as_str(), win.decorations), ("Updated", zgui::platform::Decorations::None));
             assert_eq!(win.blur, DesiredBlur::Rects(vec![Rect::new(Point::new(CssPx(1.0), CssPx(2.0)), Size::new(CssPx(3.0), CssPx(4.0)))]));
+            Ok(())
         });
     }
 
@@ -1444,6 +1606,7 @@ mod tests {
         let sh = Shell::new(ShellConfig {
             generation: 1, authority: Authority::Allowed, window_authority: Authority::Allowed,
             lock_authority: Authority::Denied, lock_state: SessionLockState::Unlocked, contract: ContractPolicy::Throw,
+            overlay_active: false,
         }, waker.clone());
         sh.activate();
 
@@ -1464,28 +1627,33 @@ mod tests {
         let (doc_a, bridge_a, slot_a) = make_region(10);
         let (doc_b, bridge_b, slot_b) = make_region(11);
 
-        with_shell(&sh, |ctx| {
-            ctx.globals().set("nodeA", bridge_a.root(&ctx).unwrap()).unwrap();
-            ctx.globals().set("nodeB", bridge_b.root(&ctx).unwrap()).unwrap();
-            let (layer_a, layer_b): (u32, u32) = (
-                ctx.eval("__zguiShell.openLayer('bar-a', { width: 200, height: 40 }, () => {})").unwrap(),
-                ctx.eval("__zguiShell.openLayer('bar-b', { width: 200, height: 40 }, () => {})").unwrap(),
-            );
-            ctx.globals().set("layerA", layer_a).unwrap();
-            ctx.globals().set("layerB", layer_b).unwrap();
+        with_shell(&sh, |s| {
+            let global = s.get_current_context().global(s);
+            let node_a = bridge_a.root(s)?;
+            let node_b = bridge_b.root(s)?;
+            set_prop(s, global, "nodeA", node_a.into())?;
+            set_prop(s, global, "nodeB", node_b.into())?;
+            let layer_a = eval_id(s, "__zguiShell.openLayer('bar-a', { width: 200, height: 40 }, () => {})")?;
+            let layer_b = eval_id(s, "__zguiShell.openLayer('bar-b', { width: 200, height: 40 }, () => {})")?;
+            let id_a = v8::Integer::new_from_unsigned(s, layer_a);
+            let id_b = v8::Integer::new_from_unsigned(s, layer_b);
+            set_prop(s, global, "layerA", id_a.into())?;
+            set_prop(s, global, "layerB", id_b.into())?;
 
             // Pre-mount node mode rejects with ReferenceError; after attach it populates live BlurSlot.
-            assert_eq!(ctx.eval::<String, _>("try { __zguiShell.setBlurRegion(layerA, [nodeA]); 'ok' } catch (e) { e.name }").unwrap(), "ReferenceError");
+            expect_exception(s, "__zguiShell.setBlurRegion(layerA, [nodeA])", "ReferenceError")?;
             sh.attach_blur_target(layer_a, doc_a, bridge_a.clone(), Some(Rc::clone(&slot_a)));
             sh.attach_blur_target(layer_b, doc_b, bridge_b.clone(), Some(Rc::clone(&slot_b)));
-            ctx.eval::<(), _>("__zguiShell.setBlurRegion(layerA, { nodes: [nodeA], minOpacity: 0.35 });").unwrap();
+            eval(s, "__zguiShell.setBlurRegion(layerA, { nodes: [nodeA], minOpacity: 0.35 });")?;
             let (reg_before, ver_before) = slot_a.snapshot();
             assert!(matches!(&reg_before, BlurRegistration::Nodes { nodes, min_opacity } if nodes.len() == 1 && (*min_opacity - 0.35).abs() < 1e-12));
 
             // Atomic rejections (mixed array, foreign node, bad minOpacity, > 1024 nodes) leave BlurSlot unchanged.
-            ctx.eval::<(), _>(r#"
+            eval(s, r#"
                 const expectErr = (fn, name) => { try { fn(); throw Error('ok'); } catch (e) { if (e.name !== name) throw Error(`${e.name} != ${name}`); } };
                 const rect = { x: 0, y: 0, width: 10, height: 10 };
+                expectErr(() => __zguiShell.setBlurRegion(layerA, nodeA), 'TypeError');
+                expectErr(() => __zguiShell.setBlurRegion(layerA, [rect, nodeA]), 'TypeError');
                 expectErr(() => __zguiShell.setBlurRegion(layerA, [nodeA, rect]), 'TypeError');
                 expectErr(() => __zguiShell.setBlurRegion(layerA, { nodes: [{}] }), 'TypeError');
                 expectErr(() => __zguiShell.setBlurRegion(layerA, [nodeA, nodeB]), 'ReferenceError');
@@ -1493,7 +1661,7 @@ mod tests {
                 expectErr(() => __zguiShell.setBlurRegion(layerA, { nodes: [], minOpacity: 1.01 }), 'RangeError');
                 __zguiShell.setBlurRegion(layerB, { nodes: Array.from({ length: 300 }, () => nodeB), minOpacity: 0.2 });
                 expectErr(() => __zguiShell.setBlurRegion(layerA, { nodes: Array.from({ length: 1025 }, () => nodeA) }), 'RangeError');
-            "#).unwrap();
+            "#)?;
             assert_eq!(slot_a.snapshot(), (reg_before.clone(), ver_before));
 
             // Stale DocumentId guard: recreated mount instance with new DocumentId gets BlurRegistration::None.
@@ -1502,6 +1670,7 @@ mod tests {
             assert_eq!(spec_a.blur.to_registration(doc_a), reg_before);
             bridge_a.dispose();
             bridge_b.dispose();
+            Ok(())
         });
     }
 }

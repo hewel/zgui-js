@@ -266,9 +266,14 @@ pub(crate) fn resolve_relative_in_extension(base_rel_path: &str, specifier: &str
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+pub(super) fn is_bytecode_path(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("v8bc") || ext.eq_ignore_ascii_case("qjsb"))
+}
+
 fn read_verified_file(root: &Path, rel: &str, expected_digest: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
-    if rel.to_ascii_lowercase().ends_with(".qjsb") {
-        return Err(format!("extension artifact {rel:?} uses forbidden .qjsb bytecode"));
+    if is_bytecode_path(rel) {
+        return Err(format!("extension artifact {rel:?} uses forbidden bytecode (.v8bc or legacy)"));
     }
     if !valid_sha256_digest(expected_digest) {
         return Err(format!("invalid sha256 digest for {rel:?}: {expected_digest:?}"));
@@ -708,9 +713,9 @@ impl VerifiedOverlay {
                 let rel = normalize_relative_path(raw_rel).ok_or_else(|| {
                     format!("extension {:?} build_manifest invalid path {raw_rel:?}", ext.id)
                 })?;
-                if rel.to_ascii_lowercase().ends_with(".qjsb") {
+                if is_bytecode_path(&rel) {
                     return Err(format!(
-                        "extension {:?} forbids .qjsb artifact in build_manifest: {rel:?}",
+                        "extension {:?} forbids bytecode (.v8bc or legacy) in build_manifest: {rel:?}",
                         ext.id
                     ));
                 }

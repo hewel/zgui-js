@@ -338,6 +338,9 @@ impl SessionHost {
                 // Return UI claims to the dark fallback before unlocking. A
                 // child disposer fault must prevent the protocol request.
                 self.shell_windows.settle(runtime, cx, images, &self.monitors, session, LockReconcile::Release)?;
+                // Observe synchronous rejections before any disposer continuation can handle them.
+                session.check_unlock_teardown_rejections()?;
+                session.drain_unlock_cleanup_jobs()?;
                 session.check_unlock_teardown_rejections()?;
                 if session.shell.is_dirty() || session.shell.locks_are_dirty() || !session.lock_commands_ready() {
                     return Err("lock UI disposal did not settle before unlock".into());
@@ -446,6 +449,11 @@ impl ShellWindows {
             self.reconcile(runtime, cx, images, monitors, session)?;
             self.reconcile_locks(runtime, cx, images, monitors, session, locks)?;
             if !session.shell.is_dirty() && !session.shell.locks_are_dirty() { return Ok(()); }
+            if matches!(locks, LockReconcile::Release) {
+                // A lock disposer can close other surfaces. Fence its rejections before
+                // another reconciliation pass can run jobs while detaching those surfaces.
+                session.check_unlock_teardown_rejections()?;
+            }
         }
         Err("shell surface requests did not settle".into())
     }
@@ -525,9 +533,20 @@ impl ShellWindows {
     }
 
     pub(super) fn close_lock(&mut self, runtime: &mut Runtime, cx: &dyn PlatformCx, session: &Session, id: u32) -> Result<()> {
+        self.close_lock_with(runtime, cx, session, id, Session::detach_layer)
+    }
+
+    fn close_lock_with(
+        &mut self,
+        runtime: &mut Runtime,
+        cx: &dyn PlatformCx,
+        session: &Session,
+        id: u32,
+        detach: fn(&Session, u32) -> Result<()>,
+    ) -> Result<()> {
         let Some(lock) = self.locks.remove(&id) else { return Ok(()); };
         if let Some(claim) = cx.surface(lock.surface) { claim.set_visible(false); }
-        let cleanup = session.detach_layer(id);
+        let cleanup = detach(session, id);
         if !close_native_surface(runtime, cx, lock.token, None) {
             let error: SessionError = "E_TEARDOWN: lock UI claim remained open".into();
             self.record_teardown_fault(&error);
@@ -546,13 +565,17 @@ impl ShellWindows {
             LockReconcile::Release => SessionLockState::Unlocking,
             _ => cx.session_lock_state(),
         };
+        let detach = match mode {
+            LockReconcile::Release => Session::detach_layer_deferred,
+            _ => Session::detach_layer,
+        };
         let mut needs_sync = session.shell.take_lock_dirty() || std::mem::take(&mut self.topology_retry_locks);
         while let Some((&id, _)) = self.locks.iter().find(|(id, lock)| {
             state != SessionLockState::Locked || runtime.surface_id(lock.token) != Some(lock.surface) || cx.surface(lock.surface).is_none()
                 || !session.shell.owns_lock(**id) || !monitors.iter().any(|output| output.id == lock.spec.monitor)
         }) {
             needs_sync = true;
-            self.close_lock(runtime, cx, session, id)?;
+            self.close_lock_with(runtime, cx, session, id, detach)?;
         }
         if state != SessionLockState::Locked || self.lock_ui_suspended || !needs_sync { return Ok(()); }
         self.deferred_locks = false;

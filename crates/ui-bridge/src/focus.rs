@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, HashSet};
-use rquickjs::{Ctx, Exception};
-use zgui::view::FocusTrap;
+use crate::js::S;
 use crate::registry::Handle;
+use js_runtime::{JsResult, v8_helpers::throw_range_error};
+use std::collections::{BTreeMap, HashSet};
+use zgui::view::FocusTrap;
 
 pub(crate) struct FocusTraps {
     held: BTreeMap<u64, (u64, FocusTrap)>,
@@ -11,15 +12,21 @@ pub(crate) struct FocusTraps {
 
 impl FocusTraps {
     pub(crate) fn new(limit: usize) -> Self {
-        Self { held: BTreeMap::new(), next: 1, limit }
+        Self {
+            held: BTreeMap::new(),
+            next: 1,
+            limit,
+        }
     }
 
-    pub(crate) fn reserve(&mut self, ctx: &Ctx<'_>) -> rquickjs::Result<u64> {
+    pub(crate) fn reserve(&mut self, ctx: &mut S<'_, '_>) -> JsResult<u64> {
         if self.held.len() >= self.limit {
-            return Err(Exception::throw_range(ctx, "native focus trap limit reached"));
+            return Err(throw_range_error(ctx, "native focus trap limit reached"));
         }
         let id = self.next;
-        self.next = id.checked_add(1).ok_or_else(|| Exception::throw_range(ctx, "native focus trap identifiers exhausted"))?;
+        self.next = id
+            .checked_add(1)
+            .ok_or_else(|| throw_range_error(ctx, "native focus trap identifiers exhausted"))?;
         Ok(id)
     }
 
@@ -32,16 +39,28 @@ impl FocusTraps {
     }
 
     pub(crate) fn remove_nodes(&mut self, invalid: &[Handle]) -> Vec<FocusTrap> {
-        if invalid.is_empty() || self.held.is_empty() { return Vec::new(); }
+        if invalid.is_empty() || self.held.is_empty() {
+            return Vec::new();
+        }
         let tokens: HashSet<u64> = invalid.iter().map(|handle| handle.token()).collect();
-        let ids: Vec<u64> = self.held.iter().rev()
-            .filter_map(|(&id, (owner, _))| tokens.contains(owner).then_some(id)).collect();
+        let ids: Vec<u64> = self
+            .held
+            .iter()
+            .rev()
+            .filter_map(|(&id, (owner, _))| tokens.contains(owner).then_some(id))
+            .collect();
         ids.into_iter().filter_map(|id| self.take(id)).collect()
     }
 
     pub(crate) fn take_all(&mut self) -> Vec<FocusTrap> {
-        std::mem::take(&mut self.held).into_iter().rev().map(|(_, (_, trap))| trap).collect()
+        std::mem::take(&mut self.held)
+            .into_iter()
+            .rev()
+            .map(|(_, (_, trap))| trap)
+            .collect()
     }
 
-    pub(crate) fn len(&self) -> usize { self.held.len() }
+    pub(crate) fn len(&self) -> usize {
+        self.held.len()
+    }
 }

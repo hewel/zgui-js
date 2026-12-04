@@ -1,10 +1,57 @@
 use super::*;
 use crate::test_package::{Fixture, SIMPLE_APP as SIMPLE, channel_waker, make_mount_region};
-use rquickjs::function::Func;
+use js_runtime::new_closure;
 use std::{sync::mpsc, time::Duration};
 use zgui::geom::{DevicePx, Size};
 use zgui::view::{ObservedValue, stub::StubHost};
 use zgui_view_dom::DocumentDom;
+
+fn script(session: &Session, source: &str) -> String {
+    session.engine.borrow_mut().as_mut().unwrap().evaluate_script(source).unwrap()
+}
+
+fn set_global(
+    session: &Session,
+    name: &str,
+    value: impl for<'s, 'i> FnOnce(&mut v8::PinScope<'s, 'i>) -> JsResult<v8::Local<'s, v8::Value>>,
+) {
+    session.engine.borrow_mut().as_mut().unwrap().with_context(|s| {
+        let globals = s.get_current_context().global(s);
+        let value = value(s)?;
+        v8_helpers::set_prop(s, globals, name, value)
+    }).unwrap();
+}
+
+fn read_export<T>(
+    session: &Session,
+    name: &str,
+    read: impl for<'s, 'i> FnOnce(&mut v8::PinScope<'s, 'i>, v8::Local<'s, v8::Value>) -> T,
+) -> T {
+    session.engine.borrow_mut().as_mut().unwrap().with_module(|s, module| {
+        let value = v8_helpers::get_prop(s, module, name)?;
+        Ok(read(s, value))
+    }).unwrap()
+}
+
+fn string_export(session: &Session, name: &str) -> String {
+    read_export(session, name, |s, value| {
+        v8::Local::<v8::String>::try_from(value).unwrap().to_rust_string_lossy(s)
+    })
+}
+
+fn u32_export(session: &Session, name: &str) -> u32 {
+    read_export(session, name, |s, value| {
+        assert!(value.is_uint32(), "expected uint32 export {name}");
+        value.uint32_value(s).unwrap()
+    })
+}
+
+fn bool_export(session: &Session, name: &str) -> bool {
+    read_export(session, name, |_, value| {
+        assert!(value.is_boolean(), "expected boolean export {name}");
+        value.is_true()
+    })
+}
 
 struct Native {
     backend: Rc<DocumentDom>,
@@ -134,6 +181,10 @@ fn detaching_region_and_dismissing_popup_fence_disposal_work() {
     let detach_fx = Fixture::new(r#"export const hostApiVersion = 1; const msgs = [];
         export function mount() {
             const id = __zguiShell.openLayer('panel', {}, () => () => {
+                queueMicrotask(() => {
+                    try { __zguiShell.openLayer('bad', {}, () => () => {}); }
+                    catch (e) { msgs.push(e.message); }
+                });
                 for (const fn of [
                     () => __zguiShell.openLayer('f', {}, () => () => {}),
                     () => __zguiShell.openPopup('f', { parent: 'panel', anchorRect: { x: 0, y: 0, width: 1, height: 1 }, width: 20, height: 20 }, () => () => {}, () => {}),
@@ -142,8 +193,11 @@ fn detaching_region_and_dismissing_popup_fence_disposal_work() {
             });
             return () => __zguiShell.closeLayer(id);
         }
+        export function queueUpdate() {
+            queueMicrotask(() => { __zguiShell.openLayer('queued', {}, () => () => {}); });
+        }
         export function check() {
-            if (msgs.length !== 3 || !msgs[0].includes('disposal') || !msgs[2].includes('disposal')) throw Error(JSON.stringify(msgs));
+            if (msgs.length !== 4 || ![0, 2, 3].every(i => msgs[i].includes('disposal'))) throw Error(JSON.stringify(msgs));
             const next = __zguiShell.openLayer('next', {}, () => () => {}); __zguiShell.closeLayer(next);
         }
     "#, "").with_capabilities(crate::package::Capabilities { shell_surfaces: true, ..Default::default() });
@@ -152,7 +206,9 @@ fn detaching_region_and_dismissing_popup_fence_disposal_work() {
     s1.mount().unwrap();
     let id = *s1.shell.specs().first_key_value().unwrap().0;
     s1.attach_layer(id, "panel".into(), native.region.clone(), SurfaceId::new(7), None, None).unwrap();
+    s1.invoke("queueUpdate").unwrap();
     s1.detach_layer(id).unwrap();
+    assert!(s1.shell.specs().values().any(|spec| spec.name == "queued"));
     s1.invoke("check").unwrap();
 
     // Popup dismissal isolates deferred disposal microtasks from active queued jobs & owner onDismiss.
@@ -224,10 +280,11 @@ fn preflight_rejects_side_effects_drains_pure_init_enforces_generation_and_budge
     }
     assert!(matches!(native.prepare(pure.package(), 9_007_199_254_740_992), Err(SessionError::InvalidState(m)) if m.contains("generation")));
 
-    // Self-scheduling preflight jobs produce BudgetExceeded diagnostic.
+    // An unbounded preflight microtask checkpoint is interrupted by the watchdog.
     let loop_fx = Fixture::new(&format!("queueMicrotask(function a() {{ queueMicrotask(a); }});\n{SIMPLE}"), "");
-    let err = native.preview(loop_fx.package(), RuntimeLimits { max_jobs_per_pump: 1, ..Default::default() }, Rc::new(Cell::new(Instant::now() + Duration::from_secs(5)))).err().unwrap();
-    assert!(matches!(err, SessionError::Diagnostic(d) if d.kind == js_runtime::DiagnosticKind::BudgetExceeded && d.phase == "preflight"));
+    let limits = RuntimeLimits { job_timeout: Duration::from_millis(50), ..Default::default() };
+    let err = native.preview(loop_fx.package(), limits, Rc::new(Cell::new(Instant::now() + Duration::from_secs(5)))).err().unwrap();
+    assert!(matches!(err, SessionError::Diagnostic(d) if d.kind == js_runtime::DiagnosticKind::Interrupted && d.phase == "pending job"));
 }
 
 #[test]
@@ -266,11 +323,13 @@ fn retired_candidates_preserve_successor_styles_and_cleanup_runs_once_even_on_fa
     }
 
     // Faulted tree still runs JS cleanup exactly once.
-    let fault_fx = Fixture::new("export const hostApiVersion = 1; export function mount(root) { __zgui.insertNode(root, __zgui.createTextNode('a'), null); return () => { cleanupHook(); __zgui.clearRoot(root); }; } export function advance() { throw Error('boom'); }", "");
+    let fault_fx = Fixture::new("export const hostApiVersion = 1; export function mount(root) { __zgui.insertNode(root, __zgui.createTextNode('a'), null); return () => { queueMicrotask(cleanupHook); __zgui.clearRoot(root); }; } export function advance() { throw Error('boom'); }", "");
     let s = native.prepare(fault_fx.package(), 10).unwrap();
     let calls = Rc::new(Cell::new(0));
     let c = calls.clone();
-    s.engine.borrow_mut().as_mut().unwrap().with_context(|ctx| ctx.globals().set("cleanupHook", Func::from(move || c.set(c.get() + 1)))).unwrap();
+    set_global(&s, "cleanupHook", |s| {
+        Ok(new_closure(s, move |_, _, _| c.set(c.get() + 1))?.into())
+    });
     s.mount().unwrap();
     assert!(s.invoke("advance").is_err() && s.bridge().is_disposed());
     s.retire(); s.retire();
@@ -519,7 +578,7 @@ fn live_command_socket_framing_leaks_and_control_channel() {
     let sock_fx = sock_fx.with_capabilities(crate::package::Capabilities { unix_sockets: vec![sp.clone()], ..Default::default() });
     let s = native.prepare(sock_fx.package(), 2).unwrap();
     let listener = UnixListener::bind(&path).unwrap();
-    s.engine.borrow_mut().as_mut().unwrap().with_context(|ctx| ctx.globals().set("socketPath", sp.as_str())).unwrap();
+    set_global(&s, "socketPath", |s| Ok(v8_helpers::alloc_string(s, &sp)?.into()));
     s.mount().unwrap();
     let mut peer = accept_service_peer(&listener);
     peer.write_all(b"\x00\x00\x00\x07\x01<svg/>\x00\x00\x00\x02\x00\xff").unwrap();
@@ -546,7 +605,7 @@ fn live_command_socket_framing_leaks_and_control_channel() {
     let leak_fx = leak_fx.with_capabilities(crate::package::Capabilities { unix_sockets: vec![lsp.clone()], commands: vec!["sleep".into()], control_channel: true, ..Default::default() });
     let s = native.prepare(leak_fx.package(), 3).unwrap();
     let listener = UnixListener::bind(&lpath).unwrap();
-    s.engine.borrow_mut().as_mut().unwrap().with_context(|ctx| ctx.globals().set("socketPath", lsp.as_str())).unwrap();
+    set_global(&s, "socketPath", |s| Ok(v8_helpers::alloc_string(s, &lsp)?.into()));
     s.mount().unwrap();
     let mut peer = accept_service_peer(&listener);
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -599,10 +658,10 @@ fn completion_retained_across_reload_and_promise_cancellation_isolation() {
     second.mount().unwrap();
     let current = native.completion(&second);
     assert!(late.request_id == current.request_id && late.generation != current.generation);
-    second.bridge().run_turn(second.engine.borrow_mut().as_mut().unwrap().turn(), |_, js| js.with_context(|ctx| second.work.settle(&ctx, late))).unwrap();
+    second.bridge().run_turn(second.engine.borrow_mut().as_mut().unwrap().turn(), |_, js| js.with_context(|s| second.work.settle(s, late))).unwrap();
     second.checkpoint().unwrap();
     assert_eq!((native.text().as_str(), second.counts().requests), ("pending", 1));
-    second.bridge().run_turn(second.engine.borrow_mut().as_mut().unwrap().turn(), |_, js| js.with_context(|ctx| second.work.settle(&ctx, current))).unwrap();
+    second.bridge().run_turn(second.engine.borrow_mut().as_mut().unwrap().turn(), |_, js| js.with_context(|s| second.work.settle(s, current))).unwrap();
     second.checkpoint().unwrap();
     assert_eq!((native.text().as_str(), second.counts().requests), ("completed", 0));
     second.retire();
@@ -613,17 +672,18 @@ fn completion_retained_across_reload_and_promise_cancellation_isolation() {
     let s = native2.prepare(fx2.package(), 3).unwrap();
     s.mount().unwrap();
     while native2.wakes.try_recv().is_ok() {}
-    s.engine.borrow_mut().as_mut().unwrap().with_context(|ctx| ctx.eval::<(), _>(r#"
+    script(&s, r#"
         globalThis.resolved = 0;
         const reqs = Array.from({ length: 4 }, () => __zguiServices.readTextAsset('test.txt'));
         for (const r of reqs) r.promise.then(() => { resolved++; for (const o of reqs) o.cancel(); }, () => {});
-    "#)).unwrap();
+        'ok'
+    "#);
     for _ in 0..4 { native2.wakes.recv_timeout(Duration::from_secs(5)).unwrap(); }
     for _ in 0..16 {
         s.checkpoint().unwrap();
-        if s.counts().requests == 0 && !s.engine.borrow().as_ref().unwrap().is_job_pending() { break; }
+        if s.counts().requests == 0 && !s.engine.borrow().as_ref().unwrap().checkpoint_due() { break; }
     }
-    assert_eq!(s.engine.borrow_mut().as_mut().unwrap().with_context(|ctx| ctx.eval::<u32, _>("resolved")).unwrap(), 1);
+    assert_eq!(script(&s, "String(resolved)"), "1");
     s.retire();
 }
 
@@ -640,7 +700,9 @@ fn preview_contract_failures_rejections_and_cleanup_deadline_precedence() {
     let s = native.preview(mnt.package(), RuntimeLimits::default(), dl()).unwrap();
     let cleanups = Rc::new(Cell::new(0));
     let c = cleanups.clone();
-    s.engine.borrow_mut().as_mut().unwrap().with_context(|ctx| ctx.globals().set("recordCleanup", Func::from(move || c.set(c.get() + 1)))).unwrap();
+    set_global(&s, "recordCleanup", |s| {
+        Ok(new_closure(s, move |_, _, _| c.set(c.get() + 1))?.into())
+    });
     assert!(matches!(s.mount(), Err(SessionError::Contract(f)) if f.code == "E_FIXTURE_MISSING_SERVICE"));
     s.retire(); s.retire();
     assert_eq!((cleanups.get(), s.counts()), (1, ResourceCounts::default()));
@@ -677,7 +739,7 @@ fn preview_contract_failures_rejections_and_cleanup_deadline_precedence() {
 
     let s = native.preview(Fixture::new(SIMPLE, "").package(), RuntimeLimits::default(), dl()).unwrap();
     s.mount().unwrap();
-    s.engine.borrow_mut().as_mut().unwrap().with_context(|ctx| ctx.eval::<Function, _>("function j() { throw Error('job err'); } j")?.defer(())).unwrap();
+    script(&s, "queueMicrotask(() => { throw Error('job err'); }); 'ok'");
     s.frame_checkpoint();
     assert!(matches!(s.checkpoint().unwrap_err(), SessionError::Diagnostic(d) if d.message == "job err" && d.phase == "pending job"));
     s.retire();
@@ -712,6 +774,7 @@ fn preview_clock_fixture_settlement_and_sqlite_barrier() {
     let s = Session::prepare(native.region.clone(), SessionModule::package(fx.package()), 1, native.waker.clone(), SurfaceId::new(7),
         SessionPolicy::preview(RuntimeLimits::default(), Rc::new(Cell::new(Instant::now() + Duration::from_secs(5))), env, fixtures.clone())).unwrap();
     s.mount().unwrap();
+    s.checkpoint().unwrap();
     assert_eq!((native.text().as_str(), fixtures.next_deadline_us(), s.has_deliverable_work()), ("1251:17", Some(22000), false));
     clock.advance(Duration::from_millis(5));
     fixtures.release_due().unwrap();
@@ -765,10 +828,11 @@ fn geometry_delivery_microtasks_cancellation_faults_and_deferred_scale() {
     while native.wakes.try_recv().is_ok() {}
     let box_node = native.backend.children(native.region.root)[1];
 
-    // Pure synchronous delivery needs no follow-up wake; queueing a microtask wakes the owner.
+    // V8 conservatively schedules a checkpoint even after synchronous delivery.
     native.backend.deliver(box_node, ObservedValue::BorderSize(Size::new(DevicePx(175.0), DevicePx(70.0))));
+    assert!(matches!(native.wakes.try_recv(), Ok(WakeReason::AppWork)));
+    s.checkpoint().unwrap();
     assert_eq!(native.text(), "sync:100");
-    assert!(native.wakes.try_recv().is_err());
 
     s.engine.borrow_mut().as_mut().unwrap().evaluate_script("mode = 'micro'; 'ok'").unwrap();
     native.backend.deliver(box_node, ObservedValue::BorderSize(Size::new(DevicePx(192.5), DevicePx(70.0))));
@@ -789,7 +853,7 @@ fn geometry_delivery_microtasks_cancellation_faults_and_deferred_scale() {
     // Self + sibling cancel stops subsequent delivery; fault disposes bridge & retires all observers.
     s.engine.borrow_mut().as_mut().unwrap().evaluate_script("mode = 'cancel'; hitsB = 0; 'ok'").unwrap();
     native.backend.deliver(box_node, ObservedValue::BorderSize(Size::new(DevicePx(35.0), DevicePx(35.0))));
-    assert_eq!((native.backend.observation_count(), s.engine.borrow_mut().as_mut().unwrap().with_context(|ctx| ctx.eval::<u32, _>("hitsB")).unwrap()), (0, 0));
+    assert_eq!((native.backend.observation_count(), script(&s, "String(hitsB)").as_str()), (0, "0"));
     s.retire();
 
     let s2 = native.prepare(fx.package(), 2).unwrap();
@@ -867,7 +931,7 @@ fn lock_rejections_unlock_teardown_and_diagnostic_accessor_isolation() {
     let s = native.prepare(getter_fx.package(), 3).unwrap();
     s.mount().unwrap();
     assert!(matches!(s.check_unlock_teardown_rejections().unwrap_err(), SessionError::Diagnostic(d) if d.message == "teardown rej"));
-    assert_eq!(s.engine.borrow_mut().as_mut().unwrap().with_context(|ctx| ctx.eval::<String, _>("`${jobRan}:${timerDenied}:${domDenied}`")).unwrap(), "false:true:true");
+    assert_eq!(script(&s, "`${jobRan}:${timerDenied}:${domDenied}`"), "false:true:true");
     assert_eq!(native.text(), "active");
     s.retire();
 }
@@ -878,13 +942,14 @@ fn telemetry_staged_queue_depth_and_shell_reduced_motion() {
 
     // 1. Telemetry separates live pre-disposal heap from post-disposal heap.
     let heap_fx = Fixture::new(r#"export const hostApiVersion = 1; export function mount(root) {
-        let arr = Array.from({ length: 4000 }, (_, i) => ({ i, s: 'item-' + i }));
-        __zgui.insertNode(root, __zgui.createTextNode(String(arr.length)), null);
-        return () => { arr = null; __zgui.clearRoot(root); };
+        const bytes = new ArrayBuffer(4 * 1024 * 1024);
+        __zgui.insertNode(root, __zgui.createTextNode(String(bytes.byteLength)), null);
+        return () => { bytes.transfer(0); __zgui.clearRoot(root); };
     }"#, "");
     let s = native.prepare(heap_fx.package(), 1).unwrap();
     s.mount().unwrap();
     let tel = s.retire().telemetry.unwrap();
+    assert!(tel.js_heap_live_bytes >= 4 * 1024 * 1024);
     assert!(tel.js_heap_live_bytes > tel.js_heap_post_dispose_bytes && tel.js_heap_bytes >= tel.js_heap_live_bytes);
     #[cfg(target_os = "linux")]
     assert!(tel.process_memory.unwrap().rss_bytes > 0);
@@ -900,6 +965,7 @@ fn telemetry_staged_queue_depth_and_shell_reduced_motion() {
     let s = native.prepare(staged_fx.package(), 2).unwrap();
     s.begin_staged_mount();
     s.mount().unwrap();
+    s.checkpoint().unwrap(); // A synchronous mount conservatively dirties V8.
     assert_eq!((s.checkpoint_queue_depth(), s.has_deliverable_work(), s.has_inflight_host_ops()), (4, false, false));
     assert_eq!(s.retire().counts, ResourceCounts { http_requests: 1, workers: 1, ..Default::default() });
 
@@ -919,6 +985,67 @@ fn telemetry_staged_queue_depth_and_shell_reduced_motion() {
         s.invoke("verify").unwrap();
         assert_eq!(s.retire().counts.callbacks, 0);
         assert_eq!(s.shell.callback_count(), 0);
+    }
+}
+
+#[test]
+fn retirement_collects_released_buffers_without_hiding_peaks_or_global_leaks() {
+    const ALLOCATION: u64 = 8 * 1024 * 1024;
+    const LOW: u64 = ALLOCATION / 2;
+    let fixture = Fixture::new(
+        r#"
+        export const hostApiVersion = 1;
+        export function advance() {
+            globalThis.buffer = new Uint8Array(8 * 1024 * 1024);
+            if (mode === "transient") queueMicrotask(() => { delete globalThis.buffer; });
+        }
+        export function mount() {
+            return () => {
+                if (mode === "cleanup") queueMicrotask(() => { delete globalThis.buffer; });
+            };
+        }
+        "#,
+        "",
+    );
+    let native = Native::new();
+    let environment = Environment::new(Arc::new(zgui::platform::VirtualClock::new()), Some(0), 1);
+    let fixtures =
+        crate::assets::fixture::FixtureRuntime::new(Default::default(), environment.clone());
+    let policy = SessionPolicy::preview(
+        RuntimeLimits::default(),
+        Rc::new(Cell::new(Instant::now() + Duration::from_secs(5))),
+        environment,
+        fixtures,
+    );
+    // Post-dispose budgets must work independently of entry peak tracking.
+    for (mode, sample_peak, live_range, post_range) in [
+        ("transient", true, 0..LOW, 0..LOW),
+        ("cleanup", false, ALLOCATION..u64::MAX, 0..LOW),
+        ("leak", false, ALLOCATION..u64::MAX, ALLOCATION..u64::MAX),
+    ] {
+        let retired = Rc::new(Cell::new(None));
+        let session = Session::prepare(
+            native.region.clone(),
+            SessionModule::package(fixture.package()),
+            1,
+            native.waker.clone(),
+            SurfaceId::new(7),
+            policy.clone().with_preview_telemetry(retired.clone(), sample_peak),
+        )
+        .unwrap();
+        script(&session, &format!("globalThis.mode = '{mode}';"));
+        session.mount().unwrap();
+        session.invoke("advance").unwrap();
+        session.checkpoint().unwrap();
+        let report = session.retire();
+        assert!(report.failure.is_none(), "{mode}: {:?}", report.failure);
+        let telemetry = retired.get().unwrap();
+        assert!(telemetry.js_heap_bytes >= ALLOCATION, "{mode}: {telemetry:?}");
+        assert!(live_range.contains(&telemetry.js_heap_live_bytes), "{mode}: {telemetry:?}");
+        assert!(
+            post_range.contains(&telemetry.js_heap_post_dispose_bytes),
+            "{mode}: {telemetry:?}"
+        );
     }
 }
 
@@ -992,7 +1119,7 @@ fn http_accepts_16mb_request_bodies_and_bounds_whole_body_materialization_at_16m
     let deadline = Instant::now() + Duration::from_secs(5);
     let result = loop {
         let _ = s.checkpoint();
-        let cur = s.engine.borrow_mut().as_mut().unwrap().with_module(|_, m| m.get::<_, String>("summary")).unwrap();
+        let cur = string_export(&s, "summary");
         if cur != "PENDING" { break cur; }
         assert!(Instant::now() < deadline, "timed out waiting for HTTP summary");
         let _ = native.wakes.recv_timeout(Duration::from_millis(10));
@@ -1007,15 +1134,18 @@ fn resource_profile_tiers_govern_session_heap_stack_worker_caps_reload_and_overr
     use crate::package::ResourceProfile;
     let worker_src = "globalThis.onmessage = m => postMessage({ ok: m });";
     let std_js = r#"export const hostApiVersion = 1; export let out = ""; export function mount() {
-        let rng = false; try { __zguiServices.spawnWorker("bg", { maxHeapBytes: 96 * 1024 * 1024 }); } catch (e) { rng = e instanceof RangeError; }
+        const rng = [16 * 1024 * 1024 - 1, 96 * 1024 * 1024].every(maxHeapBytes => {
+            try { __zguiServices.spawnWorker("bg", { maxHeapBytes }); } catch (e) { return e instanceof RangeError; }
+            return false;
+        });
         const w1 = __zguiServices.spawnWorker("bg", { maxHeapBytes: 64 * 1024 * 1024 });
-        let pool = "NONE"; try { __zguiServices.spawnWorker("bg", { maxHeapBytes: 4 * 1024 * 1024 }); } catch (e) { pool = e.code; }
+        let pool = "NONE"; try { __zguiServices.spawnWorker("bg", { maxHeapBytes: 16 * 1024 * 1024 }); } catch (e) { pool = e.code; }
         w1.terminate(); out = `${rng}|${pool}`; return () => {};
     }"#;
     let ext_js = r#"export const hostApiVersion = 1; export let out = ""; export function mount() {
         const w1 = __zguiServices.spawnWorker("bg", { maxHeapBytes: 128 * 1024 * 1024 });
         const w2 = __zguiServices.spawnWorker("bg", { maxHeapBytes: 128 * 1024 * 1024 });
-        let pool = "NONE"; try { __zguiServices.spawnWorker("bg", { maxHeapBytes: 4 * 1024 * 1024 }); } catch (e) { pool = e.code; }
+        let pool = "NONE"; try { __zguiServices.spawnWorker("bg", { maxHeapBytes: 16 * 1024 * 1024 }); } catch (e) { pool = e.code; }
         w1.terminate(); w2.terminate(); out = `ok|${pool}`; return () => {};
     }"#;
     let std1 = Fixture::new(std_js, ":root { color: #111; }").with_worker(worker_src);
@@ -1028,7 +1158,7 @@ fn resource_profile_tiers_govern_session_heap_stack_worker_caps_reload_and_overr
     s1.mount().unwrap();
     let t1 = s1.live_telemetry().unwrap();
     assert_eq!((t1.js_memory_limit_bytes, t1.js_stack_limit_bytes), (64 * 1024 * 1024, 1024 * 1024));
-    assert_eq!(s1.engine.borrow_mut().as_mut().unwrap().with_module(|_, m| m.get::<_, String>("out")).unwrap(), "true|E_RESOURCE_LIMIT");
+    assert_eq!(string_export(&s1, "out"), "true|E_RESOURCE_LIMIT");
     let _ = s1.retire();
 
     let ext_fx = Fixture::new(ext_js, "").with_worker(worker_src).with_resource_profile(ResourceProfile::Extended);
@@ -1036,7 +1166,7 @@ fn resource_profile_tiers_govern_session_heap_stack_worker_caps_reload_and_overr
     s2.mount().unwrap();
     let t2 = s2.live_telemetry().unwrap();
     assert_eq!((t2.js_memory_limit_bytes, t2.js_stack_limit_bytes), (256 * 1024 * 1024, 2 * 1024 * 1024));
-    assert_eq!(s2.engine.borrow_mut().as_mut().unwrap().with_module(|_, m| m.get::<_, String>("out")).unwrap(), "ok|E_RESOURCE_LIMIT");
+    assert_eq!(string_export(&s2, "out"), "ok|E_RESOURCE_LIMIT");
     let _ = s2.retire();
 
     // Symmetric overrides tighten extended or raise standard packages.
@@ -1091,12 +1221,15 @@ fn strict_session_retirement_silences_pending_requests_before_disposer_cleanup()
 fn soft_checkpoint_admission_tail_strict_rejection_and_timer_raf_order() {
     let native = Native::new();
 
-    // 1. Live soft macro slice stops admitting extra timers without faulting, drains microtask
-    // tail within the shared job budget, tracks in-frame vs out-of-frame telemetry, and wakes.
+    // 1. Live soft cutoff admits one entire microtask checkpoint in the tail,
+    // leaves other timers for later slices, and tracks frame pacing.
     let slice_fx = Fixture::new(r#"export const hostApiVersion = 1;
         export let timersRun = 0, microRan = 0;
         export function mount(root) {
-            setTimeout(() => { timersRun++; Promise.resolve().then(() => { microRan++; }); }, 0);
+            setTimeout(() => {
+                timersRun++;
+                Promise.resolve().then(() => { microRan++; queueMicrotask(() => microRan++); });
+            }, 0);
             setTimeout(() => { timersRun++; }, 0);
             setTimeout(() => { timersRun++; }, 0);
             return () => __zgui.clearRoot(root);
@@ -1118,10 +1251,7 @@ fn soft_checkpoint_admission_tail_strict_rejection_and_timer_raf_order() {
     s1.mount().unwrap();
     native.host.advance(Duration::from_millis(1));
     assert!(s1.checkpoint().unwrap());
-    let (t_run, m_run) = s1.engine.borrow_mut().as_mut().unwrap().with_module(|_, m| {
-        Ok((m.get::<_, u32>("timersRun")?, m.get::<_, u32>("microRan")?))
-    }).unwrap();
-    assert_eq!((t_run, m_run), (1, 1));
+    assert_eq!((u32_export(&s1, "timersRun"), u32_export(&s1, "microRan")), (1, 2));
     assert!(s1.has_deliverable_work());
     let tel = s1.checkpoint_telemetry();
     assert_eq!((tel.out_of_frame_count, tel.in_frame_count, tel.soft_yields, tel.tail_overflows), (1, 0, 1, 0));
@@ -1130,7 +1260,7 @@ fn soft_checkpoint_admission_tail_strict_rejection_and_timer_raf_order() {
     while s1.has_deliverable_work() {
         s1.checkpoint().unwrap();
     }
-    assert_eq!(s1.engine.borrow_mut().as_mut().unwrap().with_module(|_, m| m.get::<_, u32>("timersRun")).unwrap(), 3);
+    assert_eq!(u32_export(&s1, "timersRun"), 3);
     let _ = s1.retire();
 
     // 2. Strict rejection mode does NOT falsely retire a session when a soft yield stops
@@ -1173,7 +1303,7 @@ fn soft_checkpoint_admission_tail_strict_rejection_and_timer_raf_order() {
         if !s2.has_deliverable_work() { break; }
         s2.checkpoint().unwrap();
     }
-    assert!(s2.engine.borrow_mut().as_mut().unwrap().with_module(|_, m| m.get::<_, bool>("caught")).unwrap());
+    assert!(bool_export(&s2, "caught"));
     let _ = s2.retire();
 
     // 3. Earlier ready timer cancelling a ready rAF in the shared FIFO still cancels before rAF runs.
@@ -1191,7 +1321,7 @@ fn soft_checkpoint_admission_tail_strict_rejection_and_timer_raf_order() {
     native.host.advance(Duration::from_millis(1));
     native.host.frame(zgui::vocab::Timestamp::from_origin(Duration::from_millis(16)));
     s3.checkpoint().unwrap();
-    assert!(!s3.engine.borrow_mut().as_mut().unwrap().with_module(|_, m| m.get::<_, bool>("rafRan")).unwrap());
+    assert!(!bool_export(&s3, "rafRan"));
     let _ = s3.retire();
 
     // 4. Deterministic virtual preview slices by fixed macro-step quota rather than wall clock.
@@ -1214,13 +1344,66 @@ fn soft_checkpoint_admission_tail_strict_rejection_and_timer_raf_order() {
     s4.mount().unwrap();
     native.host.advance(Duration::from_millis(1));
     assert!(s4.checkpoint().unwrap());
-    assert_eq!(s4.engine.borrow_mut().as_mut().unwrap().with_module(|_, m| m.get::<_, u32>("ran")).unwrap(), 2);
+    assert_eq!(u32_export(&s4, "ran"), 2);
     assert!(s4.has_deliverable_work());
     while s4.has_deliverable_work() {
         s4.checkpoint().unwrap();
     }
-    assert_eq!(s4.engine.borrow_mut().as_mut().unwrap().with_module(|_, m| m.get::<_, u32>("ran")).unwrap(), 5);
+    assert_eq!(u32_export(&s4, "ran"), 5);
     let _ = s4.retire();
+}
+
+#[test]
+fn strict_checkpoint_allows_late_catches_during_sustained_timers() {
+    let fixture = Fixture::new(r#"
+        export const hostApiVersion = 1;
+        export let caught = 0;
+        export function mount() {
+            globalThis.schedule = count => {
+                for (let i = 0; i < count; i++) setTimeout(() => {
+                    const p = Promise.reject(Error('handled next checkpoint'));
+                    queueMicrotask(() => { p.catch(() => { caught++; }); });
+                }, 0);
+            };
+            return () => {};
+        }
+    "#, "");
+    let native = Native::new();
+    let env = Environment::new(Arc::new(zgui::platform::VirtualClock::new()), Some(0), 1);
+    let fixtures = crate::assets::fixture::FixtureRuntime::new(Default::default(), env.clone());
+    let session = Session::prepare(
+        native.region.clone(),
+        SessionModule::package(fixture.package()),
+        1,
+        native.waker.clone(),
+        SurfaceId::new(7),
+        SessionPolicy::preview(
+            RuntimeLimits::default(),
+            Rc::new(Cell::new(Instant::now() + Duration::from_secs(5))),
+            env,
+            fixtures,
+        )
+        .with_checkpoint_admission(CheckpointAdmission::Deterministic { max_macro_steps: 2 }),
+    )
+    .unwrap();
+    session.mount().unwrap();
+    let slices = u32::from(MAX_DEFERRED_STRICT_REJECTION_SLICES) + 2;
+    let timers = 2 * slices;
+    script(&session, &format!("schedule({timers}); 'scheduled'"));
+    native.host.advance(Duration::from_millis(1));
+    for _ in 0..slices {
+        assert!(session.checkpoint().unwrap());
+        assert!(session.has_deliverable_work());
+    }
+    for _ in 0..=timers {
+        if !session.has_deliverable_work() {
+            break;
+        }
+        session.checkpoint().unwrap();
+    }
+    assert!(!session.has_deliverable_work());
+    assert_eq!(u32_export(&session, "caught"), timers);
+    assert!(session.retire().failure.is_none());
 }
 
 #[test]
@@ -1304,13 +1487,7 @@ fn compute_worker_binary_channel_and_worker_bound_image_handles() {
     let deadline = Instant::now() + Duration::from_secs(5);
     let status = loop {
         let _ = s.checkpoint();
-        let cur = s
-            .engine
-            .borrow_mut()
-            .as_mut()
-            .unwrap()
-            .with_module(|_, m| m.get::<_, String>("status"))
-            .unwrap();
+        let cur = string_export(&s, "status");
         if cur != "PENDING" {
             break cur;
         }
@@ -1322,12 +1499,7 @@ fn compute_worker_binary_channel_and_worker_bound_image_handles() {
     assert_eq!(s.work.image_blobs().len(), 1);
 
     // Terminating the worker deterministically revokes all native handles it produced.
-    s.engine
-        .borrow_mut()
-        .as_mut()
-        .unwrap()
-        .with_module(|_, m| m.get::<_, Function<'_>>("terminateWorker")?.call::<_, ()>(()))
-        .unwrap();
+    s.invoke("terminateWorker").unwrap();
     assert_eq!(s.work.image_blobs().len(), 0);
 
     let report = s.retire();

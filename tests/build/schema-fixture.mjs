@@ -75,6 +75,12 @@ export function validateAgainstSchema(value, rawSchema, root, ptr = "$") {
     for (const req of schema.required ?? []) {
       assert.ok(req in value, `${ptr}: missing required property ${req}`);
     }
+    for (const [key, required] of Object.entries(schema.dependentRequired ?? {})) {
+      if (!Object.hasOwn(value, key)) continue;
+      for (const req of required) {
+        assert.ok(Object.hasOwn(value, req), `${ptr}: ${key} requires ${req}`);
+      }
+    }
     for (const [key, val] of Object.entries(value)) {
       if (schema.propertyNames) {
         validateAgainstSchema(key, schema.propertyNames, root, `${ptr}.${key}(name)`);

@@ -42,9 +42,10 @@ if (args[0] === "--version" || args[0] === "-V") {
     hostApiVersion: 1,
     schemaVersion: 2,
     platform: "linux-x64",
-    engine: "QuickJS-NG",
-    bytecodeFormat: "qjs-bytecode-v1",
-    quickjsAbi: "qjs-ng-mock-1",
+    engine: "V8",
+    engineVersion: "158.0.0-mock",
+    bytecodeFormat: "v8-codecache-v1",
+    engineAbi: "v8-codecache-v1:mock-1",
     styleProfile: "lightningcss-v1",
   }));
   process.exit(0);
@@ -54,7 +55,7 @@ if (args[0] === "compile-bytecode") {
   const output = args[args.indexOf("--output") + 1];
   const source = readFileSync(input);
   mkdirSync(path.dirname(output), { recursive: true });
-  writeFileSync(output, Buffer.concat([Buffer.from("QJSB_MOCK\\0"), source]));
+  writeFileSync(output, Buffer.concat([Buffer.from("V8BC_MOCK\\0"), source]));
   process.exit(0);
 }
 console.log(JSON.stringify({ tag: "mock-release-host", cwd: process.cwd(), args }));
@@ -440,9 +441,10 @@ export function mount(root: NativeNode): () => void {
     const bcManifest = JSON.parse(
       await readFile(path.join(pkgOut, "bundle/manifest.json"), "utf8"),
     );
-    assert.equal(bcManifest.entry, "app.qjsb");
-    assert.equal(bcManifest.bytecodeFormat, "qjs-bytecode-v1");
-    assert.equal(existsSync(path.join(pkgOut, "bundle/app.qjsb")), true);
+    assert.equal(bcManifest.entry, "app.v8bc");
+    assert.equal(bcManifest.bytecodeFormat, "v8-codecache-v1");
+    assert.equal(bcManifest.engineAbi, "v8-codecache-v1:mock-1");
+    assert.equal(existsSync(path.join(pkgOut, "bundle/app.v8bc")), true);
     assert.equal(existsSync(path.join(pkgOut, "licenses/LICENSE")), true);
     assert.equal(existsSync(path.join(pkgOut, "licenses/NOTICE")), true);
     assert.equal(existsSync(path.join(pkgOut, "licenses/THIRD_PARTY_NOTICES.md")), true);

@@ -1,6 +1,9 @@
 //! Owner-thread isolated compute worker bindings with staged reload deferral,
 //! live OS-thread workers, and deterministic lockstep preview scheduling.
-use super::{ImagePool, Mode, Work, data_property, owner, service_error};
+use super::{
+    ImagePool, Mode, Work, expect_function, expect_string, install_fn, owner, set_prop,
+    throw_service_error,
+};
 use crate::{
     assets::{AssetSource, fixture::FixtureRuntime},
     package::{Package, ResourceProfile},
@@ -11,9 +14,12 @@ use host_services::compute_worker::{
     WorkerEvent, WorkerPayload, WorkerSessionMemoryBudget, serialize_plain_js_payload,
     validate_json_payload,
 };
-use rquickjs::{
-    Ctx, Exception, Function, Object, Persistent, TypedArray, Value,
-    function::{Func, Opt},
+use js_runtime::{
+    JsResult, PendingException, VerifiedModulePayload, new_closure, v8,
+    v8_helpers::{
+        alloc_bytes, alloc_string, get_prop, parse_json_bytes, throw_range_error, throw_type_error,
+        with_uint8_array,
+    },
 };
 use std::{
     cell::{Cell, RefCell},
@@ -43,7 +49,7 @@ enum WorkerHandleKind {
 
 struct WorkerListener {
     id: u64,
-    callback: Persistent<Function<'static>>,
+    callback: v8::Global<v8::Function>,
 }
 
 struct WorkerEntry {
@@ -330,6 +336,13 @@ impl WorkersState {
         self.buffered.borrow_mut().clear();
     }
 
+    pub(super) fn clear_v8_handles(&self) {
+        for entry in self.entries.borrow_mut().values_mut() {
+            entry.on_message.clear();
+            entry.on_error.clear();
+        }
+    }
+
     fn next_listener_id(&self) -> u64 {
         let next = self.next_listener_id.get().wrapping_add(1);
         self.next_listener_id.set(next);
@@ -338,74 +351,73 @@ impl WorkersState {
 }
 
 impl Work {
-    pub(super) fn install_workers<'js>(self: &Rc<Self>, services: &Object<'js>) -> rquickjs::Result<()> {
+    pub(super) fn install_workers<'s>(
+        self: &Rc<Self>,
+        s: &mut v8::PinScope<'s, '_>,
+        services: v8::Local<'s, v8::Object>,
+    ) -> JsResult<()> {
         let weak = Rc::downgrade(self);
-        services.prop(
-            "spawnWorker",
-            data_property(Func::from(
-                move |ctx: Ctx<'js>, name: String, options: Opt<Value<'js>>| {
-                    owner(&weak, &ctx)?.spawn_worker(&ctx, name, options.0)
-                },
-            )),
-        )?;
+        install_fn(s, services, "spawnWorker", move |s, args| {
+            let name = expect_string(s, args.get(0))?;
+            Ok(owner(&weak, s)?.spawn_worker(s, name, args.get(1))?.into())
+        })
+    }
+
+    fn check_worker_capacity(&self, s: &mut v8::PinScope<'_, '_>) -> JsResult<()> {
+        if self.workers.entries.borrow().len() >= MAX_WORKERS_PER_SESSION {
+            return Err(throw_service_error(
+                s,
+                "E_RESOURCE_LIMIT",
+                &format!("maximum of {MAX_WORKERS_PER_SESSION} concurrent compute workers reached"),
+            ));
+        }
         Ok(())
     }
 
-    fn spawn_worker<'js>(
+    fn spawn_worker<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        s: &mut v8::PinScope<'s, '_>,
         name: String,
-        options: Option<Value<'js>>,
-    ) -> rquickjs::Result<Object<'js>> {
-        self.require_creation(ctx)?;
-        if self.workers.entries.borrow().len() >= MAX_WORKERS_PER_SESSION {
-            let err = service_error(
-                ctx,
-                "E_RESOURCE_LIMIT",
-                &format!("maximum of {MAX_WORKERS_PER_SESSION} concurrent compute workers reached"),
-            )?;
-            return Err(ctx.throw(err.into_value()));
-        }
+        options: v8::Local<'s, v8::Value>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        self.require_creation(s)?;
+        self.check_worker_capacity(s)?;
         let package = self.workers.package.as_ref().ok_or_else(|| {
-            match service_error(ctx, "E_CAPABILITY", "compute workers require a sealed application package") {
-                Ok(err) => ctx.throw(err.into_value()),
-                Err(e) => e,
-            }
+            throw_service_error(
+                s,
+                "E_CAPABILITY",
+                "compute workers require a sealed application package",
+            )
         })?;
         let (module_id, payload) = package.load_worker_payload(&name).map_err(|msg| {
-            let code = if msg.contains("integrity mismatch") { "E_BUNDLE" } else { "E_CAPABILITY" };
-            match service_error(ctx, code, &msg) {
-                Ok(err) => ctx.throw(err.into_value()),
-                Err(e) => e,
-            }
+            let code = if msg.contains("integrity mismatch") {
+                "E_BUNDLE"
+            } else {
+                "E_CAPABILITY"
+            };
+            throw_service_error(s, code, &msg)
         })?;
 
         let mut heap_limit_bytes = DEFAULT_WORKER_HEAP_BYTES;
         let mut initial_on_message = Vec::new();
         let mut initial_on_error = Vec::new();
 
-        if let Some(opt_val) = options
-            && !opt_val.is_undefined()
-            && !opt_val.is_null()
-        {
-            let obj = opt_val.into_object().ok_or_else(|| {
-                Exception::throw_type(ctx, "spawnWorker options must be an object")
-            })?;
-            if let Ok(val) = obj.get::<_, Value<'js>>("maxHeapBytes")
-                && !val.is_undefined()
-            {
+        if !options.is_null_or_undefined() {
+            let obj = v8::Local::<v8::Object>::try_from(options)
+                .map_err(|_| throw_type_error(s, "spawnWorker options must be an object"))?;
+            let val = get_prop(s, obj, "maxHeapBytes")?;
+            if !val.is_undefined() {
                 let max_heap_bytes = self.workers.max_worker_heap_bytes;
-                let bytes = val
-                    .as_number()
+                let bytes = v8::Local::<v8::Number>::try_from(val)
+                    .ok()
+                    .map(|n| n.value())
                     .filter(|n| {
-                        n.is_finite()
-                            && n.fract() == 0.0
-                            && *n >= MIN_WORKER_HEAP_BYTES as f64
-                            && *n <= max_heap_bytes as f64
+                        n.fract() == 0.0
+                            && (MIN_WORKER_HEAP_BYTES as f64..=max_heap_bytes as f64).contains(n)
                     })
                     .ok_or_else(|| {
-                        Exception::throw_range(
-                            ctx,
+                        throw_range_error(
+                            s,
                             &format!(
                                 "worker maxHeapBytes must be an integer between {MIN_WORKER_HEAP_BYTES} and {max_heap_bytes}"
                             ),
@@ -413,42 +425,71 @@ impl Work {
                     })?;
                 heap_limit_bytes = bytes as usize;
             }
-            if let Ok(val) = obj.get::<_, Value<'js>>("onMessage")
-                && !val.is_undefined()
-            {
-                let cb = val.into_function().ok_or_else(|| {
-                    Exception::throw_type(ctx, "worker onMessage option must be a function")
-                })?;
-                initial_on_message.push(WorkerListener {
-                    id: self.workers.next_listener_id(),
-                    callback: Persistent::save(ctx, cb),
-                });
+            for (prop, listeners) in [
+                ("onMessage", &mut initial_on_message),
+                ("onError", &mut initial_on_error),
+            ] {
+                let val = get_prop(s, obj, prop)?;
+                if !val.is_undefined() {
+                    let cb = v8::Local::<v8::Function>::try_from(val).map_err(|_| {
+                        throw_type_error(s, &format!("worker {prop} option must be a function"))
+                    })?;
+                    listeners.push(WorkerListener {
+                        id: self.workers.next_listener_id(),
+                        callback: v8::Global::new(s, cb),
+                    });
+                }
             }
-            if let Ok(val) = obj.get::<_, Value<'js>>("onError")
-                && !val.is_undefined()
-            {
-                let cb = val.into_function().ok_or_else(|| {
-                    Exception::throw_type(ctx, "worker onError option must be a function")
-                })?;
-                initial_on_error.push(WorkerListener {
-                    id: self.workers.next_listener_id(),
-                    callback: Persistent::save(ctx, cb),
-                });
-            }
+            // Option getters can spawn workers reentrantly.
+            self.check_worker_capacity(s)?;
         }
 
         let mut config = match payload {
-            js_runtime::VerifiedModulePayload::Source(source) => {
-                WorkerConfig::new(name, module_id, source)
+            VerifiedModulePayload::Source(source) => WorkerConfig::new(name, module_id, source),
+            VerifiedModulePayload::Bytecode(bytes) => {
+                WorkerConfig::new(name, module_id, "").with_bytecode(bytes)
             }
-            js_runtime::VerifiedModulePayload::Bytecode(bytes) => {
-                WorkerConfig::new(name, module_id, String::new()).with_bytecode(bytes)
+            VerifiedModulePayload::CachedSource { .. } => {
+                return Err(throw_service_error(
+                    s,
+                    "E_BUNDLE",
+                    &format!("sealed worker {name:?} must use source or packaged bytecode"),
+                ));
             }
         };
         config.heap_limit_bytes = heap_limit_bytes;
         config.max_binary_message_bytes = self.workers.max_binary_message_bytes;
 
-        let id = self.id(ctx)?;
+        let id = self.id(s)?;
+        let js_handle = v8::Object::new(s);
+        let weak = Rc::downgrade(self);
+        install_fn(s, js_handle, "postMessage", move |s, args| {
+            owner(&weak, s)?.worker_post_message(s, id, args.get(0))?;
+            Ok(v8::undefined(s).into())
+        })?;
+        for (name, is_error) in [("onMessage", false), ("onError", true)] {
+            let weak = Rc::downgrade(self);
+            install_fn(s, js_handle, name, move |s, args| {
+                let cb = expect_function(s, args.get(0))?;
+                Ok(owner(&weak, s)?
+                    .worker_add_listener(s, id, cb, is_error)?
+                    .into())
+            })?;
+        }
+        let weak = Rc::downgrade(self);
+        install_fn(s, js_handle, "terminate", move |s, _| {
+            if let Some(owner) = weak.upgrade() {
+                owner.worker_terminate(id);
+            }
+            Ok(v8::undefined(s).into())
+        })?;
+        let weak = Rc::downgrade(self);
+        install_fn(s, js_handle, "isTerminated", move |s, _| {
+            let terminated = weak
+                .upgrade()
+                .is_none_or(|owner| !owner.workers.entries.borrow().contains_key(&id));
+            Ok(v8::Boolean::new(s, terminated).into())
+        })?;
         let handle = if self.workers.staging.get() {
             WorkerHandleKind::Staged {
                 config,
@@ -457,10 +498,7 @@ impl Work {
         } else {
             self.workers
                 .activate_handle(config, &self.wake)
-                .map_err(|err| match service_error(ctx, err.code, &err.message) {
-                    Ok(js_err) => ctx.throw(js_err.into_value()),
-                    Err(e) => e,
-                })?
+                .map_err(|err| throw_service_error(s, err.code, &err.message))?
         };
 
         self.workers.entries.borrow_mut().insert(
@@ -476,82 +514,45 @@ impl Work {
             (self.wake)();
         }
 
-        let js_handle = Object::new(ctx.clone())?;
-        let weak = Rc::downgrade(self);
-        js_handle.prop(
-            "postMessage",
-            data_property(Func::from(move |ctx: Ctx<'js>, payload: Value<'js>| {
-                let owner = owner(&weak, &ctx)?;
-                owner.worker_post_message(&ctx, id, payload)
-            })),
-        )?;
-        let weak = Rc::downgrade(self);
-        js_handle.prop(
-            "onMessage",
-            data_property(Func::from(move |ctx: Ctx<'js>, cb: Function<'js>| {
-                let owner = owner(&weak, &ctx)?;
-                owner.worker_add_listener(&ctx, id, cb, false)
-            })),
-        )?;
-        let weak = Rc::downgrade(self);
-        js_handle.prop(
-            "onError",
-            data_property(Func::from(move |ctx: Ctx<'js>, cb: Function<'js>| {
-                let owner = owner(&weak, &ctx)?;
-                owner.worker_add_listener(&ctx, id, cb, true)
-            })),
-        )?;
-        let weak = Rc::downgrade(self);
-        js_handle.prop(
-            "terminate",
-            data_property(Func::from(move || {
-                if let Some(owner) = weak.upgrade() {
-                    owner.worker_terminate(id);
-                }
-            })),
-        )?;
-        let weak = Rc::downgrade(self);
-        js_handle.prop(
-            "isTerminated",
-            data_property(Func::from(move || -> bool {
-                weak.upgrade()
-                    .is_none_or(|owner| !owner.workers.entries.borrow().contains_key(&id))
-            })),
-        )?;
         Ok(js_handle)
     }
 
-    fn worker_post_message<'js>(
+    fn worker_post_message<'s>(
         &self,
-        ctx: &Ctx<'js>,
+        s: &mut v8::PinScope<'s, '_>,
         id: u64,
-        payload: Value<'js>,
-    ) -> rquickjs::Result<()> {
-        let message = if let Ok(view) = TypedArray::<u8>::from_value(payload.clone()) {
+        payload: v8::Local<'s, v8::Value>,
+    ) -> JsResult<()> {
+        let message = if let Ok(view) = v8::Local::<v8::Uint8Array>::try_from(payload) {
             let max_binary_bytes = self.workers.max_binary_message_bytes;
-            js_runtime::with_uint8_array(ctx, &view, usize::MAX, "worker binary message", |slice| {
-                if slice.len() > max_binary_bytes {
-                    let js_err = service_error(
-                        ctx,
-                        "E_PAYLOAD_INVALID",
-                        &format!("worker binary message exceeds {max_binary_bytes} byte limit"),
-                    )?;
-                    return Err(ctx.throw(js_err.into_value()));
-                }
-                Ok(WorkerPayload::Binary(slice.to_vec()))
-            })?
-        } else {
-            let raw = serialize_plain_js_payload(ctx, payload)?;
-            if let Err(err) = validate_json_payload(&raw) {
-                let js_err = service_error(ctx, err.code, &err.message)?;
-                return Err(ctx.throw(js_err.into_value()));
+            if view.byte_length() > max_binary_bytes {
+                return Err(throw_service_error(
+                    s,
+                    "E_PAYLOAD_INVALID",
+                    &format!("worker binary message exceeds {max_binary_bytes} byte limit"),
+                ));
             }
+            with_uint8_array(
+                s,
+                view,
+                max_binary_bytes,
+                "worker binary message",
+                |bytes| Ok(WorkerPayload::Binary(bytes.to_vec())),
+            )?
+        } else {
+            let raw = serialize_plain_js_payload(s, payload)?;
+            validate_json_payload(&raw)
+                .map_err(|err| throw_service_error(s, err.code, &err.message))?;
             WorkerPayload::Json(raw)
         };
         let mut entries = self.workers.entries.borrow_mut();
         let Some(entry) = entries.get_mut(&id) else {
-            let js_err = service_error(ctx, "E_WORKER_CLOSED", "worker is terminated")?;
-            return Err(ctx.throw(js_err.into_value()));
+            drop(entries);
+            return Err(throw_service_error(
+                s,
+                "E_WORKER_CLOSED",
+                "worker is terminated",
+            ));
         };
         let result = match &mut entry.handle {
             WorkerHandleKind::Staged { queued, .. } => {
@@ -569,43 +570,46 @@ impl Work {
             WorkerHandleKind::Lockstep(worker) => worker.post_message(message),
         };
         drop(entries);
-        if let Err(err) = result {
-            let js_err = service_error(ctx, err.code, &err.message)?;
-            return Err(ctx.throw(js_err.into_value()));
-        }
+        result.map_err(|err| throw_service_error(s, err.code, &err.message))?;
         if !self.workers.staging.get() {
             (self.wake)();
         }
         Ok(())
     }
 
-    fn worker_add_listener<'js>(
+    fn worker_add_listener<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        s: &mut v8::PinScope<'s, '_>,
         worker_id: u64,
-        callback: Function<'js>,
+        callback: v8::Local<'s, v8::Function>,
         is_error: bool,
-    ) -> rquickjs::Result<Function<'js>> {
+    ) -> JsResult<v8::Local<'s, v8::Function>> {
         let listener_id = self.workers.next_listener_id();
-        {
-            let mut entries = self.workers.entries.borrow_mut();
-            if let Some(entry) = entries.get_mut(&worker_id) {
-                let target = if is_error { &mut entry.on_error } else { &mut entry.on_message };
-                target.push(WorkerListener {
-                    id: listener_id,
-                    callback: Persistent::save(ctx, callback),
-                });
-            }
-        }
         let weak = Rc::downgrade(self);
-        Function::new(ctx.clone(), move || {
+        let unsubscribe = new_closure(s, move |_, _, _| {
             if let Some(owner) = weak.upgrade()
                 && let Some(entry) = owner.workers.entries.borrow_mut().get_mut(&worker_id)
             {
-                let target = if is_error { &mut entry.on_error } else { &mut entry.on_message };
+                let target = if is_error {
+                    &mut entry.on_error
+                } else {
+                    &mut entry.on_message
+                };
                 target.retain(|item| item.id != listener_id);
             }
-        })
+        })?;
+        if let Some(entry) = self.workers.entries.borrow_mut().get_mut(&worker_id) {
+            let target = if is_error {
+                &mut entry.on_error
+            } else {
+                &mut entry.on_message
+            };
+            target.push(WorkerListener {
+                id: listener_id,
+                callback: v8::Global::new(s, callback),
+            });
+        }
+        Ok(unsubscribe)
     }
 
     fn release_worker_image(&self, worker_id: u64, src: &str, charged_bytes: usize) {
@@ -671,7 +675,8 @@ impl Work {
     }
 
     pub(crate) fn commit_staged_workers(&self) {
-        self.workers.commit_staged_mount(self.generation, &self.wake);
+        self.workers
+            .commit_staged_mount(self.generation, &self.wake);
     }
 
     pub(crate) fn next_worker_step(&self) -> Option<WorkerStep> {
@@ -681,17 +686,20 @@ impl Work {
         self.workers.next_step(self.generation)
     }
 
-    fn mint_worker_image_handle<'js>(
+    fn mint_worker_image_handle<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        s: &mut v8::PinScope<'s, '_>,
         worker_id: u64,
         width: u32,
         height: u32,
         premultiplied: bool,
         pixels: Arc<[u8]>,
-    ) -> rquickjs::Result<Result<Object<'js>, WorkerError>> {
+    ) -> JsResult<Result<v8::Local<'s, v8::Object>, WorkerError>> {
         let charged_bytes = pixels.len();
-        if !self.images.try_charge_live(ImagePool::Direct, charged_bytes) {
+        if !self
+            .images
+            .try_charge_live(ImagePool::Direct, charged_bytes)
+        {
             return Ok(Err(WorkerError::new(
                 "E_RESOURCE_LIMIT",
                 "session direct image budget exceeded",
@@ -724,22 +732,24 @@ impl Work {
             };
             entry.owned_images.insert(src.clone(), charged_bytes);
         }
-        let object = Object::new(ctx.clone())?;
+        let object = v8::Object::new(s);
         let initialized = (|| {
-            object.prop("kind", data_property("imageHandle"))?;
-            object.prop("src", data_property(src.as_str()))?;
-            object.prop("width", data_property(width))?;
-            object.prop("height", data_property(height))?;
+            let kind = alloc_string(s, "imageHandle")?;
+            set_prop(s, object, "kind", kind.into())?;
+            let js_src = alloc_string(s, &src)?;
+            set_prop(s, object, "src", js_src.into())?;
+            let js_width = v8::Integer::new_from_unsigned(s, width);
+            set_prop(s, object, "width", js_width.into())?;
+            let js_height = v8::Integer::new_from_unsigned(s, height);
+            set_prop(s, object, "height", js_height.into())?;
             let id = src.clone();
             let weak = Rc::downgrade(self);
-            object.prop(
-                "release",
-                data_property(Func::from(move || {
-                    if let Some(owner) = weak.upgrade() {
-                        owner.release_worker_image(worker_id, &id, charged_bytes);
-                    }
-                })),
-            )
+            install_fn(s, object, "release", move |s, _| {
+                if let Some(owner) = weak.upgrade() {
+                    owner.release_worker_image(worker_id, &id, charged_bytes);
+                }
+                Ok(v8::undefined(s).into())
+            })
         })();
         if let Err(error) = initialized {
             self.release_worker_image(worker_id, &src, charged_bytes);
@@ -748,19 +758,26 @@ impl Work {
         Ok(Ok(object))
     }
 
-    fn deliver_worker_error<'js>(
+    fn deliver_worker_error(
         &self,
-        ctx: &Ctx<'js>,
+        s: &mut v8::PinScope<'_, '_>,
         worker_id: u64,
         err: WorkerError,
-    ) -> rquickjs::Result<()> {
-        let listeners: Vec<Persistent<Function<'static>>> = {
+    ) -> JsResult<()> {
+        let listeners: Vec<_> = {
             let entries = self.workers.entries.borrow();
             let Some(entry) = entries.get(&worker_id) else {
                 return Ok(());
             };
-            entry.on_error.iter().map(|l| l.callback.clone()).collect()
+            entry
+                .on_error
+                .iter()
+                .map(|l| v8::Local::new(s, &l.callback))
+                .collect()
         };
+        if listeners.is_empty() {
+            return Ok(());
+        }
         let message = if let Some(stack) = err.stack
             && let Some(pkg) = &self.workers.package
         {
@@ -778,56 +795,76 @@ impl Work {
         } else {
             err.message
         };
+        let code = alloc_string(s, err.code)?;
+        let message = alloc_string(s, &message)?;
+        let receiver = v8::undefined(s).into();
         for cb in listeners {
             if !self.workers.entries.borrow().contains_key(&worker_id) {
                 break;
             }
-            let obj = Object::new(ctx.clone())?;
-            obj.prop("code", data_property(err.code))?;
-            obj.prop("message", data_property(message.as_str()))?;
-            cb.restore(ctx)?.call::<_, ()>((obj,))?;
+            let obj = v8::Object::new(s);
+            set_prop(s, obj, "code", code.into())?;
+            set_prop(s, obj, "message", message.into())?;
+            cb.call(s, receiver, &[obj.into()])
+                .ok_or(PendingException)?;
         }
         Ok(())
     }
 
-    pub(crate) fn settle_worker_event<'js>(
+    pub(crate) fn settle_worker_event<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        s: &mut v8::PinScope<'s, '_>,
         delivery: WorkerDelivery,
-    ) -> rquickjs::Result<()> {
+    ) -> JsResult<()> {
         if delivery.generation != self.generation || self.mode.get() != Mode::Mounted {
             return Ok(());
         }
         match delivery.event {
             WorkerEvent::Message(payload) => {
-                let listeners: Vec<Persistent<Function<'static>>> = {
+                let listeners: Vec<_> = {
                     let entries = self.workers.entries.borrow();
                     let Some(entry) = entries.get(&delivery.worker_id) else {
                         return Ok(());
                     };
-                    entry.on_message.iter().map(|l| l.callback.clone()).collect()
+                    entry
+                        .on_message
+                        .iter()
+                        .map(|l| v8::Local::new(s, &l.callback))
+                        .collect()
                 };
                 if listeners.is_empty() {
                     return Ok(());
                 }
+                let receiver = v8::undefined(s).into();
                 match payload {
                     WorkerPayload::Json(raw) => {
                         for cb in listeners {
                             // Re-check live membership in case an earlier listener terminated this worker.
-                            if !self.workers.entries.borrow().contains_key(&delivery.worker_id) {
+                            if !self
+                                .workers
+                                .entries
+                                .borrow()
+                                .contains_key(&delivery.worker_id)
+                            {
                                 break;
                             }
-                            let parsed: Value<'js> = ctx.json_parse(raw.as_bytes())?;
-                            cb.restore(ctx)?.call::<_, ()>((parsed,))?;
+                            let parsed = parse_json_bytes(s, raw.as_bytes())?;
+                            cb.call(s, receiver, &[parsed]).ok_or(PendingException)?;
                         }
                     }
                     WorkerPayload::Binary(bytes) => {
                         for cb in listeners {
-                            if !self.workers.entries.borrow().contains_key(&delivery.worker_id) {
+                            if !self
+                                .workers
+                                .entries
+                                .borrow()
+                                .contains_key(&delivery.worker_id)
+                            {
                                 break;
                             }
-                            let view = js_runtime::alloc_bytes(ctx, &bytes)?.into_value();
-                            cb.restore(ctx)?.call::<_, ()>((view,))?;
+                            let view = alloc_bytes(s, &bytes)?;
+                            cb.call(s, receiver, &[view.into()])
+                                .ok_or(PendingException)?;
                         }
                     }
                     WorkerPayload::ImagePixels {
@@ -837,7 +874,7 @@ impl Work {
                         pixels,
                     } => {
                         let handle = match self.mint_worker_image_handle(
-                            ctx,
+                            s,
                             delivery.worker_id,
                             width,
                             height,
@@ -846,21 +883,27 @@ impl Work {
                         )? {
                             Ok(handle) => handle,
                             Err(err) => {
-                                self.deliver_worker_error(ctx, delivery.worker_id, err)?;
+                                self.deliver_worker_error(s, delivery.worker_id, err)?;
                                 return Ok(());
                             }
                         };
                         for cb in listeners {
-                            if !self.workers.entries.borrow().contains_key(&delivery.worker_id) {
+                            if !self
+                                .workers
+                                .entries
+                                .borrow()
+                                .contains_key(&delivery.worker_id)
+                            {
                                 break;
                             }
-                            cb.restore(ctx)?.call::<_, ()>((handle.clone(),))?;
+                            cb.call(s, receiver, &[handle.into()])
+                                .ok_or(PendingException)?;
                         }
                     }
                 }
             }
             WorkerEvent::Error(err) => {
-                self.deliver_worker_error(ctx, delivery.worker_id, err)?;
+                self.deliver_worker_error(s, delivery.worker_id, err)?;
             }
             WorkerEvent::Terminated => {
                 self.worker_terminate(delivery.worker_id);

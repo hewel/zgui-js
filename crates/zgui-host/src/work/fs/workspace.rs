@@ -19,11 +19,9 @@ use host_services::{
         revoke_workspace_grant, run_file_chooser, stat_path,
     },
 };
-use rquickjs::{
-    Array, Class, Ctx, Exception, Function, IntoJs, JsLifetime, Object, Persistent, TypedArray,
-    Value,
-    class::Trace,
-    function::{Func, Opt},
+use js_runtime::{
+    Brand, JsResult, PendingException, new_branded, new_closure, read_brand, v8,
+    v8_helpers::{alloc_bytes, alloc_string, get_prop, throw_range_error, throw_type_error},
 };
 
 use super::{
@@ -34,17 +32,13 @@ use super::{
 use crate::work::{
     Work,
     coordinator::{ClockTag, Settled, SlotSpec},
-    data_property, owner, service_error,
+    expect_function, install_fn, owner, read_uint8_array, set_array_index, set_prop,
+    throw_service_error,
 };
 
-#[derive(Trace, JsLifetime)]
-#[rquickjs::class]
 struct FileHandleBrand {
-    #[qjs(skip_trace)]
     id: WorkspaceHandleId,
-    #[qjs(skip_trace)]
     generation: u64,
-    #[qjs(skip_trace)]
     kind: HandleKind,
 }
 
@@ -68,112 +62,70 @@ impl GrantInventory {
 }
 
 impl Work {
-    pub(super) fn install_workspace_fs<'js>(
+    pub(super) fn install_workspace_fs<'s>(
         self: &Rc<Self>,
-        services: &Object<'js>,
-    ) -> rquickjs::Result<()> {
+        s: &mut v8::PinScope<'s, '_>,
+        services: v8::Local<'s, v8::Object>,
+    ) -> JsResult<()> {
+        for (name, kind) in [
+            ("openFileDialog", PortalDialogKind::OpenFile),
+            ("saveFileDialog", PortalDialogKind::SaveFile),
+            ("openDirectoryDialog", PortalDialogKind::OpenDirectory),
+        ] {
+            let weak = Rc::downgrade(self);
+            install_fn(s, services, name, move |s, args| {
+                Ok(owner(&weak, s)?.start_dialog(s, kind, args.get(0))?.into())
+            })?;
+        }
         let weak = Rc::downgrade(self);
-        services.prop(
-            "openFileDialog",
-            data_property(Func::from(
-                move |ctx: Ctx<'js>, options: Opt<Value<'js>>| {
-                    owner(&weak, &ctx)?.start_dialog(&ctx, PortalDialogKind::OpenFile, options.0)
-                },
-            )),
-        )?;
+        install_fn(s, services, "openAuthorizedDirectory", move |s, args| {
+            require_args(s, args.length(), 1)?;
+            Ok(owner(&weak, s)?
+                .open_authorized_directory(s, args.get(0))?
+                .into())
+        })?;
         let weak = Rc::downgrade(self);
-        services.prop(
-            "saveFileDialog",
-            data_property(Func::from(
-                move |ctx: Ctx<'js>, options: Opt<Value<'js>>| {
-                    owner(&weak, &ctx)?.start_dialog(&ctx, PortalDialogKind::SaveFile, options.0)
-                },
-            )),
-        )?;
+        install_fn(s, services, "persistHandle", move |s, args| {
+            require_args(s, args.length(), 1)?;
+            Ok(owner(&weak, s)?.persist_file_handle(s, args.get(0))?.into())
+        })?;
         let weak = Rc::downgrade(self);
-        services.prop(
-            "openDirectoryDialog",
-            data_property(Func::from(
-                move |ctx: Ctx<'js>, options: Opt<Value<'js>>| {
-                    owner(&weak, &ctx)?.start_dialog(
-                        &ctx,
-                        PortalDialogKind::OpenDirectory,
-                        options.0,
-                    )
-                },
-            )),
-        )?;
+        install_fn(s, services, "restoreBookmark", move |s, args| {
+            require_args(s, args.length(), 1)?;
+            Ok(owner(&weak, s)?
+                .restore_file_bookmark(s, args.get(0))?
+                .into())
+        })?;
+        for (list, revoke, inventory) in [
+            ("listBookmarks", "revokeBookmark", GrantInventory::Bookmarks),
+            ("listGrants", "revokeGrant", GrantInventory::All),
+        ] {
+            let weak = Rc::downgrade(self);
+            install_fn(s, services, list, move |s, _| {
+                Ok(owner(&weak, s)?.list_file_grants(s, inventory)?.into())
+            })?;
+            let weak = Rc::downgrade(self);
+            install_fn(s, services, revoke, move |s, args| {
+                require_args(s, args.length(), 1)?;
+                Ok(owner(&weak, s)?
+                    .revoke_file_grant(s, args.get(0), inventory)?
+                    .into())
+            })?;
+        }
         let weak = Rc::downgrade(self);
-        services.prop(
-            "openAuthorizedDirectory",
-            data_property(Func::from(move |ctx: Ctx<'js>, path: Value<'js>| {
-                owner(&weak, &ctx)?.open_authorized_directory(&ctx, path)
-            })),
-        )?;
+        install_fn(s, services, "clearGrants", move |s, _| {
+            Ok(owner(&weak, s)?.clear_file_grants(s)?.into())
+        })?;
         let weak = Rc::downgrade(self);
-        services.prop(
-            "persistHandle",
-            data_property(Func::from(move |ctx: Ctx<'js>, handle: Value<'js>| {
-                owner(&weak, &ctx)?.persist_file_handle(&ctx, handle)
-            })),
-        )?;
-        let weak = Rc::downgrade(self);
-        services.prop(
-            "restoreBookmark",
-            data_property(Func::from(move |ctx: Ctx<'js>, token: Value<'js>| {
-                owner(&weak, &ctx)?.restore_file_bookmark(&ctx, token)
-            })),
-        )?;
-        let weak = Rc::downgrade(self);
-        services.prop(
-            "listBookmarks",
-            data_property(Func::from(move |ctx: Ctx<'js>| {
-                owner(&weak, &ctx)?.list_file_grants(&ctx, GrantInventory::Bookmarks)
-            })),
-        )?;
-        let weak = Rc::downgrade(self);
-        services.prop(
-            "revokeBookmark",
-            data_property(Func::from(move |ctx: Ctx<'js>, token: Value<'js>| {
-                owner(&weak, &ctx)?.revoke_file_grant(&ctx, token, GrantInventory::Bookmarks)
-            })),
-        )?;
-        let weak = Rc::downgrade(self);
-        services.prop(
-            "listGrants",
-            data_property(Func::from(move |ctx: Ctx<'js>| {
-                owner(&weak, &ctx)?.list_file_grants(&ctx, GrantInventory::All)
-            })),
-        )?;
-        let weak = Rc::downgrade(self);
-        services.prop(
-            "revokeGrant",
-            data_property(Func::from(move |ctx: Ctx<'js>, token: Value<'js>| {
-                owner(&weak, &ctx)?.revoke_file_grant(&ctx, token, GrantInventory::All)
-            })),
-        )?;
-        let weak = Rc::downgrade(self);
-        services.prop(
-            "clearGrants",
-            data_property(Func::from(move |ctx: Ctx<'js>| {
-                owner(&weak, &ctx)?.clear_file_grants(&ctx)
-            })),
-        )?;
-        let weak = Rc::downgrade(self);
-        services.prop(
-            "watchDirectory",
-            data_property(Func::from(
-                move |ctx: Ctx<'js>,
-                      handle: Value<'js>,
-                      options: Value<'js>,
-                      callback: Function<'js>| {
-                    owner(&weak, &ctx)?.start_watch_directory(&ctx, handle, options, callback)
-                },
-            )),
-        )
+        install_fn(s, services, "watchDirectory", move |s, args| {
+            let callback = expect_function(s, args.get(2))?;
+            Ok(owner(&weak, s)?
+                .start_watch_directory(s, args.get(0), args.get(1), callback)?
+                .into())
+        })
     }
 
-    fn require_file_gesture(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    fn require_file_gesture(&self, ctx: &mut v8::PinScope<'_, '_>) -> JsResult<()> {
         self.require_creation(ctx)?;
         if self.in_user_gesture() {
             return Ok(());
@@ -185,13 +137,13 @@ impl Work {
         ))
     }
 
-    fn create_workspace_request<'js>(
+    fn create_workspace_request<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-    ) -> rquickjs::Result<(u64, Arc<AtomicBool>, Object<'js>)> {
+        ctx: &mut v8::PinScope<'s, '_>,
+    ) -> JsResult<(u64, Arc<AtomicBool>, v8::Local<'s, v8::Object>)> {
         self.require_creation(ctx)?;
         if self.fs.workspace_pending.borrow().len() >= MAX_PENDING_WORKSPACE_OPS {
-            return Err(Exception::throw_range(
+            return Err(throw_range_error(
                 ctx,
                 "concurrent file service operation limit reached",
             ));
@@ -209,21 +161,17 @@ impl Work {
         Ok((op_id, cancelled, object))
     }
 
-    fn queue_workspace_result(
-        &self,
-        op_id: u64,
-        result: Result<WorkspaceValue, ServiceError>,
-    ) {
+    fn queue_workspace_result(&self, op_id: u64, result: Result<WorkspaceValue, ServiceError>) {
         self.fs
             .push_ready(FsEvent::WorkspaceDone { op_id, result }, &self.wake);
     }
 
-    fn start_dialog<'js>(
+    fn start_dialog<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        ctx: &mut v8::PinScope<'s, '_>,
         kind: PortalDialogKind,
-        options_val: Option<Value<'js>>,
-    ) -> rquickjs::Result<Object<'js>> {
+        options_val: v8::Local<'s, v8::Value>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
         self.require_file_gesture(ctx)?;
         let (options, read_only) = parse_dialog_options(ctx, options_val)?;
         let mode = if kind == PortalDialogKind::SaveFile || !read_only {
@@ -292,11 +240,11 @@ impl Work {
         Ok(req)
     }
 
-    fn open_authorized_directory<'js>(
+    fn open_authorized_directory<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        path_val: Value<'js>,
-    ) -> rquickjs::Result<Object<'js>> {
+        ctx: &mut v8::PinScope<'s, '_>,
+        path_val: v8::Local<'s, v8::Value>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
         self.require_creation(ctx)?;
         let requested = read_bounded_utf8(ctx, path_val, 4096, "directory path")?;
         let grant = self
@@ -360,9 +308,9 @@ impl Work {
 
     pub(super) fn dropped_directory_path(
         &self,
-        ctx: &Ctx<'_>,
-        handle: Value<'_>,
-    ) -> rquickjs::Result<String> {
+        ctx: &mut v8::PinScope<'_, '_>,
+        handle: v8::Local<'_, v8::Value>,
+    ) -> JsResult<String> {
         let id = self.extract_workspace_brand(ctx, handle, Some(HandleKind::Dir))?;
         let handle = self.lookup_workspace_handle(ctx, id)?;
         if !handle.dropped {
@@ -377,21 +325,34 @@ impl Work {
 
     pub(super) fn workspace_descriptor_id(
         &self,
-        ctx: &Ctx<'_>,
-        value: &Value<'_>,
-    ) -> rquickjs::Result<Option<WorkspaceHandleId>> {
-        if Class::<FileHandleBrand>::from_value(value).is_err() {
+        s: &mut v8::PinScope<'_, '_>,
+        value: v8::Local<'_, v8::Value>,
+    ) -> JsResult<Option<WorkspaceHandleId>> {
+        let brand = {
+            v8::tc_scope!(let tc, s);
+            tc.set_capture_message(false);
+            let result = read_brand::<FileHandleBrand>(tc, value, Brand::FileHandle);
+            if tc.has_terminated() {
+                tc.rethrow();
+                return Err(PendingException);
+            }
+            if result.is_err() && !tc.has_caught() {
+                return Err(PendingException);
+            }
+            result
+        };
+        let Ok(brand) = brand else {
             return Ok(None);
-        }
-        self.extract_workspace_brand(ctx, value.clone(), Some(HandleKind::File))
+        };
+        self.validate_workspace_brand(s, &brand, Some(HandleKind::File))
             .map(Some)
     }
 
     pub(super) fn lookup_workspace_handle(
         &self,
-        ctx: &Ctx<'_>,
+        ctx: &mut v8::PinScope<'_, '_>,
         handle_id: WorkspaceHandleId,
-    ) -> rquickjs::Result<OpenHandle> {
+    ) -> JsResult<OpenHandle> {
         self.fs
             .workspace_handles
             .borrow()
@@ -400,175 +361,112 @@ impl Work {
             .ok_or_else(|| throw_file_error(ctx, "InvalidState", "file handle is closed"))
     }
 
-    pub(super) fn register_workspace_handle<'js>(
+    pub(super) fn register_workspace_handle<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        s: &mut v8::PinScope<'s, '_>,
         handle: OpenHandle,
-    ) -> rquickjs::Result<Object<'js>> {
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
         if self.fs.workspace_handles.borrow().len() >= MAX_WORKSPACE_HANDLES {
-            return Err(Exception::throw_range(
-                ctx,
+            return Err(throw_range_error(
+                s,
                 "maximum open file handle limit reached",
             ));
         }
-        let handle_id = WorkspaceHandleId(self.fs.alloc_id(ctx)?);
+        let handle_id = WorkspaceHandleId(self.fs.alloc_id(s)?);
         let kind = handle.kind;
-        let mode = handle.mode;
+        let is_dir = kind == HandleKind::Dir;
+        let path_args = if is_dir { 1 } else { 0 };
         let name = handle
             .path
             .rsplit('/')
             .next()
             .filter(|s| !s.is_empty())
-            .unwrap_or("/")
-            .to_owned();
-        let obj = Class::instance(
-            ctx.clone(),
+            .unwrap_or("/");
+        let obj = new_branded(
+            s,
+            Brand::FileHandle,
             FileHandleBrand {
                 id: handle_id,
                 generation: self.generation,
                 kind,
             },
-        )?
-        .into_js(ctx)?
-        .into_object()
-        .expect("native file handle class is an object");
-        obj.prop(
-            "kind",
-            data_property(match kind {
-                HandleKind::File => "file",
-                HandleKind::Dir => "dir",
-            }),
         )?;
-        obj.prop("name", data_property(name.as_str()))?;
-        obj.prop("mode", data_property(mode.as_str()))?;
+        set_string_prop(s, obj, "kind", if is_dir { "dir" } else { "file" })?;
+        set_string_prop(s, obj, "name", name)?;
+        set_string_prop(s, obj, "mode", handle.mode.as_str())?;
 
         let weak = Rc::downgrade(self);
-        obj.prop(
-            "close",
-            data_property(Func::from(move || {
-                if let Some(work) = weak.upgrade() {
-                    work.fs.workspace_handles.borrow_mut().remove(&handle_id);
-                }
-            })),
-        )?;
-
-        match kind {
-            HandleKind::File => {
-                let weak = Rc::downgrade(self);
-                obj.prop(
-                    "readText",
-                    data_property(Func::from(move |ctx: Ctx<'js>, opts: Opt<Value<'js>>| {
-                        owner(&weak, &ctx)?.file_read_text(&ctx, handle_id, None, opts.0)
-                    })),
-                )?;
-                let weak = Rc::downgrade(self);
-                obj.prop(
-                    "readBytes",
-                    data_property(Func::from(move |ctx: Ctx<'js>, opts: Opt<Value<'js>>| {
-                        owner(&weak, &ctx)?.file_read_bytes(&ctx, handle_id, None, opts.0)
-                    })),
-                )?;
-                let weak = Rc::downgrade(self);
-                obj.prop(
-                    "writeText",
-                    data_property(Func::from(move |ctx: Ctx<'js>, text: Value<'js>| {
-                        owner(&weak, &ctx)?.file_write_text(&ctx, handle_id, None, text)
-                    })),
-                )?;
-                let weak = Rc::downgrade(self);
-                obj.prop(
-                    "writeBytes",
-                    data_property(Func::from(move |ctx: Ctx<'js>, bytes: Value<'js>| {
-                        owner(&weak, &ctx)?.file_write_bytes(&ctx, handle_id, None, bytes)
-                    })),
-                )?;
-                let weak = Rc::downgrade(self);
-                obj.prop(
-                    "stat",
-                    data_property(Func::from(move |ctx: Ctx<'js>| {
-                        owner(&weak, &ctx)?.file_stat(&ctx, handle_id, None)
-                    })),
-                )?;
+        install_fn(s, obj, "close", move |s, _| {
+            if let Some(work) = weak.upgrade() {
+                work.fs.workspace_handles.borrow_mut().remove(&handle_id);
             }
-            HandleKind::Dir => {
-                let weak = Rc::downgrade(self);
-                obj.prop(
-                    "readText",
-                    data_property(Func::from(
-                        move |ctx: Ctx<'js>, rel: Value<'js>, opts: Opt<Value<'js>>| {
-                            owner(&weak, &ctx)?.file_read_text(&ctx, handle_id, Some(rel), opts.0)
-                        },
-                    )),
-                )?;
-                let weak = Rc::downgrade(self);
-                obj.prop(
-                    "readBytes",
-                    data_property(Func::from(
-                        move |ctx: Ctx<'js>, rel: Value<'js>, opts: Opt<Value<'js>>| {
-                            owner(&weak, &ctx)?.file_read_bytes(&ctx, handle_id, Some(rel), opts.0)
-                        },
-                    )),
-                )?;
-                let weak = Rc::downgrade(self);
-                obj.prop(
-                    "writeText",
-                    data_property(Func::from(
-                        move |ctx: Ctx<'js>, rel: Value<'js>, text: Value<'js>| {
-                            owner(&weak, &ctx)?.file_write_text(&ctx, handle_id, Some(rel), text)
-                        },
-                    )),
-                )?;
-                let weak = Rc::downgrade(self);
-                obj.prop(
-                    "writeBytes",
-                    data_property(Func::from(
-                        move |ctx: Ctx<'js>, rel: Value<'js>, bytes: Value<'js>| {
-                            owner(&weak, &ctx)?.file_write_bytes(&ctx, handle_id, Some(rel), bytes)
-                        },
-                    )),
-                )?;
-                let weak = Rc::downgrade(self);
-                obj.prop(
-                    "stat",
-                    data_property(Func::from(move |ctx: Ctx<'js>, rel: Opt<Value<'js>>| {
-                        owner(&weak, &ctx)?.file_stat(&ctx, handle_id, rel.0)
-                    })),
-                )?;
-                let weak = Rc::downgrade(self);
-                obj.prop(
-                    "readDir",
-                    data_property(Func::from(move |ctx: Ctx<'js>, rel: Opt<Value<'js>>| {
-                        owner(&weak, &ctx)?.dir_read_dir(&ctx, handle_id, rel.0)
-                    })),
-                )?;
-                let weak = Rc::downgrade(self);
-                obj.prop(
-                    "mkdir",
-                    data_property(Func::from(
-                        move |ctx: Ctx<'js>, rel: Value<'js>, opts: Opt<Value<'js>>| {
-                            owner(&weak, &ctx)?.dir_mkdir(&ctx, handle_id, rel, opts.0)
-                        },
-                    )),
-                )?;
-                let weak = Rc::downgrade(self);
-                obj.prop(
-                    "rename",
-                    data_property(Func::from(
-                        move |ctx: Ctx<'js>, from_rel: Value<'js>, to_rel: Value<'js>| {
-                            owner(&weak, &ctx)?.dir_rename(&ctx, handle_id, from_rel, to_rel)
-                        },
-                    )),
-                )?;
-                let weak = Rc::downgrade(self);
-                obj.prop(
-                    "remove",
-                    data_property(Func::from(
-                        move |ctx: Ctx<'js>, rel: Value<'js>, opts: Opt<Value<'js>>| {
-                            owner(&weak, &ctx)?.dir_remove(&ctx, handle_id, rel, opts.0)
-                        },
-                    )),
-                )?;
-            }
+            Ok(v8::undefined(s).into())
+        })?;
+        let weak = Rc::downgrade(self);
+        install_fn(s, obj, "readText", move |s, args| {
+            require_args(s, args.length(), path_args)?;
+            let rel = is_dir.then(|| args.get(0));
+            Ok(owner(&weak, s)?
+                .file_read_text(s, handle_id, rel, args.get(path_args))?
+                .into())
+        })?;
+        let weak = Rc::downgrade(self);
+        install_fn(s, obj, "readBytes", move |s, args| {
+            require_args(s, args.length(), path_args)?;
+            let rel = is_dir.then(|| args.get(0));
+            Ok(owner(&weak, s)?
+                .file_read_bytes(s, handle_id, rel, args.get(path_args))?
+                .into())
+        })?;
+        let weak = Rc::downgrade(self);
+        install_fn(s, obj, "writeText", move |s, args| {
+            require_args(s, args.length(), path_args + 1)?;
+            let rel = is_dir.then(|| args.get(0));
+            Ok(owner(&weak, s)?
+                .file_write_text(s, handle_id, rel, args.get(path_args))?
+                .into())
+        })?;
+        let weak = Rc::downgrade(self);
+        install_fn(s, obj, "writeBytes", move |s, args| {
+            require_args(s, args.length(), path_args + 1)?;
+            let rel = is_dir.then(|| args.get(0));
+            Ok(owner(&weak, s)?
+                .file_write_bytes(s, handle_id, rel, args.get(path_args))?
+                .into())
+        })?;
+        let weak = Rc::downgrade(self);
+        install_fn(s, obj, "stat", move |s, args| {
+            let rel = is_dir.then(|| args.get(0));
+            Ok(owner(&weak, s)?.file_stat(s, handle_id, rel)?.into())
+        })?;
+        if is_dir {
+            let weak = Rc::downgrade(self);
+            install_fn(s, obj, "readDir", move |s, args| {
+                Ok(owner(&weak, s)?
+                    .dir_read_dir(s, handle_id, Some(args.get(0)))?
+                    .into())
+            })?;
+            let weak = Rc::downgrade(self);
+            install_fn(s, obj, "mkdir", move |s, args| {
+                require_args(s, args.length(), 1)?;
+                Ok(owner(&weak, s)?
+                    .dir_mkdir(s, handle_id, args.get(0), args.get(1))?
+                    .into())
+            })?;
+            let weak = Rc::downgrade(self);
+            install_fn(s, obj, "rename", move |s, args| {
+                require_args(s, args.length(), 2)?;
+                Ok(owner(&weak, s)?
+                    .dir_rename(s, handle_id, args.get(0), args.get(1))?
+                    .into())
+            })?;
+            let weak = Rc::downgrade(self);
+            install_fn(s, obj, "remove", move |s, args| {
+                require_args(s, args.length(), 1)?;
+                Ok(owner(&weak, s)?
+                    .dir_remove(s, handle_id, args.get(0), args.get(1))?
+                    .into())
+            })?;
         }
         self.fs
             .workspace_handles
@@ -579,39 +477,40 @@ impl Work {
 
     fn extract_workspace_brand(
         &self,
-        ctx: &Ctx<'_>,
-        value: Value<'_>,
+        s: &mut v8::PinScope<'_, '_>,
+        value: v8::Local<'_, v8::Value>,
         expected_kind: Option<HandleKind>,
-    ) -> rquickjs::Result<WorkspaceHandleId> {
-        let Ok(brand) = Class::<FileHandleBrand>::from_value(&value) else {
-            return Err(Exception::throw_type(
-                ctx,
-                "invalid or forged file handle object",
-            ));
-        };
-        let b = brand.borrow();
-        if b.generation != self.generation {
+    ) -> JsResult<WorkspaceHandleId> {
+        let brand = read_brand::<FileHandleBrand>(s, value, Brand::FileHandle)?;
+        self.validate_workspace_brand(s, &brand, expected_kind)
+    }
+
+    fn validate_workspace_brand(
+        &self,
+        s: &mut v8::PinScope<'_, '_>,
+        brand: &FileHandleBrand,
+        expected_kind: Option<HandleKind>,
+    ) -> JsResult<WorkspaceHandleId> {
+        if brand.generation != self.generation {
             return Err(throw_file_error(
-                ctx,
+                s,
                 "InvalidState",
                 "file handle belongs to another session",
             ));
         }
-        if let Some(kind) = expected_kind
-            && b.kind != kind
-        {
-            return Err(Exception::throw_type(ctx, "unexpected file handle kind"));
+        if expected_kind.is_some_and(|kind| brand.kind != kind) {
+            return Err(throw_type_error(s, "unexpected file handle kind"));
         }
-        Ok(b.id)
+        Ok(brand.id)
     }
 
-    fn file_read_text<'js>(
+    fn file_read_text<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        ctx: &mut v8::PinScope<'s, '_>,
         handle_id: WorkspaceHandleId,
-        rel_val: Option<Value<'js>>,
-        opts_val: Option<Value<'js>>,
-    ) -> rquickjs::Result<Object<'js>> {
+        rel_val: Option<v8::Local<'s, v8::Value>>,
+        opts_val: v8::Local<'s, v8::Value>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         let rel = parse_optional_rel(ctx, rel_val)?;
         let max_bytes = parse_max_bytes(ctx, opts_val)?;
@@ -637,8 +536,11 @@ impl Work {
                 self.queue_workspace_result(op_id, res);
             }
             FsBackend::Live { .. } => {
-                self.fs
-                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                self.fs.dispatch_live_workspace_op(
+                    op_id,
+                    cancelled,
+                    self.wake.clone(),
+                    move || {
                         let target = match (handle.kind, rel.as_deref()) {
                             (HandleKind::File, _) => PathBuf::from(&handle.path),
                             (HandleKind::Dir, Some(r)) => {
@@ -652,19 +554,20 @@ impl Work {
                             }
                         };
                         read_file_text(&target, max_bytes).map(WorkspaceValue::Text)
-                    });
+                    },
+                );
             }
         }
         Ok(req)
     }
 
-    fn file_read_bytes<'js>(
+    fn file_read_bytes<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        ctx: &mut v8::PinScope<'s, '_>,
         handle_id: WorkspaceHandleId,
-        rel_val: Option<Value<'js>>,
-        opts_val: Option<Value<'js>>,
-    ) -> rquickjs::Result<Object<'js>> {
+        rel_val: Option<v8::Local<'s, v8::Value>>,
+        opts_val: v8::Local<'s, v8::Value>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         let rel = parse_optional_rel(ctx, rel_val)?;
         let max_bytes = parse_max_bytes(ctx, opts_val)?;
@@ -690,8 +593,11 @@ impl Work {
                 self.queue_workspace_result(op_id, res);
             }
             FsBackend::Live { .. } => {
-                self.fs
-                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                self.fs.dispatch_live_workspace_op(
+                    op_id,
+                    cancelled,
+                    self.wake.clone(),
+                    move || {
                         let target = match (handle.kind, rel.as_deref()) {
                             (HandleKind::File, _) => PathBuf::from(&handle.path),
                             (HandleKind::Dir, Some(r)) => {
@@ -705,19 +611,20 @@ impl Work {
                             }
                         };
                         read_file_bytes(&target, max_bytes).map(WorkspaceValue::Bytes)
-                    });
+                    },
+                );
             }
         }
         Ok(req)
     }
 
-    fn file_write_text<'js>(
+    fn file_write_text<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        ctx: &mut v8::PinScope<'s, '_>,
         handle_id: WorkspaceHandleId,
-        rel_val: Option<Value<'js>>,
-        text_val: Value<'js>,
-    ) -> rquickjs::Result<Object<'js>> {
+        rel_val: Option<v8::Local<'s, v8::Value>>,
+        text_val: v8::Local<'s, v8::Value>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         if !handle.mode.can_write() {
             return Err(throw_file_error(
@@ -731,13 +638,13 @@ impl Work {
         self.write_bytes_inner(ctx, handle, rel, text.into_bytes())
     }
 
-    fn file_write_bytes<'js>(
+    fn file_write_bytes<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        ctx: &mut v8::PinScope<'s, '_>,
         handle_id: WorkspaceHandleId,
-        rel_val: Option<Value<'js>>,
-        bytes_val: Value<'js>,
-    ) -> rquickjs::Result<Object<'js>> {
+        rel_val: Option<v8::Local<'s, v8::Value>>,
+        bytes_val: v8::Local<'s, v8::Value>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         if !handle.mode.can_write() {
             return Err(throw_file_error(
@@ -747,29 +654,19 @@ impl Work {
             ));
         }
         let rel = parse_optional_rel(ctx, rel_val)?;
-        let view = TypedArray::<u8>::from_value(bytes_val)
-            .map_err(|_| Exception::throw_type(ctx, "writeBytes requires a Uint8Array"))?;
-        let raw = view.as_raw().ok_or_else(|| {
-            Exception::throw_type(ctx, "writeBytes Uint8Array is detached or out of bounds")
-        })?;
-        if raw.len() > MAX_WRITE_BYTES {
-            return Err(Exception::throw_range(
-                ctx,
-                &format!("write payload exceeds maximum of {MAX_WRITE_BYTES} bytes"),
-            ));
-        }
-        // SAFETY: `view` keeps the backing ArrayBuffer alive while copied to owned Vec<u8>.
-        let bytes = unsafe { raw.as_ref() }.to_vec();
+        let view = v8::Local::<v8::Uint8Array>::try_from(bytes_val)
+            .map_err(|_| throw_type_error(ctx, "writeBytes requires a Uint8Array"))?;
+        let bytes = read_uint8_array(ctx, view, MAX_WRITE_BYTES, "write payload")?;
         self.write_bytes_inner(ctx, handle, rel, bytes)
     }
 
-    fn write_bytes_inner<'js>(
+    fn write_bytes_inner<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        ctx: &mut v8::PinScope<'s, '_>,
         handle: OpenHandle,
         rel: Option<String>,
         bytes: Vec<u8>,
-    ) -> rquickjs::Result<Object<'js>> {
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
         let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
         match &self.fs.backend {
             FsBackend::Fixture { fixture, fs, .. } => {
@@ -793,8 +690,11 @@ impl Work {
                 self.queue_workspace_result(op_id, res);
             }
             FsBackend::Live { .. } => {
-                self.fs
-                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                self.fs.dispatch_live_workspace_op(
+                    op_id,
+                    cancelled,
+                    self.wake.clone(),
+                    move || {
                         let target = match (handle.kind, rel.as_deref()) {
                             (HandleKind::File, _) => PathBuf::from(&handle.path),
                             (HandleKind::Dir, Some(r)) => {
@@ -808,18 +708,19 @@ impl Work {
                             }
                         };
                         atomic_write_bytes(&target, &bytes, None).map(|()| WorkspaceValue::Void)
-                    });
+                    },
+                );
             }
         }
         Ok(req)
     }
 
-    fn file_stat<'js>(
+    fn file_stat<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        ctx: &mut v8::PinScope<'s, '_>,
         handle_id: WorkspaceHandleId,
-        rel_val: Option<Value<'js>>,
-    ) -> rquickjs::Result<Object<'js>> {
+        rel_val: Option<v8::Local<'s, v8::Value>>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         let rel = parse_optional_rel(ctx, rel_val)?;
         let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
@@ -837,8 +738,11 @@ impl Work {
                 self.queue_workspace_result(op_id, res);
             }
             FsBackend::Live { .. } => {
-                self.fs
-                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                self.fs.dispatch_live_workspace_op(
+                    op_id,
+                    cancelled,
+                    self.wake.clone(),
+                    move || {
                         let target = match (handle.kind, rel.as_deref()) {
                             (HandleKind::Dir, Some(r)) if !r.is_empty() => {
                                 resolve_scoped_path(Path::new(&handle.path), r, false)?
@@ -846,18 +750,19 @@ impl Work {
                             _ => PathBuf::from(&handle.path),
                         };
                         stat_path(&target).map(WorkspaceValue::Stat)
-                    });
+                    },
+                );
             }
         }
         Ok(req)
     }
 
-    fn dir_read_dir<'js>(
+    fn dir_read_dir<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        ctx: &mut v8::PinScope<'s, '_>,
         handle_id: WorkspaceHandleId,
-        rel_val: Option<Value<'js>>,
-    ) -> rquickjs::Result<Object<'js>> {
+        rel_val: Option<v8::Local<'s, v8::Value>>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         let rel = parse_optional_rel(ctx, rel_val)?;
         let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
@@ -876,27 +781,31 @@ impl Work {
                 self.queue_workspace_result(op_id, res);
             }
             FsBackend::Live { .. } => {
-                self.fs
-                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                self.fs.dispatch_live_workspace_op(
+                    op_id,
+                    cancelled,
+                    self.wake.clone(),
+                    move || {
                         let root = Path::new(&handle.path);
                         let target = match rel.as_deref() {
                             Some(r) if !r.is_empty() => resolve_scoped_path(root, r, false)?,
                             _ => root.to_path_buf(),
                         };
                         read_dir_entries(root, &target).map(WorkspaceValue::DirEntries)
-                    });
+                    },
+                );
             }
         }
         Ok(req)
     }
 
-    fn dir_mkdir<'js>(
+    fn dir_mkdir<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        ctx: &mut v8::PinScope<'s, '_>,
         handle_id: WorkspaceHandleId,
-        rel_val: Value<'js>,
-        opts_val: Option<Value<'js>>,
-    ) -> rquickjs::Result<Object<'js>> {
+        rel_val: v8::Local<'s, v8::Value>,
+        opts_val: v8::Local<'s, v8::Value>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         if !handle.mode.can_write() {
             return Err(throw_file_error(
@@ -916,23 +825,27 @@ impl Work {
                 self.queue_workspace_result(op_id, res);
             }
             FsBackend::Live { .. } => {
-                self.fs
-                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                self.fs.dispatch_live_workspace_op(
+                    op_id,
+                    cancelled,
+                    self.wake.clone(),
+                    move || {
                         mkdir_scoped(Path::new(&handle.path), &rel, recursive)
                             .map(|()| WorkspaceValue::Void)
-                    });
+                    },
+                );
             }
         }
         Ok(req)
     }
 
-    fn dir_rename<'js>(
+    fn dir_rename<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        ctx: &mut v8::PinScope<'s, '_>,
         handle_id: WorkspaceHandleId,
-        from_val: Value<'js>,
-        to_val: Value<'js>,
-    ) -> rquickjs::Result<Object<'js>> {
+        from_val: v8::Local<'s, v8::Value>,
+        to_val: v8::Local<'s, v8::Value>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         if !handle.mode.can_write() {
             return Err(throw_file_error(
@@ -952,23 +865,27 @@ impl Work {
                 self.queue_workspace_result(op_id, res);
             }
             FsBackend::Live { .. } => {
-                self.fs
-                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                self.fs.dispatch_live_workspace_op(
+                    op_id,
+                    cancelled,
+                    self.wake.clone(),
+                    move || {
                         rename_scoped(Path::new(&handle.path), &from_rel, &to_rel)
                             .map(|()| WorkspaceValue::Void)
-                    });
+                    },
+                );
             }
         }
         Ok(req)
     }
 
-    fn dir_remove<'js>(
+    fn dir_remove<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        ctx: &mut v8::PinScope<'s, '_>,
         handle_id: WorkspaceHandleId,
-        rel_val: Value<'js>,
-        opts_val: Option<Value<'js>>,
-    ) -> rquickjs::Result<Object<'js>> {
+        rel_val: v8::Local<'s, v8::Value>,
+        opts_val: v8::Local<'s, v8::Value>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         if !handle.mode.can_write() {
             return Err(throw_file_error(
@@ -988,21 +905,25 @@ impl Work {
                 self.queue_workspace_result(op_id, res);
             }
             FsBackend::Live { .. } => {
-                self.fs
-                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                self.fs.dispatch_live_workspace_op(
+                    op_id,
+                    cancelled,
+                    self.wake.clone(),
+                    move || {
                         remove_scoped(Path::new(&handle.path), &rel, recursive)
                             .map(|()| WorkspaceValue::Void)
-                    });
+                    },
+                );
             }
         }
         Ok(req)
     }
 
-    fn persist_file_handle<'js>(
+    fn persist_file_handle<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        handle_val: Value<'js>,
-    ) -> rquickjs::Result<Object<'js>> {
+        ctx: &mut v8::PinScope<'s, '_>,
+        handle_val: v8::Local<'s, v8::Value>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
         let handle_id = self.extract_workspace_brand(ctx, handle_val, None)?;
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
@@ -1023,8 +944,11 @@ impl Work {
             }
             FsBackend::Live { app_id, .. } => {
                 let app_id = app_id.clone();
-                self.fs
-                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                self.fs.dispatch_live_workspace_op(
+                    op_id,
+                    cancelled,
+                    self.wake.clone(),
+                    move || {
                         let grant = ceiling.authorize_persist(
                             handle.kind,
                             Path::new(&handle.path),
@@ -1033,17 +957,18 @@ impl Work {
                         let store = resolve_grant_store_path(&app_id)?;
                         let rec = persist_grant(&store, &app_id, grant)?;
                         Ok(WorkspaceValue::BookmarkToken(rec.token))
-                    });
+                    },
+                );
             }
         }
         Ok(req)
     }
 
-    fn restore_file_bookmark<'js>(
+    fn restore_file_bookmark<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        token_val: Value<'js>,
-    ) -> rquickjs::Result<Object<'js>> {
+        ctx: &mut v8::PinScope<'s, '_>,
+        token_val: v8::Local<'s, v8::Value>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
         let token = read_bounded_utf8(ctx, token_val, 256, "bookmark token")?;
         let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
         let ceiling = self.fs.grant_ceiling;
@@ -1066,8 +991,11 @@ impl Work {
             }
             FsBackend::Live { app_id, .. } => {
                 let app_id = app_id.clone();
-                self.fs
-                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                self.fs.dispatch_live_workspace_op(
+                    op_id,
+                    cancelled,
+                    self.wake.clone(),
+                    move || {
                         let store = resolve_grant_store_path(&app_id)?;
                         let rec = restore_workspace_grant(&store, &token, ceiling)?;
                         let canonical = std::fs::canonicalize(&rec.scope.path)?;
@@ -1080,17 +1008,18 @@ impl Work {
                             mode: rec.mode,
                             dropped: false,
                         })))
-                    });
+                    },
+                );
             }
         }
         Ok(req)
     }
 
-    fn list_file_grants<'js>(
+    fn list_file_grants<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        ctx: &mut v8::PinScope<'s, '_>,
         inventory: GrantInventory,
-    ) -> rquickjs::Result<Object<'js>> {
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
         let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
         match &self.fs.backend {
             FsBackend::Fixture { fixture, fs, .. } => {
@@ -1118,8 +1047,11 @@ impl Work {
             }
             FsBackend::Live { app_id, .. } => {
                 let app_id = app_id.clone();
-                self.fs
-                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                self.fs.dispatch_live_workspace_op(
+                    op_id,
+                    cancelled,
+                    self.wake.clone(),
+                    move || {
                         let store = resolve_grant_store_path(&app_id)?;
                         let grants = list_grants(&store)?
                             .into_iter()
@@ -1134,18 +1066,19 @@ impl Work {
                             })
                             .collect();
                         Ok(WorkspaceValue::Grants(grants))
-                    });
+                    },
+                );
             }
         }
         Ok(req)
     }
 
-    fn revoke_file_grant<'js>(
+    fn revoke_file_grant<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        token_val: Value<'js>,
+        ctx: &mut v8::PinScope<'s, '_>,
+        token_val: v8::Local<'s, v8::Value>,
         inventory: GrantInventory,
-    ) -> rquickjs::Result<Object<'js>> {
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
         let token = read_bounded_utf8(ctx, token_val, 256, "bookmark token")?;
         let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
         match &self.fs.backend {
@@ -1165,21 +1098,28 @@ impl Work {
             }
             FsBackend::Live { app_id, .. } => {
                 let app_id = app_id.clone();
-                self.fs
-                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
+                self.fs.dispatch_live_workspace_op(
+                    op_id,
+                    cancelled,
+                    self.wake.clone(),
+                    move || {
                         let store = resolve_grant_store_path(&app_id)?;
                         match inventory {
                             GrantInventory::Bookmarks => revoke_workspace_grant(&store, &token),
                             GrantInventory::All => revoke_grant(&store, &token),
                         }
                         .map(WorkspaceValue::Bool)
-                    });
+                    },
+                );
             }
         }
         Ok(req)
     }
 
-    fn clear_file_grants<'js>(self: &Rc<Self>, ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+    fn clear_file_grants<'s>(
+        self: &Rc<Self>,
+        ctx: &mut v8::PinScope<'s, '_>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
         let (op_id, cancelled, request) = self.create_workspace_request(ctx)?;
         match &self.fs.backend {
             FsBackend::Fixture { fixture, fs, .. } => {
@@ -1190,26 +1130,29 @@ impl Work {
             }
             FsBackend::Live { app_id, .. } => {
                 let app_id = app_id.clone();
-                self.fs
-                    .dispatch_live_workspace_op(op_id, cancelled, self.wake.clone(), move || {
-                        clear_grants(&resolve_grant_store_path(&app_id)?)
-                            .map(WorkspaceValue::Count)
-                    });
+                self.fs.dispatch_live_workspace_op(
+                    op_id,
+                    cancelled,
+                    self.wake.clone(),
+                    move || {
+                        clear_grants(&resolve_grant_store_path(&app_id)?).map(WorkspaceValue::Count)
+                    },
+                );
             }
         }
         Ok(request)
     }
 
-    fn start_watch_directory<'js>(
+    fn start_watch_directory<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        handle_val: Value<'js>,
-        options_val: Value<'js>,
-        callback: Function<'js>,
-    ) -> rquickjs::Result<Function<'js>> {
+        ctx: &mut v8::PinScope<'s, '_>,
+        handle_val: v8::Local<'s, v8::Value>,
+        options_val: v8::Local<'s, v8::Value>,
+        callback: v8::Local<'s, v8::Function>,
+    ) -> JsResult<v8::Local<'s, v8::Function>> {
         self.require_creation(ctx)?;
         if self.fs.workspace_watchers.borrow().len() >= MAX_WORKSPACE_WATCHERS {
-            return Err(Exception::throw_range(
+            return Err(throw_range_error(
                 ctx,
                 "maximum active directory watcher limit reached",
             ));
@@ -1218,6 +1161,21 @@ impl Work {
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         let (recursive, debounce_ms) = parse_watch_options(ctx, options_val)?;
         let watcher_id = self.fs.alloc_id(ctx)?;
+        let weak = Rc::downgrade(self);
+        let stop = new_closure(ctx, move |_, _, _| {
+            if let Some(work) = weak.upgrade()
+                && let Some(entry) = work.fs.workspace_watchers.borrow_mut().remove(&watcher_id)
+            {
+                match entry.watcher {
+                    WorkspaceWatcher::Live(w) => w.stop(),
+                    WorkspaceWatcher::Fixture(pid) => {
+                        if let Some(fs) = work.fs.fixture_fs() {
+                            fs.remove_workspace_watcher(pid);
+                        }
+                    }
+                }
+            }
+        })?;
 
         let watcher = match &self.fs.backend {
             FsBackend::Fixture { fs, .. } => {
@@ -1240,54 +1198,38 @@ impl Work {
             watcher_id,
             WorkspaceWatcherEntry {
                 watcher,
-                callback: Persistent::save(ctx, callback),
+                callback: Some(v8::Global::new(ctx, callback)),
             },
         );
 
-        let weak = Rc::downgrade(self);
-        Function::new(ctx.clone(), move || {
-            if let Some(work) = weak.upgrade()
-                && let Some(entry) = work.fs.workspace_watchers.borrow_mut().remove(&watcher_id)
-            {
-                match entry.watcher {
-                    WorkspaceWatcher::Live(w) => w.stop(),
-                    WorkspaceWatcher::Fixture(pid) => {
-                        if let Some(fs) = work.fs.fixture_fs() {
-                            fs.remove_workspace_watcher(pid);
-                        }
-                    }
-                }
-            }
-        })
+        Ok(stop)
     }
 
-    pub(super) fn settle_workspace_done<'js>(
+    pub(super) fn settle_workspace_done<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        s: &mut v8::PinScope<'s, '_>,
         op_id: u64,
         result: Result<WorkspaceValue, ServiceError>,
-    ) -> rquickjs::Result<()> {
+    ) -> JsResult<()> {
         let Some(slot) = self.fs.workspace_pending.borrow_mut().remove(&op_id) else {
             return Ok(());
         };
-        self.settle_slot_with(ctx, slot, |work, ctx, _| match result {
+        self.settle_slot_with(s, slot, |work, s, _| match result {
             Ok(value) => {
                 let js_val = match value {
-                    WorkspaceValue::Void => Value::new_undefined(ctx.clone()),
-                    WorkspaceValue::Bool(b) => b.into_js(ctx)?,
-                    WorkspaceValue::Count(count) => count.into_js(ctx)?,
-                    WorkspaceValue::Text(s) => js_runtime::alloc_string(ctx, &s)?.into_value(),
-                    WorkspaceValue::Bytes(b) => js_runtime::alloc_bytes(ctx, &b)?.into_value(),
-                    WorkspaceValue::Stat(s) => stat_to_js(ctx, s)?.into_value(),
-                    WorkspaceValue::DirEntries(entries) => {
-                        dir_entries_to_js(ctx, entries)?.into_value()
+                    WorkspaceValue::Void => v8::undefined(s).into(),
+                    WorkspaceValue::Bool(b) => v8::Boolean::new(s, b).into(),
+                    WorkspaceValue::Count(count) => v8::Number::new(s, count as f64).into(),
+                    WorkspaceValue::Text(text) => alloc_string(s, &text)?.into(),
+                    WorkspaceValue::Bytes(bytes) => alloc_bytes(s, &bytes)?.into(),
+                    WorkspaceValue::Stat(stat) => stat_to_js(s, stat)?.into(),
+                    WorkspaceValue::DirEntries(entries) => dir_entries_to_js(s, entries)?.into(),
+                    WorkspaceValue::Handle(None) => v8::null(s).into(),
+                    WorkspaceValue::Handle(Some(handle)) => {
+                        work.register_workspace_handle(s, handle)?.into()
                     }
-                    WorkspaceValue::Handle(None) => Value::new_null(ctx.clone()),
-                    WorkspaceValue::Handle(Some(h)) => {
-                        work.register_workspace_handle(ctx, h)?.into_value()
-                    }
-                    WorkspaceValue::BookmarkToken(tok) => tok.into_js(ctx)?,
-                    WorkspaceValue::Grants(list) => grants_to_js(ctx, list)?.into_value(),
+                    WorkspaceValue::BookmarkToken(token) => alloc_string(s, &token)?.into(),
+                    WorkspaceValue::Grants(list) => grants_to_js(s, list)?.into(),
                 };
                 Ok(Settled::Resolve(js_val))
             }
@@ -1299,232 +1241,234 @@ impl Work {
         Ok(())
     }
 
-    pub(super) fn settle_workspace_watch<'js>(
+    pub(super) fn settle_workspace_watch<'s>(
         &self,
-        ctx: &Ctx<'js>,
+        s: &mut v8::PinScope<'s, '_>,
         watcher_id: u64,
         events: Vec<WatchEvent>,
-    ) -> rquickjs::Result<()> {
+    ) -> JsResult<()> {
         let callback = self
             .fs
             .workspace_watchers
             .borrow()
             .get(&watcher_id)
-            .map(|entry| entry.callback.clone());
+            .and_then(|entry| entry.callback.as_ref())
+            .map(|callback| v8::Local::new(s, callback));
         let Some(callback) = callback else {
             return Ok(());
         };
-        let js_events = watch_events_to_js(ctx, events)?;
-        callback.restore(ctx)?.call::<_, ()>((js_events,))
+        let js_events = watch_events_to_js(s, events)?;
+        let recv = v8::undefined(s);
+        callback
+            .call(s, recv.into(), &[js_events.into()])
+            .ok_or(PendingException)?;
+        Ok(())
     }
 }
 
-pub(crate) fn throw_file_error(ctx: &Ctx<'_>, code: &str, message: &str) -> rquickjs::Error {
-    match service_error(ctx, code, message) {
-        Ok(err) => ctx.throw(err.into_value()),
-        Err(err) => err,
+pub(crate) fn throw_file_error(
+    s: &mut v8::PinScope<'_, '_>,
+    code: &str,
+    message: &str,
+) -> PendingException {
+    throw_service_error(s, code, message)
+}
+
+pub(super) fn require_args(s: &mut v8::PinScope<'_, '_>, given: i32, min: i32) -> JsResult<()> {
+    if given < min {
+        return Err(throw_type_error(
+            s,
+            &format!("expected at least {min} arguments, got {given}"),
+        ));
     }
+    Ok(())
 }
 
 pub(super) fn read_bounded_utf8(
-    ctx: &Ctx<'_>,
-    value: Value<'_>,
+    s: &mut v8::PinScope<'_, '_>,
+    value: v8::Local<'_, v8::Value>,
     limit: usize,
     label: &str,
-) -> rquickjs::Result<String> {
-    let string = value
-        .into_string()
-        .ok_or_else(|| Exception::throw_type(ctx, &format!("{label} must be a string")))?
-        .to_cstring()?;
-    if string.len() > limit {
-        return Err(Exception::throw_range(
-            ctx,
+) -> JsResult<String> {
+    let string = v8::Local::<v8::String>::try_from(value)
+        .map_err(|_| throw_type_error(s, &format!("{label} must be a string")))?;
+    let len = string.utf8_length(s);
+    if len > limit {
+        return Err(throw_range_error(
+            s,
             &format!("{label} exceeds {limit} UTF-8 bytes"),
         ));
     }
-    // SAFETY: QuickJS owns these `len` initialized bytes for `string`'s lifetime.
-    let raw = unsafe { std::slice::from_raw_parts(string.as_ptr().cast::<u8>(), string.len()) };
-    std::str::from_utf8(raw)
-        .map(str::to_owned)
-        .map_err(|_| Exception::throw_type(ctx, &format!("{label} contains invalid UTF-8")))
+    let mut bytes = vec![0; len];
+    let written = string.write_utf8_v2(s, &mut bytes, v8::WriteFlags::empty(), None);
+    bytes.truncate(written);
+    String::from_utf8(bytes)
+        .map_err(|_| throw_type_error(s, &format!("{label} contains invalid UTF-8")))
 }
 
-pub(crate) fn parse_array<'js, T, R>(
-    ctx: &Ctx<'js>,
-    array: &Array<'js>,
+pub(crate) fn parse_array<'s, R>(
+    s: &mut v8::PinScope<'s, '_>,
+    array: v8::Local<'s, v8::Array>,
     min: u32,
     max: u32,
-    mut item: impl FnMut(T) -> rquickjs::Result<R>,
-) -> rquickjs::Result<Vec<R>>
-where
-    T: rquickjs::FromJs<'js>,
-{
-    let count: u32 = array.as_object().get("length")?;
+    mut item: impl FnMut(&mut v8::PinScope<'s, '_>, v8::Local<'s, v8::Value>) -> JsResult<R>,
+) -> JsResult<Vec<R>> {
+    let count = array.length();
     if !(min..=max).contains(&count) {
-        return Err(Exception::throw_range(
-            ctx,
+        return Err(throw_range_error(
+            s,
             &format!("expected {min}..={max} entries"),
         ));
     }
-    (0..count as usize)
-        .map(|index| item(array.get(index)?))
-        .collect()
+    let mut result = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let value = array.get_index(s, index).ok_or(PendingException)?;
+        result.push(item(s, value)?);
+    }
+    Ok(result)
 }
 
-fn parse_optional_rel(ctx: &Ctx<'_>, val: Option<Value<'_>>) -> rquickjs::Result<Option<String>> {
-    let Some(v) = val else {
-        return Ok(None);
-    };
-    if v.is_undefined() || v.is_null() {
-        return Ok(None);
-    }
-    Ok(Some(read_bounded_utf8(ctx, v, 4096, "relative path")?))
+fn parse_optional_rel(
+    s: &mut v8::PinScope<'_, '_>,
+    value: Option<v8::Local<'_, v8::Value>>,
+) -> JsResult<Option<String>> {
+    value
+        .filter(|v| !v.is_null_or_undefined())
+        .map(|v| read_bounded_utf8(s, v, 4096, "relative path"))
+        .transpose()
 }
 
-fn parse_max_bytes(ctx: &Ctx<'_>, val: Option<Value<'_>>) -> rquickjs::Result<usize> {
-    let Some(v) = val else {
-        return Ok(MAX_READ_BYTES);
-    };
-    if v.is_undefined() || v.is_null() {
-        return Ok(MAX_READ_BYTES);
-    }
-    let obj = v
-        .into_object()
-        .ok_or_else(|| Exception::throw_type(ctx, "read options must be an object"))?;
-    let max_val: Value = obj.get("maxBytes")?;
-    if max_val.is_undefined() {
+fn parse_max_bytes<'s>(
+    s: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> JsResult<usize> {
+    if value.is_null_or_undefined() {
         return Ok(MAX_READ_BYTES);
     }
-    let Some(num) = max_val.as_number() else {
-        return Err(Exception::throw_type(
-            ctx,
-            "options.maxBytes must be a positive integer",
-        ));
-    };
-    if !num.is_finite() || num.fract() != 0.0 || num < 1.0 || num > MAX_READ_BYTES as f64 {
-        return Err(Exception::throw_range(
-            ctx,
+    let obj = v8::Local::<v8::Object>::try_from(value)
+        .map_err(|_| throw_type_error(s, "read options must be an object"))?;
+    let max = get_prop(s, obj, "maxBytes")?;
+    if max.is_undefined() {
+        return Ok(MAX_READ_BYTES);
+    }
+    let num = v8::Local::<v8::Number>::try_from(max)
+        .map_err(|_| throw_type_error(s, "options.maxBytes must be a positive integer"))?
+        .value();
+    if !(1.0..=MAX_READ_BYTES as f64).contains(&num) || num.fract() != 0.0 {
+        return Err(throw_range_error(
+            s,
             &format!("options.maxBytes must be between 1 and {MAX_READ_BYTES}"),
         ));
     }
     Ok(num as usize)
 }
 
-fn parse_recursive_option(ctx: &Ctx<'_>, val: Option<Value<'_>>) -> rquickjs::Result<bool> {
-    let Some(v) = val else {
-        return Ok(false);
-    };
-    if v.is_undefined() || v.is_null() {
+fn parse_recursive_option<'s>(
+    s: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> JsResult<bool> {
+    if value.is_null_or_undefined() {
         return Ok(false);
     }
-    let obj = v
-        .into_object()
-        .ok_or_else(|| Exception::throw_type(ctx, "options must be an object"))?;
-    let rec: Value = obj.get("recursive")?;
+    let obj = v8::Local::<v8::Object>::try_from(value)
+        .map_err(|_| throw_type_error(s, "options must be an object"))?;
+    let rec = get_prop(s, obj, "recursive")?;
     if rec.is_undefined() {
         return Ok(false);
     }
-    rec.as_bool()
-        .ok_or_else(|| Exception::throw_type(ctx, "options.recursive must be a boolean"))
+    v8::Local::<v8::Boolean>::try_from(rec)
+        .map(|value| value.is_true())
+        .map_err(|_| throw_type_error(s, "options.recursive must be a boolean"))
 }
 
-pub(super) fn parse_dialog_options(
-    ctx: &Ctx<'_>,
-    val: Option<Value<'_>>,
-) -> rquickjs::Result<(DialogOptions, bool)> {
-    let Some(v) = val else {
-        return Ok((DialogOptions::default(), false));
-    };
-    if v.is_undefined() || v.is_null() {
+pub(super) fn parse_dialog_options<'s>(
+    s: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> JsResult<(DialogOptions, bool)> {
+    if value.is_null_or_undefined() {
         return Ok((DialogOptions::default(), false));
     }
-    let obj = v
-        .into_object()
-        .ok_or_else(|| Exception::throw_type(ctx, "dialog options must be an object"))?;
+    let obj = v8::Local::<v8::Object>::try_from(value)
+        .map_err(|_| throw_type_error(s, "dialog options must be an object"))?;
     let mut opts = DialogOptions::default();
-    let title_val: Value = obj.get("title")?;
-    if !title_val.is_undefined() {
-        opts.title = Some(read_bounded_utf8(ctx, title_val, 256, "dialog title")?);
+    let title = get_prop(s, obj, "title")?;
+    if !title.is_undefined() {
+        opts.title = Some(read_bounded_utf8(s, title, 256, "dialog title")?);
     }
-    let suggested_val: Value = obj.get("suggestedName")?;
-    if !suggested_val.is_undefined() {
+    let suggested = get_prop(s, obj, "suggestedName")?;
+    if !suggested.is_undefined() {
         opts.suggested_name = Some(read_bounded_utf8(
-            ctx,
-            suggested_val,
+            s,
+            suggested,
             256,
             "dialog suggestedName",
         )?);
     }
-    let ro_val: Value = obj.get("readOnly")?;
-    let read_only = if ro_val.is_undefined() {
+    let ro = get_prop(s, obj, "readOnly")?;
+    let read_only = if ro.is_undefined() {
         false
     } else {
-        ro_val.as_bool().ok_or_else(|| {
-            Exception::throw_type(ctx, "dialog options.readOnly must be a boolean")
-        })?
+        v8::Local::<v8::Boolean>::try_from(ro)
+            .map_err(|_| throw_type_error(s, "dialog options.readOnly must be a boolean"))?
+            .is_true()
     };
-    let filters_val: Value = obj.get("filters")?;
-    if !filters_val.is_undefined() {
-        let arr = filters_val
-            .into_array()
-            .ok_or_else(|| Exception::throw_type(ctx, "dialog options.filters must be an array"))?;
-        for idx in 0..arr.len().min(32) {
-            let item: Value = arr.get(idx)?;
-            let fobj = item.into_object().ok_or_else(|| {
-                Exception::throw_type(ctx, "each dialog filter must be an object")
-            })?;
-            let name = read_bounded_utf8(ctx, fobj.get("name")?, 128, "filter name")?;
-            let exts_val: Value = fobj.get("extensions")?;
-            let exts_arr = exts_val.into_array().ok_or_else(|| {
-                Exception::throw_type(ctx, "filter.extensions must be a string array")
-            })?;
-            let mut extensions = Vec::with_capacity(exts_arr.len());
-            for j in 0..exts_arr.len().min(64) {
-                extensions.push(read_bounded_utf8(
-                    ctx,
-                    exts_arr.get(j)?,
-                    32,
-                    "filter extension",
-                )?);
+    let filters = get_prop(s, obj, "filters")?;
+    if !filters.is_undefined() {
+        let arr = v8::Local::<v8::Array>::try_from(filters)
+            .map_err(|_| throw_type_error(s, "dialog options.filters must be an array"))?;
+        for idx in 0..arr.length().min(32) {
+            let item = arr.get_index(s, idx).ok_or(PendingException)?;
+            let filter = v8::Local::<v8::Object>::try_from(item)
+                .map_err(|_| throw_type_error(s, "each dialog filter must be an object"))?;
+            let name = get_prop(s, filter, "name")?;
+            let name = read_bounded_utf8(s, name, 128, "filter name")?;
+            let extensions = get_prop(s, filter, "extensions")?;
+            let extensions = v8::Local::<v8::Array>::try_from(extensions)
+                .map_err(|_| throw_type_error(s, "filter.extensions must be a string array"))?;
+            let count = extensions.length().min(64);
+            let mut parsed = Vec::with_capacity(count as usize);
+            for index in 0..count {
+                let extension = extensions.get_index(s, index).ok_or(PendingException)?;
+                parsed.push(read_bounded_utf8(s, extension, 32, "filter extension")?);
             }
-            opts.filters.push(DialogFilter { name, extensions });
+            opts.filters.push(DialogFilter {
+                name,
+                extensions: parsed,
+            });
         }
     }
     Ok((opts, read_only))
 }
 
-pub(super) fn parse_watch_options(ctx: &Ctx<'_>, val: Value<'_>) -> rquickjs::Result<(bool, u64)> {
-    if val.is_undefined() || val.is_null() {
+pub(super) fn parse_watch_options<'s>(
+    s: &mut v8::PinScope<'s, '_>,
+    value: v8::Local<'s, v8::Value>,
+) -> JsResult<(bool, u64)> {
+    if value.is_null_or_undefined() {
         return Ok((false, DEFAULT_WATCH_DEBOUNCE_MS));
     }
-    let obj = val
-        .into_object()
-        .ok_or_else(|| Exception::throw_type(ctx, "watchDirectory options must be an object"))?;
-    let rec_val: Value = obj.get("recursive")?;
-    let recursive = if rec_val.is_undefined() {
+    let obj = v8::Local::<v8::Object>::try_from(value)
+        .map_err(|_| throw_type_error(s, "watchDirectory options must be an object"))?;
+    let rec = get_prop(s, obj, "recursive")?;
+    let recursive = if rec.is_undefined() {
         false
     } else {
-        rec_val
-            .as_bool()
-            .ok_or_else(|| Exception::throw_type(ctx, "options.recursive must be a boolean"))?
+        v8::Local::<v8::Boolean>::try_from(rec)
+            .map_err(|_| throw_type_error(s, "options.recursive must be a boolean"))?
+            .is_true()
     };
-    let deb_val: Value = obj.get("debounceMs")?;
-    let debounce_ms = if deb_val.is_undefined() {
+    let debounce = get_prop(s, obj, "debounceMs")?;
+    let debounce_ms = if debounce.is_undefined() {
         DEFAULT_WATCH_DEBOUNCE_MS
     } else {
-        let Some(num) = deb_val.as_number() else {
-            return Err(Exception::throw_type(
-                ctx,
-                "options.debounceMs must be a positive integer",
-            ));
-        };
-        if !num.is_finite()
+        let num = v8::Local::<v8::Number>::try_from(debounce)
+            .map_err(|_| throw_type_error(s, "options.debounceMs must be a positive integer"))?
+            .value();
+        if !(MIN_WATCH_DEBOUNCE_MS as f64..=MAX_WATCH_DEBOUNCE_MS as f64).contains(&num)
             || num.fract() != 0.0
-            || num < MIN_WATCH_DEBOUNCE_MS as f64
-            || num > MAX_WATCH_DEBOUNCE_MS as f64
         {
-            return Err(Exception::throw_range(
-                ctx,
+            return Err(throw_range_error(
+                s,
                 &format!(
                     "options.debounceMs must be between {MIN_WATCH_DEBOUNCE_MS} and {MAX_WATCH_DEBOUNCE_MS}"
                 ),
@@ -1535,55 +1479,82 @@ pub(super) fn parse_watch_options(ctx: &Ctx<'_>, val: Value<'_>) -> rquickjs::Re
     Ok((recursive, debounce_ms))
 }
 
-fn stat_to_js<'js>(ctx: &Ctx<'js>, s: FileStat) -> rquickjs::Result<Object<'js>> {
-    let obj = Object::new(ctx.clone())?;
-    obj.prop("isFile", data_property(s.is_file))?;
-    obj.prop("isDir", data_property(s.is_dir))?;
-    obj.prop("size", data_property(s.size as f64))?;
-    match s.modified_ms {
-        Some(ms) => obj.prop("modifiedMs", data_property(ms as f64))?,
-        None => obj.prop("modifiedMs", data_property(Value::new_null(ctx.clone())))?,
-    }
+pub(super) fn set_string_prop<'s>(
+    s: &mut v8::PinScope<'s, '_>,
+    obj: v8::Local<'s, v8::Object>,
+    name: &str,
+    value: &str,
+) -> JsResult<()> {
+    let value = alloc_string(s, value)?;
+    set_prop(s, obj, name, value.into())
+}
+
+fn stat_to_js<'s>(
+    s: &mut v8::PinScope<'s, '_>,
+    stat: FileStat,
+) -> JsResult<v8::Local<'s, v8::Object>> {
+    let obj = v8::Object::new(s);
+    let is_file = v8::Boolean::new(s, stat.is_file);
+    let is_dir = v8::Boolean::new(s, stat.is_dir);
+    let size = v8::Number::new(s, stat.size as f64);
+    let modified = match stat.modified_ms {
+        Some(ms) => v8::Number::new(s, ms as f64).into(),
+        None => v8::null(s).into(),
+    };
+    set_prop(s, obj, "isFile", is_file.into())?;
+    set_prop(s, obj, "isDir", is_dir.into())?;
+    set_prop(s, obj, "size", size.into())?;
+    set_prop(s, obj, "modifiedMs", modified)?;
     Ok(obj)
 }
 
-fn dir_entries_to_js<'js>(ctx: &Ctx<'js>, entries: Vec<DirEntry>) -> rquickjs::Result<Array<'js>> {
-    let arr = Array::new(ctx.clone())?;
-    for (idx, entry) in entries.into_iter().enumerate() {
-        let obj = Object::new(ctx.clone())?;
-        obj.prop("name", data_property(entry.name.as_str()))?;
-        obj.prop("isFile", data_property(entry.is_file))?;
-        obj.prop("isDir", data_property(entry.is_dir))?;
-        obj.prop("size", data_property(entry.size as f64))?;
-        arr.set(idx, obj)?;
+fn dir_entries_to_js<'s>(
+    s: &mut v8::PinScope<'s, '_>,
+    entries: Vec<DirEntry>,
+) -> JsResult<v8::Local<'s, v8::Array>> {
+    let arr = v8::Array::new(s, 0);
+    for (idx, entry) in (0_u32..).zip(entries) {
+        let obj = v8::Object::new(s);
+        let is_file = v8::Boolean::new(s, entry.is_file);
+        let is_dir = v8::Boolean::new(s, entry.is_dir);
+        let size = v8::Number::new(s, entry.size as f64);
+        set_string_prop(s, obj, "name", &entry.name)?;
+        set_prop(s, obj, "isFile", is_file.into())?;
+        set_prop(s, obj, "isDir", is_dir.into())?;
+        set_prop(s, obj, "size", size.into())?;
+        set_array_index(s, arr, idx, obj.into())?;
     }
     Ok(arr)
 }
 
-fn grants_to_js<'js>(ctx: &Ctx<'js>, records: Vec<GrantInfo>) -> rquickjs::Result<Array<'js>> {
-    let arr = Array::new(ctx.clone())?;
-    for (idx, rec) in records.into_iter().enumerate() {
-        let obj = Object::new(ctx.clone())?;
-        obj.prop("token", data_property(rec.token.as_str()))?;
-        obj.prop("kind", data_property(rec.kind))?;
-        obj.prop("label", data_property(rec.label.as_str()))?;
-        obj.prop("mode", data_property(rec.mode.as_str()))?;
-        obj.prop("createdMs", data_property(rec.created_ms as f64))?;
-        arr.set(idx, obj)?;
+fn grants_to_js<'s>(
+    s: &mut v8::PinScope<'s, '_>,
+    records: Vec<GrantInfo>,
+) -> JsResult<v8::Local<'s, v8::Array>> {
+    let arr = v8::Array::new(s, 0);
+    for (idx, rec) in (0_u32..).zip(records) {
+        let obj = v8::Object::new(s);
+        set_string_prop(s, obj, "token", &rec.token)?;
+        set_string_prop(s, obj, "kind", rec.kind)?;
+        set_string_prop(s, obj, "label", &rec.label)?;
+        set_string_prop(s, obj, "mode", rec.mode.as_str())?;
+        let created = v8::Number::new(s, rec.created_ms as f64);
+        set_prop(s, obj, "createdMs", created.into())?;
+        set_array_index(s, arr, idx, obj.into())?;
     }
     Ok(arr)
 }
 
-fn watch_events_to_js<'js>(
-    ctx: &Ctx<'js>,
+fn watch_events_to_js<'s>(
+    s: &mut v8::PinScope<'s, '_>,
     events: Vec<WatchEvent>,
-) -> rquickjs::Result<Array<'js>> {
-    let arr = Array::new(ctx.clone())?;
-    for (idx, ev) in events.into_iter().enumerate() {
-        let obj = Object::new(ctx.clone())?;
-        obj.prop("path", data_property(ev.path.as_str()))?;
-        obj.prop("kind", data_property(ev.kind.as_str()))?;
-        arr.set(idx, obj)?;
+) -> JsResult<v8::Local<'s, v8::Array>> {
+    let arr = v8::Array::new(s, 0);
+    for (idx, ev) in (0_u32..).zip(events) {
+        let obj = v8::Object::new(s);
+        set_string_prop(s, obj, "path", &ev.path)?;
+        set_string_prop(s, obj, "kind", ev.kind.as_str())?;
+        set_array_index(s, arr, idx, obj.into())?;
     }
     Ok(arr)
 }

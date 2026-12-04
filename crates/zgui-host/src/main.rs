@@ -962,7 +962,7 @@ Usage: zgui-host [OPTIONS] [-- APP_ARGS...]
        zgui-host preview <COMMAND> [OPTIONS]
        zgui-host msg <APP_ID> [ARGS...]
        zgui-host inspect --socket <PATH> [--op snapshot|tree|profile] [--surface <NAME>]
-       zgui-host compile-bytecode --input <JS> --output <QJSB> [--module-name <NAME>]
+       zgui-host compile-bytecode --input <JS> --output <V8BC> [--module-name <NAME>] [--source-dir <DIR>]
        zgui-host preflight --bundle <DIR>
 
 Options:
@@ -976,14 +976,14 @@ Options:
   --headless                   Run offscreen without a Wayland display
   --scale <FACTOR>             Override initial headless surface scale factor (default 1.0, requires --headless)
   --extensions-overlay <PATH>  Load and watch a verified extensions overlay JSON manifest
-  --bytecode-cache-dir <DIR>   Persistent 0600 QuickJS bytecode cache directory (64 MiB LRU)
+  --bytecode-cache-dir <DIR>   Persistent 0600 V8 code cache directory (64 MiB LRU)
   --layer-config <FILE>        Mount primary surface as a Wayland layer-shell surface
   --width <PX>                 Override initial primary window width (logical px, default 1024)
   --height <PX>                Override initial primary window height (logical px, default 720)
   --title <TEXT>               Override initial primary window title
   --reduced-motion             Force reduced motion on for this session
-  --max-js-heap-bytes <N>      Override QuickJS heap memory limit in bytes (default from resourceProfile)
-  --max-js-stack-bytes <N>     Override QuickJS stack size limit in bytes (default from resourceProfile)
+  --max-js-heap-bytes <N>      Override V8 memory limit in bytes (default from resourceProfile)
+  --max-js-stack-bytes <N>     Override V8 stack size limit in bytes (default from resourceProfile)
   --bind-socket <NAME=PATH>    Bind a declared named Unix socket capability
   --bind-image-prefix <NAME>=<DIR>  Bind a declared image directory prefix (repeatable)
   --control-socket <PATH>      Override control channel Unix socket path
@@ -1010,10 +1010,10 @@ fn format_version(json_mode: bool) -> String {
             "hostApiVersion": package::HOST_API_VERSION,
             "schemaVersion": package::SCHEMA_VERSION,
             "platform": platform,
-            "engine": "QuickJS-NG",
-            "engineRevision": "6d46d07d",
+            "engine": "V8",
+            "engineVersion": js_runtime::v8::VERSION_STRING,
             "bytecodeFormat": js_runtime::BYTECODE_FORMAT,
-            "quickjsAbi": js_runtime::quickjs_abi_tag(),
+            "engineAbi": js_runtime::engine_abi_tag(),
             "styleProfile": "lightningcss-v1",
             "preflight": true,
         })
@@ -1050,9 +1050,7 @@ fn run_compile_bytecode(args: &[String]) -> Result<(), Box<dyn Error>> {
             }
             "--output" => {
                 idx += 1;
-                let value = args
-                    .get(idx)
-                    .ok_or("--output requires a .qjsb output path")?;
+                let value = args.get(idx).ok_or("--output requires a .v8bc output path")?;
                 output = Some(PathBuf::from(value));
             }
             "--module-name" => {
@@ -1076,7 +1074,7 @@ fn run_compile_bytecode(args: &[String]) -> Result<(), Box<dyn Error>> {
         idx += 1;
     }
     let input = input.ok_or("compile-bytecode requires --input <JS>")?;
-    let output = output.ok_or("compile-bytecode requires --output <QJSB>")?;
+    let output = output.ok_or("compile-bytecode requires --output <V8BC>")?;
     let name = module_name.unwrap_or_else(|| {
         input
             .file_name()
@@ -1092,7 +1090,7 @@ fn run_compile_bytecode(args: &[String]) -> Result<(), Box<dyn Error>> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = output.with_extension(format!("qjsb.{}.tmp", std::process::id()));
+    let tmp = output.with_extension(format!("v8bc.{}.tmp", std::process::id()));
     std::fs::write(&tmp, &bytecode)?;
     if let Err(err) = std::fs::rename(&tmp, &output) {
         let _ = std::fs::remove_file(&tmp);
@@ -1110,6 +1108,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "msg") {
         return control_cli::command(std::env::args_os().skip(2));
     }
+    let mode = match std::env::var("ZGUI_V8_SINGLE_THREADED").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("0") => js_runtime::V8PlatformMode::Protected,
+        Ok("1") => js_runtime::V8PlatformMode::SingleThreaded,
+        _ => return Err("ZGUI_V8_SINGLE_THREADED must be unset, 0, or 1".into()),
+    };
+    js_runtime::init_v8_platform(mode)?;
     match std::env::args_os()
         .nth(1)
         .as_deref()
@@ -1298,8 +1302,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .transpose()?
                     .ok_or("--max-js-heap-bytes requires a byte count")?
                     .parse()?;
-                if bytes == 0 {
-                    return Err("--max-js-heap-bytes must be positive".into());
+                if bytes < js_runtime::MIN_MEMORY_LIMIT_BYTES {
+                    return Err(format!(
+                        "--max-js-heap-bytes must be at least {} bytes",
+                        js_runtime::MIN_MEMORY_LIMIT_BYTES
+                    )
+                    .into());
                 }
                 max_js_heap_bytes = Some(bytes);
             }
@@ -1570,7 +1578,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         std::env::var("ZGUI_PLATFORM").unwrap_or_else(|_| "desktop-auto".into())
     };
     eprintln!(
-        "zgui=b985e192 rquickjs=73fcd606 QuickJS-NG=6d46d07d fontique=patched platform-selection={platform_label}",
+        "zgui=b985e192 v8={} fontique=patched platform-selection={platform_label}",
+        js_runtime::v8::VERSION_STRING,
     );
     let result = if headless {
         zgui_profile::latency::start_epoch();

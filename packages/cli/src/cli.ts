@@ -33,7 +33,7 @@ Commands:
 Application defaults to the current directory (counter at the repository root).
 Relative file and directory flags are resolved from the current working directory.
   build --watch          Watch packages without launching the app
-  build --bytecode       Compile entry, chunks, and workers to QuickJS bytecode (.qjsb)
+  build --bytecode       Compile entry, chunks, and workers to V8 code-cache containers (.v8bc)
   build --preflight      Require windowless package preflight by zgui-host
   typecheck [DIR] [--project FILE] [--include GLOB] [--types-only]
   --capabilities-file F   Merge capability declarations into build, dev, preview, or package
@@ -44,8 +44,8 @@ Relative file and directory flags are resolved from the current working director
   dev --width N          Override initial window width in logical pixels
   dev --height N         Override initial window height in logical pixels
   dev --title TEXT       Override initial window title
-  dev --max-js-heap-bytes N   Override the QuickJS heap memory limit in bytes
-  dev --max-js-stack-bytes N  Override the QuickJS stack size limit in bytes
+  dev --max-js-heap-bytes N   Override the V8 heap memory limit in bytes
+  dev --max-js-stack-bytes N  Override the V8 stack size limit in bytes
   dev --layer-config F   Use an upstream layer-shell configuration
   dev --pure-shell       Start without a primary window (requires shellSurfaces or sessionLock)
   dev --headless         Run offscreen without a Wayland display

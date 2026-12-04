@@ -313,7 +313,7 @@ try {
   });
   for (const rel of [
     "bin/zgui-host",
-    "bundle/app.qjsb",
+    "bundle/app.v8bc",
     "bundle/manifest.json",
     "demo-app",
     "demo-app.desktop",

@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
   "run": "run",
-  "artifactsDigest": "sha256:278c7e46c8effdf7b8d0339c47bb6a001ab4f0ea5b1d149d99bd63d0a5fecf8a",
+  "artifactsDigest": "sha256:5884fe9a82206ce074c36e4c3d10f47537fb202656af49ed9b97c963565baa19",
   "policyDigest": "sha256:618dc201dcc2cc976d3b0ff41d440eca02b71b68c79b01d10814734b044bbeb9",
   "review": {
     "by": "coding-assistant",
-    "at": "2026-12-01T11:22:35Z",
-    "summary": "Reseal counter baseline for v0.1.6 release (Issue #107 Web runtime globals/intervals/crypto, static-render WGSL effects, and lockstep 0.1.6 version bump). Verified initial.png (51a9fcdd04...) and after-increment.png (420d80053e...) are byte-for-byte identical to the previously reviewed captures.",
-    "buildId": "sha256:4f251e9da3c5590bec97ba29ffade3f49511005c7cb7a53a9b3ae5ee4f3ef3ec",
+    "at": "2026-12-04T10:42:00Z",
+    "summary": "Reseal counter baseline for V8 15.8.62.23-rusty runtime migration (exp/v8-runtime). Verified initial.png (51a9fcdd04...) and after-increment.png (420d80053e...) are byte-for-byte identical to the previously reviewed captures.",
+    "buildId": "sha256:5d78096ef8c9b00c95544b83e568958d4567f470bccb7ec70b549237a1718ada",
     "captures": [
       {
         "captureId": "initial",

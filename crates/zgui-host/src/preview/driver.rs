@@ -358,7 +358,6 @@ impl Driver {
             entry_timeout,
             bootstrap_timeout: step_budget,
             cleanup_timeout: defaults.cleanup_timeout.max(entry_timeout.min(Duration::from_millis(250))),
-            max_jobs_per_pump:profile.profile.limits.max_jobs_per_pump as usize,
             job_timeout:Duration::from_millis(profile.profile.limits.max_pump_wall_ms),
             ..defaults
         };
@@ -1134,11 +1133,14 @@ mod tests {
     fn finish_includes_peak_and_residual_heap_from_a_replaced_generation() {
         let _guard = lock_headless_driver();
         let profile = functional_profile(profile::Overrides {
-            width: Some(64), height: Some(64), max_js_heap_used_bytes: Some(2 * 1024 * 1024), ..profile::Overrides::default()
+            width: Some(64), height: Some(64), max_js_heap_used_bytes: Some(8 * 1024 * 1024), ..profile::Overrides::default()
         });
         let app = Fixture::new(r#"export const hostApiVersion = 1; export function mount() {
             setTimeout(() => { globalThis.retained = new Uint8Array(4 * 1024 * 1024); }, 10);
-            setTimeout(() => { globalThis.retained = new Uint8Array(1 * 1024 * 1024); }, 20);
+            setTimeout(() => {
+                globalThis.retained.buffer.transfer(0);
+                globalThis.retained = new Uint8Array(1 * 1024 * 1024);
+            }, 20);
             return () => {};
         }"#, "");
         let replacement = Fixture::new("export const hostApiVersion = 1; export function mount() { return () => {}; }", "");
@@ -1150,6 +1152,11 @@ mod tests {
         let (_, fault, telemetry) = driver.finish();
         assert!(fault.is_none(), "{fault:?}");
         let t = telemetry.unwrap();
-        assert!(t.js_heap_bytes >= 4 * 1024 * 1024 && (1024 * 1024..2 * 1024 * 1024).contains(&t.js_heap_post_dispose_bytes), "{t:?}");
+        assert!(
+            t.js_heap_bytes >= 4 * 1024 * 1024
+                && t.js_heap_post_dispose_bytes >= 1024 * 1024
+                && t.js_heap_post_dispose_bytes < t.js_heap_bytes,
+            "{t:?}"
+        );
     }
 }

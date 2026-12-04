@@ -89,8 +89,8 @@ export type Manifest = {
   hostApiVersion: 1;
   entry: string;
   sourceMap: string;
-  bytecodeFormat?: "qjs-bytecode-v1";
-  quickjsAbi?: string;
+  bytecodeFormat?: "v8-codecache-v1";
+  engineAbi?: string;
   chunks?: ChunkDeclaration[];
   workers?: WorkerDeclaration[];
   styles: string[];
@@ -117,10 +117,9 @@ export type BuildInfo = {
   lockfile: { path: "bun.lock"; digest: string };
   cargoLock: { path: "Cargo.lock"; digest: string };
   engine: {
-    name: "QuickJS-NG";
-    revision: string;
-    rquickjsVersion: string;
-    rquickjsRevision: string;
+    name: "V8";
+    rustyV8Version: string;
+    rustyV8Checksum: string;
   };
   conditions: string[];
   target: "es2022";
@@ -220,9 +219,9 @@ export interface NativeHostAbi {
   schemaVersion: number;
   platform: string;
   engine?: string | undefined;
-  engineRevision?: string | undefined;
+  engineVersion?: string | undefined;
   bytecodeFormat?: string | undefined;
-  quickjsAbi?: string | undefined;
+  engineAbi?: string | undefined;
   styleProfile?: string | undefined;
   preflight?: boolean | undefined;
 }

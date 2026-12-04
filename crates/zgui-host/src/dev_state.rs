@@ -11,10 +11,10 @@ use std::{
     rc::Rc,
 };
 
-use rquickjs::{
-    Ctx, Exception, Object, Value,
-    function::{Func, Opt},
-    object::Property,
+use js_runtime::{
+    JsResult, PendingException, new_closure,
+    v8::{self, Local, PinScope},
+    v8_helpers::{alloc_string, set_method, set_prop, throw_range_error, throw_type_error},
 };
 use sha2::{Digest, Sha256};
 
@@ -120,7 +120,7 @@ impl DevStateStore {
         self.total_bytes = 0;
     }
 
-    fn read(&self, key: &str, expected_version: Option<i64>) -> Option<String> {
+    fn read(&self, key: &str, expected_version: Option<i64>) -> Option<&str> {
         if !self.active {
             return None;
         }
@@ -130,7 +130,7 @@ impl DevStateStore {
         {
             return None;
         }
-        Some(entry.json.clone())
+        Some(&entry.json)
     }
 
     fn write(&mut self, key: String, json: String, version: i64) -> Result<(), &'static str> {
@@ -171,93 +171,101 @@ impl DevStateStore {
         }
     }
 
-    /// Install the frozen host-owned `__zguiDevState` object into QuickJS.
-    pub(crate) fn install(store: &Rc<RefCell<Self>>, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-        let obj = Object::new(ctx.clone())?;
+    /// Install the frozen host-owned `__zguiDevState` object.
+    pub(crate) fn install(store: &Rc<RefCell<Self>>, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+        let obj = v8::Object::new(s);
 
         let read_store = Rc::downgrade(store);
-        obj.prop(
-            "read",
-            Property::from(Func::from(
-                move |ctx: Ctx<'_>, key: String, expected_version: Opt<Value<'_>>| {
-                    if key.is_empty() || key.len() > MAX_DEV_STATE_KEY_BYTES {
-                        return Err(Exception::throw_range(
-                            &ctx,
-                            "dev state key must be a non-empty string within 128 bytes",
-                        ));
-                    }
-                    let version = match expected_version.0 {
-                        None => None,
-                        Some(v) if v.is_undefined() || v.is_null() => None,
-                        Some(v) => Some(parse_version(&ctx, v)?),
-                    };
-                    let Some(store) = read_store.upgrade() else {
-                        return Ok(None);
-                    };
-                    Ok(store.borrow().read(&key, version))
-                },
-            ))
-            .enumerable(),
-        )?;
+        let read = new_closure(s, move |s, args, mut rv| {
+            let result = (|| -> JsResult<_> {
+                let key = string_arg(s, args.get(0), "dev state key")?;
+                if key.length() == 0 || key.utf8_length(s) > MAX_DEV_STATE_KEY_BYTES {
+                    return Err(throw_range_error(
+                        s,
+                        "dev state key must be a non-empty string within 128 bytes",
+                    ));
+                }
+                let version = parse_version(s, args.get(1))?;
+                let Some(store) = read_store.upgrade() else {
+                    return Ok(None);
+                };
+                let key = key.to_rust_string_lossy(s);
+                let json = store.borrow().read(&key, version).map(str::to_owned);
+                json.as_deref().map(|json| alloc_string(s, json)).transpose()
+            })();
+            if let Ok(Some(json)) = result {
+                rv.set(json.into());
+            }
+        })?;
+        set_method(s, obj, "read", read)?;
 
         let write_store = Rc::downgrade(store);
-        obj.prop(
-            "write",
-            Property::from(Func::from(
-                move |ctx: Ctx<'_>, key: String, json: String, version: Opt<Value<'_>>| {
-                    let version = match version.0 {
-                        None => 1,
-                        Some(v) if v.is_undefined() || v.is_null() => 1,
-                        Some(v) => parse_version(&ctx, v)?,
-                    };
-                    let Some(store) = write_store.upgrade() else {
-                        return Ok(());
-                    };
-                    store
-                        .borrow_mut()
-                        .write(key, json, version)
-                        .map_err(|msg| Exception::throw_range(&ctx, msg))
-                },
-            ))
-            .enumerable(),
-        )?;
+        let write = new_closure(s, move |s, args, _| {
+            let _ = (|| -> JsResult<()> {
+                let key = string_arg(s, args.get(0), "dev state key")?;
+                let json = string_arg(s, args.get(1), "dev state JSON")?;
+                let version = parse_version(s, args.get(2))?.unwrap_or(1);
+                let Some(store) = write_store.upgrade() else {
+                    return Ok(());
+                };
+                if !store.borrow().active {
+                    return Ok(());
+                }
+                if key.length() == 0 || key.utf8_length(s) > MAX_DEV_STATE_KEY_BYTES {
+                    return Err(throw_range_error(s, "dev state key length out of bounds"));
+                }
+                if json.utf8_length(s) > MAX_DEV_STATE_VALUE_BYTES {
+                    return Err(throw_range_error(s, "dev state value exceeds maximum byte budget"));
+                }
+                let key = key.to_rust_string_lossy(s);
+                let json = json.to_rust_string_lossy(s);
+                let result = store.borrow_mut().write(key, json, version);
+                result.map_err(|msg| throw_range_error(s, msg))
+            })();
+        })?;
+        set_method(s, obj, "write", write)?;
 
         let remove_store = Rc::downgrade(store);
-        obj.prop(
-            "remove",
-            Property::from(Func::from(move |_ctx: Ctx<'_>, key: String| {
-                if let Some(store) = remove_store.upgrade() {
-                    store.borrow_mut().remove(&key);
-                }
-            }))
-            .enumerable(),
-        )?;
+        let remove = new_closure(s, move |s, args, _| {
+            if let Ok(key) = string_arg(s, args.get(0), "dev state key")
+                && key.utf8_length(s) <= MAX_DEV_STATE_KEY_BYTES
+                && let Some(store) = remove_store.upgrade()
+            {
+                let key = key.to_rust_string_lossy(s);
+                store.borrow_mut().remove(&key);
+            }
+        })?;
+        set_method(s, obj, "remove", remove)?;
 
-        // Freeze to prevent app code from mutating the host channel.
-        if let Ok(object_ctor) = ctx.globals().get::<_, Object<'_>>("Object")
-            && let Ok(freeze) = object_ctor.get::<_, rquickjs::Function<'_>>("freeze")
-        {
-            let _: Value<'_> = freeze.call((obj.clone(),))?;
+        match obj.set_integrity_level(s, v8::IntegrityLevel::Frozen) {
+            Some(true) => {}
+            Some(false) => return Err(throw_type_error(s, "cannot freeze dev state channel")),
+            None => return Err(PendingException),
         }
-        ctx.globals().set("__zguiDevState", obj)?;
-        Ok(())
+        let globals = s.get_current_context().global(s);
+        set_prop(s, globals, "__zguiDevState", obj.into())
     }
 }
 
-fn parse_version(ctx: &Ctx<'_>, value: Value<'_>) -> rquickjs::Result<i64> {
-    let Some(num) = value.as_number() else {
-        return Err(Exception::throw_type(
-            ctx,
-            "dev state version must be a safe integer",
-        ));
-    };
-    if !num.is_finite() || num.fract() != 0.0 || num.abs() > 9_007_199_254_740_991.0 {
-        return Err(Exception::throw_range(
-            ctx,
-            "dev state version must be a safe integer",
-        ));
+fn string_arg<'s>(
+    s: &mut PinScope<'s, '_>,
+    value: Local<'s, v8::Value>,
+    label: &str,
+) -> JsResult<Local<'s, v8::String>> {
+    Local::try_from(value).map_err(|_| throw_type_error(s, &format!("{label} must be a string")))
+}
+
+fn parse_version(s: &mut PinScope<'_, '_>, value: Local<'_, v8::Value>) -> JsResult<Option<i64>> {
+    if value.is_null_or_undefined() {
+        return Ok(None);
     }
-    Ok(num as i64)
+    let num = Local::<v8::Number>::try_from(value)
+        .map_err(|_| throw_type_error(s, "dev state version must be a safe integer"))?
+        .value();
+    if !num.is_finite() || num.fract() != 0.0 || num.abs() > 9_007_199_254_740_991.0 {
+        return Err(throw_range_error(s, "dev state version must be a safe integer"));
+    }
+    Ok(Some(num as i64))
 }
 
 fn check_json_depth(value: &serde_json::Value, remaining: usize) -> bool {
@@ -292,12 +300,40 @@ mod tests {
 
         // Matching scope hydrates matching version, ignores mismatched version.
         let matched = DevStateStore::new(Some(snap.clone()), &s1);
-        assert_eq!(matched.read("count", Some(2)).as_deref(), Some("42"));
+        assert_eq!(matched.read("count", Some(2)), Some("42"));
         assert_eq!(matched.read("count", Some(3)), None);
 
         // Mismatched capability digest forces clean cold start.
         let cold = DevStateStore::new(Some(snap), &s2);
         assert_eq!(cold.read("count", Some(2)), None);
+    }
+
+    #[test]
+    fn js_channel_preserves_snapshot_visibility_attributes_and_error_types() {
+        let scope = scope("dev-app", "sha256:dev");
+        let mut previous = DevStateStore::new(None, &scope);
+        previous.write("count".into(), "42".into(), 2).unwrap();
+        let store = Rc::new(RefCell::new(DevStateStore::new(previous.snapshot(scope.clone()), &scope)));
+        let mut runtime = js_runtime::JsRuntime::new(Default::default()).unwrap();
+        runtime.with_context(|s| DevStateStore::install(&store, s)).unwrap();
+        let checks = runtime.evaluate_script(r#"
+            const state = __zguiDevState;
+            const descriptor = Object.getOwnPropertyDescriptor(state, "read");
+            function errorName(callback) {
+                try { callback(); return "none"; } catch (error) { return error.name; }
+            }
+            state.write("count", "43", 2);
+            JSON.stringify([
+                Object.isFrozen(state), descriptor.enumerable, descriptor.writable, descriptor.configurable,
+                state.read("count", 2), typeof state.read("count", 1),
+                errorName(() => state.read("count", "2")),
+                errorName(() => state.read("count", 1.5)),
+                errorName(() => state.read("ä".repeat(65))),
+                errorName(() => state.write("json", "{invalid"))
+            ]);
+        "#).unwrap();
+        assert_eq!(checks, r#"[true,true,false,false,"42","undefined","TypeError","RangeError","RangeError","RangeError"]"#);
+        assert_eq!(store.borrow().snapshot(scope).unwrap().entries["count"].json, "43");
     }
 
     #[test]

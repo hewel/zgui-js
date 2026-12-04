@@ -15,7 +15,6 @@ ui-bridge.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-rquickjs.workspace = true
 sourcemap.workspace = true
 host-services.workspace = true
 zgui-static-core = { path = "../zgui-static-core", features = ["capture"] }

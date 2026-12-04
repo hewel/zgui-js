@@ -339,7 +339,7 @@ test(
 );
 
 test(
-  "CSS-only live reload hot-swaps Stylo stylesheets without restarting QuickJS or losing local signals",
+  "CSS-only live reload hot-swaps Stylo stylesheets without restarting V8 or losing local signals",
   { timeout: 60000 },
   async t => {
     const dir = await withTemp(t, "preview-css-live-reload-");
@@ -692,7 +692,7 @@ test(
 );
 
 test(
-  "bytecode built with --host-root executes entry, lazy chunk, and worker and rejects tampered .qjsb",
+  "bytecode built with --host-root executes entry, lazy chunk, and worker and rejects tampered .v8bc",
   { timeout: 60000 },
   async t => {
     const dir = await withTemp(t, "preview-bytecode-");
@@ -737,15 +737,22 @@ test(
     );
     const dist = path.join(appDir, "dist");
     const manifest = JSON.parse(await readFile(path.join(dist, "manifest.json"), "utf8"));
-    assert.equal(manifest.entry, "app.qjsb");
-    assert.equal(manifest.bytecodeFormat, "qjs-bytecode-v1");
-    assert.match(manifest.quickjsAbi ?? "", /^qjs-ng-/);
+    assert.equal(manifest.entry, "app.v8bc");
+    assert.equal(manifest.bytecodeFormat, "v8-codecache-v1");
+    assert.match(manifest.engineAbi ?? "", /^v8-codecache-v1:/);
     assert.equal(Object.hasOwn(manifest.artifactDigests, "app.mjs"), false);
-    assert.equal(Object.hasOwn(manifest.artifactDigests, "app.qjsb"), true);
-    assert.ok(
-      (manifest.chunks ?? []).length >= 1 && manifest.chunks.every(c => c.path.endsWith(".qjsb")),
-    );
-    assert.ok((manifest.workers ?? []).every(w => w.path.endsWith(".qjsb")));
+    assert.equal(Object.hasOwn(manifest.artifactDigests, "app.v8bc"), true);
+    assert.ok(manifest.chunks.length >= 1);
+    assert.equal(manifest.workers.length, 1);
+    for (const module of [
+      { path: manifest.entry, sourceMap: manifest.sourceMap },
+      ...manifest.chunks,
+      ...manifest.workers,
+    ]) {
+      assert.ok(module.path.endsWith(".v8bc"));
+      assert.equal(module.sourceMap, module.path.replace(/\.v8bc$/, ".mjs.map"));
+      assert.ok(Object.hasOwn(manifest.artifactDigests, module.sourceMap));
+    }
 
     const { out } = await runScenario({
       projectDir: dir,
@@ -761,9 +768,10 @@ test(
     });
 
     const realDist = await realpath(dist);
-    const bcBytes = Buffer.from(await readFile(path.join(realDist, "app.qjsb")));
+    const bcPath = path.join(realDist, manifest.entry);
+    const bcBytes = await readFile(bcPath);
     bcBytes[0] ^= 0xff;
-    await writeFile(path.join(realDist, "app.qjsb"), bcBytes);
+    await writeFile(bcPath, bcBytes);
 
     const tampered = await runScenario({
       projectDir: dir,
@@ -817,8 +825,8 @@ test(
     assert.match(bcDiag, /bytecode-mapped-crash/);
     assert.match(bcDiag, /app\/src\/main\.tsx:7:/);
 
-    // 2. QuickJS remap_diagnostic recovers exact line/col for compiled JSX getter throw (line 6:11 & 7:17).
-    const js = await buildApp(path.join(dir, "app"), "qjs-map", {
+    // 2. V8 diagnostics recover the exact line/col for a compiled JSX getter throw.
+    const js = await buildApp(path.join(dir, "app"), "v8-map", {
       include: ["src"],
       main: [
         'import { renderApp } from "@hewel/zgui";',
@@ -827,7 +835,7 @@ test(
         "function App() {",
         "  return (",
         "    <text>{(() => {",
-        '      throw new Error("qjs-jsx-getter-boom");',
+        '      throw new Error("jsx-getter-boom");',
         "    })()}</text>",
         "  );",
         "}",
@@ -853,11 +861,12 @@ test(
     assert.equal(jsRun.result.teardown?.clean, true, JSON.stringify(jsRun.result.teardown));
 
     const entry = (await readJsonLines(path.join(jsRun.out, "diagnostics.jsonl"))).find(
-      item => item.diagnostic?.message === "qjs-jsx-getter-boom",
+      item => item.diagnostic?.message === "jsx-getter-boom",
     );
     assert.ok(entry, "expected remapped exception diagnostic in diagnostics.jsonl");
     assert.equal(entry.diagnostic.mappingApplied, true);
-    assert.match(entry.diagnostic.mappedStack, /app\/src\/main\.tsx:7:17\b/);
+    // V8 reports the start of the `new Error(...)` expression.
+    assert.match(entry.diagnostic.mappedStack, /app\/src\/main\.tsx:7:13\b/);
     assert.match(entry.diagnostic.mappedStack, /App \(app\/src\/main\.tsx:6:11\)/);
     assert.ok(!entry.diagnostic.mappedStack.includes(dir));
     assert.ok(!entry.diagnostic.mappedStack.includes(workspaceRoot));

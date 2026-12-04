@@ -50,6 +50,7 @@ export async function buildAndPreview(directory: string, signal: AbortSignal) {
   };
   const publication: PublishedApplication = await buildApplication(selection.app, build);
   const manifest: Manifest = publication.manifest;
+  const bytecodeFormat: "v8-codecache-v1" | undefined = manifest.bytecodeFormat;
   const fonts: FontDeclaration[] = manifest.fonts;
   const watch: WatchApplicationOptions = {
     ...build,
@@ -76,10 +77,17 @@ export async function buildAndPreview(directory: string, signal: AbortSignal) {
     await devApplication(selection.app, dev),
     await previewApplication(selection.app, preview),
   ];
-  return { abi, fonts, packaged, statuses, syncedCssModules };
+  return { abi, bytecodeFormat, fonts, packaged, statuses, syncedCssModules };
 }
 
-export type BuildProvenance = Pick<BuildInfo, "lockfile" | "cargoLock">;
+export type BuildProvenance = Pick<BuildInfo, "lockfile" | "cargoLock"> & {
+  engine: Pick<BuildInfo["engine"], "name" | "rustyV8Version" | "rustyV8Checksum">;
+};
+export type BytecodeManifest = Pick<Manifest, "bytecodeFormat" | "engineAbi">;
+export type HostEngine = Pick<
+  NativeHostAbi,
+  "engine" | "engineVersion" | "bytecodeFormat" | "engineAbi"
+>;
 
 // Lifecycle and compiler injection points are not consumer API.
 export function checkPrivateParameters() {

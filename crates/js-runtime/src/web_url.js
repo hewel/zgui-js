@@ -4,9 +4,12 @@ Object(
     canParseUrl,
     getUrl,
     setUrl,
+    nativeRevision,
+    nativeQueryPairs,
     parseParams,
     serializeParams,
     component,
+    maxPairs,
   ) {
     const wellFormed = Function.call.bind(String.prototype.toWellFormed);
     const usv = value => wellFormed(`${value}`);
@@ -16,9 +19,12 @@ Object(
       if (actual < required) throw new TypeError(`Expected at least ${required} argument(s)`);
     };
     const readQuery = value => parseParams(value.startsWith("?") ? value.slice(1) : value);
+    const checkRoom = count => {
+      if (count >= maxPairs) throw new RangeError("too many URLSearchParams pairs");
+    };
+    const defineProperty = Object.defineProperty;
     const nativeUrl = Symbol();
     let pairsOf;
-    let replaceParams;
     let bindParams;
 
     class SearchParamsIterator {
@@ -54,19 +60,25 @@ Object(
 
     class URLSearchParams {
       #pairs;
-      #update;
+      #url;
+      #revision;
 
       static {
-        pairsOf = params => params.#pairs;
-        replaceParams = (params, query) => {
-          params.#pairs = readQuery(query);
+        pairsOf = params => {
+          params.#sync();
+          return params.#pairs;
         };
-        bindParams = (params, update) => {
-          params.#update = update;
+        bindParams = (params, url) => {
+          params.#url = url;
+          params.#sync();
         };
       }
 
       constructor(init = "") {
+        if (init === "") {
+          this.#pairs = [];
+          return;
+        }
         if (!objectLike(init)) {
           this.#pairs = readQuery(usv(init));
           return;
@@ -75,6 +87,7 @@ Object(
         const iterator = init[Symbol.iterator];
         if (iterator != null) {
           for (const entry of { [Symbol.iterator]: () => Reflect.apply(iterator, init, []) }) {
+            checkRoom(this.#pairs.length);
             if (!objectLike(entry)) throw new TypeError("Expected an iterable pair");
             const pairIterator = entry[Symbol.iterator];
             if (typeof pairIterator !== "function")
@@ -89,8 +102,10 @@ Object(
         } else {
           // USVString conversion can collapse distinct keys with lone surrogates.
           const record = new Map();
+          let count = 0;
           for (const key of Reflect.ownKeys(init)) {
             if (Object.getOwnPropertyDescriptor(init, key)?.enumerable) {
+              checkRoom(count++);
               record.set(usv(key), usv(init[key]));
             }
           }
@@ -98,33 +113,58 @@ Object(
         }
       }
 
+      #sync() {
+        if (!this.#url) return;
+        const revision = nativeRevision(this.#url);
+        if (revision !== this.#revision) {
+          this.#pairs = nativeQueryPairs(this.#url);
+          this.#revision = revision;
+        }
+      }
+
       get size() {
+        this.#sync();
         return this.#pairs.length;
       }
       append(name, value) {
         requireArgs(arguments.length, 2);
         const pair = [usv(name), usv(value)];
-        this.#pairs.push(pair);
-        this.#changed();
+        this.#sync();
+        const index = this.#pairs.length;
+        checkRoom(index);
+        const revision =
+          this.#url && setUrl(this.#url, component.search, serializeParams(this.#pairs, pair));
+        defineProperty(this.#pairs, index, {
+          __proto__: null,
+          value: pair,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+        this.#revision = revision;
       }
       delete(name) {
         requireArgs(arguments.length, 1);
         name = usv(name);
         let value = arguments[1];
         if (value !== undefined) value = usv(value);
-        this.#pairs = this.#pairs.filter(
-          pair => pair[0] !== name || (value !== undefined && pair[1] !== value),
+        this.#sync();
+        this.#commit(
+          this.#pairs.filter(
+            pair => pair[0] !== name || (value !== undefined && pair[1] !== value),
+          ),
         );
-        this.#changed();
       }
       get(name) {
         requireArgs(arguments.length, 1);
         name = usv(name);
+        this.#sync();
         return this.#pairs.find(pair => pair[0] === name)?.[1] ?? null;
       }
       getAll(name) {
         requireArgs(arguments.length, 1);
         name = usv(name);
+        this.#sync();
         return this.#pairs.filter(pair => pair[0] === name).map(pair => pair[1]);
       }
       has(name) {
@@ -132,6 +172,7 @@ Object(
         name = usv(name);
         let value = arguments[1];
         if (value !== undefined) value = usv(value);
+        this.#sync();
         return this.#pairs.some(
           pair => pair[0] === name && (value === undefined || pair[1] === value),
         );
@@ -140,25 +181,38 @@ Object(
         requireArgs(arguments.length, 2);
         name = usv(name);
         value = usv(value);
+        this.#sync();
+        if (this.#pairs.length === maxPairs && !this.#pairs.some(pair => pair[0] === name)) {
+          checkRoom(this.#pairs.length);
+        }
+        const pairs = [];
         let found = false;
-        this.#pairs = this.#pairs.filter(pair => {
-          if (pair[0] !== name) return true;
-          if (found) return false;
-          found = true;
-          pair[1] = value;
-          return true;
-        });
-        if (!found) this.#pairs.push([name, value]);
-        this.#changed();
+        for (const pair of this.#pairs) {
+          if (pair[0] !== name) pairs.push(pair);
+          else if (!found) {
+            pairs.push([name, value]);
+            found = true;
+          }
+        }
+        if (!found) pairs.push([name, value]);
+        this.#commit(pairs);
       }
       sort() {
-        this.#pairs.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-        this.#changed();
+        this.#sync();
+        const pairs = this.#pairs;
+        // Sorting mutates in place; an interrupted sort must reload from the URL.
+        if (this.#url) this.#revision = undefined;
+        pairs.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+        this.#commit(pairs);
       }
-      #changed() {
-        if (this.#update) this.#update(serializeParams(this.#pairs));
+      #commit(pairs) {
+        const revision = this.#url && setUrl(this.#url, component.search, serializeParams(pairs));
+        // Publish the cache only after the native commit, with its revision last.
+        this.#pairs = pairs;
+        this.#revision = revision;
       }
       #iterator(kind) {
+        this.#sync();
         return new SearchParamsIterator(this, kind);
       }
       entries() {
@@ -174,12 +228,15 @@ Object(
         if (!(#pairs in this)) throw new TypeError("Invalid URLSearchParams receiver");
         if (typeof callback !== "function") throw new TypeError("Expected a callback");
         const thisArg = arguments[1];
-        for (let i = 0; i < this.#pairs.length; i++) {
+        for (let i = 0; ; i++) {
+          this.#sync();
+          if (i >= this.#pairs.length) break;
           const [name, value] = this.#pairs[i];
           Reflect.apply(callback, thisArg, [value, name, this]);
         }
       }
       toString() {
+        this.#sync();
         return serializeParams(this.#pairs);
       }
     }
@@ -212,7 +269,7 @@ Object(
         return getUrl(this.#url, component.href);
       }
       set href(value) {
-        this.#setQueryComponent(component.href, value);
+        setUrl(this.#url, component.href, usv(value));
       }
       get origin() {
         return getUrl(this.#url, component.origin);
@@ -263,7 +320,7 @@ Object(
         return getUrl(this.#url, component.search);
       }
       set search(value) {
-        this.#setQueryComponent(component.search, value);
+        setUrl(this.#url, component.search, usv(value));
       }
       get hash() {
         return getUrl(this.#url, component.hash);
@@ -271,16 +328,11 @@ Object(
       set hash(value) {
         setUrl(this.#url, component.hash, usv(value));
       }
-      #setQueryComponent(key, value) {
-        const url = this.#url;
-        setUrl(url, key, usv(value));
-        if (this.#params) replaceParams(this.#params, getUrl(url, component.search));
-      }
       get searchParams() {
         if (!this.#params) {
-          const url = this.#url;
-          this.#params = new URLSearchParams(getUrl(url, component.search));
-          bindParams(this.#params, query => setUrl(url, component.search, query));
+          const params = new URLSearchParams();
+          bindParams(params, this.#url);
+          this.#params = params;
         }
         return this.#params;
       }

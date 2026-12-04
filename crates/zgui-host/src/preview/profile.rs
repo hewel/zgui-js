@@ -132,7 +132,8 @@ pub(crate) struct Limits {
     pub max_run_wall_ms: u64,
     pub max_step_wall_ms: u64,
     pub max_js_entry_wall_ms: u64,
-    pub max_jobs_per_pump: u32,
+    #[serde(default, deserialize_with = "present_u32", skip_serializing_if = "Option::is_none")]
+    pub max_jobs_per_pump: Option<u32>,
     pub max_pump_wall_ms: u64,
     pub max_settle_turns: u32,
     pub max_frames_per_step: u32,
@@ -149,6 +150,10 @@ pub(crate) struct Limits {
 }
 
 // Omission uses serde's default; a field that's present must be an integer.
+fn present_u32<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<u32>, D::Error> {
+    u32::deserialize(d).map(Some)
+}
+
 fn present_integer<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<usize>, D::Error> {
     usize::deserialize(d).map(Some)
 }
@@ -294,14 +299,21 @@ fn validate(profile: &Profile) -> Result<(u32, u32)> {
     in_range(limits.max_run_wall_ms, 1, 300_000, "limits.maxRunWallMs")?;
     in_range(limits.max_step_wall_ms, 1, 60_000, "limits.maxStepWallMs")?;
     in_range(limits.max_js_entry_wall_ms, 1, 1_000, "limits.maxJsEntryWallMs")?;
-    in_range(u64::from(limits.max_jobs_per_pump), 1, 100_000, "limits.maxJobsPerPump")?;
+    if let Some(jobs) = limits.max_jobs_per_pump {
+        in_range(u64::from(jobs), 1, 100_000, "limits.maxJobsPerPump")?;
+    }
     in_range(limits.max_pump_wall_ms, 1, 1_000, "limits.maxPumpWallMs")?;
     in_range(u64::from(limits.max_settle_turns), 1, 10_000, "limits.maxSettleTurns")?;
     in_range(u64::from(limits.max_frames_per_step), 1, 10_000, "limits.maxFramesPerStep")?;
     in_range(limits.max_virtual_duration_ms, 0, 3_600_000, "limits.maxVirtualDurationMs")?;
     in_range(limits.max_output_bytes, 1, 1_073_741_824, "limits.maxOutputBytes")?;
     if let Some(heap_bytes) = limits.max_js_heap_bytes {
-        in_range(heap_bytes as u64, 262_144, 1_073_741_824, "limits.maxJsHeapBytes")?;
+        in_range(
+            heap_bytes as u64,
+            js_runtime::MIN_MEMORY_LIMIT_BYTES as u64,
+            1_073_741_824,
+            "limits.maxJsHeapBytes",
+        )?;
     }
     if let Some(stack_bytes) = limits.max_js_stack_bytes {
         in_range(stack_bytes as u64, 32_768, 16_777_216, "limits.maxJsStackBytes")?;
@@ -483,6 +495,27 @@ mod tests {
         surface.width += 1;
         assert!(dimensions(&surface).is_err());
         assert!(dimensions(&Surface { scale: f64::NAN, ..surface }).is_err());
+    }
+
+    #[test]
+    fn legacy_job_limit_is_optional_and_heap_reservation_uses_v8_floor() {
+        let mut json = serde_json::to_value(default_profile()).unwrap();
+        for (value, valid) in [(0, false), (1, true), (1_000, true), (100_000, true), (100_001, false)] {
+            json["limits"]["maxJobsPerPump"] = serde_json::json!(value);
+            let profile = serde_json::from_value::<Profile>(json.clone()).unwrap();
+            assert_eq!(validate(&profile).is_ok(), valid, "maxJobsPerPump: {value}");
+        }
+        json["limits"]["maxJobsPerPump"] = Value::Null;
+        assert!(serde_json::from_value::<Profile>(json.clone()).is_err());
+        json["limits"].as_object_mut().unwrap().remove("maxJobsPerPump");
+        let mut profile = serde_json::from_value::<Profile>(json).unwrap();
+        validate(&profile).unwrap();
+        let resolved = serde_json::to_value(&profile).unwrap();
+        assert!(resolved["limits"].get("maxJobsPerPump").is_none());
+        profile.limits.max_js_heap_bytes = Some(js_runtime::MIN_MEMORY_LIMIT_BYTES - 1);
+        assert!(validate(&profile).is_err());
+        profile.limits.max_js_heap_bytes = Some(js_runtime::MIN_MEMORY_LIMIT_BYTES);
+        validate(&profile).unwrap();
     }
 
     #[test]

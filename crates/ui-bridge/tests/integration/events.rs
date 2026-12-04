@@ -35,7 +35,16 @@ fn fire_event(
     phase: Phase,
     payload: &Payload,
 ) -> (DefaultAction, Propagation) {
-    fire_event_full(fx, node, target, kind, phase, Modifiers::NONE, Timestamp::ORIGIN, payload)
+    fire_event_full(
+        fx,
+        node,
+        target,
+        kind,
+        phase,
+        Modifiers::NONE,
+        Timestamp::ORIGIN,
+        payload,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -72,11 +81,22 @@ fn listener_replacement_clearing_capture_and_disposal_manage_native_handlers() {
     let payload = Payload::Pointer(PointerEvent::mouse(Point::new(CssPx(1.0), CssPx(2.0))));
     let control = EventControl::new();
     let mut sink = DiscardCommands;
-    let mut event = EventCx::new(EventKind::Click, h.mount, h.mount, Phase::Target, Modifiers::NONE, Timestamp::ORIGIN, &payload, &control, &mut sink);
+    let mut event = EventCx::new(
+        EventKind::Click,
+        h.mount,
+        h.mount,
+        Phase::Target,
+        Modifiers::NONE,
+        Timestamp::ORIGIN,
+        &payload,
+        &control,
+        &mut sink,
+    );
     first_handler(&mut event);
     assert_eq!(h.eval("calls.join(',')"), "first");
 
-    h.script(r#"
+    h.script(
+        r#"
         __zgui.setProperty(root, 'onClick', () => calls.push('second'));
         for (const bad of [{ handleEvent() {} }, [() => {}, { once: true }], true, 42]) {
             let ok = false; try { __zgui.setProperty(root, 'onClick', bad); } catch { ok = true; }
@@ -87,14 +107,25 @@ fn listener_replacement_clearing_capture_and_disposal_manage_native_handlers() {
             if (!ok) throw Error('invalid event name accepted: ' + name);
         }
         'replaced'
-    "#);
-    assert_eq!((h.bridge.callback_count(), h.backend.handler_count()), (1, 1));
+    "#,
+    );
+    assert_eq!(
+        (h.bridge.callback_count(), h.backend.handler_count()),
+        (1, 1)
+    );
     assert!(h.backend.handler(first_reg.id).is_none());
 
     // Detached handler stays silent; replacement fires.
     first_handler(&mut event);
     assert_eq!(h.eval("calls.join(',')"), "first");
-    fire_event(&h, h.mount, h.mount, EventKind::Click, Phase::Target, &payload);
+    fire_event(
+        &h,
+        h.mount,
+        h.mount,
+        EventKind::Click,
+        Phase::Target,
+        &payload,
+    );
     assert_eq!(h.eval("calls.join(',')"), "first,second");
 
     // Capture registration across event families, node removal cleanup, and bridge disposal.
@@ -114,11 +145,20 @@ fn listener_replacement_clearing_capture_and_disposal_manage_native_handlers() {
         globalThis.box = box;
         'registered'
     "#);
-    assert_eq!((h.backend.handler_count(), h.bridge.callback_count()), (23, 23));
+    assert_eq!(
+        (h.backend.handler_count(), h.bridge.callback_count()),
+        (23, 23)
+    );
     h.script("__zgui.removeNode(root, box); 'removed'");
-    assert_eq!((h.backend.handler_count(), h.bridge.callback_count()), (22, 22));
+    assert_eq!(
+        (h.backend.handler_count(), h.bridge.callback_count()),
+        (22, 22)
+    );
     h.bridge.dispose();
-    assert_eq!((h.backend.handler_count(), h.bridge.callback_count()), (0, 0));
+    assert_eq!(
+        (h.backend.handler_count(), h.bridge.callback_count()),
+        (0, 0)
+    );
     assert!(registrations(&h.backend, h.mount).is_empty());
 }
 
@@ -169,15 +209,29 @@ fn event_payload_snapshots_preserve_native_fields_and_expire_authority() {
     let pointer_payload = Payload::Pointer(pointer);
     let samples = [pointer.sample(Timestamp::from_origin(Duration::from_millis(10)))];
     {
-        let reg = registrations(&h.backend, target).into_iter().find(|r| r.kind == EventKind::PointerDown).unwrap();
+        let reg = registrations(&h.backend, target)
+            .into_iter()
+            .find(|r| r.kind == EventKind::PointerDown)
+            .unwrap();
         let control = EventControl::new();
         let mut sink = DiscardCommands;
         let mut cx = EventCx::<zgui::view::events::AnyEvent>::new(
-            EventKind::PointerDown, target, target, Phase::Capture, Modifiers::CONTROL | Modifiers::SHIFT,
-            Timestamp::from_origin(Duration::from_micros(12_500)), &pointer_payload, &control, &mut sink,
-        ).with_samples(&samples);
+            EventKind::PointerDown,
+            target,
+            target,
+            Phase::Capture,
+            Modifiers::CONTROL | Modifiers::SHIFT,
+            Timestamp::from_origin(Duration::from_micros(12_500)),
+            &pointer_payload,
+            &control,
+            &mut sink,
+        )
+        .with_samples(&samples);
         h.backend.handler(reg.id).unwrap()(&mut cx);
-        assert_eq!((control.default_action(), control.propagation()), (DefaultAction::Prevented, Propagation::StopImmediate));
+        assert_eq!(
+            (control.default_action(), control.propagation()),
+            (DefaultAction::Prevented, Propagation::StopImmediate)
+        );
     }
 
     // Wheel, pinch, pointer boundaries, key/value/focus, animation/transition table.
@@ -190,45 +244,223 @@ fn event_payload_snapshots_preserve_native_fields_and_expire_authority() {
     let mouse = Payload::Pointer(PointerEvent::mouse(Point::new(CssPx(12.5), CssPx(4.0))));
 
     let spec = |node, kind, phase, modifiers, timestamp, payload, expected| EventSpec {
-        node, kind, phase, modifiers, timestamp, payload, expected,
+        node,
+        kind,
+        phase,
+        modifiers,
+        timestamp,
+        payload,
+        expected,
     };
     let cases = [
-        spec(h.mount, EventKind::Wheel, Phase::Capture, Modifiers::SHIFT | Modifiers::ALT, Timestamp::ORIGIN,
-            Payload::Wheel(WheelEvent { id: PointerId::new(u64::MAX), kind: PointerKind::Touch, position: Point::new(CssPx(12.5), CssPx(-4.0)), delta: ScrollDelta::Pixels(Size::new(CssPx(-2.5), CssPx(30.0))), phase: ScrollPhase::Moved }),
-            (DefaultAction::Prevented, Propagation::Stop)),
-        spec(target, EventKind::Wheel, Phase::Target, Modifiers::NONE, Timestamp::ORIGIN,
-            Payload::Wheel(WheelEvent { id: PointerId::new(1), kind: PointerKind::Mouse, position: Point::new(CssPx(1.0), CssPx(2.0)), delta: ScrollDelta::Lines { x: 1.5, y: -3.0 }, phase: ScrollPhase::Discrete }),
-            (DefaultAction::Allowed, Propagation::StopImmediate)),
-        spec(h.mount, EventKind::Pinch, Phase::Capture, Modifiers::NONE, Timestamp::ORIGIN,
-            Payload::Pinch(PinchEvent { phase: PinchPhase::Begin, position: Point::new(CssPx(210.5), CssPx(140.25)), scale: 1.0 }),
-            (DefaultAction::Allowed, Propagation::Continue)),
-        spec(h.mount, EventKind::Pinch, Phase::Capture, Modifiers::NONE, Timestamp::ORIGIN,
-            Payload::Pinch(PinchEvent { phase: PinchPhase::Update, position: Point::new(CssPx(210.5), CssPx(140.25)), scale: 1.35 }),
-            (DefaultAction::Prevented, Propagation::Continue)),
-        spec(target, EventKind::Pinch, Phase::Target, Modifiers::NONE, Timestamp::ORIGIN,
-            Payload::Pinch(PinchEvent { phase: PinchPhase::End, position: Point::new(CssPx(210.5), CssPx(140.25)), scale: 1.35 }),
-            (DefaultAction::Allowed, Propagation::Continue)),
-        spec(h.mount, EventKind::PointerEnter, Phase::Target, Modifiers::NONE, Timestamp::ORIGIN, mouse.clone(), (DefaultAction::Allowed, Propagation::Continue)),
-        spec(h.mount, EventKind::PointerLeave, Phase::Target, Modifiers::NONE, Timestamp::ORIGIN, mouse.clone(), (DefaultAction::Allowed, Propagation::Continue)),
-        spec(h.mount, EventKind::ContextMenu, Phase::Target, Modifiers::NONE, Timestamp::ORIGIN, mouse, (DefaultAction::Prevented, Propagation::Continue)),
-        spec(h.mount, EventKind::KeyDown, Phase::Bubble, Modifiers::NONE, Timestamp::ORIGIN, Payload::Key(numpad_enter), (DefaultAction::Allowed, Propagation::Continue)),
-        spec(h.mount, EventKind::KeyUp, Phase::Bubble, Modifiers::NONE, Timestamp::ORIGIN, Payload::Key(dead_key), (DefaultAction::Allowed, Propagation::Continue)),
-        spec(h.mount, EventKind::Input, Phase::Bubble, Modifiers::NONE, Timestamp::ORIGIN, Payload::Value(ValueEvent { value: "é🙂".into(), selection: 2..6, kind: ValueChange::Input }), (DefaultAction::Allowed, Propagation::Continue)),
-        spec(h.mount, EventKind::Change, Phase::Bubble, Modifiers::NONE, Timestamp::ORIGIN, Payload::Value(ValueEvent::new("done", ValueChange::Committed)), (DefaultAction::Allowed, Propagation::Continue)),
-        spec(h.mount, EventKind::FocusIn, Phase::Bubble, Modifiers::NONE, Timestamp::ORIGIN, Payload::Focus(FocusEvent::new(FocusCause::Keyboard)), (DefaultAction::Allowed, Propagation::Continue)),
-        spec(h.mount, EventKind::FocusOut, Phase::Bubble, Modifiers::NONE, Timestamp::ORIGIN, Payload::Focus(FocusEvent::new(FocusCause::Window)), (DefaultAction::Allowed, Propagation::Continue)),
-        spec(h.mount, EventKind::AnimationEnd, Phase::Target, Modifiers::NONE, Timestamp::from_origin(Duration::from_millis(7)),
-            Payload::Animation(AnimationEvent { name: Ident::new("fade"), elapsed: Duration::from_millis(125), phase: AnimationPhase::Ended, pseudo: Some(Pseudo::Before) }),
-            (DefaultAction::Prevented, Propagation::Continue)),
-        spec(h.mount, EventKind::TransitionCancel, Phase::Bubble, Modifiers::NONE, Timestamp::ORIGIN,
-            Payload::Transition(TransitionEvent { property: Ident::new("opacity"), elapsed: Duration::from_millis(250), phase: TransitionPhase::Cancelled, pseudo: None }),
-            (DefaultAction::Allowed, Propagation::Continue)),
-        spec(h.mount, EventKind::AnimationStart, Phase::Bubble, Modifiers::NONE, Timestamp::ORIGIN,
-            Payload::Animation(AnimationEvent { name: Ident::new("pulse"), elapsed: Duration::ZERO, phase: AnimationPhase::Started, pseudo: Some(Pseudo::After) }),
-            (DefaultAction::Allowed, Propagation::Continue)),
+        spec(
+            h.mount,
+            EventKind::Wheel,
+            Phase::Capture,
+            Modifiers::SHIFT | Modifiers::ALT,
+            Timestamp::ORIGIN,
+            Payload::Wheel(WheelEvent {
+                id: PointerId::new(u64::MAX),
+                kind: PointerKind::Touch,
+                position: Point::new(CssPx(12.5), CssPx(-4.0)),
+                delta: ScrollDelta::Pixels(Size::new(CssPx(-2.5), CssPx(30.0))),
+                phase: ScrollPhase::Moved,
+            }),
+            (DefaultAction::Prevented, Propagation::Stop),
+        ),
+        spec(
+            target,
+            EventKind::Wheel,
+            Phase::Target,
+            Modifiers::NONE,
+            Timestamp::ORIGIN,
+            Payload::Wheel(WheelEvent {
+                id: PointerId::new(1),
+                kind: PointerKind::Mouse,
+                position: Point::new(CssPx(1.0), CssPx(2.0)),
+                delta: ScrollDelta::Lines { x: 1.5, y: -3.0 },
+                phase: ScrollPhase::Discrete,
+            }),
+            (DefaultAction::Allowed, Propagation::StopImmediate),
+        ),
+        spec(
+            h.mount,
+            EventKind::Pinch,
+            Phase::Capture,
+            Modifiers::NONE,
+            Timestamp::ORIGIN,
+            Payload::Pinch(PinchEvent {
+                phase: PinchPhase::Begin,
+                position: Point::new(CssPx(210.5), CssPx(140.25)),
+                scale: 1.0,
+            }),
+            (DefaultAction::Allowed, Propagation::Continue),
+        ),
+        spec(
+            h.mount,
+            EventKind::Pinch,
+            Phase::Capture,
+            Modifiers::NONE,
+            Timestamp::ORIGIN,
+            Payload::Pinch(PinchEvent {
+                phase: PinchPhase::Update,
+                position: Point::new(CssPx(210.5), CssPx(140.25)),
+                scale: 1.35,
+            }),
+            (DefaultAction::Prevented, Propagation::Continue),
+        ),
+        spec(
+            target,
+            EventKind::Pinch,
+            Phase::Target,
+            Modifiers::NONE,
+            Timestamp::ORIGIN,
+            Payload::Pinch(PinchEvent {
+                phase: PinchPhase::End,
+                position: Point::new(CssPx(210.5), CssPx(140.25)),
+                scale: 1.35,
+            }),
+            (DefaultAction::Allowed, Propagation::Continue),
+        ),
+        spec(
+            h.mount,
+            EventKind::PointerEnter,
+            Phase::Target,
+            Modifiers::NONE,
+            Timestamp::ORIGIN,
+            mouse.clone(),
+            (DefaultAction::Allowed, Propagation::Continue),
+        ),
+        spec(
+            h.mount,
+            EventKind::PointerLeave,
+            Phase::Target,
+            Modifiers::NONE,
+            Timestamp::ORIGIN,
+            mouse.clone(),
+            (DefaultAction::Allowed, Propagation::Continue),
+        ),
+        spec(
+            h.mount,
+            EventKind::ContextMenu,
+            Phase::Target,
+            Modifiers::NONE,
+            Timestamp::ORIGIN,
+            mouse,
+            (DefaultAction::Prevented, Propagation::Continue),
+        ),
+        spec(
+            h.mount,
+            EventKind::KeyDown,
+            Phase::Bubble,
+            Modifiers::NONE,
+            Timestamp::ORIGIN,
+            Payload::Key(numpad_enter),
+            (DefaultAction::Allowed, Propagation::Continue),
+        ),
+        spec(
+            h.mount,
+            EventKind::KeyUp,
+            Phase::Bubble,
+            Modifiers::NONE,
+            Timestamp::ORIGIN,
+            Payload::Key(dead_key),
+            (DefaultAction::Allowed, Propagation::Continue),
+        ),
+        spec(
+            h.mount,
+            EventKind::Input,
+            Phase::Bubble,
+            Modifiers::NONE,
+            Timestamp::ORIGIN,
+            Payload::Value(ValueEvent {
+                value: "é🙂".into(),
+                selection: 2..6,
+                kind: ValueChange::Input,
+            }),
+            (DefaultAction::Allowed, Propagation::Continue),
+        ),
+        spec(
+            h.mount,
+            EventKind::Change,
+            Phase::Bubble,
+            Modifiers::NONE,
+            Timestamp::ORIGIN,
+            Payload::Value(ValueEvent::new("done", ValueChange::Committed)),
+            (DefaultAction::Allowed, Propagation::Continue),
+        ),
+        spec(
+            h.mount,
+            EventKind::FocusIn,
+            Phase::Bubble,
+            Modifiers::NONE,
+            Timestamp::ORIGIN,
+            Payload::Focus(FocusEvent::new(FocusCause::Keyboard)),
+            (DefaultAction::Allowed, Propagation::Continue),
+        ),
+        spec(
+            h.mount,
+            EventKind::FocusOut,
+            Phase::Bubble,
+            Modifiers::NONE,
+            Timestamp::ORIGIN,
+            Payload::Focus(FocusEvent::new(FocusCause::Window)),
+            (DefaultAction::Allowed, Propagation::Continue),
+        ),
+        spec(
+            h.mount,
+            EventKind::AnimationEnd,
+            Phase::Target,
+            Modifiers::NONE,
+            Timestamp::from_origin(Duration::from_millis(7)),
+            Payload::Animation(AnimationEvent {
+                name: Ident::new("fade"),
+                elapsed: Duration::from_millis(125),
+                phase: AnimationPhase::Ended,
+                pseudo: Some(Pseudo::Before),
+            }),
+            (DefaultAction::Prevented, Propagation::Continue),
+        ),
+        spec(
+            h.mount,
+            EventKind::TransitionCancel,
+            Phase::Bubble,
+            Modifiers::NONE,
+            Timestamp::ORIGIN,
+            Payload::Transition(TransitionEvent {
+                property: Ident::new("opacity"),
+                elapsed: Duration::from_millis(250),
+                phase: TransitionPhase::Cancelled,
+                pseudo: None,
+            }),
+            (DefaultAction::Allowed, Propagation::Continue),
+        ),
+        spec(
+            h.mount,
+            EventKind::AnimationStart,
+            Phase::Bubble,
+            Modifiers::NONE,
+            Timestamp::ORIGIN,
+            Payload::Animation(AnimationEvent {
+                name: Ident::new("pulse"),
+                elapsed: Duration::ZERO,
+                phase: AnimationPhase::Started,
+                pseudo: Some(Pseudo::After),
+            }),
+            (DefaultAction::Allowed, Propagation::Continue),
+        ),
     ];
     for c in &cases {
-        let got = fire_event_full(&h, c.node, target, c.kind, c.phase, c.modifiers, c.timestamp, &c.payload);
+        let got = fire_event_full(
+            &h,
+            c.node,
+            target,
+            c.kind,
+            c.phase,
+            c.modifiers,
+            c.timestamp,
+            &c.payload,
+        );
         assert_eq!(*h.runner.last_error.borrow(), None, "{:?}", c.kind);
         assert_eq!(got, c.expected, "{:?}", c.kind);
     }
@@ -257,16 +489,32 @@ fn event_payload_snapshots_preserve_native_fields_and_expire_authority() {
 
     // Keyboard character category vs named/dead/other/unidentified distinction.
     let q = SyncFixture::queued(12, 100);
-    q.script("globalThis.chars = []; __zgui.setProperty(root, 'onKeyDown', e => chars.push(e)); 'armed'");
+    q.script(
+        "globalThis.chars = []; __zgui.setProperty(root, 'onKeyDown', e => chars.push(e)); 'armed'",
+    );
     for key in [
-        Key::character("é"), Key::character("e\u{301}"), Key::character("𐐷"), Key::character("Enter"),
-        Key::character(" "), Key::Named(NamedKey::Enter), Key::Named(NamedKey::Space),
-        Key::Dead(Some('´')), Key::Other("x".into()), Key::Unidentified,
+        Key::character("é"),
+        Key::character("e\u{301}"),
+        Key::character("𐐷"),
+        Key::character("Enter"),
+        Key::character(" "),
+        Key::Named(NamedKey::Enter),
+        Key::Named(NamedKey::Space),
+        Key::Dead(Some('´')),
+        Key::Other("x".into()),
+        Key::Unidentified,
     ] {
         let mut ke = KeyEvent::character("unused");
         ke.key_without_modifiers = key.clone();
         ke.key = key;
-        fire_event(&q, q.mount, q.mount, EventKind::KeyDown, Phase::Bubble, &Payload::Key(ke));
+        fire_event(
+            &q,
+            q.mount,
+            q.mount,
+            EventKind::KeyDown,
+            Phase::Bubble,
+            &Payload::Key(ke),
+        );
     }
     assert_eq!(q.flush_all(), 10);
     assert_eq!(q.eval(r#"
@@ -287,10 +535,16 @@ struct ActionRecorder {
     capture: Rc<RefCell<Vec<(NodeId, bool)>>>,
 }
 impl EventSink for ActionRecorder {
-    fn capture_pointer(&mut self, node: NodeId) { self.capture.borrow_mut().push((node, true)); }
-    fn release_pointer(&mut self, node: NodeId) { self.capture.borrow_mut().push((node, false)); }
+    fn capture_pointer(&mut self, node: NodeId) {
+        self.capture.borrow_mut().push((node, true));
+    }
+    fn release_pointer(&mut self, node: NodeId) {
+        self.capture.borrow_mut().push((node, false));
+    }
     fn request_focus(&mut self, _node: NodeId) {}
-    fn synthesize(&mut self, node: NodeId, event: EventKind) { self.synth.borrow_mut().push((node, event)); }
+    fn synthesize(&mut self, node: NodeId, event: EventKind) {
+        self.synth.borrow_mut().push((node, event));
+    }
 }
 
 #[test]
@@ -300,9 +554,20 @@ fn synchronous_action_methods_apply_once_and_reject_wrong_kinds_or_expiry() {
         const child = __zgui.createElement('control');
         __zgui.insertNode(root, child, null);
         globalThis.seen = [];
-        __zgui.setProperty(root, 'onPointerDown', e => { seen.push(e); e.activateNow(); e.activateNow(); e.capturePointer(); e.capturePointer(); });
+        __zgui.setProperty(root, 'onPointerDown', e => {
+            seen.push(e);
+            const { activateNow, capturePointer } = e;
+            activateNow(); activateNow(); capturePointer(); capturePointer();
+        });
         __zgui.setProperty(root, 'onPointerMove', e => {
             e.releasePointer();
+            // An extracted method from an earlier event cannot act on this live event.
+            const { preventDefault } = seen[0];
+            let expired = false;
+            try { preventDefault(); } catch (err) {
+                expired = err instanceof ReferenceError && err.message.includes('expired-dispatch');
+            }
+            if (!expired) throw Error('old event retained authority');
             let ok = false; try { e.capturePointer(); } catch (err) { ok = err instanceof TypeError; }
             if (!ok) throw Error('capturePointer accepted move');
         });
@@ -331,10 +596,26 @@ fn synchronous_action_methods_apply_once_and_reject_wrong_kinds_or_expiry() {
         (EventKind::Click, false),
     ] {
         let control = EventControl::new();
-        let mut sink = ActionRecorder { synth: synth.clone(), capture: capture.clone() };
-        let mut cx = EventCx::new(kind, child, h.mount, Phase::Bubble, Modifiers::NONE, Timestamp::ORIGIN, &payload, &control, &mut sink);
-        h.backend.handler(regs.iter().find(|r| r.kind == kind).unwrap().id).unwrap()(&mut cx);
+        let mut sink = ActionRecorder {
+            synth: synth.clone(),
+            capture: capture.clone(),
+        };
+        let mut cx = EventCx::new(
+            kind,
+            child,
+            h.mount,
+            Phase::Bubble,
+            Modifiers::NONE,
+            Timestamp::ORIGIN,
+            &payload,
+            &control,
+            &mut sink,
+        );
+        h.backend
+            .handler(regs.iter().find(|r| r.kind == kind).unwrap().id)
+            .unwrap()(&mut cx);
         assert_eq!(control.activation_claimed(), expect_claimed, "{kind:?}");
+        assert_eq!(control.default_action(), DefaultAction::Allowed, "{kind:?}");
         assert!(h.runner.last_error.borrow().is_none(), "{kind:?}");
     }
     assert_eq!(*synth.borrow(), vec![(h.mount, EventKind::Click)]);
@@ -342,7 +623,8 @@ fn synchronous_action_methods_apply_once_and_reject_wrong_kinds_or_expiry() {
     assert_eq!(h.eval(r#"
         for (const m of ['activateNow', 'capturePointer', 'releasePointer']) {
             let ok = false;
-            try { seen[0][m](); } catch (e) { ok = e instanceof ReferenceError && e.message.includes('expired-dispatch'); }
+            const method = seen[0][m];
+            try { method(); } catch (e) { ok = e instanceof ReferenceError && e.message.includes('expired-dispatch'); }
             if (!ok) throw Error(m + ' retained authority');
         }
         'verified'
@@ -352,7 +634,8 @@ fn synchronous_action_methods_apply_once_and_reject_wrong_kinds_or_expiry() {
 #[test]
 fn thrown_handler_applies_prethrow_flags_disposes_bridge_and_revokes_cancellation() {
     let h = SyncFixture::synchronous(6, 100);
-    h.script(r#"
+    h.script(
+        r#"
         __zgui.installStylesheet('leak', 'box { width: 1px; }');
         __zgui.setProperty(root, 'onInput', event => {
             globalThis.saved = event;
@@ -361,10 +644,24 @@ fn thrown_handler_applies_prethrow_flags_disposes_bridge_and_revokes_cancellatio
             throw Error('handler failed');
         });
         'armed'
-    "#);
+    "#,
+    );
     let payload = Payload::Value(ValueEvent::new("value", ValueChange::Input));
-    let got = fire_event(&h, h.mount, h.mount, EventKind::Input, Phase::Target, &payload);
-    assert!(h.runner.last_error.borrow().as_ref().is_some_and(|e| e.contains("handler failed")));
+    let got = fire_event(
+        &h,
+        h.mount,
+        h.mount,
+        EventKind::Input,
+        Phase::Target,
+        &payload,
+    );
+    assert!(
+        h.runner
+            .last_error
+            .borrow()
+            .as_ref()
+            .is_some_and(|e| e.contains("handler failed"))
+    );
     assert!(h.bridge.is_disposed());
     assert_eq!(h.backend.handler_count(), 0);
     assert_eq!(got, (DefaultAction::Prevented, Propagation::Stop));
@@ -384,33 +681,75 @@ fn reentrant_busy_faulted_and_overflow_dispatch_enforce_queue_and_lifecycle_boun
         });
         'armed'
     "#);
-    let handler = sync.backend.handler(registrations(&sync.backend, sync.mount)[0].id).unwrap();
+    let handler = sync
+        .backend
+        .handler(registrations(&sync.backend, sync.mount)[0].id)
+        .unwrap();
     let payload = Payload::Pointer(PointerEvent::mouse(Point::new(CssPx(3.0), CssPx(4.0))));
 
     let nested_ctrl = EventControl::new();
     let capture = Rc::new(RefCell::new(Vec::new()));
-    let mut nested_sink = ActionRecorder { synth: Rc::default(), capture: capture.clone() };
-    let mut nested = EventCx::new(EventKind::PointerDown, sync.mount, sync.mount, Phase::Target, Modifiers::NONE, Timestamp::ORIGIN, &payload, &nested_ctrl, &mut nested_sink);
+    let mut nested_sink = ActionRecorder {
+        synth: Rc::default(),
+        capture: capture.clone(),
+    };
+    let mut nested = EventCx::new(
+        EventKind::PointerDown,
+        sync.mount,
+        sync.mount,
+        Phase::Target,
+        Modifiers::NONE,
+        Timestamp::ORIGIN,
+        &payload,
+        &nested_ctrl,
+        &mut nested_sink,
+    );
     {
         let mut engine = sync.runner.engine.borrow_mut();
-        sync.bridge.run_turn(engine.turn(), |_, _| -> Result<(), ()> { handler(&mut nested); Ok(()) }).unwrap();
+        sync.bridge
+            .run_turn(engine.turn(), |_, _| -> Result<(), ()> {
+                handler(&mut nested);
+                Ok(())
+            })
+            .unwrap();
     }
     assert_eq!(nested_ctrl.default_action(), DefaultAction::Allowed);
     assert!(capture.borrow().is_empty());
     assert_eq!(sync.bridge.has_queued_notifications(), Ok(true));
     assert_eq!(sync.flush_all(), 1);
     let log = sync.eval("calls.join('|')");
-    assert!(log.contains("expired-dispatch") && !log.contains("cancel-allowed"), "{log}");
+    assert!(
+        log.contains("expired-dispatch") && !log.contains("cancel-allowed"),
+        "{log}"
+    );
 
     // 2. HostPort::Busy falls back to queue; HostPort::Faulted disposes without queueing.
     sync.runner.force_busy.set(true);
-    assert_eq!(fire_event(&sync, sync.mount, sync.mount, EventKind::PointerDown, Phase::Target, &payload).0, DefaultAction::Allowed);
+    assert_eq!(
+        fire_event(
+            &sync,
+            sync.mount,
+            sync.mount,
+            EventKind::PointerDown,
+            Phase::Target,
+            &payload
+        )
+        .0,
+        DefaultAction::Allowed
+    );
     assert_eq!(sync.bridge.has_queued_notifications(), Ok(true));
     sync.runner.force_busy.set(false);
     assert_eq!(sync.flush_all(), 1);
 
     sync.runner.force_fault.set(true);
-    fire_event(&sync, sync.mount, sync.mount, EventKind::PointerDown, Phase::Target, &payload);
+    fire_event(
+        &sync,
+        sync.mount,
+        sync.mount,
+        EventKind::PointerDown,
+        Phase::Target,
+        &payload,
+    );
     assert!(sync.bridge.is_disposed());
     assert_eq!(sync.bridge.has_queued_notifications(), Ok(false));
     assert_eq!(sync.bridge.live_count(), 0);
@@ -418,17 +757,40 @@ fn reentrant_busy_faulted_and_overflow_dispatch_enforce_queue_and_lifecycle_boun
     // 3. Exceeding MAX_QUEUED_NOTIFICATIONS disposes bridge and yields Err(QueueOverflow).
     let q = SyncFixture::queued(11, 100);
     q.script("__zgui.setProperty(root, 'onPointerDown', () => {}); 'armed'");
-    let q_handler = q.backend.handler(registrations(&q.backend, q.mount)[0].id).unwrap();
+    let q_handler = q
+        .backend
+        .handler(registrations(&q.backend, q.mount)[0].id)
+        .unwrap();
     for _ in 0..MAX_QUEUED_NOTIFICATIONS {
         let ctrl = EventControl::new();
         let mut s = DiscardCommands;
-        let mut ev = EventCx::new(EventKind::PointerDown, q.mount, q.mount, Phase::Target, Modifiers::NONE, Timestamp::ORIGIN, &payload, &ctrl, &mut s);
+        let mut ev = EventCx::new(
+            EventKind::PointerDown,
+            q.mount,
+            q.mount,
+            Phase::Target,
+            Modifiers::NONE,
+            Timestamp::ORIGIN,
+            &payload,
+            &ctrl,
+            &mut s,
+        );
         q_handler(&mut ev);
     }
     assert!(!q.bridge.is_disposed());
     let ctrl = EventControl::new();
     let mut s = DiscardCommands;
-    let mut overflow = EventCx::new(EventKind::PointerDown, q.mount, q.mount, Phase::Target, Modifiers::NONE, Timestamp::ORIGIN, &payload, &ctrl, &mut s);
+    let mut overflow = EventCx::new(
+        EventKind::PointerDown,
+        q.mount,
+        q.mount,
+        Phase::Target,
+        Modifiers::NONE,
+        Timestamp::ORIGIN,
+        &payload,
+        &ctrl,
+        &mut s,
+    );
     q_handler(&mut overflow);
     assert!(q.bridge.is_disposed());
     assert_eq!(q.backend.handler_count(), 0);
@@ -438,7 +800,8 @@ fn reentrant_busy_faulted_and_overflow_dispatch_enforce_queue_and_lifecycle_boun
 #[test]
 fn batched_create_element_with_props_and_event_invoker_preserve_semantics() {
     let sync = SyncFixture::synchronous(12, 100);
-    sync.script(r#"
+    sync.script(
+        r#"
         globalThis.invoked = [];
         let badType = false;
         try { __zgui.setEventInvoker(42); } catch (e) { badType = e instanceof TypeError; }
@@ -465,7 +828,8 @@ fn batched_create_element_with_props_and_event_invoker_preserve_semantics() {
         // Also test clearing the invoker restores direct callback dispatch.
         globalThis.btnNode = btn;
         'ready'
-    "#);
+    "#,
+    );
 
     let btn = sync.backend.children(sync.mount)[0];
     assert_eq!(
@@ -474,7 +838,9 @@ fn batched_create_element_with_props_and_event_invoker_preserve_semantics() {
         "createElementWithProps must apply space-separated class list"
     );
     assert_eq!(
-        sync.backend.attribute(btn, zgui::view::AttrName::new("data-role")).as_deref(),
+        sync.backend
+            .attribute(btn, zgui::view::AttrName::new("data-role"))
+            .as_deref(),
         Some("row"),
         "createElementWithProps must apply attributes while skipping children/ref"
     );
@@ -502,7 +868,8 @@ fn batched_create_element_with_props_and_event_invoker_preserve_semantics() {
 #[test]
 fn bulk_owner_teardown_cleans_event_and_dnd_listeners_while_preserving_survivors() {
     let sync = SyncFixture::synchronous(19, 10_000);
-    sync.script(r#"
+    sync.script(
+        r#"
         globalThis.survivorHits = 0;
         globalThis.rows = [];
         for (let i = 0; i < 1500; i++) {
@@ -516,25 +883,51 @@ fn bulk_owner_teardown_cleans_event_and_dnd_listeners_while_preserving_survivors
             rows.push(row);
         }
         'mounted'
-    "#);
+    "#,
+    );
     assert_eq!(sync.bridge.callback_count(), 1500 * 5);
 
     // Replace/remove 1,000 rows in one turn, leaving 500 intact, and verify DnD + event cleanup.
-    sync.script(r#"
+    sync.script(
+        r#"
         for (let i = 0; i < 1000; i++) {
             __zgui.removeNode(root, rows[i]);
         }
         'trimmed'
-    "#);
+    "#,
+    );
     assert_eq!(sync.bridge.callback_count(), 500 * 5);
     assert_eq!(sync.backend.children(sync.mount).len(), 500);
 
     // Surviving listener still fires and DnD callback stays registered.
     let survivor = sync.backend.children(sync.mount)[0];
-    assert!(sync.bridge.dnd_callback(survivor, ui_bridge::dnd::DndEventKind::DragOver).is_some());
-    assert!(sync.bridge.dnd_callback(survivor, ui_bridge::dnd::DndEventKind::Drop).is_some());
+    sync.runner
+        .engine
+        .borrow_mut()
+        .with_context(|s| {
+            use ui_bridge::dnd::DndEventKind;
+            assert!(
+                sync.bridge
+                    .dnd_callback(s, survivor, DndEventKind::DragOver)
+                    .is_some()
+            );
+            assert!(
+                sync.bridge
+                    .dnd_callback(s, survivor, DndEventKind::Drop)
+                    .is_some()
+            );
+            Ok(())
+        })
+        .unwrap();
     let payload = Payload::Pointer(PointerEvent::mouse(Point::new(CssPx(1.0), CssPx(1.0))));
-    let _ = fire_event(&sync, survivor, survivor, EventKind::Click, Phase::Target, &payload);
+    let _ = fire_event(
+        &sync,
+        survivor,
+        survivor,
+        EventKind::Click,
+        Phase::Target,
+        &payload,
+    );
     assert_eq!(sync.eval("String(survivorHits)"), "1");
 
     // Clear all remaining rows and confirm zero retained callbacks or native listeners.

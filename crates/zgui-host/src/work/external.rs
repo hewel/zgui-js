@@ -3,7 +3,8 @@ use super::fs::{CommandFdBatch, HandoffBatch, parse_array, throw_file_error};
 use super::{
     Mode, Work,
     coordinator::{ClockTag, ImagePool, PromiseSlot, SlotSpec},
-    data_property, owner, path_value, service_error,
+    expect_array, expect_bool, expect_object, install_fn, owner, path_value, service_error,
+    set_array_index, set_method, set_prop, throw_service_error,
 };
 use crate::{
     assets::{
@@ -18,9 +19,9 @@ use host_services::{
     fs::DescriptorRole,
     unix_socket::{self, Framing},
 };
-use rquickjs::{
-    Array, Ctx, Exception, Function, Object, Persistent, Value,
-    function::{Func, Opt},
+use js_runtime::{
+    JsResult, PendingException, new_closure, v8,
+    v8_helpers::{alloc_string, get_prop, throw_range_error, throw_type_error},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -38,7 +39,7 @@ const MAX_COMMAND_ARGS: u32 = 64;
 const MAX_ARG_BYTES: usize = 64 * 1024;
 const MAX_PROGRAM_BYTES: usize = 4096;
 
-type Callback = Persistent<Function<'static>>;
+type Callback = v8::Global<v8::Function>;
 
 enum Endpoint<T> {
     Live(T),
@@ -60,7 +61,7 @@ enum Registration {
         endpoint: Endpoint<unix_socket::Socket>,
         framing: Framing,
         can_handoff: bool,
-        message: Callback,
+        message: Option<Callback>,
         image: Option<Callback>,
         raw_image: Option<Callback>,
         frame_stream: Option<Callback>,
@@ -70,7 +71,7 @@ enum Registration {
         endpoint: Endpoint<command::Process>,
         callbacks: CommandCallbacks,
     },
-    Control(Callback),
+    Control(Option<Callback>),
 }
 
 /// One delivery selected on the owner thread for the next external service turn.
@@ -144,7 +145,7 @@ impl External {
             .borrow()
             .iter()
             .find_map(|(&id, registration)| {
-                matches!(registration, Registration::Control(_)).then_some(id)
+                matches!(registration, Registration::Control(Some(_))).then_some(id)
             })
     }
 
@@ -182,7 +183,7 @@ impl External {
                     endpoint: Endpoint::Live(process),
                     ..
                 } => process.try_recv().map(|event| Event::Command(id, event)),
-                Registration::Control(_) => self
+                Registration::Control(Some(_)) => self
                     .control
                     .borrow_mut()
                     .pop_front()
@@ -247,6 +248,47 @@ impl External {
         Some(registration)
     }
 
+    pub(super) fn clear_v8_handles(&self) {
+        for registration in self.registrations.borrow_mut().values_mut() {
+            match registration {
+                Registration::Socket {
+                    message,
+                    image,
+                    raw_image,
+                    frame_stream,
+                    close,
+                    ..
+                } => {
+                    *message = None;
+                    *image = None;
+                    *raw_image = None;
+                    *frame_stream = None;
+                    *close = None;
+                }
+                Registration::Command {
+                    callbacks:
+                        CommandCallbacks::Streaming {
+                            stdout,
+                            stderr,
+                            exit,
+                            error,
+                        },
+                    ..
+                } => {
+                    *stdout = None;
+                    *stderr = None;
+                    *exit = None;
+                    *error = None;
+                }
+                Registration::Control(handler) => *handler = None,
+                Registration::Command {
+                    callbacks: CommandCallbacks::Buffered(_),
+                    ..
+                } => {}
+            }
+        }
+    }
+
     pub(super) fn clear(&self, generation: u64) {
         let registrations = self.registrations.take();
         if let Some(fixture) = &self.fixture {
@@ -270,17 +312,14 @@ impl External {
     }
 }
 
-fn thrown(ctx: &Ctx<'_>, error: &ServiceError) -> rquickjs::Error {
-    match service_error(ctx, error.code, &error.message) {
-        Ok(error) => ctx.throw(error.into_value()),
-        Err(error) => error,
-    }
+fn thrown(s: &mut v8::PinScope<'_, '_>, error: &ServiceError) -> PendingException {
+    throw_service_error(s, error.code, &error.message)
 }
 
 fn control_response(
-    result: rquickjs::Result<Result<String, String>>,
-    reply: impl FnOnce(Result<String, String>) -> rquickjs::Result<()>,
-) -> rquickjs::Result<()> {
+    result: JsResult<Result<String, String>>,
+    reply: impl FnOnce(Result<String, String>) -> JsResult<()>,
+) -> JsResult<()> {
     match result {
         Ok(response) => reply(response),
         Err(error) => {
@@ -291,250 +330,197 @@ fn control_response(
 }
 
 impl Work {
-    pub(super) fn install_external<'js>(
+    pub(super) fn install_external<'s>(
         self: &Rc<Self>,
-        services: &Object<'js>,
-    ) -> rquickjs::Result<()> {
+        s: &mut v8::PinScope<'s, '_>,
+        services: v8::Local<'s, v8::Object>,
+    ) -> JsResult<()> {
         let weak = Rc::downgrade(self);
-        services.prop(
-            "getAuthorizedEndpoint",
-            data_property(Func::from(move |ctx: Ctx<'js>, name: Value<'js>| {
-                let work = owner(&weak, &ctx)?;
-                work.authorized_path(
-                    &ctx,
-                    name,
-                    work.resolved.named_sockets(),
-                    "endpoint",
-                    "namedSockets",
-                )
-            })),
-        )?;
+        install_fn(s, services, "getAuthorizedEndpoint", move |s, args| {
+            let work = owner(&weak, s)?;
+            work.authorized_path(
+                s,
+                args.get(0),
+                work.resolved.named_sockets(),
+                "endpoint",
+                "namedSockets",
+            )
+        })?;
         let weak = Rc::downgrade(self);
-        services.prop(
-            "getAuthorizedImagePrefix",
-            data_property(Func::from(move |ctx: Ctx<'js>, name: Value<'js>| {
-                let work = owner(&weak, &ctx)?;
-                work.authorized_path(
-                    &ctx,
-                    name,
-                    work.resolved.named_image_prefixes(),
-                    "image prefix",
-                    "namedImagePrefixes",
-                )
-            })),
-        )?;
+        install_fn(s, services, "getAuthorizedImagePrefix", move |s, args| {
+            let work = owner(&weak, s)?;
+            work.authorized_path(
+                s,
+                args.get(0),
+                work.resolved.named_image_prefixes(),
+                "image prefix",
+                "namedImagePrefixes",
+            )
+        })?;
         let weak = Rc::downgrade(self);
-        services.prop(
-            "connectUnixSocket",
-            data_property(Func::from(
-                move |ctx: Ctx<'js>, path: Value<'js>, options: Value<'js>| {
-                    owner(&weak, &ctx)?.connect_socket(&ctx, path, options)
-                },
-            )),
-        )?;
+        install_fn(s, services, "connectUnixSocket", move |s, args| {
+            Ok(owner(&weak, s)?
+                .connect_socket(s, args.get(0), args.get(1))?
+                .into())
+        })?;
         let weak = Rc::downgrade(self);
-        services.prop(
-            "spawnCommand",
-            data_property(Func::from(
-                move |ctx: Ctx<'js>,
-                      program: Value<'js>,
-                      args: Value<'js>,
-                      options: Opt<Value<'js>>| {
-                    owner(&weak, &ctx)?.spawn_command(&ctx, program, args, options.0)
-                },
-            )),
-        )?;
+        install_fn(s, services, "spawnCommand", move |s, args| {
+            Ok(owner(&weak, s)?
+                .spawn_command(s, args.get(0), args.get(1), args.get(2))?
+                .into())
+        })?;
         let weak = Rc::downgrade(self);
-        services.prop(
-            "onControlMessage",
-            data_property(Func::from(move |ctx: Ctx<'js>, handler: Value<'js>| {
-                owner(&weak, &ctx)?.register_control(&ctx, handler)
-            })),
-        )
+        install_fn(s, services, "onControlMessage", move |s, args| {
+            Ok(owner(&weak, s)?.register_control(s, args.get(0))?.into())
+        })
     }
 
-    fn authorized_path<'js>(
+    fn authorized_path<'s>(
         &self,
-        ctx: &Ctx<'js>,
-        name: Value<'js>,
+        s: &mut v8::PinScope<'s, '_>,
+        name: v8::Local<'s, v8::Value>,
         paths: &BTreeMap<String, Option<String>>,
         kind: &str,
         field: &str,
-    ) -> rquickjs::Result<Value<'js>> {
-        let name = name
-            .into_string()
-            .ok_or_else(|| Exception::throw_type(ctx, &format!("{kind} name must be a string")))?;
-        let mut length = 0;
-        // SAFETY: The primitive string belongs to this live context; its length is intrinsic.
-        let status = unsafe {
-            rquickjs::qjs::JS_GetLength(ctx.as_raw().as_ptr(), name.as_raw(), &mut length)
-        };
-        if status < 0 {
-            return Err(rquickjs::Error::Exception);
-        }
-        if usize::try_from(length)
-            .is_ok_and(|length| length <= crate::runtime_paths::MAX_PATH_NAME_BYTES)
+    ) -> JsResult<v8::Local<'s, v8::Value>> {
+        let name = v8::Local::<v8::String>::try_from(name)
+            .map_err(|_| throw_type_error(s, &format!("{kind} name must be a string")))?;
+        if let Some(len) = bounded_utf8_len(s, name, crate::runtime_paths::MAX_PATH_NAME_BYTES)
+            && let Ok(name) = strict_utf8(s, name, len)
+            && let Some(path) = paths.get(&name)
         {
-            let name = name.to_cstring()?;
-            if let Some(path) = checked_utf8(&name).ok().and_then(|name| paths.get(name)) {
-                return path_value(ctx, path.as_deref());
-            }
+            return path_value(s, path.as_deref());
         }
         let message = format!("{kind} name is not declared in capabilities.{field}");
         if let Some(fixture) = &self.external.fixture {
             let failure = fixture.deny_capability(&message);
-            return Err(self.asset_error(ctx, AssetError::Contract(failure)));
+            return Err(self.asset_error(s, AssetError::Contract(failure)));
         }
-        Err(thrown(
-            ctx,
-            &ServiceError {
-                code: "E_CAPABILITY",
-                message,
-            },
-        ))
+        Err(throw_service_error(s, "E_CAPABILITY", &message))
     }
 
     fn invalid_external(
         &self,
-        ctx: &Ctx<'_>,
+        s: &mut v8::PinScope<'_, '_>,
         code: &'static str,
         message: impl Into<String>,
-    ) -> rquickjs::Error {
+    ) -> PendingException {
         let message = message.into();
         if let Some(fixture) = &self.external.fixture {
-            return self.asset_error(
-                ctx,
-                AssetError::Contract(fixture.external_violation(message)),
-            );
+            return self.asset_error(s, AssetError::Contract(fixture.external_violation(message)));
         }
-        thrown(ctx, &ServiceError { code, message })
+        throw_service_error(s, code, &message)
     }
 
-    fn require_external(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
+    fn require_external(&self, s: &mut v8::PinScope<'_, '_>) -> JsResult<()> {
         if self.can_create_work() {
             Ok(())
         } else {
             Err(self.invalid_external(
-                ctx,
+                s,
                 "InvalidState",
                 "external services require an active session",
             ))
         }
     }
 
-    fn bounded_text<'js>(
+    fn bounded_text(
         &self,
-        ctx: &Ctx<'js>,
-        value: Value<'js>,
+        s: &mut v8::PinScope<'_, '_>,
+        value: v8::Local<'_, v8::Value>,
         limit: usize,
         name: &str,
-    ) -> rquickjs::Result<rquickjs::CString<'js>> {
-        let string = value
-            .into_string()
-            .ok_or_else(|| {
-                self.invalid_external(ctx, "InvalidArgument", format!("{name} must be a string"))
-            })?
-            .to_cstring()?;
-        if string.len() > limit {
-            return Err(self.invalid_external(
-                ctx,
-                "TooLarge",
-                format!("{name} exceeds {limit} UTF-8 bytes"),
-            ));
-        }
-        Ok(string)
-    }
-
-    fn read_text<'a>(
-        &self,
-        ctx: &Ctx<'_>,
-        string: &'a rquickjs::CString<'_>,
-    ) -> rquickjs::Result<&'a str> {
-        checked_utf8(string).map_err(|_| {
+    ) -> JsResult<String> {
+        let text = v8::Local::<v8::String>::try_from(value).map_err(|_| {
+            self.invalid_external(s, "InvalidArgument", format!("{name} must be a string"))
+        })?;
+        let len = bounded_utf8_len(s, text, limit).ok_or_else(|| {
+            self.invalid_external(s, "TooLarge", format!("{name} exceeds {limit} UTF-8 bytes"))
+        })?;
+        strict_utf8(s, text, len).map_err(|_| {
             self.invalid_external(
-                ctx,
+                s,
                 "InvalidUtf8",
                 "text contains an unmatched UTF-16 surrogate",
             )
         })
     }
 
-    fn zero_arg_handle<'js>(
+    fn zero_arg_handle<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        s: &mut v8::PinScope<'s, '_>,
         id: u64,
-    ) -> rquickjs::Result<Function<'js>> {
+    ) -> JsResult<v8::Local<'s, v8::Function>> {
         let weak = Rc::downgrade(self);
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+        new_closure(s, move |s, _, _| {
             if let Some(work) = weak.upgrade() {
-                work.cancel_external(&ctx, id)?;
+                let _ = work.cancel_external(s, id);
             }
-            Ok::<(), rquickjs::Error>(())
         })
     }
 
-    fn connect_socket<'js>(
+    fn connect_socket<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        path: Value<'js>,
-        options: Value<'js>,
-    ) -> rquickjs::Result<Object<'js>> {
-        self.require_external(ctx)?;
-        let path = self.bounded_text(ctx, path, MAX_PROGRAM_BYTES, "socket path")?;
-        let path = self.read_text(ctx, &path)?;
-        if !self.resolved.allows_socket(path) {
+        s: &mut v8::PinScope<'s, '_>,
+        path: v8::Local<'s, v8::Value>,
+        options: v8::Local<'s, v8::Value>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        self.require_external(s)?;
+        let path = self.bounded_text(s, path, MAX_PROGRAM_BYTES, "socket path")?;
+        if !self.resolved.allows_socket(&path) {
             return Err(self.invalid_external(
-                ctx,
+                s,
                 "PermissionDenied",
                 format!("socket {path:?} is not authorized by capabilities.unixSockets or capabilities.namedSockets"),
             ));
         }
-        SocketAddr::from_pathname(path)
-            .map_err(|error| self.invalid_external(ctx, "InvalidArgument", error.to_string()))?;
-        let options = options.into_object().ok_or_else(|| {
-            self.invalid_external(ctx, "InvalidArgument", "socket options must be an object")
+        SocketAddr::from_pathname(&path)
+            .map_err(|error| self.invalid_external(s, "InvalidArgument", error.to_string()))?;
+        let options = v8::Local::<v8::Object>::try_from(options).map_err(|_| {
+            self.invalid_external(s, "InvalidArgument", "socket options must be an object")
         })?;
-        let framing = self.bounded_text(ctx, options.get("framing")?, 6, "framing")?;
-        let framing = match self.read_text(ctx, &framing)? {
+        let framing = get_prop(s, options, "framing")?;
+        let framing = self.bounded_text(s, framing, 6, "framing")?;
+        let framing = match framing.as_str() {
             "line" => Framing::Line,
             "length" => Framing::Length,
             _ => {
                 return Err(self.invalid_external(
-                    ctx,
+                    s,
                     "InvalidArgument",
                     "framing must be line or length",
                 ));
             }
         };
-        let message = self.read_callback(ctx, options.get("onMessage")?, "onMessage")?;
-        let image = self.optional_callback(ctx, &options, "onBinaryImage")?;
-        let accept_frame_streams = options
-            .get::<_, Option<bool>>("acceptFrameStreams")?
-            .unwrap_or(false);
-        let frame_stream = self.optional_callback(ctx, &options, "onFrameStream")?;
+        let message = get_prop(s, options, "onMessage")?;
+        let message = self.read_callback(s, message, "onMessage")?;
+        let image = self.optional_callback(s, options, "onBinaryImage")?;
+        let accept_frames = get_prop(s, options, "acceptFrameStreams")?;
+        let accept_frame_streams =
+            !accept_frames.is_null_or_undefined() && expect_bool(s, accept_frames)?;
+        let frame_stream = self.optional_callback(s, options, "onFrameStream")?;
         if (accept_frame_streams && framing != Framing::Length)
             || (frame_stream.is_some() && !accept_frame_streams)
         {
             return Err(self.invalid_external(
-                ctx,
+                s,
                 "InvalidArgument",
                 "frame streams require length framing and explicit opt-in",
             ));
         }
-        let accept_raw_images = options
-            .get::<_, Option<bool>>("acceptRawImages")?
-            .unwrap_or(false);
-        let raw_image = self.optional_callback(ctx, &options, "onRawImage")?;
+        let accept_raw = get_prop(s, options, "acceptRawImages")?;
+        let accept_raw_images = !accept_raw.is_null_or_undefined() && expect_bool(s, accept_raw)?;
+        let raw_image = self.optional_callback(s, options, "onRawImage")?;
         if (accept_raw_images && framing != Framing::Length)
             || (raw_image.is_some() && !accept_raw_images)
         {
             return Err(self.invalid_external(
-                ctx,
+                s,
                 "InvalidArgument",
                 "raw images require length framing and explicit opt-in",
             ));
         }
-        let close = self.optional_callback(ctx, &options, "onClose")?;
+        let close = self.optional_callback(s, options, "onClose")?;
         if self
             .external
             .registrations
@@ -545,48 +531,44 @@ impl Work {
             >= MAX_SOCKETS
         {
             return Err(self.invalid_external(
-                ctx,
+                s,
                 "QueueFull",
                 "Unix socket registration limit reached",
             ));
         }
-        let id = self.id(ctx)?;
-        let object = Object::new(ctx.clone())?;
+        let id = self.id(s)?;
+        let object = v8::Object::new(s);
         let weak = Rc::downgrade(self);
-        object.prop(
-            "send",
-            data_property(Func::from(move |ctx: Ctx<'js>, message: Value<'js>| {
-                owner(&weak, &ctx)?.send_socket(&ctx, id, message)
-            })),
-        )?;
+        install_fn(s, object, "send", move |s, args| {
+            owner(&weak, s)?.send_socket(s, id, args.get(0))?;
+            Ok(v8::undefined(s).into())
+        })?;
         let weak = Rc::downgrade(self);
-        object.prop(
-            "sendDescriptorHandoff",
-            data_property(Func::from(
-                move |ctx: Ctx<'js>, header: Value<'js>, specs: Array<'js>| {
-                    owner(&weak, &ctx)?.send_descriptor_handoff(&ctx, id, header, specs)
-                },
-            )),
-        )?;
-        object.prop("close", data_property(self.zero_arg_handle(ctx, id)?))?;
+        install_fn(s, object, "sendDescriptorHandoff", move |s, args| {
+            let specs = expect_array(s, args.get(1))?;
+            owner(&weak, s)?.send_descriptor_handoff(s, id, args.get(0), specs)?;
+            Ok(v8::undefined(s).into())
+        })?;
+        let close_handle = self.zero_arg_handle(s, id)?;
+        set_method(s, object, "close", close_handle)?;
         let endpoint = if let Some(fixture) = &self.external.fixture {
             fixture
                 .open_socket(
                     self.generation,
                     id,
-                    path,
+                    &path,
                     framing,
                     accept_frame_streams,
                     self.external.package.as_deref(),
                 )
-                .map_err(|error| self.asset_error(ctx, AssetError::Contract(error)))?;
+                .map_err(|error| self.asset_error(s, AssetError::Contract(error)))?;
             Endpoint::Fixture
         } else {
             let socket = if accept_frame_streams {
                 let changed = self.frame_streams.changed.clone();
                 let wake = self.wake.clone();
                 unix_socket::Socket::connect_frames(
-                    path.into(),
+                    path.as_str().into(),
                     self.frame_streams.budget.clone(),
                     self.frame_streams.modifiers(),
                     accept_raw_images,
@@ -596,19 +578,19 @@ impl Work {
                     }),
                 )
             } else if accept_raw_images {
-                unix_socket::Socket::connect_raw_images(path.into(), self.wake.clone())
+                unix_socket::Socket::connect_raw_images(path.as_str().into(), self.wake.clone())
             } else {
-                unix_socket::Socket::connect(path.into(), framing, self.wake.clone())
+                unix_socket::Socket::connect(path.as_str().into(), framing, self.wake.clone())
             };
-            Endpoint::Live(socket.map_err(|error| thrown(ctx, &error.into()))?)
+            Endpoint::Live(socket.map_err(|error| thrown(s, &error.into()))?)
         };
         self.external.registrations.borrow_mut().insert(
             id,
             Registration::Socket {
                 endpoint,
                 framing,
-                can_handoff: self.resolved.allows_descriptor_socket(path),
-                message,
+                can_handoff: self.resolved.allows_descriptor_socket(&path),
+                message: Some(message),
                 image,
                 raw_image,
                 frame_stream,
@@ -618,69 +600,67 @@ impl Work {
         Ok(object)
     }
 
-    fn send_socket<'js>(&self, ctx: &Ctx<'js>, id: u64, value: Value<'js>) -> rquickjs::Result<()> {
+    fn send_socket(
+        &self,
+        s: &mut v8::PinScope<'_, '_>,
+        id: u64,
+        value: v8::Local<'_, v8::Value>,
+    ) -> JsResult<()> {
         let message =
-            self.bounded_text(ctx, value, unix_socket::MAX_MESSAGE_BYTES, "socket message")?;
-        let message = self.read_text(ctx, &message)?;
+            self.bounded_text(s, value, unix_socket::MAX_MESSAGE_BYTES, "socket message")?;
         let registrations = self.external.registrations.borrow();
         let Some(Registration::Socket {
             endpoint, framing, ..
         }) = registrations.get(&id)
         else {
-            return Err(self.invalid_external(ctx, "Closed", "Unix socket is closed"));
+            return Err(self.invalid_external(s, "Closed", "Unix socket is closed"));
         };
         match endpoint {
-            Endpoint::Live(socket) => socket.send(message).map_err(|error| thrown(ctx, &error)),
+            Endpoint::Live(socket) => socket.send(&message).map_err(|error| thrown(s, &error)),
             Endpoint::Fixture => {
                 framing
-                    .validate_send(message)
-                    .map_err(|error| self.invalid_external(ctx, error.code, error.message))?;
+                    .validate_send(&message)
+                    .map_err(|error| self.invalid_external(s, error.code, error.message))?;
                 if let Some(fixture) = &self.external.fixture {
                     fixture
-                        .socket_send(id, message)
-                        .map_err(|error| self.asset_error(ctx, AssetError::Contract(error)))?;
+                        .socket_send(id, &message)
+                        .map_err(|error| self.asset_error(s, AssetError::Contract(error)))?;
                 }
                 Ok(())
             }
         }
     }
 
-    fn send_descriptor_handoff<'js>(
+    fn send_descriptor_handoff<'s>(
         &self,
-        ctx: &Ctx<'js>,
+        s: &mut v8::PinScope<'s, '_>,
         id: u64,
-        header: Value<'js>,
-        specs: Array<'js>,
-    ) -> rquickjs::Result<()> {
-        self.require_external(ctx)?;
-        let header = self.bounded_text(
-            ctx,
+        header: v8::Local<'s, v8::Value>,
+        specs: v8::Local<'s, v8::Array>,
+    ) -> JsResult<()> {
+        self.require_external(s)?;
+        let header_json = self.bounded_text(
+            s,
             header,
             unix_socket::MAX_MESSAGE_BYTES,
             "handoff JSON header",
         )?;
-        let header_json = self.read_text(ctx, &header)?;
         let specs = parse_array(
-            ctx,
-            &specs,
+            s,
+            specs,
             1,
             unix_socket::MAX_INFLIGHT_HANDOFF_FDS as u32,
-            |spec: Object| {
-                let role = self.bounded_text(ctx, spec.get("role")?, 19, "descriptor role")?;
-                let role = match self.read_text(ctx, &role)? {
+            |s, value| {
+                let spec = expect_object(s, value)?;
+                let role = get_prop(s, spec, "role")?;
+                let role = self.bounded_text(s, role, 19, "descriptor role")?;
+                let role = match role.as_str() {
                     "regular-input" => DescriptorRole::RegularInput,
                     "archive-destination" => DescriptorRole::ArchiveDestinationDir,
-                    _ => {
-                        return Err(Exception::throw_type(
-                            ctx,
-                            "invalid handoff descriptor role",
-                        ));
-                    }
+                    _ => return Err(throw_type_error(s, "invalid handoff descriptor role")),
                 };
-                Ok((
-                    self.parse_descriptor_source(ctx, spec.get("source")?, role)?,
-                    role,
-                ))
+                let source = get_prop(s, spec, "source")?;
+                Ok((self.parse_descriptor_source(s, source, role)?, role))
             },
         )?;
         let registrations = self.external.registrations.borrow();
@@ -691,38 +671,38 @@ impl Work {
             ..
         }) = registrations.get(&id)
         else {
-            return Err(throw_file_error(ctx, "Closed", "Unix socket is closed"));
+            return Err(throw_file_error(s, "Closed", "Unix socket is closed"));
         };
         if !can_handoff {
             return Err(throw_file_error(
-                ctx,
+                s,
                 "E_CAPABILITY",
                 "socket is not a descriptor handoff recipient",
             ));
         }
         if *framing != Framing::Length {
             return Err(throw_file_error(
-                ctx,
+                s,
                 "InvalidMessage",
                 "descriptor handoff requires length framing",
             ));
         }
         if header_json.len() + specs.len() + 2 > unix_socket::MAX_MESSAGE_BYTES {
             return Err(throw_file_error(
-                ctx,
+                s,
                 "TooLarge",
                 "descriptor handoff header exceeds the frame limit",
             ));
         }
-        let batch = self.open_socket_handoff(ctx, specs)?;
+        let batch = self.open_socket_handoff(s, specs)?;
         match (endpoint, batch) {
             (Endpoint::Live(socket), HandoffBatch::Live(descriptors)) => socket
-                .send_handoff(header_json.to_owned(), descriptors)
-                .map_err(|error| thrown(ctx, &error)),
+                .send_handoff(header_json, descriptors)
+                .map_err(|error| thrown(s, &error)),
             (Endpoint::Fixture, HandoffBatch::Fixture(descriptors)) => {
-                if serde_json::from_str::<serde::de::IgnoredAny>(header_json).is_err() {
+                if serde_json::from_str::<serde::de::IgnoredAny>(&header_json).is_err() {
                     return Err(throw_file_error(
-                        ctx,
+                        s,
                         "InvalidMessage",
                         "handoff header is not valid JSON",
                     ));
@@ -734,139 +714,132 @@ impl Work {
                     .socket_handoff(
                         id,
                         &DescriptorHandoff {
-                            header_json: header_json.to_owned(),
+                            header_json,
                             descriptors,
                         },
                     )
-                    .map_err(|error| self.asset_error(ctx, AssetError::Contract(error)))
+                    .map_err(|error| self.asset_error(s, AssetError::Contract(error)))
             }
             _ => Err(throw_file_error(
-                ctx,
+                s,
                 "InvalidState",
                 "socket endpoint mode does not match filesystem backend",
             )),
         }
     }
 
-    fn read_callback<'js>(
+    fn read_callback<'s>(
         &self,
-        ctx: &Ctx<'js>,
-        value: Value<'js>,
+        s: &mut v8::PinScope<'s, '_>,
+        value: v8::Local<'s, v8::Value>,
         name: &str,
-    ) -> rquickjs::Result<Callback> {
-        let callback = value.into_function().ok_or_else(|| {
-            self.invalid_external(ctx, "InvalidArgument", format!("{name} must be a function"))
+    ) -> JsResult<Callback> {
+        let callback = v8::Local::<v8::Function>::try_from(value).map_err(|_| {
+            self.invalid_external(s, "InvalidArgument", format!("{name} must be a function"))
         })?;
-        Ok(Persistent::save(ctx, callback))
+        Ok(v8::Global::new(s, callback))
     }
 
-    fn optional_callback<'js>(
+    fn optional_callback<'s>(
         &self,
-        ctx: &Ctx<'js>,
-        options: &Object<'js>,
+        s: &mut v8::PinScope<'s, '_>,
+        options: v8::Local<'s, v8::Object>,
         name: &str,
-    ) -> rquickjs::Result<Option<Callback>> {
-        let callback: Value = options.get(name)?;
+    ) -> JsResult<Option<Callback>> {
+        let callback = get_prop(s, options, name)?;
         if callback.is_undefined() {
             return Ok(None);
         }
-        self.read_callback(ctx, callback, name).map(Some)
+        self.read_callback(s, callback, name).map(Some)
     }
 
-    fn argv<'js>(&self, ctx: &Ctx<'js>, args: Value<'js>) -> rquickjs::Result<Vec<String>> {
-        let args = args.into_array().ok_or_else(|| {
-            self.invalid_external(ctx, "InvalidArgument", "command arguments must be an array")
+    fn argv<'s>(
+        &self,
+        s: &mut v8::PinScope<'s, '_>,
+        args: v8::Local<'s, v8::Value>,
+    ) -> JsResult<Vec<String>> {
+        let args = v8::Local::<v8::Array>::try_from(args).map_err(|_| {
+            self.invalid_external(s, "InvalidArgument", "command arguments must be an array")
         })?;
-        let length: u32 = args.as_object().get("length")?;
+        let length = args.length();
         if length > MAX_COMMAND_ARGS {
             return Err(self.invalid_external(
-                ctx,
+                s,
                 "TooLarge",
                 "command arguments exceed 64 entries",
             ));
         }
-        let length = usize::try_from(length).map_err(|_| {
-            self.invalid_external(
-                ctx,
-                "TooLarge",
-                "command argument length is not representable",
-            )
-        })?;
-        let mut argv = Vec::with_capacity(length);
+        let mut argv = Vec::with_capacity(length as usize);
         let mut remaining = MAX_ARG_BYTES;
         for index in 0..length {
-            let arg = self.bounded_text(ctx, args.get(index)?, remaining, "command argument")?;
-            let arg = self.read_text(ctx, &arg)?;
+            let arg = args.get_index(s, index).ok_or(PendingException)?;
+            let arg = self.bounded_text(s, arg, remaining, "command argument")?;
             if arg.contains('\0') {
                 return Err(self.invalid_external(
-                    ctx,
+                    s,
                     "InvalidArgument",
                     "command arguments cannot contain NUL",
                 ));
             }
             remaining -= arg.len();
-            argv.push(arg.to_owned());
+            argv.push(arg);
         }
         Ok(argv)
     }
 
-    fn spawn_command<'js>(
+    fn spawn_command<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        program: Value<'js>,
-        args: Value<'js>,
-        options: Option<Value<'js>>,
-    ) -> rquickjs::Result<Object<'js>> {
-        self.require_external(ctx)?;
-        let program = self.bounded_text(ctx, program, MAX_PROGRAM_BYTES, "command program")?;
-        let program = self.read_text(ctx, &program)?;
+        s: &mut v8::PinScope<'s, '_>,
+        program: v8::Local<'s, v8::Value>,
+        args: v8::Local<'s, v8::Value>,
+        options: v8::Local<'s, v8::Value>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        self.require_external(s)?;
+        let program = self.bounded_text(s, program, MAX_PROGRAM_BYTES, "command program")?;
         if !self
             .external
             .capabilities
             .commands
             .iter()
-            .any(|allowed| allowed == program)
+            .any(|allowed| allowed == &program)
         {
             return Err(self.invalid_external(
-                ctx,
+                s,
                 "PermissionDenied",
                 format!("program {program:?} is not listed in capabilities.commands"),
             ));
         }
-        command::validate_program(program)
-            .map_err(|error| self.invalid_external(ctx, "InvalidArgument", error.to_string()))?;
-        let args = self.argv(ctx, args)?;
-        let settings = options
-            .filter(|options| !options.is_undefined())
-            .map(|options| {
-                options.into_object().ok_or_else(|| {
-                    self.invalid_external(
-                        ctx,
-                        "InvalidArgument",
-                        "command options must be an object",
-                    )
-                })
-            })
-            .transpose()?;
-        let streaming = if let Some(settings) = &settings {
-            let stream: Value = settings.get("stream")?;
+        command::validate_program(&program)
+            .map_err(|error| self.invalid_external(s, "InvalidArgument", error.to_string()))?;
+        let args = self.argv(s, args)?;
+        let settings = if options.is_undefined() {
+            None
+        } else {
+            Some(v8::Local::<v8::Object>::try_from(options).map_err(|_| {
+                self.invalid_external(s, "InvalidArgument", "command options must be an object")
+            })?)
+        };
+        let streaming = if let Some(settings) = settings {
+            let stream = get_prop(s, settings, "stream")?;
             if stream.is_undefined() {
                 false
             } else {
-                stream.as_bool().ok_or_else(|| {
-                    self.invalid_external(ctx, "InvalidArgument", "stream must be a boolean")
-                })?
+                v8::Local::<v8::Boolean>::try_from(stream)
+                    .map_err(|_| {
+                        self.invalid_external(s, "InvalidArgument", "stream must be a boolean")
+                    })?
+                    .value()
             }
         } else {
             false
         };
-        let id = self.id(ctx)?;
-        let streaming_callbacks = match settings.as_ref().filter(|_| streaming) {
+        let id = self.id(s)?;
+        let streaming_callbacks = match settings.filter(|_| streaming) {
             Some(options) => Some(CommandCallbacks::Streaming {
-                stdout: self.optional_callback(ctx, options, "onStdout")?,
-                stderr: self.optional_callback(ctx, options, "onStderr")?,
-                exit: self.optional_callback(ctx, options, "onExit")?,
-                error: self.optional_callback(ctx, options, "onError")?,
+                stdout: self.optional_callback(s, options, "onStdout")?,
+                stderr: self.optional_callback(s, options, "onStderr")?,
+                exit: self.optional_callback(s, options, "onExit")?,
+                error: self.optional_callback(s, options, "onError")?,
             }),
             None => None,
         };
@@ -877,13 +850,12 @@ impl Work {
         };
         let mut sources = Vec::new();
         if let Some(settings) = settings {
-            let fds: Value = settings.get("fds")?;
+            let fds = get_prop(s, settings, "fds")?;
             if !fds.is_undefined() {
-                let fds = fds
-                    .into_array()
-                    .ok_or_else(|| Exception::throw_type(ctx, "command fds must be an array"))?;
-                sources = parse_array(ctx, &fds, 0, command::MAX_INPUT_FDS as u32, |value| {
-                    self.parse_descriptor_source(ctx, value, DescriptorRole::RegularInput)
+                let fds = v8::Local::<v8::Array>::try_from(fds)
+                    .map_err(|_| throw_type_error(s, "command fds must be an array"))?;
+                sources = parse_array(s, fds, 0, command::MAX_INPUT_FDS as u32, |s, value| {
+                    self.parse_descriptor_source(s, value, DescriptorRole::RegularInput)
                 })?;
             }
         }
@@ -894,10 +866,10 @@ impl Work {
                 .descriptor_handoff
                 .commands
                 .iter()
-                .any(|allowed| allowed == program)
+                .any(|allowed| allowed == &program)
         {
             return Err(throw_file_error(
-                ctx,
+                s,
                 "E_CAPABILITY",
                 "program is not a descriptor handoff recipient",
             ));
@@ -913,52 +885,45 @@ impl Work {
             >= MAX_PROCESSES
         {
             return Err(self.invalid_external(
-                ctx,
+                s,
                 "QueueFull",
                 "command registration limit reached",
             ));
         }
         let endpoint = match (
             &self.external.fixture,
-            self.open_command_input_fds(ctx, sources)?,
+            self.open_command_input_fds(s, sources)?,
         ) {
             (Some(fixture), CommandFdBatch::Fixture(paths)) => {
                 fixture
-                    .spawn_command(self.generation, id, program, &args, mode, &paths)
-                    .map_err(|error| self.asset_error(ctx, AssetError::Contract(error)))?;
+                    .spawn_command(self.generation, id, &program, &args, mode, &paths)
+                    .map_err(|error| self.asset_error(s, AssetError::Contract(error)))?;
                 Endpoint::Fixture
             }
             (None, CommandFdBatch::Live(fds)) => Endpoint::Live(
-                command::Process::spawn_with_fds(
-                    program.to_owned(),
-                    args,
-                    fds,
-                    mode,
-                    self.wake.clone(),
-                )
-                .map_err(|error| thrown(ctx, &error.into()))?,
+                command::Process::spawn_with_fds(program, args, fds, mode, self.wake.clone())
+                    .map_err(|error| thrown(s, &error.into()))?,
             ),
             _ => {
                 return Err(throw_file_error(
-                    ctx,
+                    s,
                     "InvalidState",
                     "command backend does not match filesystem backend",
                 ));
             }
         };
-        let object = Object::new(ctx.clone())?;
-        let cancel = self.zero_arg_handle(ctx, id)?;
-        object.prop("cancel", data_property(cancel.clone()))?;
+        let object = v8::Object::new(s);
+        let cancel = self.zero_arg_handle(s, id)?;
+        set_method(s, object, "cancel", cancel)?;
         let callbacks = match streaming_callbacks {
             Some(callbacks) => {
-                object.prop("kill", data_property(cancel))?;
+                set_method(s, object, "kill", cancel)?;
                 callbacks
             }
             None => {
-                let (slot, promise, _) = self
-                    .slots
-                    .alloc(ctx, SlotSpec::covered(ClockTag::Virtual))?;
-                if let Err(err) = object.prop("promise", data_property(promise)) {
+                let (slot, promise, _) =
+                    self.slots.alloc(s, SlotSpec::covered(ClockTag::Virtual))?;
+                if let Err(err) = set_prop(s, object, "promise", promise.into()) {
                     self.slots.drop_silently(slot, &self.images);
                     return Err(err);
                 }
@@ -975,42 +940,42 @@ impl Work {
         Ok(object)
     }
 
-    fn register_control<'js>(
+    fn register_control<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        handler: Value<'js>,
-    ) -> rquickjs::Result<Function<'js>> {
-        self.require_external(ctx)?;
+        s: &mut v8::PinScope<'s, '_>,
+        handler: v8::Local<'s, v8::Value>,
+    ) -> JsResult<v8::Local<'s, v8::Function>> {
+        self.require_external(s)?;
         if !self.external.capabilities.control_channel {
             return Err(self.invalid_external(
-                ctx,
+                s,
                 "PermissionDenied",
                 "onControlMessage requires capabilities.controlChannel",
             ));
         }
-        let handler = self.read_callback(ctx, handler, "control handler")?;
+        let handler = self.read_callback(s, handler, "control handler")?;
         if self.external.listener().is_some() {
             return Err(self.invalid_external(
-                ctx,
+                s,
                 "QueueFull",
                 "a session can register only one control handler",
             ));
         }
-        let id = self.id(ctx)?;
-        let unsubscribe = self.zero_arg_handle(ctx, id)?;
+        let id = self.id(s)?;
+        let unsubscribe = self.zero_arg_handle(s, id)?;
         if let Some(fixture) = &self.external.fixture {
             fixture
                 .register_control(self.generation, id)
-                .map_err(|error| self.asset_error(ctx, AssetError::Contract(error)))?;
+                .map_err(|error| self.asset_error(s, AssetError::Contract(error)))?;
         }
         self.external
             .registrations
             .borrow_mut()
-            .insert(id, Registration::Control(handler));
+            .insert(id, Registration::Control(Some(handler)));
         Ok(unsubscribe)
     }
 
-    fn cancel_external(&self, ctx: &Ctx<'_>, id: u64) -> rquickjs::Result<()> {
+    fn cancel_external(&self, s: &mut v8::PinScope<'_, '_>, id: u64) -> JsResult<()> {
         // Frame sockets keep their wire open for outstanding GPU credits, without joining here.
         let registration = self.external.cancel(id);
         self.frame_streams.close(id);
@@ -1030,7 +995,7 @@ impl Work {
                 callbacks: CommandCallbacks::Buffered(slot),
             }) => {
                 drop(endpoint);
-                self.cancel_slot(ctx, slot, "command cancelled")?;
+                self.cancel_slot(s, slot, "command cancelled")?;
             }
             _ => {}
         }
@@ -1091,21 +1056,21 @@ impl Work {
     }
 
     /// Deliver one external event with no owner-state borrow held across user code.
-    pub(crate) fn settle_external(
+    pub(crate) fn settle_external<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'_>,
+        s: &mut v8::PinScope<'s, '_>,
         event: Event,
-    ) -> rquickjs::Result<()> {
+    ) -> JsResult<()> {
         match event {
-            Event::Frame(id, frame) => self.deliver_frame(ctx, id, frame),
-            Event::Socket(id, event) => self.deliver_socket(ctx, id, event),
-            Event::Command(id, event) => self.deliver_command(ctx, id, event),
+            Event::Frame(id, frame) => self.deliver_frame(s, id, frame),
+            Event::Socket(id, event) => self.deliver_socket(s, id, event),
+            Event::Command(id, event) => self.deliver_command(s, id, event),
             Event::LiveControl(id, inbound) => {
                 if inbound.is_expired() {
                     inbound.reply(Err("control request expired before delivery".into()));
                     return Ok(());
                 }
-                control_response(self.control_reply(ctx, id, &inbound.args), |reply| {
+                control_response(self.control_reply(s, id, &inbound.args), |reply| {
                     inbound.reply(reply);
                     Ok(())
                 })
@@ -1114,11 +1079,11 @@ impl Work {
                 listener,
                 request,
                 args,
-            } => control_response(self.control_reply(ctx, listener, &args), |reply| {
+            } => control_response(self.control_reply(s, listener, &args), |reply| {
                 if let Some(fixture) = &self.external.fixture {
                     fixture
                         .external_reply(request, reply)
-                        .map_err(|error| self.asset_error(ctx, AssetError::Contract(error)))?;
+                        .map_err(|error| self.asset_error(s, AssetError::Contract(error)))?;
                 }
                 Ok(())
             }),
@@ -1127,67 +1092,69 @@ impl Work {
 
     fn deliver_socket(
         self: &Rc<Self>,
-        ctx: &Ctx<'_>,
+        s: &mut v8::PinScope<'_, '_>,
         id: u64,
         event: unix_socket::Event,
-    ) -> rquickjs::Result<()> {
+    ) -> JsResult<()> {
         match event {
             unix_socket::Event::Message(text) => {
                 let callback = match self.external.registrations.borrow().get(&id) {
-                    Some(Registration::Socket { message, .. }) => message.clone(),
+                    Some(Registration::Socket {
+                        message: Some(callback),
+                        ..
+                    }) => v8::Local::new(s, callback),
                     _ => return Ok(()),
                 };
-                let js_text = js_runtime::alloc_string(ctx, &text)?;
-                callback.restore(ctx)?.call::<_, ()>((js_text,))
+                let js_text = alloc_string(s, &text)?;
+                invoke_callback(s, callback, js_text.into())
             }
             unix_socket::Event::Image(bytes) => {
                 let callback = match self.external.registrations.borrow().get(&id) {
                     Some(Registration::Socket {
                         image: Some(callback),
                         ..
-                    }) => callback.clone(),
+                    }) => v8::Local::new(s, callback),
                     _ => return Ok(()),
                 };
                 if !self.images.can_admit(ImagePool::SocketEncoded, bytes.len()) {
-                    return self.socket_image_limit(ctx, id);
+                    return self.socket_image_limit(s, id);
                 }
-                let callback = callback.restore(ctx)?;
-                callback.call::<_, ()>((self.lease_encoded_image(
-                    ctx,
-                    ImagePool::SocketEncoded,
-                    bytes,
-                )?,))
+                let image = self.lease_encoded_image(s, ImagePool::SocketEncoded, bytes)?;
+                invoke_callback(s, callback, image.into())
             }
             unix_socket::Event::RawImage(image) => {
                 let callback = match self.external.registrations.borrow().get(&id) {
                     Some(Registration::Socket {
                         raw_image: Some(callback),
                         ..
-                    }) => callback.clone(),
+                    }) => v8::Local::new(s, callback),
                     _ => return Ok(()),
                 };
                 if !self
                     .images
                     .can_admit(ImagePool::SocketRaw, image.pixels.len())
                 {
-                    return self.socket_image_limit(ctx, id);
+                    return self.socket_image_limit(s, id);
                 }
-                let callback = callback.restore(ctx)?;
-                let delivery = Object::new(ctx.clone())?;
-                delivery.prop("ticket", data_property(image.ticket.as_str()))?;
-                delivery.prop("rasterKey", data_property(image.raster_key.as_str()))?;
-                delivery.prop("width", data_property(image.width))?;
-                delivery.prop("height", data_property(image.height))?;
+                let delivery = v8::Object::new(s);
+                let ticket = alloc_string(s, &image.ticket)?;
+                set_prop(s, delivery, "ticket", ticket.into())?;
+                let raster_key = alloc_string(s, &image.raster_key)?;
+                set_prop(s, delivery, "rasterKey", raster_key.into())?;
+                let width = v8::Integer::new_from_unsigned(s, image.width);
+                set_prop(s, delivery, "width", width.into())?;
+                let height = v8::Integer::new_from_unsigned(s, image.height);
+                set_prop(s, delivery, "height", height.into())?;
                 let handle = self.lease_raw_rgba_image(
-                    ctx,
+                    s,
                     ImagePool::SocketRaw,
                     image.width,
                     image.height,
                     image.pixels,
                     image.premultiplied,
                 )?;
-                delivery.prop("handle", data_property(handle))?;
-                callback.call::<_, ()>((delivery,))
+                set_prop(s, delivery, "handle", handle.into())?;
+                invoke_callback(s, callback, delivery.into())
             }
             unix_socket::Event::FrameStream(stream_id) => {
                 let (stream, callback) = {
@@ -1200,7 +1167,10 @@ impl Work {
                     else {
                         return Ok(());
                     };
-                    (socket.frame_stream(stream_id), frame_stream.clone())
+                    (
+                        socket.frame_stream(stream_id),
+                        frame_stream.as_ref().map(|cb| v8::Local::new(s, cb)),
+                    )
                 };
                 let Some(stream) = stream else {
                     return Ok(());
@@ -1210,20 +1180,20 @@ impl Work {
                     return Ok(());
                 };
                 let token = self.frame_streams.open_live(id, stream_id, stream);
-                self.notify_frame_stream(ctx, token, stream_id, callback)
+                self.notify_frame_stream(s, token, stream_id, callback)
             }
             unix_socket::Event::Close(error) => {
                 self.frame_streams.close(id);
                 let registration = self.external.registrations.borrow_mut().remove(&id);
-                self.finish_socket(ctx, registration, error)
+                self.finish_socket(s, registration, error)
             }
         }
     }
 
-    fn socket_image_limit(&self, ctx: &Ctx<'_>, id: u64) -> rquickjs::Result<()> {
+    fn socket_image_limit(&self, s: &mut v8::PinScope<'_, '_>, id: u64) -> JsResult<()> {
         self.frame_streams.close(id);
         self.finish_socket(
-            ctx,
+            s,
             self.external.cancel(id),
             Some(ServiceError {
                 code: "TooLarge",
@@ -1234,15 +1204,15 @@ impl Work {
 
     fn deliver_frame(
         self: &Rc<Self>,
-        ctx: &Ctx<'_>,
+        s: &mut v8::PinScope<'_, '_>,
         socket: u64,
         frame: crate::frame_stream::SyntheticFrame,
-    ) -> rquickjs::Result<()> {
+    ) -> JsResult<()> {
         let callback = match self.external.registrations.borrow().get(&socket) {
             Some(Registration::Socket {
                 frame_stream: Some(callback),
                 ..
-            }) => callback.clone(),
+            }) => v8::Local::new(s, callback),
             _ => return Ok(()),
         };
         let stream_id = frame.stream_id;
@@ -1252,7 +1222,7 @@ impl Work {
             Err(()) => {
                 self.frame_streams.close(socket);
                 return self.finish_socket(
-                    ctx,
+                    s,
                     self.external.cancel(socket),
                     Some(ServiceError {
                         code: "E_PROTOCOL",
@@ -1261,56 +1231,69 @@ impl Work {
                 );
             }
         };
-        self.notify_frame_stream(ctx, token, stream_id, callback)
+        self.notify_frame_stream(s, token, stream_id, callback)
     }
 
-    fn notify_frame_stream(
+    fn notify_frame_stream<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'_>,
+        s: &mut v8::PinScope<'s, '_>,
         token: u64,
         stream_id: u64,
-        callback: Callback,
-    ) -> rquickjs::Result<()> {
-        let handle = Object::new(ctx.clone())?;
-        handle.prop("kind", data_property("frame-stream"))?;
-        handle.prop("streamId", data_property(stream_id as f64))?;
-        handle.prop("src", data_property(self.frame_streams.src(token)))?;
+        callback: v8::Local<'s, v8::Function>,
+    ) -> JsResult<()> {
+        let handle = v8::Object::new(s);
+        let kind = alloc_string(s, "frame-stream")?;
+        set_prop(s, handle, "kind", kind.into())?;
+        let stream_id = v8::Number::new(s, stream_id as f64);
+        set_prop(s, handle, "streamId", stream_id.into())?;
+        let src = alloc_string(s, &self.frame_streams.src(token))?;
+        set_prop(s, handle, "src", src.into())?;
         let width = Rc::downgrade(&self.frame_streams);
         let height = width.clone();
-        handle.prop(
-            "width",
-            rquickjs::object::Accessor::new_get(move || {
-                width.upgrade().map_or(0, |s| s.size(token).width)
-            }),
-        )?;
-        handle.prop(
-            "height",
-            rquickjs::object::Accessor::new_get(move || {
-                height.upgrade().map_or(0, |s| s.size(token).height)
-            }),
-        )?;
+        let width_getter = new_closure(s, move |_, _, mut rv| {
+            rv.set_uint32(
+                width
+                    .upgrade()
+                    .map_or(0, |streams| streams.size(token).width),
+            );
+        })?;
+        let height_getter = new_closure(s, move |_, _, mut rv| {
+            rv.set_uint32(
+                height
+                    .upgrade()
+                    .map_or(0, |streams| streams.size(token).height),
+            );
+        })?;
+        for (name, getter) in [("width", width_getter), ("height", height_getter)] {
+            let key = alloc_string(s, name)?;
+            let mut desc =
+                v8::PropertyDescriptor::new_from_get_set(getter.into(), v8::undefined(s).into());
+            desc.set_enumerable(true);
+            desc.set_configurable(true);
+            if handle.define_property(s, key.into(), &desc) != Some(true) {
+                return Err(PendingException);
+            }
+        }
         let weak = Rc::downgrade(self);
-        handle.prop(
-            "release",
-            data_property(Func::from(move || {
-                if let Some(work) = weak.upgrade() {
-                    work.frame_streams.release(token);
-                    work.frame_streams
-                        .changed
-                        .store(true, std::sync::atomic::Ordering::Release);
-                    (work.wake)();
-                }
-            })),
-        )?;
-        callback.restore(ctx)?.call::<_, ()>((handle,))
+        install_fn(s, handle, "release", move |s, _| {
+            if let Some(work) = weak.upgrade() {
+                work.frame_streams.release(token);
+                work.frame_streams
+                    .changed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                (work.wake)();
+            }
+            Ok(v8::undefined(s).into())
+        })?;
+        invoke_callback(s, callback, handle.into())
     }
 
     fn finish_socket(
         &self,
-        ctx: &Ctx<'_>,
+        s: &mut v8::PinScope<'_, '_>,
         registration: Option<Registration>,
         error: Option<ServiceError>,
-    ) -> rquickjs::Result<()> {
+    ) -> JsResult<()> {
         let Some(Registration::Socket {
             endpoint, close, ..
         }) = registration
@@ -1323,23 +1306,26 @@ impl Work {
         let Some(callback) = close else {
             return Ok(());
         };
-        callback
-            .restore(ctx)?
-            .call::<_, ()>((error_value(ctx, error)?,))
+        let callback = v8::Local::new(s, &callback);
+        let error = match error {
+            Some(error) => service_error(s, error.code, &error.message)?.into(),
+            None => v8::null(s).into(),
+        };
+        invoke_callback(s, callback, error)
     }
 
     fn deliver_command(
         &self,
-        ctx: &Ctx<'_>,
+        s: &mut v8::PinScope<'_, '_>,
         id: u64,
         event: command::Event,
-    ) -> rquickjs::Result<()> {
+    ) -> JsResult<()> {
         let (text, callback) = match event {
             command::Event::Stdout(text) => {
-                (text, self.command_line_callback(id, CommandPipe::Stdout))
+                (text, self.command_line_callback(s, id, CommandPipe::Stdout))
             }
             command::Event::Stderr(text) => {
-                (text, self.command_line_callback(id, CommandPipe::Stderr))
+                (text, self.command_line_callback(s, id, CommandPipe::Stderr))
             }
             terminal => {
                 let registration = self.external.registrations.borrow_mut().remove(&id);
@@ -1349,18 +1335,24 @@ impl Work {
                 }) = registration
                 {
                     drop(endpoint);
-                    return self.finish_command(ctx, callbacks, terminal);
+                    return self.finish_command(s, callbacks, terminal);
                 }
                 return Ok(());
             }
         };
         if let Some(callback) = callback {
-            callback.restore(ctx)?.call::<_, ()>((text,))?;
+            let text = alloc_string(s, &text)?;
+            invoke_callback(s, callback, text.into())?;
         }
         Ok(())
     }
 
-    fn command_line_callback(&self, id: u64, pipe: CommandPipe) -> Option<Callback> {
+    fn command_line_callback<'s>(
+        &self,
+        s: &mut v8::PinScope<'s, '_>,
+        id: u64,
+        pipe: CommandPipe,
+    ) -> Option<v8::Local<'s, v8::Function>> {
         let registrations = self.external.registrations.borrow();
         let Registration::Command {
             callbacks: CommandCallbacks::Streaming { stdout, stderr, .. },
@@ -1369,37 +1361,35 @@ impl Work {
         else {
             return None;
         };
-        match pipe {
-            CommandPipe::Stdout => stdout.clone(),
-            CommandPipe::Stderr => stderr.clone(),
-        }
+        let callback = match pipe {
+            CommandPipe::Stdout => stdout,
+            CommandPipe::Stderr => stderr,
+        };
+        callback.as_ref().map(|cb| v8::Local::new(s, cb))
     }
 
     fn finish_command(
         &self,
-        ctx: &Ctx<'_>,
+        s: &mut v8::PinScope<'_, '_>,
         callbacks: CommandCallbacks,
         terminal: command::Event,
-    ) -> rquickjs::Result<()> {
+    ) -> JsResult<()> {
         match (callbacks, terminal) {
             (CommandCallbacks::Buffered(slot), command::Event::Output(output)) => {
-                self.resolve_slot_with(ctx, slot, |ctx| {
-                    let result = Object::new(ctx.clone())?;
-                    result.prop("status", data_property(status_value(ctx, output.status)))?;
-                    result.prop(
-                        "stdout",
-                        data_property(js_runtime::alloc_string(ctx, &output.stdout)?),
-                    )?;
-                    result.prop(
-                        "stderr",
-                        data_property(js_runtime::alloc_string(ctx, &output.stderr)?),
-                    )?;
-                    Ok(result.into_value())
+                self.resolve_slot_with(s, slot, |s| {
+                    let result = v8::Object::new(s);
+                    let status = status_value(s, output.status);
+                    set_prop(s, result, "status", status)?;
+                    let stdout = alloc_string(s, &output.stdout)?;
+                    set_prop(s, result, "stdout", stdout.into())?;
+                    let stderr = alloc_string(s, &output.stderr)?;
+                    set_prop(s, result, "stderr", stderr.into())?;
+                    Ok(result.into())
                 })?;
                 Ok(())
             }
             (CommandCallbacks::Buffered(slot), command::Event::Error(error)) => {
-                self.reject_slot_error(ctx, slot, error.code, &error.message)?;
+                self.reject_slot_error(s, slot, error.code, &error.message)?;
                 Ok(())
             }
             (CommandCallbacks::Buffered(slot), _) => {
@@ -1412,62 +1402,79 @@ impl Work {
                     ..
                 },
                 command::Event::Exit(status),
-            ) => callback
-                .restore(ctx)?
-                .call::<_, ()>((status_value(ctx, status),)),
+            ) => {
+                let callback = v8::Local::new(s, &callback);
+                let status = status_value(s, status);
+                invoke_callback(s, callback, status)
+            }
             (
                 CommandCallbacks::Streaming {
                     error: Some(callback),
                     ..
                 },
                 command::Event::Error(error),
-            ) => callback.restore(ctx)?.call::<_, ()>((service_error(
-                ctx,
-                error.code,
-                &error.message,
-            )?,)),
+            ) => {
+                let callback = v8::Local::new(s, &callback);
+                let error = service_error(s, error.code, &error.message)?;
+                invoke_callback(s, callback, error.into())
+            }
             _ => Ok(()),
         }
     }
 
     fn control_reply(
         &self,
-        ctx: &Ctx<'_>,
+        s: &mut v8::PinScope<'_, '_>,
         id: u64,
         args: &[String],
-    ) -> rquickjs::Result<Result<String, String>> {
+    ) -> JsResult<Result<String, String>> {
         let callback = match self.external.registrations.borrow().get(&id) {
-            Some(Registration::Control(callback)) => callback.clone(),
+            Some(Registration::Control(Some(callback))) => v8::Local::new(s, callback),
             _ => return Ok(Err("control handler unsubscribed".into())),
         };
-        let array = Array::new(ctx.clone())?;
+        let array = v8::Array::new(s, 0);
         for (index, arg) in args.iter().enumerate() {
-            let index = u32::try_from(index).map_err(|_| {
-                Exception::throw_range(ctx, "control arguments exceed array limits")
-            })?;
-            array.as_object().prop(index, data_property(arg.as_str()))?;
+            let index = u32::try_from(index)
+                .map_err(|_| throw_range_error(s, "control arguments exceed array limits"))?;
+            let arg = alloc_string(s, arg)?;
+            set_array_index(s, array, index, arg.into())?;
         }
-        let value: Value = callback.restore(ctx)?.call((array,))?;
+        let receiver = v8::undefined(s).into();
+        let value = callback
+            .call(s, receiver, &[array.into()])
+            .ok_or(PendingException)?;
         if value.is_promise() {
             return Ok(Err("control reply must be synchronous".into()));
         }
         if value.is_undefined() {
             return Ok(Ok(String::new()));
         }
-        let text = match value.try_into_string() {
-            Ok(text) => Some(text),
-            Err(value) => ctx.json_stringify(value)?,
+        let (text, serialized) = match v8::Local::<v8::String>::try_from(value) {
+            Ok(text) => (text, false),
+            Err(_) => {
+                v8::tc_scope!(let tc, s);
+                match v8::json::stringify(tc, value) {
+                    Some(text) => (text, true),
+                    None if tc.has_caught() || tc.is_execution_terminating() => {
+                        tc.rethrow();
+                        return Err(PendingException);
+                    }
+                    None => return Ok(Err("control reply must be text or JSON".into())),
+                }
+            }
         };
-        let Some(text) = text else {
-            return Ok(Err("control reply must be text or JSON".into()));
-        };
-        let text = text.to_cstring()?;
-        if text.len() > MAX_REPLY_BYTES {
+        let Some(len) = bounded_utf8_len(s, text, MAX_REPLY_BYTES) else {
             return Ok(Err("control reply exceeds 64 KiB".into()));
+        };
+        let text = match strict_utf8(s, text, len) {
+            Ok(text) => text,
+            Err(_) => return Ok(Err("control reply is not UTF-8".into())),
+        };
+        // The V8 API converts a missing JSON result to the string "undefined".
+        if serialized && text == "undefined" {
+            return Ok(Err("control reply must be text or JSON".into()));
         }
-        Ok(checked_utf8(&text)
-            .map(str::to_owned)
-            .map_err(|_| "control reply is not UTF-8".into()))
+        Ok(Ok(text))
     }
 }
 
@@ -1476,22 +1483,44 @@ enum CommandPipe {
     Stderr,
 }
 
-fn status_value<'js>(ctx: &Ctx<'js>, status: Option<i32>) -> Value<'js> {
-    status.map_or_else(
-        || Value::new_null(ctx.clone()),
-        |status| Value::new_int(ctx.clone(), status),
-    )
-}
-
-fn error_value<'js>(ctx: &Ctx<'js>, error: Option<ServiceError>) -> rquickjs::Result<Value<'js>> {
-    match error {
-        Some(error) => Ok(service_error(ctx, error.code, &error.message)?.into_value()),
-        None => Ok(Value::new_null(ctx.clone())),
+fn status_value<'s>(s: &mut v8::PinScope<'s, '_>, status: Option<i32>) -> v8::Local<'s, v8::Value> {
+    match status {
+        Some(status) => v8::Integer::new(s, status).into(),
+        None => v8::null(s).into(),
     }
 }
 
-fn checked_utf8<'a>(string: &'a rquickjs::CString<'_>) -> Result<&'a str, std::str::Utf8Error> {
-    // SAFETY: QuickJS owns these `len` initialized bytes for the CString's lifetime.
-    let bytes = unsafe { std::slice::from_raw_parts(string.as_ptr().cast::<u8>(), string.len()) };
-    std::str::from_utf8(bytes)
+fn invoke_callback<'s>(
+    s: &mut v8::PinScope<'s, '_>,
+    callback: v8::Local<'s, v8::Function>,
+    value: v8::Local<'s, v8::Value>,
+) -> JsResult<()> {
+    let receiver = v8::undefined(s).into();
+    callback
+        .call(s, receiver, &[value])
+        .map(|_| ())
+        .ok_or(PendingException)
+}
+
+fn bounded_utf8_len(
+    s: &mut v8::PinScope<'_, '_>,
+    text: v8::Local<'_, v8::String>,
+    max: usize,
+) -> Option<usize> {
+    if text.length() > max {
+        return None;
+    }
+    let len = text.utf8_length(s);
+    (len <= max).then_some(len)
+}
+
+fn strict_utf8(
+    s: &mut v8::PinScope<'_, '_>,
+    text: v8::Local<'_, v8::String>,
+    len: usize,
+) -> Result<String, std::string::FromUtf8Error> {
+    let mut bytes = vec![0; len];
+    let written = text.write_utf8_v2(s, &mut bytes, v8::WriteFlags::empty(), None);
+    bytes.truncate(written);
+    String::from_utf8(bytes)
 }

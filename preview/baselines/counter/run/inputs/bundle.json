@@ -1,16 +1,16 @@
 {
   "artifactDigests": {
     "app.css": "sha256:b05068e6e801f30ac62bb436535f8dec95897b1f9a44016227a384cff0b0f425",
-    "app.mjs": "sha256:4ec2d46ed0eb16a9cb2174d649d640c223cca31003c7564b17cd96586c0831ab",
-    "app.mjs.map": "sha256:5182202085d625197f3a8673ba7f2f5ff80d8151387953287e84069a01e5755f",
-    "build-info.json": "sha256:87adb9d6a70bd48cbb41e647d8cbccb2201444ea15413cf5b9df26e311d63246"
+    "app.mjs": "sha256:7dd1caf0895066ca1b2a0f4b2b4cc2cc514d52cf8885658401341672b6e4e9c0",
+    "app.mjs.map": "sha256:d43b2e936456eafbcea96f59bb70b3dc12c624b6583b15ea017fde7fe086e448",
+    "build-info.json": "sha256:3e8b297b41c0727a67ee42a103bafcb5c44df805c50a97939b2eb5db582f2d05"
   },
-  "buildId": "sha256:4f251e9da3c5590bec97ba29ffade3f49511005c7cb7a53a9b3ae5ee4f3ef3ec",
-  "entryDigest": "sha256:4ec2d46ed0eb16a9cb2174d649d640c223cca31003c7564b17cd96586c0831ab",
+  "buildId": "sha256:5d78096ef8c9b00c95544b83e568958d4567f470bccb7ec70b549237a1718ada",
+  "entryDigest": "sha256:7dd1caf0895066ca1b2a0f4b2b4cc2cc514d52cf8885658401341672b6e4e9c0",
   "fonts": [],
   "id": "dev.example.counter",
   "sourceMap": "app.mjs.map",
-  "sourceMapDigest": "sha256:5182202085d625197f3a8673ba7f2f5ff80d8151387953287e84069a01e5755f",
+  "sourceMapDigest": "sha256:d43b2e936456eafbcea96f59bb70b3dc12c624b6583b15ea017fde7fe086e448",
   "styleSystem": {
     "configDigest": "sha256:864ab49f77e8240f0abc9c85c23764f2eb766d29c61091c83c908d47e69f1ee1",
     "name": "lightningcss",

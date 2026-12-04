@@ -1,10 +1,16 @@
-use super::{MAX_CALLBACKS, Mode, Work, data_property, owner, path_value};
+use super::{
+    MAX_CALLBACKS, Mode, Work, expect_function, install_fn, owner, path_value, set_array_index,
+    set_prop,
+};
 use crate::{
     assets::{AssetError, AssetSource, fixture::FixtureRuntime},
     instance::Inbox,
     invocation::{Activation, ActivationInfo},
 };
-use rquickjs::{Array, Ctx, Exception, Function, Object, Persistent, function::Func};
+use js_runtime::{
+    JsResult, PendingException, new_closure, v8,
+    v8_helpers::{alloc_string, throw_range_error},
+};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
 
 #[derive(Clone, Default)]
@@ -17,7 +23,7 @@ pub(crate) struct Launch {
 pub(super) struct Invocations {
     launch: Launch,
     fixture: Option<Rc<FixtureRuntime>>,
-    handlers: RefCell<BTreeMap<u64, Persistent<Function<'static>>>>,
+    handlers: RefCell<BTreeMap<u64, v8::Global<v8::Function>>>,
 }
 
 impl Invocations {
@@ -35,7 +41,7 @@ impl Invocations {
     pub(super) fn len(&self) -> usize {
         self.handlers.borrow().len()
     }
-    pub(super) fn clear(&self) {
+    pub(super) fn clear_v8_handles(&self) {
         self.handlers.borrow_mut().clear();
     }
     pub(super) fn pending(&self) -> usize {
@@ -48,69 +54,61 @@ impl Invocations {
 }
 
 impl Work {
-    pub(super) fn install_invocations<'js>(
+    pub(super) fn install_invocations<'s>(
         self: &Rc<Self>,
-        services: &Object<'js>,
-    ) -> rquickjs::Result<()> {
+        s: &mut v8::PinScope<'s, '_>,
+        services: v8::Local<'s, v8::Object>,
+    ) -> JsResult<()> {
         let weak = Rc::downgrade(self);
-        services.prop(
-            "getInitialActivation",
-            data_property(Func::from(move |ctx: Ctx<'js>| {
-                let work = owner(&weak, &ctx)?;
-                work.require_creation(&ctx)?;
-                if let Some(fixture) = &work.invocations.fixture {
-                    work.trace_invocation(&ctx, fixture, "getInitialActivation", work.id(&ctx)?)?;
-                }
-                let info = work
-                    .invocations
-                    .fixture
-                    .as_ref()
-                    .and_then(|fixture| fixture.initial_activation())
-                    .or(work.invocations.launch.initial.as_deref());
-                work.activation_value(&ctx, info)
-            })),
-        )?;
+        install_fn(s, services, "getInitialActivation", move |s, _| {
+            let work = owner(&weak, s)?;
+            work.require_creation(s)?;
+            if let Some(fixture) = &work.invocations.fixture {
+                let id = work.id(s)?;
+                work.trace_invocation(s, fixture, "getInitialActivation", id)?;
+            }
+            let info = work
+                .invocations
+                .fixture
+                .as_ref()
+                .and_then(|fixture| fixture.initial_activation())
+                .or(work.invocations.launch.initial.as_deref());
+            Ok(work.activation_value(s, info)?.into())
+        })?;
         let weak = Rc::downgrade(self);
-        services.prop(
-            "onActivation",
-            data_property(Func::from(move |ctx: Ctx<'js>, handler: Function<'js>| {
-                let work = owner(&weak, &ctx)?;
-                work.require_creation(&ctx)?;
-                if work.invocations.len() >= MAX_CALLBACKS {
-                    return Err(Exception::throw_range(
-                        &ctx,
-                        "activation listener limit reached",
-                    ));
+        install_fn(s, services, "onActivation", move |s, args| {
+            let handler = expect_function(s, args.get(0))?;
+            let work = owner(&weak, s)?;
+            work.require_creation(s)?;
+            if work.invocations.len() >= MAX_CALLBACKS {
+                return Err(throw_range_error(s, "activation listener limit reached"));
+            }
+            let id = work.id(s)?;
+            let weak = Rc::downgrade(&work);
+            let stop = new_closure(s, move |_, _, _| {
+                if let Some(work) = weak.upgrade() {
+                    work.invocations.handlers.borrow_mut().remove(&id);
                 }
-                let id = work.id(&ctx)?;
-                let weak = Rc::downgrade(&work);
-                let stop = Function::new(ctx.clone(), move || {
-                    if let Some(work) = weak.upgrade() {
-                        work.invocations.handlers.borrow_mut().remove(&id);
-                    }
-                })?;
-                if let Some(fixture) = &work.invocations.fixture {
-                    work.trace_invocation(&ctx, fixture, "onActivation", id)?;
-                }
-                work.invocations
-                    .handlers
-                    .borrow_mut()
-                    .insert(id, Persistent::save(&ctx, handler));
-                Ok(stop)
-            })),
-        )
+            })?;
+            if let Some(fixture) = &work.invocations.fixture {
+                work.trace_invocation(s, fixture, "onActivation", id)?;
+            }
+            let handler = v8::Global::new(s, handler);
+            work.invocations.handlers.borrow_mut().insert(id, handler);
+            Ok(stop.into())
+        })
     }
 
     fn trace_invocation(
         &self,
-        ctx: &Ctx<'_>,
+        s: &mut v8::PinScope<'_, '_>,
         fixture: &FixtureRuntime,
         method: &'static str,
         id: u64,
-    ) -> rquickjs::Result<()> {
+    ) -> JsResult<()> {
         fixture
             .activation_call(self.generation, id, method)
-            .map_err(|error| self.asset_error(ctx, AssetError::Contract(error)))
+            .map_err(|error| self.asset_error(s, AssetError::Contract(error)))
     }
 
     pub(crate) fn has_pending_invocations(&self) -> bool {
@@ -130,11 +128,11 @@ impl Work {
         }
     }
 
-    pub(crate) fn deliver_invocation<'js>(
+    pub(crate) fn deliver_invocation<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        s: &mut v8::PinScope<'s, '_>,
         info: &ActivationInfo,
-    ) -> rquickjs::Result<()> {
+    ) -> JsResult<()> {
         let handlers = &self.invocations.handlers;
         let Some((&last, _)) = handlers.borrow().last_key_value() else {
             return Ok(());
@@ -147,16 +145,18 @@ impl Work {
                 .borrow()
                 .range(next..=last)
                 .next()
-                .map(|(&id, handler)| (id, handler.clone()))
+                .map(|(&id, handler)| (id, v8::Local::new(s, handler)))
             else {
                 return Ok(());
             };
             if let Some(fixture) = &self.invocations.fixture {
                 fixture.activation_delivered(self.generation, id);
             }
+            let activation = self.activation_value(s, Some(info))?;
+            let receiver = v8::undefined(s);
             handler
-                .restore(ctx)?
-                .call::<_, ()>((self.activation_value(ctx, Some(info))?,))?;
+                .call(s, receiver.into(), &[activation.into()])
+                .ok_or(PendingException)?;
             if id == last {
                 return Ok(());
             }
@@ -164,31 +164,25 @@ impl Work {
         }
     }
 
-    fn activation_value<'js>(
+    fn activation_value<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        s: &mut v8::PinScope<'s, '_>,
         info: Option<&ActivationInfo>,
-    ) -> rquickjs::Result<Object<'js>> {
-        let value = Object::new(ctx.clone())?;
-        let args = Array::new(ctx.clone())?;
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        let value = v8::Object::new(s);
+        let args = v8::Array::new(s, 0);
         if let Some(info) = info {
-            for (index, arg) in (0_u32..).zip(&info.args) {
-                args.as_object().prop(index, data_property(arg.as_str()))?;
+            for (index, arg) in (0..).zip(&info.args) {
+                let arg = alloc_string(s, arg)?;
+                set_array_index(s, args, index, arg.into())?;
             }
         }
         let paths = info.map_or(&[][..], |info| info.paths.as_slice());
-        value.prop("args", data_property(args))?;
-        value.prop(
-            "cwd",
-            data_property(path_value(
-                ctx,
-                info.and_then(|info| info.cwd.as_deref()),
-            )?),
-        )?;
-        value.prop(
-            "systemEntries",
-            data_property(self.redeem_system_paths(ctx, paths)?),
-        )?;
+        let cwd = path_value(s, info.and_then(|info| info.cwd.as_deref()))?;
+        set_prop(s, value, "args", args.into())?;
+        set_prop(s, value, "cwd", cwd)?;
+        let entries = self.redeem_system_paths(s, paths)?;
+        set_prop(s, value, "systemEntries", entries.into())?;
         Ok(value)
     }
 }

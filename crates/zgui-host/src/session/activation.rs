@@ -12,10 +12,7 @@ use std::{
     time::Duration,
 };
 
-use rquickjs::{
-    Ctx, Exception, Function, Object, Persistent, Promise, Value,
-    function::{Func, Opt},
-};
+use js_runtime::{JsResult, new_closure, register_teardown_hook, v8, v8_helpers};
 use zgui::{
     platform::{ActivationToken, ActivationTokenSerial, PendingActivationToken},
     runtime::AppTimers,
@@ -29,7 +26,7 @@ pub(crate) const MAX_IN_FLIGHT_ACTIVATION_TOKENS: usize = 32;
 const MAX_APP_ID_BYTES: usize = 256;
 
 struct InFlightToken {
-    resolve: Persistent<Function<'static>>,
+    resolve: v8::Global<v8::PromiseResolver>,
     pending: PendingActivationToken,
     timer: TimerId,
 }
@@ -37,7 +34,7 @@ struct InFlightToken {
 #[derive(Default)]
 pub(crate) struct ActivationTokens {
     in_flight: RefCell<HashMap<ActivationTokenSerial, InFlightToken>>,
-    ready: RefCell<VecDeque<(Persistent<Function<'static>>, Option<String>)>>,
+    ready: RefCell<VecDeque<(v8::Global<v8::PromiseResolver>, Option<String>)>>,
     timers: RefCell<Option<AppTimers>>,
 }
 
@@ -88,8 +85,7 @@ impl ActivationTokens {
         true
     }
 
-    /// Releases all persistent JS roots, cancels timers, and destroys any pending protocol objects
-    /// before dropping the owning QuickJS runtime.
+    /// Cancels pending Wayland requests and drops their V8 roots before isolate disposal.
     pub(crate) fn clear(&self) {
         let drained: Vec<InFlightToken> = self
             .in_flight
@@ -108,46 +104,37 @@ impl ActivationTokens {
     }
 }
 
-fn parse_app_id<'js>(ctx: &Ctx<'js>, options: Opt<Value<'js>>) -> rquickjs::Result<Option<String>> {
-    let Some(value) = options.0 else {
-        return Ok(None);
-    };
-    if value.is_undefined() {
+fn parse_app_id<'s>(
+    s: &mut v8::PinScope<'s, '_>,
+    options: v8::Local<'s, v8::Value>,
+) -> JsResult<Option<String>> {
+    if options.is_undefined() {
         return Ok(None);
     }
-    if value.is_null() || value.is_array() || value.is_function() {
-        return Err(Exception::throw_type(
-            ctx,
-            "requestActivationToken options must be a plain object",
-        ));
-    }
-    let Some(object) = value.as_object() else {
-        return Err(Exception::throw_type(
-            ctx,
-            "requestActivationToken options must be a plain object",
-        ));
-    };
-    let raw: Value<'js> = object.get("appId")?;
+    let object = v8::Local::<v8::Object>::try_from(options)
+        .ok()
+        .filter(|_| !options.is_array() && !options.is_function())
+        .ok_or_else(|| {
+            v8_helpers::throw_type_error(s, "requestActivationToken options must be a plain object")
+        })?;
+    let raw = v8_helpers::get_prop(s, object, "appId")?;
     if raw.is_undefined() {
         return Ok(None);
     }
-    let Some(js_str) = raw.as_string() else {
-        return Err(Exception::throw_type(
-            ctx,
-            "requestActivationToken appId must be a string",
-        ));
-    };
-    let text = js_str.to_string()?;
-    if text.chars().any(char::is_control) {
-        return Err(Exception::throw_type(
-            ctx,
-            "requestActivationToken appId must not contain control characters",
+    let app_id = v8::Local::<v8::String>::try_from(raw).map_err(|_| {
+        v8_helpers::throw_type_error(s, "requestActivationToken appId must be a string")
+    })?;
+    if app_id.length() > MAX_APP_ID_BYTES || app_id.utf8_length(s) > MAX_APP_ID_BYTES {
+        return Err(v8_helpers::throw_type_error(
+            s,
+            "requestActivationToken appId exceeds 256 UTF-8 bytes",
         ));
     }
-    if text.len() > MAX_APP_ID_BYTES {
-        return Err(Exception::throw_type(
-            ctx,
-            "requestActivationToken appId exceeds 256 UTF-8 bytes",
+    let text = super::strict_v8_string(s, app_id)?;
+    if text.chars().any(char::is_control) {
+        return Err(v8_helpers::throw_type_error(
+            s,
+            "requestActivationToken appId must not contain control characters",
         ));
     }
     if text.is_empty() {
@@ -162,30 +149,44 @@ impl Session {
         self.activation.set_timers(timers);
     }
 
-    pub(crate) fn install_activation_api<'js>(
+    pub(crate) fn install_activation_api<'s>(
         self: &Rc<Self>,
-        shell_api: &Object<'js>,
-    ) -> rquickjs::Result<()> {
+        s: &mut v8::PinScope<'s, '_>,
+        shell_api: v8::Local<'s, v8::Object>,
+    ) -> JsResult<()> {
         let weak = Rc::downgrade(self);
-        shell_api.set(
-            "requestActivationToken",
-            Func::from(move |ctx: Ctx<'js>, options: Opt<Value<'js>>| {
-                let session = weak.upgrade().ok_or_else(|| {
-                    Exception::throw_reference(&ctx, "native session is disposed")
-                })?;
-                session.request_activation_token_js(&ctx, options)
-            }),
-        )
+        let teardown = weak.clone();
+        register_teardown_hook(s, move || {
+            if let Some(session) = teardown.upgrade() {
+                session.activation.clear();
+            }
+        })?;
+        let callback = new_closure(s, move |s, args, mut rv| {
+            let Some(session) = weak.upgrade() else {
+                v8_helpers::throw_reference_error(s, "native session is disposed");
+                return;
+            };
+            if let Ok(promise) = session.request_activation_token_js(s, args.get(0)) {
+                rv.set(promise.into());
+            }
+        })?;
+        v8_helpers::set_method(s, shell_api, "requestActivationToken", callback)
     }
 
-    fn request_activation_token_js<'js>(
+    fn request_activation_token_js<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        options: Opt<Value<'js>>,
-    ) -> rquickjs::Result<Promise<'js>> {
-        let app_id = parse_app_id(ctx, options)?;
+        s: &mut v8::PinScope<'s, '_>,
+        options: v8::Local<'s, v8::Value>,
+    ) -> JsResult<v8::Local<'s, v8::Promise>> {
+        let app_id = parse_app_id(s, options)?;
         let grant = self.bridges.take_active_gesture_grant();
-        let (promise, resolve, _reject) = ctx.promise()?;
+        let resolve = v8_helpers::new_resolver(s)?;
+        let promise = resolve.get_promise(s);
+        let unavailable = |s: &mut v8::PinScope<'s, '_>| {
+            let value = v8::null(s);
+            v8_helpers::resolve(s, resolve, value.into())?;
+            Ok(promise)
+        };
 
         let allowed = self.mount_started.get()
             && !self.shutdown_started.get()
@@ -196,36 +197,30 @@ impl Session {
             && self.dnd.active_count() == 0
             && self.activation.in_flight.borrow().len() < MAX_IN_FLIGHT_ACTIVATION_TOKENS;
         if !allowed {
-            resolve.call::<_, ()>((Value::new_null(ctx.clone()),))?;
-            return Ok(promise);
+            return unavailable(s);
         }
 
         let Some((document, grant)) = grant else {
-            resolve.call::<_, ()>((Value::new_null(ctx.clone()),))?;
-            return Ok(promise);
+            return unavailable(s);
         };
         let Some(region) = self.mount_region(document) else {
-            resolve.call::<_, ()>((Value::new_null(ctx.clone()),))?;
-            return Ok(promise);
+            return unavailable(s);
         };
         if region.is_lock_surface()
             || region.surface != grant.surface()
             || region.bridge.is_disposed()
         {
-            resolve.call::<_, ()>((Value::new_null(ctx.clone()),))?;
-            return Ok(promise);
+            return unavailable(s);
         }
         let Some(surface) = self.platform_surface(region.surface) else {
-            resolve.call::<_, ()>((Value::new_null(ctx.clone()),))?;
-            return Ok(promise);
+            return unavailable(s);
         };
-        let Some(timers) = self.activation.timers.borrow().clone() else {
-            resolve.call::<_, ()>((Value::new_null(ctx.clone()),))?;
-            return Ok(promise);
+        let timers = self.activation.timers.borrow().clone();
+        let Some(timers) = timers else {
+            return unavailable(s);
         };
         let Some(pending) = surface.request_activation_token(grant, app_id.as_deref()) else {
-            resolve.call::<_, ()>((Value::new_null(ctx.clone()),))?;
-            return Ok(promise);
+            return unavailable(s);
         };
 
         let serial = pending.serial();
@@ -239,14 +234,13 @@ impl Session {
             }),
         ) else {
             pending.cancel();
-            resolve.call::<_, ()>((Value::new_null(ctx.clone()),))?;
-            return Ok(promise);
+            return unavailable(s);
         };
 
         self.activation.in_flight.borrow_mut().insert(
             serial,
             InFlightToken {
-                resolve: Persistent::save(ctx, resolve),
+                resolve: v8::Global::new(s, resolve),
                 pending,
                 timer,
             },
@@ -304,21 +298,24 @@ impl Session {
         self.wake_owner();
     }
 
-    pub(crate) fn settle_next_activation_token(&self, ctx: &Ctx<'_>) -> rquickjs::Result<()> {
-        let Some((resolve, token)) = self.activation.ready.borrow_mut().pop_front() else {
+    pub(crate) fn settle_next_activation_token(
+        &self,
+        s: &mut v8::PinScope<'_, '_>,
+    ) -> JsResult<()> {
+        let ready = self.activation.ready.borrow_mut().pop_front();
+        let Some((resolve, token)) = ready else {
             return Ok(());
         };
-        let allowed = !self.staged.get()
-            && !self.shell.lock_is_retained()
-            && !self.shell.has_lock_command();
-        match token.filter(|_| allowed) {
+        let allowed =
+            !self.staged.get() && !self.shell.lock_is_retained() && !self.shell.has_lock_command();
+        let value = match token.filter(|_| allowed) {
             Some(text) => {
                 self.work.remember_external_activation(&text);
-                resolve.restore(ctx)?.call::<_, ()>((text,))
+                v8_helpers::alloc_string(s, &text)?.into()
             }
-            None => resolve
-                .restore(ctx)?
-                .call::<_, ()>((Value::new_null(ctx.clone()),)),
-        }
+            None => v8::null(s).into(),
+        };
+        let resolve = v8::Local::new(s, &resolve);
+        v8_helpers::resolve(s, resolve, value)
     }
 }

@@ -4,7 +4,8 @@ use std::{
     rc::Rc,
 };
 
-use js_runtime::{JsRuntime, RuntimeLimits};
+use js_runtime::v8_helpers::{alloc_string, set_prop};
+use js_runtime::{JsResult, JsRuntime, PendingException, RuntimeLimits, v8};
 use ui_bridge::{
     BridgeOptions, BridgeStep, DispatchOutcome, HostPort, UiBridge,
     registry::{Handle, NodeRegistry},
@@ -20,8 +21,24 @@ use zgui::{
 use zgui_dom::{Document, side::listeners::Listener};
 use zgui_view_dom::DocumentDom;
 
+pub fn set_global<'s>(
+    s: &mut v8::PinScope<'s, '_>,
+    key: &str,
+    value: v8::Local<'s, v8::Value>,
+) -> JsResult<()> {
+    let global = s.get_current_context().global(s);
+    set_prop(s, global, key, value)
+}
+
+pub fn eval<'s>(s: &mut v8::PinScope<'s, '_>, source: &str) -> JsResult<v8::Local<'s, v8::Value>> {
+    let source = alloc_string(s, source)?;
+    v8::Script::compile(s, source, None)
+        .ok_or(PendingException)?
+        .run(s)
+        .ok_or(PendingException)
+}
+
 pub struct BridgeFixture {
-    // Persistent wrapper roots must be released before the engine, including on unwind.
     pub bridge: Rc<UiBridge>,
     pub engine: JsRuntime,
     pub document: Rc<RefCell<Document>>,
@@ -75,8 +92,9 @@ impl BridgeFixture {
         );
         engine
             .with_context(|ctx| {
-                bridge.install(&ctx)?;
-                ctx.globals().set("root", bridge.root(&ctx)?)
+                bridge.install(ctx)?;
+                let root = bridge.root(ctx)?;
+                set_global(ctx, "root", root.into())
             })
             .unwrap();
         Self {
@@ -109,7 +127,9 @@ impl BridgeFixture {
         let mut count = 0;
         while self
             .bridge
-            .flush_notification(self.engine.turn(), |js, cb| js.with_context(|ctx| cb.call(&ctx)))
+            .flush_notification(self.engine.turn(), |js, cb| {
+                js.with_context(|ctx| cb.call(ctx))
+            })
             .unwrap()
         {
             count += 1;
@@ -174,7 +194,7 @@ impl BridgeRunner {
         let Ok(mut engine) = self.engine.try_borrow_mut() else {
             return DispatchOutcome::Busy;
         };
-        if let Err(err) = step.run_turn(engine.turn(), |js, cb| js.with_context(|ctx| cb.call(&ctx)))
+        if let Err(err) = step.run_turn(engine.turn(), |js, cb| js.with_context(|ctx| cb.call(ctx)))
         {
             *self.last_error.borrow_mut() = Some(err.to_string());
         }
@@ -235,8 +255,9 @@ impl SyncFixture {
             .engine
             .borrow_mut()
             .with_context(|ctx| {
-                bridge.install(&ctx)?;
-                ctx.globals().set("root", bridge.root(&ctx)?)
+                bridge.install(ctx)?;
+                let root = bridge.root(ctx)?;
+                set_global(ctx, "root", root.into())
             })
             .unwrap();
         let window = backend.root_node();
@@ -257,7 +278,11 @@ impl SyncFixture {
     }
 
     pub fn eval(&self, source: &str) -> String {
-        self.runner.engine.borrow_mut().evaluate_script(source).unwrap()
+        self.runner
+            .engine
+            .borrow_mut()
+            .evaluate_script(source)
+            .unwrap()
     }
 
     pub fn flush_all(&self) -> usize {
@@ -265,7 +290,7 @@ impl SyncFixture {
         let mut engine = self.runner.engine.borrow_mut();
         while self
             .bridge
-            .flush_notification(engine.turn(), |js, cb| js.with_context(|ctx| cb.call(&ctx)))
+            .flush_notification(engine.turn(), |js, cb| js.with_context(|ctx| cb.call(ctx)))
             .unwrap()
         {
             count += 1;
@@ -312,14 +337,23 @@ impl NativeDoc {
         let mut logical = Vec::new();
         let mut child = registry.first_child(parent).unwrap();
         while let Some(node) = child {
-            assert!(logical.len() < expected.len(), "duplicate or cyclic sibling chain");
+            assert!(
+                logical.len() < expected.len(),
+                "duplicate or cyclic sibling chain"
+            );
             assert_eq!(registry.parent(node).unwrap(), Some(parent));
             logical.push(node);
             child = registry.next_sibling(node).unwrap();
         }
         assert_eq!(logical, expected);
-        let native: Vec<_> = expected.iter().map(|&n| registry.native(n).unwrap()).collect();
-        assert_eq!(self.backend.children(registry.native(parent).unwrap()), native);
+        let native: Vec<_> = expected
+            .iter()
+            .map(|&n| registry.native(n).unwrap())
+            .collect();
+        assert_eq!(
+            self.backend.children(registry.native(parent).unwrap()),
+            native
+        );
     }
 }
 
@@ -436,8 +470,10 @@ fn cross_api_rejects_fabricated_foreign_stale_and_disposed_handles() {
     );
     fx.engine
         .with_context(|ctx| {
-            ctx.globals().set("foreignSession", session_foreign.root(&ctx)?)?;
-            ctx.globals().set("foreignGeneration", gen_foreign.root(&ctx)?)
+            let session = session_foreign.root(ctx)?;
+            let generation = gen_foreign.root(ctx)?;
+            set_global(ctx, "foreignSession", session.into())?;
+            set_global(ctx, "foreignGeneration", generation.into())
         })
         .unwrap();
 

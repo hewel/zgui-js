@@ -26,8 +26,9 @@
     { "value": 33, "valid": false }
   ],
   "bytecodeFormats": [
-    { "value": "qjs-bytecode-v1", "valid": true },
-    { "value": "qjs-bytecode-v2", "valid": false }
+    { "value": "v8-codecache-v1", "valid": true },
+    { "value": "qjs-bytecode-v1", "valid": false },
+    { "value": "v8-codecache-v2", "valid": false }
   ],
   "hostPaths": [
     { "value": "/", "valid": true },

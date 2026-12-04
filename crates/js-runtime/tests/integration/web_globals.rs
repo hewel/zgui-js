@@ -1,4 +1,9 @@
-use js_runtime::{JsRuntime, RuntimeLimits};
+use js_runtime::{
+    JsRuntime, RuntimeLimits,
+    v8_helpers::{alloc_bytes, set_prop},
+};
+
+use super::eval;
 
 const JS_HELPERS: &str = r#"
 const check = (actual, expected) => {
@@ -14,7 +19,7 @@ const throws = (fn, predicate, label = 'throw') => {
 fn run_web_js(limits: RuntimeLimits, body: &str) -> JsRuntime {
     let mut runtime = JsRuntime::new(limits).unwrap();
     runtime
-        .with_context(|ctx| ctx.eval::<(), _>(format!("{JS_HELPERS}\n{body}")))
+        .with_context(|s| eval(s, &format!("{JS_HELPERS}\n{body}")).map(|_| ()))
         .unwrap();
     runtime
 }
@@ -56,6 +61,114 @@ fn url_and_search_params_follow_whatwg_mutation_and_bound_rules() {
 }
 
 #[test]
+fn url_search_params_caps_all_inputs_and_keeps_bound_append_atomic() {
+    run_web_js(
+        RuntimeLimits {
+            entry_timeout: std::time::Duration::from_secs(2),
+            ..RuntimeLimits::extended()
+        },
+        r#"
+        const max = 65_536;
+        const range = e => e instanceof RangeError;
+        const items = Array(max).fill(['x', '1']);
+        check(new URLSearchParams(items).size, max);
+        items.push(['x', '2']);
+        throws(() => new URLSearchParams(items), range);
+
+        const record = Object.create(null);
+        for (let i = 0; i < max; i++) record[`key${i}`] = '1';
+        check(new URLSearchParams(record).size, max);
+        record.extra = '2';
+        throws(() => new URLSearchParams(record), range);
+
+        const query = 'x=1&'.repeat(max - 1);
+        const free = new URLSearchParams(query);
+        free.append('last', '2');
+        check(free.size, max);
+        throws(() => free.append('extra', '3'), range);
+        check([free.size, free.get('last'), free.get('extra')], [max, '2', null]);
+
+        const url = new URL(`https://example.com/?${query}#section`);
+        const params = url.searchParams;
+        params.append('last', 'two words');
+        check([params.size, url.search.endsWith('&last=two+words')], [max, true]);
+        const beforeHref = url.href;
+        const beforeParams = params.toString();
+        throws(() => params.append('extra', '3'), range);
+        check(url.href === beforeHref, true);
+        check(url.searchParams === params, true);
+        check(params.toString() === beforeParams, true);
+
+        const beforeSearch = url.search;
+        const overCap = 'x=2&'.repeat(max) + 'extra=3';
+        for (const [key, value] of [
+            ['search', `?${overCap}`],
+            ['href', `https://other.example/new?${overCap}#other`],
+        ]) {
+            throws(() => { url[key] = value; }, range, `oversized URL.${key}`);
+            check(url.href === beforeHref, true);
+            check(url.search === beforeSearch, true);
+            check(url.searchParams === params, true);
+            check(params.size, max);
+            check(params.toString() === beforeParams, true);
+        }
+
+        url.search = '?first=1&second=2';
+        check([params.size, params.get('first')], [2, '1']);
+        const seen = [];
+        params.forEach((value, key) => {
+            seen.push([key, value]);
+            if (key === 'first') url.href = 'https://other.example/new?third=3&fourth=4';
+        });
+        check(seen, [['first', '1'], ['fourth', '4']]);
+        check(url.searchParams === params, true);
+        params.append('last', '5');
+        check(String(params), 'third=3&fourth=4&last=5');
+        check(url.href, 'https://other.example/new?third=3&fourth=4&last=5');
+        "#,
+    );
+}
+
+#[test]
+fn interrupted_search_params_mutation_does_not_publish_uncommitted_pairs() {
+    let mut rt = run_web_js(
+        RuntimeLimits {
+            cleanup_timeout: std::time::Duration::from_millis(100),
+            ..RuntimeLimits::default()
+        },
+        r#"
+        const url = new URL('https://example.com/?b=2&a=1');
+        const params = url.searchParams;
+        check(params.toString(), 'b=2&a=1');
+        const sort = Array.prototype.sort;
+        let sorted = false;
+        "#,
+    );
+    let diag = rt
+        .with_cleanup_context(|s| {
+            eval(
+                s,
+                r#"
+                Array.prototype.sort = function (compare) {
+                    sort.call(this, compare);
+                    sorted = true;
+                    while (true) {}
+                };
+                params.sort();
+                "#,
+            )
+            .map(|_| ())
+        })
+        .unwrap_err();
+    assert_eq!(diag.kind, js_runtime::DiagnosticKind::Interrupted);
+    assert_eq!(
+        rt.evaluate_script("Array.prototype.sort = sort; `${sorted}|${url.search}|${params}`")
+            .unwrap(),
+        "true|?b=2&a=1|b=2&a=1"
+    );
+}
+
+#[test]
 fn utf8_encoding_preserves_scalar_boundaries_and_decoder_stream_state() {
     run_web_js(
         RuntimeLimits::default(),
@@ -85,6 +198,12 @@ fn utf8_encoding_preserves_scalar_boundaries_and_decoder_stream_state() {
         throws(() => fatal.decode(Uint8Array.of(0xff), { stream: true }), e => e instanceof TypeError);
         check(fatal.decode(encoder.encode('\ufeffnew stream')), 'new stream');
         throws(() => decoder.decode({ buffer: bytes.buffer, byteLength: 4 }), e => e instanceof TypeError);
+        const shared = new Uint8Array(new SharedArrayBuffer(4));
+        shared.set([0, 65, 66, 0]);
+        check(decoder.decode(shared.subarray(1, 3)), 'AB');
+        const detached = Uint8Array.of(65);
+        detached.buffer.transfer();
+        check(decoder.decode(detached), '');
         "#,
     );
 }
@@ -92,7 +211,7 @@ fn utf8_encoding_preserves_scalar_boundaries_and_decoder_stream_state() {
 #[test]
 fn text_decoder_decodes_multi_megabyte_utf8_within_tight_heap_and_turn_budget() {
     let mut runtime = JsRuntime::new(RuntimeLimits {
-        memory_limit_bytes: 36 * 1024 * 1024,
+        memory_limit_bytes: 64 * 1024 * 1024,
         entry_timeout: std::time::Duration::from_millis(100),
         ..RuntimeLimits::standard()
     })
@@ -100,14 +219,15 @@ fn text_decoder_decodes_multi_megabyte_utf8_within_tight_heap_and_turn_budget() 
     let repeats = 900_000;
     let raw = "abcde界😀\n".repeat(repeats);
     runtime
-        .with_context(|ctx| {
-            let ta = js_runtime::alloc_bytes(&ctx, raw.as_bytes())?;
-            ctx.globals().set("largeUtf8", ta)
+        .with_context(|s| {
+            let ta = alloc_bytes(s, raw.as_bytes())?;
+            let global = s.get_current_context().global(s);
+            set_prop(s, global, "largeUtf8", ta.into())
         })
         .unwrap();
     let summary = runtime
         .evaluate_script("const d = new TextDecoder().decode(globalThis.largeUtf8); `${d.length}:${d.slice(0, 9)}:${d.slice(-9)}`")
-        .expect("11.7 MiB UTF-8 decode must fit inside 36 MiB heap and 100 ms turn");
+        .expect("multi-megabyte UTF-8 decode must fit the managed heap and entry budget");
     assert_eq!(summary, format!("{}:abcde界😀\n:abcde界😀\n", repeats * 9));
 }
 
@@ -213,14 +333,15 @@ fn dom_exception_events_and_abort_primitives_follow_web_contracts() {
 #[test]
 fn abort_signal_any_collects_unobserved_dependents_and_retains_observed_listeners() {
     let mut runtime = JsRuntime::new(RuntimeLimits {
-        memory_limit_bytes: 16 * 1024 * 1024,
+        // V8 retains WeakRef targets until the checkpoint; all 6000 are initially
+        // live in the managed partition rather than sharing the entire reservation.
+        memory_limit_bytes: 48 * 1024 * 1024,
         ..RuntimeLimits::standard()
     })
     .unwrap();
     runtime
-        .with_context(|ctx| {
-            ctx.eval::<(), _>(
-                r#"
+        .with_context(|s| {
+            eval(s, r#"
                 globalThis.longLived = new AbortController();
                 for (let i = 0; i < 6000; i++) AbortSignal.any([globalThis.longLived.signal]);
                 globalThis.observedFired = [];
@@ -232,16 +353,18 @@ fn abort_signal_any_collects_unobserved_dependents_and_retains_observed_listener
                     const nested = AbortSignal.any([AbortSignal.any([globalThis.longLived.signal])]);
                     nested.addEventListener('abort', () => globalThis.observedFired.push(`nested:${nested.reason}`));
                 })();
-                "#,
-            )?;
-            ctx.run_gc();
-            ctx.eval::<(), _>(
-                r#"
+                "#).map(|_| ())
+        })
+        .unwrap();
+    assert!(runtime.pump_jobs().diagnostics.is_empty());
+    runtime
+        .with_context(|s| {
+            s.low_memory_notification();
+            eval(s, r#"
                 globalThis.longLived.abort('still-reachable');
                 const expected = JSON.stringify(['listener:still-reachable', 'onabort:still-reachable', 'nested:still-reachable']);
                 if (JSON.stringify(globalThis.observedFired) !== expected) throw Error(JSON.stringify(globalThis.observedFired));
-                "#,
-            )
+                "#).map(|_| ())
         })
         .unwrap();
     assert!(
@@ -296,13 +419,61 @@ fn crypto_get_random_values_enforces_buffer_bounds_and_preserves_subview_sentine
 }
 
 #[test]
+fn crypto_rejects_immutable_views_even_when_empty_without_blocking_reads() {
+    const CHILD: &str = "ZGUI_RUNTIME_IMMUTABLE_BUFFER_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "web_globals::crypto_rejects_immutable_views_even_when_empty_without_blocking_reads"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    // Keep the experimental V8 feature out of the process-wide default flags.
+    v8::V8::set_flags_from_string("--js-immutable-arraybuffer");
+    let mut rt = run_web_js(
+        RuntimeLimits::default(),
+        r#"
+        globalThis.input = new TextEncoder().encode('hello').buffer.transferToImmutable();
+        for (const size of [0, 5]) {
+            throws(() => crypto.getRandomValues(new Uint8Array(input, 0, size)),
+                e => e instanceof TypeError && e.message.includes('immutable'));
+        }
+        check(new TextDecoder().decode(input), 'hello');
+        "#,
+    );
+    rt.with_context(|s| {
+        use js_runtime::{
+            v8::{ArrayBuffer, Local, Uint8Array},
+            v8_helpers::{read_buffer_bytes, read_uint8_array, read_view_bytes},
+        };
+        let buffer = Local::<ArrayBuffer>::try_from(eval(s, "input")?).unwrap();
+        let view = Local::<Uint8Array>::try_from(eval(s, "new Uint8Array(input)")?).unwrap();
+        assert_eq!(read_buffer_bytes(s, buffer, 5, "input")?, b"hello");
+        assert_eq!(read_uint8_array(s, view, 5, "input")?, b"hello");
+        assert_eq!(read_view_bytes(s, view.into(), 5, "input")?, b"hello");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn crypto_deterministic_splitmix64_matches_pinned_vectors_and_default_uses_os_csprng() {
     // 1. Default runtime uses OS CSPRNG (two fresh runtimes produce distinct valid v4 UUIDs).
     let mut live_a = JsRuntime::new(RuntimeLimits::default()).unwrap();
     let mut live_b = JsRuntime::new(RuntimeLimits::default()).unwrap();
-    let uuid_a: String = live_a.with_context(|ctx| ctx.eval("crypto.randomUUID()")).unwrap();
-    let uuid_b: String = live_b.with_context(|ctx| ctx.eval("crypto.randomUUID()")).unwrap();
-    assert_ne!(uuid_a, uuid_b, "OS CSPRNG must not repeat across independent live runtimes");
+    let uuid_a = live_a.evaluate_script("crypto.randomUUID()").unwrap();
+    let uuid_b = live_b.evaluate_script("crypto.randomUUID()").unwrap();
+    assert_ne!(
+        uuid_a, uuid_b,
+        "OS CSPRNG must not repeat across independent live runtimes"
+    );
     let valid_v4 = |s: &str| {
         s.len() == 36
             && s.as_bytes()[8] == b'-'
@@ -311,9 +482,9 @@ fn crypto_deterministic_splitmix64_matches_pinned_vectors_and_default_uses_os_cs
             && s.as_bytes()[18] == b'-'
             && matches!(s.as_bytes()[19], b'8' | b'9' | b'a' | b'b')
             && s.as_bytes()[23] == b'-'
-            && s.bytes()
-                .enumerate()
-                .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && s.bytes().enumerate().all(|(i, b)| {
+                matches!(i, 8 | 13 | 18 | 23) || matches!(b, b'0'..=b'9' | b'a'..=b'f')
+            })
     };
     assert!(valid_v4(&uuid_a), "invalid v4 UUID: {uuid_a}");
     assert!(valid_v4(&uuid_b), "invalid v4 UUID: {uuid_b}");
@@ -321,9 +492,10 @@ fn crypto_deterministic_splitmix64_matches_pinned_vectors_and_default_uses_os_cs
     // 2. Canonical deterministic splitmix64-v1 pinned test vectors.
     let mut det = JsRuntime::new(RuntimeLimits::default()).unwrap();
     let state = std::rc::Rc::new(std::cell::Cell::new(42u64 ^ js_runtime::CRYPTO_STREAM_TAG));
-    det.with_context(|ctx| {
-        js_runtime::set_deterministic_crypto(&ctx, state.clone())?;
-        ctx.eval::<(), _>(
+    det.with_context(|s| {
+        js_runtime::set_deterministic_crypto(s, state)?;
+        eval(
+            s,
             r#"
             const b3 = crypto.getRandomValues(new Uint8Array(3));
             const empty = new Uint8Array(0);
@@ -339,6 +511,54 @@ fn crypto_deterministic_splitmix64_matches_pinned_vectors_and_default_uses_os_cs
             if (actual !== expected) throw Error(`${actual} != ${expected}`);
             "#,
         )
+        .map(|_| ())
     })
     .unwrap();
+}
+
+#[test]
+fn abort_timeout_scheduler_settles_only_when_the_host_fires() {
+    use js_runtime::{
+        register_teardown_hook, set_abort_timeout_scheduler,
+        v8::{Global, Local},
+    };
+    use std::{cell::RefCell, rc::Rc};
+
+    let mut runtime = JsRuntime::new(RuntimeLimits::default()).unwrap();
+    let scheduled = Rc::new(RefCell::new(None));
+    runtime
+        .with_context(|s| {
+            let calls = Rc::clone(&scheduled);
+            set_abort_timeout_scheduler(s, move |s, callback, millis| {
+                *calls.borrow_mut() = Some((millis, Global::new(s, callback)));
+                Ok(())
+            })?;
+            let clear = Rc::clone(&scheduled);
+            register_teardown_hook(s, move || {
+                clear.borrow_mut().take();
+            })
+        })
+        .unwrap();
+    assert_eq!(
+        runtime
+            .evaluate_script("globalThis.signal = AbortSignal.timeout(17); String(signal.aborted)")
+            .unwrap(),
+        "false"
+    );
+    runtime
+        .with_context(|s| {
+            let (millis, callback) = scheduled.borrow_mut().take().unwrap();
+            assert_eq!(millis, 17.0);
+            let callback = Local::new(s, &callback);
+            let recv = v8::undefined(s);
+            callback
+                .call(s, recv.into(), &[])
+                .ok_or(js_runtime::PendingException)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        runtime.evaluate_script("signal.reason.name").unwrap(),
+        "TimeoutError"
+    );
 }

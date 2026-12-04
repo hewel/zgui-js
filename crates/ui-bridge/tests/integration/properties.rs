@@ -1,18 +1,26 @@
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
+use js_runtime::v8_helpers::alloc_string;
 use ui_bridge::{HostPort, UiBridge, registry::NodeRegistry};
 use zgui::{
     canvas::{self, CanvasToken},
     view::{AttrName, ClassName, DomHandle, HostHandle, NodeId, PropKey, UiState, stub::StubHost},
-    vocab::{HasPopup, Invalid, Live, Orientation, Role, SemanticFlags, SortDirection, Toggled, prop::drawing},
+    vocab::{
+        HasPopup, Invalid, Live, Orientation, Role, SemanticFlags, SortDirection, Toggled,
+        prop::drawing,
+    },
 };
 use zgui_dom::Document;
 use zgui_view_dom::DocumentDom;
 
-use super::common::BridgeFixture;
+use super::common::{BridgeFixture, set_global};
 
 fn prop_fixture(strict: bool) -> (BridgeFixture, NodeId) {
-    let mut fx = if strict { BridgeFixture::strict(37, 100) } else { BridgeFixture::new(37, 100) };
+    let mut fx = if strict {
+        BridgeFixture::strict(37, 100)
+    } else {
+        BridgeFixture::new(37, 100)
+    };
     fx.script("const node = __zgui.createElement('control'); __zgui.insertNode(root, node, null); 'mounted'");
     let node = fx.child(0);
     (fx, node)
@@ -22,8 +30,17 @@ fn prop_fixture(strict: bool) -> (BridgeFixture, NodeId) {
 fn classes_attributes_data_test_ids_and_invalid_props_follow_native_ownership() {
     let (mut fx, node) = prop_fixture(true);
     // Classes: ASCII whitespace split, dedup, replace, clear.
-    fx.script("__zgui.setProperty(node, 'class', '  alpha\\tbeta\\nalpha  gamma\\u00a0delta '); 'set'");
-    assert_eq!(fx.backend.classes(node).iter().map(|c| c.as_str()).collect::<Vec<_>>(), ["alpha", "beta", "gamma\u{a0}delta"]);
+    fx.script(
+        "__zgui.setProperty(node, 'class', '  alpha\\tbeta\\nalpha  gamma\\u00a0delta '); 'set'",
+    );
+    assert_eq!(
+        fx.backend
+            .classes(node)
+            .iter()
+            .map(|c| c.as_str())
+            .collect::<Vec<_>>(),
+        ["alpha", "beta", "gamma\u{a0}delta"]
+    );
     for empty in ["null", "undefined"] {
         fx.script(&format!("__zgui.setProperty(node, 'class', 'old'); __zgui.setProperty(node, 'class', {empty}); 'clear'"));
         assert!(fx.backend.classes(node).is_empty());
@@ -87,11 +104,24 @@ fn classes_attributes_data_test_ids_and_invalid_props_follow_native_ownership() 
     // Internal `__zguiClass` and app `class` reconcile independently; legacy `className` rejected.
     let (mut soft, soft_node) = prop_fixture(false);
     soft.script("__zgui.setProperty(node, '__zguiClass', 'sdk inv'); __zgui.setProperty(node, 'class', 'app scoped'); 'ch'");
-    assert_eq!(soft.backend.classes(soft_node), ["sdk", "inv", "app", "scoped"].map(ClassName::new));
+    assert_eq!(
+        soft.backend.classes(soft_node),
+        ["sdk", "inv", "app", "scoped"].map(ClassName::new)
+    );
     soft.script("__zgui.setProperty(node, 'class', '  '); __zgui.setProperty(node, '__zguiClass', 'sdk2'); 'clear-app'");
-    assert_eq!(soft.backend.classes(soft_node), ["sdk2"].map(ClassName::new));
-    let err = soft.try_script("__zgui.setProperty(node, 'className', 'legacy');").unwrap_err();
-    assert!(err.message.contains("unsupported native property: className"), "{}", err.message);
+    assert_eq!(
+        soft.backend.classes(soft_node),
+        ["sdk2"].map(ClassName::new)
+    );
+    let err = soft
+        .try_script("__zgui.setProperty(node, 'className', 'legacy');")
+        .unwrap_err();
+    assert!(
+        err.message
+            .contains("unsupported native property: className"),
+        "{}",
+        err.message
+    );
 }
 
 #[test]
@@ -99,7 +129,10 @@ fn inline_style_objects_strings_custom_props_and_ownership_share_one_native_bloc
     let (mut fx, node) = prop_fixture(true);
     // Object updates remove disappeared keys, restore longhands after shorthand removal, and preserve case-sensitive `--*`.
     fx.script("__zgui.setProperty(node, 'style', { width: '10px', height: '20px', '--Accent': '7px' }); 'init'");
-    assert_eq!(fx.style_of(node).0, BTreeSet::from(["width".into(), "height".into(), "--Accent".into()]));
+    assert_eq!(
+        fx.style_of(node).0,
+        BTreeSet::from(["width".into(), "height".into(), "--Accent".into()])
+    );
     fx.script("__zgui.setProperty(node, 'style', { padding: '1px', 'padding-left': '8px' }); __zgui.setProperty(node, 'style', { 'padding-left': '8px' }); 'restore'");
     assert_eq!(fx.style_of(node).0, BTreeSet::from(["padding-left".into()]));
     assert!(fx.style_of(node).1.contains("padding-left: 8px"));
@@ -117,13 +150,30 @@ fn inline_style_objects_strings_custom_props_and_ownership_share_one_native_bloc
     // Strict CSS string rejects recovered partial subset; unitless numbers & objectFit/objectPosition kebab+camelCase work.
     fx.script("__zgui.setProperty(node, 'style', 'height: 11px'); try { __zgui.setProperty(node, 'style', 'unknown-prop: nope; width: 10px; --ok: 3px'); } catch {} 'strict'");
     assert_eq!(fx.style_of(node).0, BTreeSet::from(["height".into()]));
-    for (name, val) in [("opacity", "0"), ("flexGrow", "1"), ("flexShrink", "0"), ("fontWeight", "700"), ("lineHeight", "1.5"), ("zIndex", "2"), ("order", "1"), ("scale", "1.25")] {
-        fx.script(&format!("__zgui.setProperty(node, 'style', {{{name}: {val}}}); 'unitless'"));
+    for (name, val) in [
+        ("opacity", "0"),
+        ("flexGrow", "1"),
+        ("flexShrink", "0"),
+        ("fontWeight", "700"),
+        ("lineHeight", "1.5"),
+        ("zIndex", "2"),
+        ("order", "1"),
+        ("scale", "1.25"),
+    ] {
+        fx.script(&format!(
+            "__zgui.setProperty(node, 'style', {{{name}: {val}}}); 'unitless'"
+        ));
         assert_eq!(fx.style_of(node).0.len(), 1, "{name}: {val}");
     }
-    for (fit_k, pos_k) in [("object-fit", "object-position"), ("objectFit", "objectPosition")] {
+    for (fit_k, pos_k) in [
+        ("object-fit", "object-position"),
+        ("objectFit", "objectPosition"),
+    ] {
         fx.script(&format!("__zgui.setProperty(node, 'style', {{'{fit_k}': 'cover', '{pos_k}': 'center top'}}); 'img'"));
-        assert_eq!(fx.style_of(node).0, BTreeSet::from(["object-fit".into(), "object-position".into()]));
+        assert_eq!(
+            fx.style_of(node).0,
+            BTreeSet::from(["object-fit".into(), "object-position".into()])
+        );
         fx.script(&format!("try {{ __zgui.setProperty(node, 'style', {{ width: '3px', '{fit_k}': 1 }}); throw Error('bad'); }} catch (e) {{ if (!e.message.startsWith('STYLE_VALUE_INVALID:')) throw e; }} 'rej'"));
     }
 
@@ -137,18 +187,36 @@ fn inline_style_objects_strings_custom_props_and_ownership_share_one_native_bloc
     "#);
     let accepted = soft.style_of(soft_node);
     for invalid in [
-        "{ height: '30px', width: 0 }", "{ height: '30px', opacity: NaN }", "{ height: '30px', width: '10px; color: red' }",
-        "'height:30px;width:invalid'", "{ width: '10px', boxShadow: '1px' }", "{ width: '10px', backdropFilter: 'blur(red)' }",
+        "{ height: '30px', width: 0 }",
+        "{ height: '30px', opacity: NaN }",
+        "{ height: '30px', width: '10px; color: red' }",
+        "'height:30px;width:invalid'",
+        "{ width: '10px', boxShadow: '1px' }",
+        "{ width: '10px', backdropFilter: 'blur(red)' }",
         "{ width: '10px', scale: Infinity }",
     ] {
-        soft.script(&format!("__zgui.setProperty(node, 'style', {invalid}); 'bad'"));
+        soft.script(&format!(
+            "__zgui.setProperty(node, 'style', {invalid}); 'bad'"
+        ));
         assert_eq!(soft.style_of(soft_node), accepted, "{invalid}");
-        assert!(!soft.bridge.take_style_diagnostics().is_empty(), "{invalid}");
+        assert!(
+            !soft.bridge.take_style_diagnostics().is_empty(),
+            "{invalid}"
+        );
     }
-    soft.script("__zgui.setProperty(node, 'style', 'width: 40px; position: relative !important'); 'string'");
-    assert!(soft.style_of(soft_node).1.contains("position: fixed !important"));
+    soft.script(
+        "__zgui.setProperty(node, 'style', 'width: 40px; position: relative !important'); 'string'",
+    );
+    assert!(
+        soft.style_of(soft_node)
+            .1
+            .contains("position: fixed !important")
+    );
     soft.script("__zgui.setProperty(node, 'style', null); 'clear'");
-    assert_eq!(soft.style_of(soft_node).0, BTreeSet::from(["width".into(), "--Accent".into(), "position".into()]));
+    assert_eq!(
+        soft.style_of(soft_node).0,
+        BTreeSet::from(["width".into(), "--Accent".into(), "position".into()])
+    );
 }
 
 #[test]
@@ -170,7 +238,10 @@ fn style_getters_can_reenter_and_throw_atomically() {
         if (!ok) throw Error('getter exception lost');
         'checked'
     "#);
-    assert_eq!(fx.attribute(node, "title").as_deref(), Some("getter reentered"));
+    assert_eq!(
+        fx.attribute(node, "title").as_deref(),
+        Some("getter reentered")
+    );
     assert_eq!(fx.backend.text_content(node), "getter child");
     assert_eq!(fx.style_of(node).0, BTreeSet::from(["width".into()]));
 }
@@ -182,16 +253,24 @@ fn semantic_properties_flags_enums_and_numeric_values_sync_and_clear() {
 
     // Core role/label/description/disabled + independent release of final record.
     fx.script("__zgui.setProperty(node, 'role', 'button'); __zgui.setProperty(node, 'ariaLabel', 'Save'); __zgui.setProperty(node, 'ariaDescription', 'Writes'); __zgui.setProperty(node, 'disabled', true); 'set'");
-    assert!(fx.backend.ui_state(node).contains(UiState::DISABLED | UiState::HOVER));
+    assert!(
+        fx.backend
+            .ui_state(node)
+            .contains(UiState::DISABLED | UiState::HOVER)
+    );
     let sem = fx.backend.semantics(node).unwrap();
-    assert_eq!((sem.role, sem.label.as_deref(), sem.description.as_deref()), (Role::Button, Some("Save"), Some("Writes")));
+    assert_eq!(
+        (sem.role, sem.label.as_deref(), sem.description.as_deref()),
+        (Role::Button, Some("Save"), Some("Writes"))
+    );
     assert!(sem.flags.contains(SemanticFlags::DISABLED));
     fx.script("__zgui.setProperty(node, 'disabled', false); __zgui.setProperty(node, 'role', null); __zgui.setProperty(node, 'ariaLabel', undefined); __zgui.setProperty(node, 'ariaDescription', null); 'clear'");
     assert_eq!(fx.backend.semantics(node), None);
     assert_eq!(fx.backend.ui_state(node), UiState::HOVER);
 
     // Table-driven ARIA flags, tri-state checked, sort, orientation, live, numeric, level, hasPopup, shortcuts.
-    fx.script(r#"
+    fx.script(
+        r#"
         __zgui.setProperty(node, 'role', 'columnHeader');
         __zgui.setProperty(node, 'checked', 'mixed');
         __zgui.setProperty(node, 'expanded', true);
@@ -213,18 +292,58 @@ fn semantic_properties_flags_enums_and_numeric_values_sync_and_clear() {
         __zgui.setProperty(node, 'ariaHasPopup', 'dialog');
         __zgui.setProperty(node, 'ariaKeyShortcuts', 'Control+S');
         'all-set'
-    "#);
+    "#,
+    );
     let state = fx.backend.ui_state(node);
-    assert!(state.contains(UiState::INDETERMINATE | UiState::REQUIRED | UiState::INVALID | UiState::OPEN | UiState::HOVER));
+    assert!(state.contains(
+        UiState::INDETERMINATE
+            | UiState::REQUIRED
+            | UiState::INVALID
+            | UiState::OPEN
+            | UiState::HOVER
+    ));
     let s = fx.backend.semantics(node).unwrap();
-    assert_eq!((s.toggled, s.expanded, s.selected, s.invalid), (Some(Toggled::Mixed), Some(true), Some(false), Some(Invalid::True)));
-    assert_eq!((s.orientation, s.sort_direction, s.live, s.has_popup), (Some(Orientation::Horizontal), Some(SortDirection::Ascending), Some(Live::Polite), Some(HasPopup::Dialog)));
-    assert_eq!((s.numeric.min, s.numeric.max, s.numeric.value, s.numeric.step), (Some(0.0), Some(100.0), Some(25.5), Some(0.5)));
-    assert_eq!((s.position.level, s.keyboard_shortcut.as_deref()), (Some(3), Some("Control+S")));
-    assert!(s.flags.contains(SemanticFlags::REQUIRED | SemanticFlags::HIDDEN | SemanticFlags::MODAL | SemanticFlags::BUSY));
+    assert_eq!(
+        (s.toggled, s.expanded, s.selected, s.invalid),
+        (
+            Some(Toggled::Mixed),
+            Some(true),
+            Some(false),
+            Some(Invalid::True)
+        )
+    );
+    assert_eq!(
+        (s.orientation, s.sort_direction, s.live, s.has_popup),
+        (
+            Some(Orientation::Horizontal),
+            Some(SortDirection::Ascending),
+            Some(Live::Polite),
+            Some(HasPopup::Dialog)
+        )
+    );
+    assert_eq!(
+        (
+            s.numeric.min,
+            s.numeric.max,
+            s.numeric.value,
+            s.numeric.step
+        ),
+        (Some(0.0), Some(100.0), Some(25.5), Some(0.5))
+    );
+    assert_eq!(
+        (s.position.level, s.keyboard_shortcut.as_deref()),
+        (Some(3), Some("Control+S"))
+    );
+    assert!(s.flags.contains(
+        SemanticFlags::REQUIRED
+            | SemanticFlags::HIDDEN
+            | SemanticFlags::MODAL
+            | SemanticFlags::BUSY
+    ));
 
     // Transitions & clears.
-    fx.script(r#"
+    fx.script(
+        r#"
         __zgui.setProperty(node, 'checked', true);
         __zgui.setProperty(node, 'orientation', 'vertical');
         __zgui.setProperty(node, 'ariaSort', 'none');
@@ -233,11 +352,30 @@ fn semantic_properties_flags_enums_and_numeric_values_sync_and_clear() {
         __zgui.setProperty(node, 'ariaHasPopup', 'listbox');
         __zgui.setProperty(node, 'ariaKeyShortcuts', '');
         'updated'
-    "#);
-    assert!(fx.backend.ui_state(node).contains(UiState::CHECKED) && !fx.backend.ui_state(node).contains(UiState::INDETERMINATE));
+    "#,
+    );
+    assert!(
+        fx.backend.ui_state(node).contains(UiState::CHECKED)
+            && !fx.backend.ui_state(node).contains(UiState::INDETERMINATE)
+    );
     let s = fx.backend.semantics(node).unwrap();
-    assert_eq!((s.toggled, s.orientation, s.sort_direction, s.live), (Some(Toggled::True), Some(Orientation::Vertical), None, Some(Live::Off)));
-    assert_eq!((s.position.level, s.has_popup, s.keyboard_shortcut.as_deref()), (Some(u32::MAX as usize), Some(HasPopup::Listbox), Some("")));
+    assert_eq!(
+        (s.toggled, s.orientation, s.sort_direction, s.live),
+        (
+            Some(Toggled::True),
+            Some(Orientation::Vertical),
+            None,
+            Some(Live::Off)
+        )
+    );
+    assert_eq!(
+        (
+            s.position.level,
+            s.has_popup,
+            s.keyboard_shortcut.as_deref()
+        ),
+        (Some(u32::MAX as usize), Some(HasPopup::Listbox), Some(""))
+    );
 
     // Invalid types/ranges throw atomically without disturbing semantics.
     fx.script(r#"
@@ -263,7 +401,8 @@ fn semantic_properties_flags_enums_and_numeric_values_sync_and_clear() {
 #[test]
 fn semantic_relations_resolve_validate_and_bound_targets() {
     let (mut fx, node) = prop_fixture(true);
-    fx.script(r#"
+    fx.script(
+        r#"
         const label = __zgui.createElement('label');
         const owned = __zgui.createElement('box');
         const textEl = __zgui.createElement('text');
@@ -280,7 +419,8 @@ fn semantic_relations_resolve_validate_and_bound_targets() {
         __zgui.setProperty(node, 'ariaPopupFor', label);
         __zgui.setProperty(node, 'ariaActiveDescendant', owned);
         'related'
-    "#);
+    "#,
+    );
     let (label, owned, text_el) = (fx.child(1), fx.child(2), fx.child(3));
     let nid = |id: NodeId| zgui::vocab::NodeId(id.as_u64());
     let sem = fx.backend.semantics(node).unwrap();
@@ -331,10 +471,20 @@ fn semantic_relations_resolve_validate_and_bound_targets() {
         __zgui.setProperty(node, 'ariaActiveDescendant', textEl);
         'checked'
     "#);
-    assert_eq!(fx.backend.semantics(node).unwrap().relations.active_descendant, Some(nid(text_el)));
+    assert_eq!(
+        fx.backend
+            .semantics(node)
+            .unwrap()
+            .relations
+            .active_descendant,
+        Some(nid(text_el))
+    );
     fx.script("__zgui.setProperty(node, 'ariaActiveDescendant', null); __zgui.setProperty(node, 'ariaPopupFor', undefined); 'cleared'");
     let sem = fx.backend.semantics(node).unwrap();
-    assert_eq!((sem.relations.active_descendant, sem.relations.popup_for), (None, None));
+    assert_eq!(
+        (sem.relations.active_descendant, sem.relations.popup_for),
+        (None, None)
+    );
 }
 
 #[test]
@@ -342,13 +492,19 @@ fn image_and_vector_properties_enforce_element_boundaries_and_svg_security() {
     let (mut fx, _) = prop_fixture(true);
     let heard = Rc::new(RefCell::new(Vec::new()));
     let changes = Rc::clone(&heard);
-    fx.backend.set_attribute_hook(Rc::new(move |_, name, value| {
-        if name.as_str() == "src" {
-            changes.borrow_mut().push(value.map(str::to_owned));
-        }
-    }));
+    fx.backend
+        .set_attribute_hook(Rc::new(move |_, name, value| {
+            if name.as_str() == "src" {
+                changes.borrow_mut().push(value.map(str::to_owned));
+            }
+        }));
     let meta_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:meta="urn:metadata"><metadata><meta:image href="catalog.svg"/><meta:feImage href="catalog.png"/></metadata><rect width="8" height="8"/></svg>"#;
-    fx.engine.with_context(|ctx| ctx.globals().set("metaSvg", meta_svg)).unwrap();
+    fx.engine
+        .with_context(|ctx| {
+            let value = alloc_string(ctx, meta_svg)?;
+            set_global(ctx, "metaSvg", value.into())
+        })
+        .unwrap();
     fx.script(r#"
         const image = __zgui.createElement('image');
         const vector = __zgui.createElement('vector');
@@ -387,9 +543,27 @@ fn image_and_vector_properties_enforce_element_boundaries_and_svg_security() {
         'checked'
     "#);
     let vector = fx.child(2);
-    assert_eq!(&*heard.borrow(), &[Some("assets/a.png".into()), None, Some("assets/b.png".into()), None]);
-    assert_eq!(fx.backend.property(vector, PropKey::new(drawing::PATHS)).as_str(), Some("M0 0 L8 8"));
-    assert_eq!(fx.backend.property(vector, PropKey::new(drawing::DOCUMENT)).as_str(), Some(meta_svg));
+    assert_eq!(
+        &*heard.borrow(),
+        &[
+            Some("assets/a.png".into()),
+            None,
+            Some("assets/b.png".into()),
+            None
+        ]
+    );
+    assert_eq!(
+        fx.backend
+            .property(vector, PropKey::new(drawing::PATHS))
+            .as_str(),
+        Some("M0 0 L8 8")
+    );
+    assert_eq!(
+        fx.backend
+            .property(vector, PropKey::new(drawing::DOCUMENT))
+            .as_str(),
+        Some(meta_svg)
+    );
     assert_eq!(fx.backend.attribute(vector, AttrName::new("svg")), None);
 
     fx.bridge.begin_stop();
@@ -403,18 +577,27 @@ fn retained_canvas_lifecycle_validation_gradients_dashes_and_foreign_isolation()
     let foreign_doc = Rc::new(RefCell::new(Document::new()));
     let foreign_dom = Rc::new(DocumentDom::new(foreign_doc));
     let foreign = UiBridge::new(
-        NodeRegistry::new(DomHandle::from_rc(foreign_dom.clone()), foreign_dom.root_node(), 38, 1, 100),
+        NodeRegistry::new(
+            DomHandle::from_rc(foreign_dom.clone()),
+            foreign_dom.root_node(),
+            38,
+            1,
+            100,
+        ),
         HostHandle::new(StubHost::default()),
         HostPort::queued(),
     );
-    fx.engine.with_context(|ctx| {
-        let g = ctx.globals();
-        let orig: rquickjs::Object<'_> = g.get("__zgui")?;
-        foreign.install(&ctx)?;
-        g.set("foreignApi", g.get::<_, rquickjs::Object<'_>>("__zgui")?)?;
-        g.set("__zgui", orig)
-    }).unwrap();
-    foreign.run_turn(fx.engine.turn(), |_, js| js.evaluate_script("globalThis.foreignScene = foreignApi.createCanvasScene(); 'ok'")).unwrap();
+    fx.engine
+        .with_context(|ctx| {
+            let api = foreign.api(ctx)?;
+            set_global(ctx, "foreignApi", api.into())
+        })
+        .unwrap();
+    foreign
+        .run_turn(fx.engine.turn(), |_, js| {
+            js.evaluate_script("globalThis.foreignScene = foreignApi.createCanvasScene(); 'ok'")
+        })
+        .unwrap();
 
     fx.script(r#"
         const scene = __zgui.createCanvasScene();
@@ -471,11 +654,23 @@ fn retained_canvas_lifecycle_validation_gradients_dashes_and_foreign_isolation()
         'ok'
     "#);
     let (v_a, v_b) = (fx.child(1), fx.child(2));
-    let packed = |fx: &BridgeFixture, n| fx.backend.property(n, PropKey::new(drawing::CANVAS)).as_integer().map(drawing::canvas_ref);
-    let view = |fx: &BridgeFixture, n| fx.backend.property(n, PropKey::new(drawing::CANVAS_VIEW)).as_integer();
+    let packed = |fx: &BridgeFixture, n| {
+        fx.backend
+            .property(n, PropKey::new(drawing::CANVAS))
+            .as_integer()
+            .map(drawing::canvas_ref)
+    };
+    let view = |fx: &BridgeFixture, n| {
+        fx.backend
+            .property(n, PropKey::new(drawing::CANVAS_VIEW))
+            .as_integer()
+    };
     let (token, rev) = packed(&fx, v_a).unwrap();
     let (next_token, next_rev) = packed(&fx, v_b).unwrap();
-    assert_eq!((rev, view(&fx, v_a), next_rev, view(&fx, v_b)), (1, Some(1), 0, Some(0)));
+    assert_eq!(
+        (rev, view(&fx, v_a), next_rev, view(&fx, v_b)),
+        (1, Some(1), 0, Some(0))
+    );
     assert_ne!(token, next_token);
     {
         let resolved = canvas::resolve(CanvasToken(token)).unwrap();
@@ -496,6 +691,131 @@ fn retained_canvas_lifecycle_validation_gradients_dashes_and_foreign_isolation()
     fx.bridge.dispose();
     foreign.dispose();
     assert!(canvas::resolve(CanvasToken(next_token)).is_none());
+}
+
+#[test]
+fn extracted_canvas_methods_keep_the_lease_and_revalidate_after_getters() {
+    let mut fx = BridgeFixture::new(38, 20);
+    let token: u32 = fx
+        .script(
+            r#"
+        const vector = __zgui.createElement('vector');
+        __zgui.insertNode(root, vector, null);
+        globalThis.bound = (() => {
+            const scene = __zgui.createCanvasScene();
+            const descriptor = Object.getOwnPropertyDescriptor(scene, 'token');
+            if (!Object.keys(scene).includes('token') || !descriptor.enumerable ||
+                descriptor.writable || descriptor.configurable || Reflect.set(scene, 'token', 0)) {
+                throw Error('canvas token is not read-only and enumerable');
+            }
+            __zgui.setProperty(vector, 'canvas', scene);
+            const { update, dispose, token } = scene;
+            return { update, dispose, token };
+        })();
+        const { update } = bound;
+        const backing = new Uint8Array([0xff, 0xff, 0x5a, 0x43, 0x56, 0x31, 0, 0, 0, 0, 0xff]);
+        const transform = new Float32Array([99, 1, 0, 0, 1, 10, 20, 99]);
+        update(backing.subarray(2, 10), transform.subarray(1, 7));
+        String(bound.token)
+    "#,
+        )
+        .parse()
+        .unwrap();
+    let node = fx.child(0);
+    let property =
+        |fx: &BridgeFixture, name| fx.backend.property(node, PropKey::new(name)).as_integer();
+    assert_eq!(
+        property(&fx, drawing::CANVAS).map(drawing::canvas_ref),
+        Some((token, 1))
+    );
+    assert_eq!(property(&fx, drawing::CANVAS_VIEW), Some(1));
+    fx.script(r#"
+        const { update: again, dispose } = bound;
+        const command = { kind: 'rect', x: 0, y: 0, width: 1, height: 1,
+            get fill() { dispose(); return '#fff'; } };
+        try { again([command]); throw Error('committed after disposal'); }
+        catch (error) {
+            if (!(error instanceof ReferenceError) || !error.message.includes('disposed')) throw error;
+        }
+        dispose();
+        'disposed'
+    "#);
+    assert_eq!(property(&fx, drawing::CANVAS), None);
+    assert!(canvas::resolve(CanvasToken(token)).is_none());
+}
+
+#[test]
+fn rust_panics_in_static_bridge_callbacks_terminate_and_abort_turn() {
+    let mut fx = BridgeFixture::new(38, 20);
+    fx.backend.set_attribute_hook(Rc::new(|_, name, _| {
+        assert_ne!(
+            name.as_str(),
+            "data-zgui-source",
+            "native attribute hook panicked"
+        );
+    }));
+    let error = fx
+        .try_script(
+            r#"
+            globalThis.progress = 'before';
+            const node = __zgui.createElement('image');
+            __zgui.insertNode(root, node, null);
+            try {
+                __zgui.setProperty(node, 'data-zgui-source', 'test');
+            } catch (e) {
+                progress = 'caught';
+            } finally {
+                progress = 'finally';
+            }
+            progress = 'after';
+            __zgui.insertNode(root, __zgui.createTextNode('must not run'), null);
+            'not reached'
+            "#,
+        )
+        .unwrap_err();
+    assert_eq!(error.kind, js_runtime::DiagnosticKind::Interrupted);
+    assert_eq!(fx.engine.evaluate_script("progress").unwrap(), "before");
+    assert!(fx.bridge.is_disposed());
+    assert_eq!(fx.bridge.live_count(), 0);
+    assert!(fx.backend.children(fx.root).is_empty());
+}
+
+#[test]
+fn caught_construction_errors_reclaim_unpublished_subtrees_and_listeners() {
+    let mut fx = BridgeFixture::strict(38, 4);
+    let baseline = fx.document.borrow().len();
+    fx.script(
+        r#"
+        const marker = new Error('throwing props getter');
+        const props = { onClick() {}, onDrop() {}, get class() { throw marker; } };
+        const templates = [true, 'width: definitely-invalid'].map(style => __zgui.compileTemplate({
+            n: [{ t: 0, p: -1 }, { t: -1, p: 0, x: 'unpublished' },
+                { t: 4, p: 0, a: ['style', style] }],
+            e: [0, 2],
+        }));
+        for (let i = 0; i < 8; i++) {
+            for (const construct of [
+                () => __zgui.createElementWithProps(0, props),
+                () => __zgui.createElementWithText(4, props, 'unpublished'),
+            ]) {
+                try { construct(); throw Error('expected the props getter to throw'); }
+                catch (e) { if (e !== marker) throw e; }
+            }
+            for (const [index, id] of templates.entries()) {
+                const code = index === 0 ? 'STYLE_VALUE_INVALID:' : 'STYLE_PARSE_INVALID:';
+                try { __zgui.instantiateTemplate(id); throw Error('expected strict style rejection'); }
+                catch (e) { if (!(e instanceof TypeError) || !e.message.startsWith(code)) throw e; }
+            }
+        }
+        'reclaimed'
+        "#,
+    );
+    assert_eq!(fx.bridge.live_count(), 0);
+    assert_eq!(fx.bridge.wrapper_count(), 1);
+    assert_eq!(fx.bridge.callback_count(), 0);
+    assert_eq!(fx.backend.handler_count(), 0);
+    fx.backend.end_frame();
+    assert_eq!(fx.document.borrow().len(), baseline);
 }
 
 #[test]
@@ -538,57 +858,87 @@ fn canvas_budgets_enforce_scene_shape_and_segment_limits() {
         'checked'
     "#);
     let v = fx.child(1);
-    assert_eq!(fx.backend.property(v, PropKey::new(drawing::CANVAS)).as_integer().map(drawing::canvas_ref).map(|(_, r)| r), Some(0));
-    assert_eq!(fx.backend.property(v, PropKey::new(drawing::CANVAS_VIEW)).as_integer(), Some(0));
-    fx.script("s1.update([]); target.update(segBatch); s3.dispose(); s1.update(segBatch); 'reclaimed'");
+    assert_eq!(
+        fx.backend
+            .property(v, PropKey::new(drawing::CANVAS))
+            .as_integer()
+            .map(drawing::canvas_ref)
+            .map(|(_, r)| r),
+        Some(0)
+    );
+    assert_eq!(
+        fx.backend
+            .property(v, PropKey::new(drawing::CANVAS_VIEW))
+            .as_integer(),
+        Some(0)
+    );
+    fx.script(
+        "s1.update([]); target.update(segBatch); s3.dispose(); s1.update(segBatch); 'reclaimed'",
+    );
 }
 
 #[test]
 fn class_state_transitions_dedup_flip_flop_and_dual_channel_clear_preserve_native_classes() {
     let mut fx = BridgeFixture::new(59, 100);
-    fx.script(r#"
+    fx.script(
+        r#"
         globalThis.el = __zgui.createElement('box');
         __zgui.setProperty(el, 'class', '  card  ');
         __zgui.insertNode(root, el, null);
         't1'
-    "#);
+    "#,
+    );
     let node = fx.child(0);
     assert_eq!(fx.backend.classes(node), vec!["card"]);
 
     // Same-turn flip-flop back to the synced single-channel value skips native writes.
     let rev_before = fx.backend.revision();
-    fx.script(r#"
+    fx.script(
+        r#"
         __zgui.setProperty(el, 'class', 'other');
         __zgui.setProperty(el, 'class', 'card');
         't2'
-    "#);
-    assert_eq!(fx.backend.revision(), rev_before, "same-turn flip-flop back to committed class must skip native write");
+    "#,
+    );
+    assert_eq!(
+        fx.backend.revision(),
+        rev_before,
+        "same-turn flip-flop back to committed class must skip native write"
+    );
     assert_eq!(fx.backend.classes(node), vec!["card"]);
 
     // Adding internal SDK channel orders internal before canonical with dedup, then independent clear restores single channel.
-    fx.script(r#"
+    fx.script(
+        r#"
         __zgui.setProperty(el, 'class', 'card extra');
         __zgui.setProperty(el, '__zguiClass', 'sdk-base card sdk-base');
         't3'
-    "#);
+    "#,
+    );
     assert_eq!(fx.backend.classes(node), vec!["sdk-base", "card", "extra"]);
 
-    fx.script(r#"
+    fx.script(
+        r#"
         __zgui.setProperty(el, 'class', null);
         't4'
-    "#);
+    "#,
+    );
     assert_eq!(fx.backend.classes(node), vec!["sdk-base", "card"]);
 
     // Clearing the remaining channel clears native classes completely and subsequent re-add works cleanly.
-    fx.script(r#"
+    fx.script(
+        r#"
         __zgui.setProperty(el, '__zguiClass', '   ');
         't5'
-    "#);
+    "#,
+    );
     assert!(fx.backend.classes(node).is_empty());
 
-    fx.script(r#"
+    fx.script(
+        r#"
         __zgui.setProperty(el, 'class', 'alpha beta alpha');
         't6'
-    "#);
+    "#,
+    );
     assert_eq!(fx.backend.classes(node), vec!["alpha", "beta"]);
 }

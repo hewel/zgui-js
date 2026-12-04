@@ -10,16 +10,19 @@ use std::{
     },
 };
 
-use rquickjs::{
-    Class, Ctx, Exception, Object, TypedArray, Value,
-    function::{Func, Opt},
+use js_runtime::{
+    JsResult, PendingException, v8,
+    v8_helpers::{
+        alloc_bytes, get_prop, throw_error, throw_range_error, throw_reference_error,
+        throw_type_error,
+    },
 };
 use zgui::view::{DocumentId, NodeId};
 
 use super::{
     Work,
     coordinator::{ClockTag, PromiseSlot, SlotSpec},
-    data_property, owner, service_error,
+    install_fn, owner, throw_service_error,
 };
 
 const MAX_PENDING_NODE_CAPTURES: usize = 64;
@@ -38,9 +41,8 @@ pub(crate) enum CaptureTargetError {
     StaleOrForeign(String),
 }
 
-pub(crate) type CaptureTargetResolver = Rc<
-    dyn Fn(&Class<'_, ui_bridge::NativeNode>) -> Result<ResolvedCaptureTarget, CaptureTargetError>,
->;
+pub(crate) type CaptureTargetResolver =
+    Rc<dyn Fn(&ui_bridge::NativeNode) -> Result<ResolvedCaptureTarget, CaptureTargetError>>;
 
 #[derive(Clone)]
 pub(crate) struct NodeCaptureOp {
@@ -137,45 +139,47 @@ impl Work {
         (self.wake)();
     }
 
-    pub(super) fn install_node_capture<'js>(
+    pub(super) fn install_node_capture<'s>(
         self: &Rc<Self>,
-        services: &Object<'js>,
-    ) -> rquickjs::Result<()> {
+        s: &mut v8::PinScope<'s, '_>,
+        services: v8::Local<'s, v8::Object>,
+    ) -> JsResult<()> {
         let weak = Rc::downgrade(self);
-        services.prop(
-            "captureNodePng",
-            data_property(Func::from(
-                move |ctx: Ctx<'js>, node: Opt<Value<'js>>, options: Opt<Value<'js>>| {
-                    let work = owner(&weak, &ctx)?;
-                    work.start_capture_node_png(&ctx, node.0, options.0)
-                },
-            )),
-        )?;
-        Ok(())
+        install_fn(s, services, "captureNodePng", move |s, args| {
+            Ok(owner(&weak, s)?
+                .start_capture_node_png(s, args.get(0), args.get(1))?
+                .into())
+        })
     }
 
-    fn start_capture_node_png<'js>(
+    fn start_capture_node_png<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        node: Option<Value<'js>>,
-        options: Option<Value<'js>>,
-    ) -> rquickjs::Result<Object<'js>> {
-        self.require_creation(ctx)?;
+        s: &mut v8::PinScope<'s, '_>,
+        node: v8::Local<'s, v8::Value>,
+        options: v8::Local<'s, v8::Value>,
+    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        self.require_creation(s)?;
 
-        let node_class = node
-            .and_then(|val| val.into_object())
-            .and_then(|obj| Class::<ui_bridge::NativeNode>::from_object(&obj))
-            .ok_or_else(|| Exception::throw_type(ctx, "captureNodePng requires a NativeNode"))?;
-
-        let (scale, opaque) = parse_capture_options(ctx, options)?;
+        let decoded = {
+            v8::tc_scope!(let tc, s);
+            tc.set_capture_message(false);
+            let decoded = ui_bridge::decode_native_node(tc, node);
+            if tc.has_terminated() {
+                tc.rethrow();
+                return Err(PendingException);
+            }
+            decoded.ok()
+        };
+        let node =
+            decoded.ok_or_else(|| throw_type_error(s, "captureNodePng requires a NativeNode"))?;
+        let (scale, opaque) = parse_capture_options(s, options)?;
 
         if !self.node_capture.allow_capture {
-            let err = service_error(
-                ctx,
+            return Err(throw_service_error(
+                s,
                 "E_CAPABILITY",
                 "captureNodePng requires capabilities.offscreenCapture in manifest",
-            )?;
-            return Err(ctx.throw(err.into()));
+            ));
         }
 
         if self
@@ -183,51 +187,49 @@ impl Work {
             .get()
             .is_some_and(|shell| shell.lock_is_retained())
         {
-            let err = service_error(
-                ctx,
+            return Err(throw_service_error(
+                s,
                 "E_CAPABILITY",
                 "captureNodePng is forbidden while a session lock is active",
-            )?;
-            return Err(ctx.throw(err.into()));
+            ));
         }
 
-        let resolver =
-            self.node_capture.resolver.get().ok_or_else(|| {
-                Exception::throw_internal(ctx, "capture target resolver unavailable")
-            })?;
-        let resolved = match resolver(&node_class) {
+        let resolver = self
+            .node_capture
+            .resolver
+            .get()
+            .ok_or_else(|| throw_error(s, "capture target resolver unavailable"))?;
+        let resolved = match resolver(node.as_ref()) {
             Ok(target) => target,
             Err(CaptureTargetError::StaleOrForeign(reason)) => {
-                return Err(Exception::throw_reference(ctx, &reason));
+                return Err(throw_reference_error(s, &reason));
             }
         };
 
         if resolved.is_lock_surface {
-            let err = service_error(
-                ctx,
+            return Err(throw_service_error(
+                s,
                 "E_CAPABILITY",
                 "captureNodePng is forbidden on SessionLockSurface nodes",
-            )?;
-            return Err(ctx.throw(err.into()));
+            ));
         }
 
         if resolved.is_secure_subtree {
-            let err = service_error(
-                ctx,
+            return Err(throw_service_error(
+                s,
                 "E_CAPABILITY",
                 "captureNodePng refuses to capture secure password controls",
-            )?;
-            return Err(ctx.throw(err.into()));
+            ));
         }
 
         if self.node_capture.active.borrow().len() >= MAX_PENDING_NODE_CAPTURES {
-            return Err(Exception::throw_range(
-                ctx,
+            return Err(throw_range_error(
+                s,
                 "offscreen node capture request limit reached",
             ));
         }
 
-        let id = self.id(ctx)?;
+        let id = self.id(s)?;
         let weak = Rc::downgrade(self);
         let spec = SlotSpec::host_request(ClockTag::Virtual).with_on_cancel(move |_| {
             if let Some(work) = weak.upgrade() {
@@ -240,7 +242,7 @@ impl Work {
             }
         });
         let (slot, cancelled, request) =
-            self.admit_slot_request(ctx, spec, "node capture request cancelled")?;
+            self.admit_slot_request(s, spec, "node capture request cancelled")?;
         self.node_capture.active.borrow_mut().insert(id, slot);
 
         if !self.node_capture.offscreen_supported {
@@ -270,65 +272,61 @@ impl Work {
         Ok(request)
     }
 
-    pub(crate) fn settle_node_capture<'js>(
+    pub(crate) fn settle_node_capture<'s>(
         &self,
-        ctx: &Ctx<'js>,
+        s: &mut v8::PinScope<'s, '_>,
         completion: NodeCaptureCompletion,
-    ) -> rquickjs::Result<()> {
+    ) -> JsResult<()> {
         let Some(slot) = self.node_capture.active.borrow_mut().remove(&completion.id) else {
             return Ok(());
         };
         match completion.result {
             Ok(bytes) => {
-                self.resolve_slot_with(ctx, slot, |ctx| {
-                    js_runtime::alloc_bytes(ctx, &bytes).map(TypedArray::into_value)
-                })?;
-                Ok(())
+                self.resolve_slot_with(s, slot, |s| Ok(alloc_bytes(s, &bytes)?.into()))?;
             }
             Err((code, message)) => {
-                self.reject_slot_error(ctx, slot, code, &message)?;
-                Ok(())
+                self.reject_slot_error(s, slot, code, &message)?;
             }
         }
+        Ok(())
     }
 }
 
-fn parse_capture_options<'js>(
-    ctx: &Ctx<'js>,
-    options: Option<Value<'js>>,
-) -> rquickjs::Result<(Option<f64>, Option<bool>)> {
-    let Some(value) = options.filter(|val| !val.is_undefined() && !val.is_null()) else {
+fn parse_capture_options<'s>(
+    s: &mut v8::PinScope<'s, '_>,
+    options: v8::Local<'s, v8::Value>,
+) -> JsResult<(Option<f64>, Option<bool>)> {
+    if options.is_null_or_undefined() {
         return Ok((None, None));
-    };
-    let obj = value
-        .as_object()
+    }
+    let obj = v8::Local::<v8::Object>::try_from(options)
+        .ok()
         .filter(|obj| !obj.is_array() && !obj.is_function())
-        .ok_or_else(|| Exception::throw_type(ctx, "captureNodePng options must be an object"))?;
+        .ok_or_else(|| throw_type_error(s, "captureNodePng options must be an object"))?;
 
-    let scale_val: Value<'js> = obj.get("scale")?;
+    let scale_val = get_prop(s, obj, "scale")?;
     let scale = if scale_val.is_undefined() {
         None
     } else {
-        let num = scale_val.as_number().ok_or_else(|| {
-            Exception::throw_type(ctx, "captureNodePng options.scale must be a number")
-        })?;
-        if !num.is_finite() || !(MIN_CAPTURE_SCALE..=MAX_CAPTURE_SCALE).contains(&num) {
-            return Err(Exception::throw_range(
-                ctx,
+        let num = v8::Local::<v8::Number>::try_from(scale_val)
+            .map_err(|_| throw_type_error(s, "captureNodePng options.scale must be a number"))?
+            .value();
+        if !(MIN_CAPTURE_SCALE..=MAX_CAPTURE_SCALE).contains(&num) {
+            return Err(throw_range_error(
+                s,
                 "captureNodePng options.scale must be a finite number between 0.25 and 4.0",
             ));
         }
         Some(num)
     };
 
-    let opaque_val: Value<'js> = obj.get("opaque")?;
+    let opaque_val = get_prop(s, obj, "opaque")?;
     let opaque = if opaque_val.is_undefined() {
         None
     } else {
-        let flag = opaque_val.as_bool().ok_or_else(|| {
-            Exception::throw_type(ctx, "captureNodePng options.opaque must be a boolean")
-        })?;
-        Some(flag)
+        let flag = v8::Local::<v8::Boolean>::try_from(opaque_val)
+            .map_err(|_| throw_type_error(s, "captureNodePng options.opaque must be a boolean"))?;
+        Some(flag.is_true())
     };
 
     Ok((scale, opaque))

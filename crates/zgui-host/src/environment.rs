@@ -1,6 +1,6 @@
 //! Application time reads the native platform clock; execution budgets never do.
 use std::{cell::Cell,rc::Rc,sync::Arc};
-use rquickjs::{Ctx,Function};
+use js_runtime::{JsResult, PendingException, new_closure, v8, v8_helpers::alloc_string};
 use serde_json::{Value,json};
 use zgui::platform::Clock;
 
@@ -56,18 +56,31 @@ impl Environment {
             json!({"source":"os-csprng"})
         }
     }
-    pub(crate) fn install(self:&Rc<Self>,ctx:&Ctx<'_>)->rquickjs::Result<()> {
-        let elapsed=self.clone();
-        let performance=Function::new(ctx.clone(),move ||elapsed.clock.timestamp().since_origin().as_secs_f64()*1000.0)?;
-        let wall=self.clone();
-        // Date has integer millisecond precision; performance retains the submillisecond part.
-        let date=Function::new(ctx.clone(),move ||(wall.epoch_ms.unwrap_or(0)+wall.now_us()/1000) as f64)?;
-        let random=self.clone();
-        let random=Function::new(ctx.clone(),move ||random.next_random())?;
-        let install:Function=ctx.eval(INSTALL)?;
-        install.call::<_, ()>((self.is_virtual(),date,performance,random))?;
+    pub(crate) fn install(self: &Rc<Self>, s: &mut v8::PinScope<'_, '_>) -> JsResult<()> {
+        let elapsed = Rc::clone(self);
+        let performance = new_closure(s, move |_, _, mut rv| {
+            rv.set_double(elapsed.clock.timestamp().since_origin().as_secs_f64() * 1000.0);
+        })?;
+        let wall = Rc::clone(self);
+        // Date uses integer milliseconds; performance retains submillisecond precision.
+        let date = new_closure(s, move |_, _, mut rv| {
+            rv.set_double(wall.virtual_now_ms() as f64);
+        })?;
+        let rng = Rc::clone(self);
+        let random = new_closure(s, move |_, _, mut rv| {
+            rv.set_double(rng.next_random());
+        })?;
+        let source = alloc_string(s, INSTALL)?;
+        let script = v8::Script::compile(s, source, None).ok_or(PendingException)?;
+        let install = v8::Local::<v8::Function>::try_from(script.run(s).ok_or(PendingException)?)
+            .expect("environment bootstrap evaluates to a function");
+        let receiver = v8::undefined(s);
+        let virtual_clock = v8::Boolean::new(s, self.is_virtual());
+        install
+            .call(s, receiver.into(), &[virtual_clock.into(), date.into(), performance.into(), random.into()])
+            .ok_or(PendingException)?;
         if self.is_virtual() {
-            js_runtime::set_deterministic_crypto(ctx, Rc::clone(&self.crypto_random))?;
+            js_runtime::set_deterministic_crypto(s, Rc::clone(&self.crypto_random))?;
         }
         Ok(())
     }
@@ -112,7 +125,7 @@ mod tests {
     fn runtime(clock: Arc<VirtualClock>, epoch_ms: Option<u64>, seed: u32) -> JsRuntime {
         let env = Environment::new(clock, epoch_ms, seed);
         let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
-        engine.with_context(|ctx| env.install(&ctx)).unwrap();
+        engine.with_context(|s| env.install(s)).unwrap();
         engine
     }
 
@@ -121,20 +134,21 @@ mod tests {
         let clock = Arc::new(VirtualClock::new());
         clock.advance(Duration::from_micros(1250));
         let mut engine = runtime(clock.clone(), Some(1_700_000_000_000), 7);
-        engine.with_context(|ctx| ctx.eval::<(), _>(r#"
+        engine.evaluate_script(r#"
             if (Date.now() !== 1700000000001 || new Date().getTime() !== Date.now()) throw Error('clock');
             if (performance.now() !== 1.25 || Date() !== new Date().toString()) throw Error('date/perf');
             if (Date.UTC(2000, 0, 1) !== 946684800000 || new Date(123).getTime() !== 123) throw Error('static');
             class ChildDate extends Date {}
             if (!(new ChildDate() instanceof ChildDate)) throw Error('subclass');
             globalThis.original = Date.now();
-        "#)).unwrap();
+            'ok';
+        "#).unwrap();
         clock.advance(Duration::from_micros(9750));
-        engine.with_context(|ctx| ctx.eval::<(), _>("if (Date.now() !== original + 10 || performance.now() !== 11) throw Error('advance')")).unwrap();
+        engine.evaluate_script("if (Date.now() !== original + 10 || performance.now() !== 11) throw Error('advance'); 'ok';").unwrap();
 
         // Infinite JS is interrupted by wall deadline while virtual clock stays frozen.
         let before = clock.timestamp().since_origin();
-        let err = engine.with_context(|ctx| ctx.eval::<(), _>("for(;;){}")).unwrap_err();
+        let err = engine.evaluate_script("for(;;){}").unwrap_err();
         assert_eq!(err.kind, DiagnosticKind::Interrupted);
         assert_eq!(clock.timestamp().since_origin(), before);
     }
@@ -144,11 +158,11 @@ mod tests {
         let sample = |epoch_ms, call_crypto: bool| -> (String, String) {
             let mut eng = runtime(Arc::new(VirtualClock::new()), epoch_ms, 42);
             let uuid = if call_crypto {
-                eng.with_context(|ctx| ctx.eval::<String, _>("crypto.randomUUID()")).unwrap()
+                eng.evaluate_script("crypto.randomUUID()").unwrap()
             } else {
                 String::new()
             };
-            let math = eng.with_context(|ctx| ctx.eval::<String, _>("JSON.stringify([Math.random(), Math.random()])")).unwrap();
+            let math = eng.evaluate_script("JSON.stringify([Math.random(), Math.random()])").unwrap();
             (uuid, math)
         };
         let (_, base_math) = sample(Some(1_700_000_000_000), false);

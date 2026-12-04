@@ -1,0 +1,648 @@
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+};
+
+use js_runtime::{
+    DiagnosticKind, JsRuntime, PendingException, RejectionPolicy, RuntimeLimits,
+    VerifiedModulePayload as Payload, VerifiedModuleProvider, compile_module_bytecode,
+    compile_module_bytecode_in_dir, compile_verified_module_bytecode, engine_abi_tag, new_closure,
+    v8::{self, Function, Local},
+    v8_helpers::{caller_module_names, get_prop, import_module, set_method, set_prop},
+};
+
+use super::runtime::runtime;
+
+#[derive(Default)]
+struct Provider {
+    payloads: HashMap<&'static str, Payload>,
+    resolved: RefCell<Vec<(String, String)>>,
+    loaded: RefCell<Vec<String>>,
+    written: RefCell<HashMap<String, Vec<u8>>>,
+    blocked: Cell<bool>,
+}
+
+impl VerifiedModuleProvider for Provider {
+    fn resolve(&self, referrer: &str, specifier: &str) -> Result<String, String> {
+        self.resolved
+            .borrow_mut()
+            .push((referrer.into(), specifier.into()));
+        let target = specifier.strip_prefix("./").unwrap_or(specifier);
+        if self.blocked.get() || !self.payloads.contains_key(target) {
+            return Err(format!("blocked import {specifier} from {referrer}"));
+        }
+        Ok(target.into())
+    }
+    fn load(&self, canonical_name: &str) -> Result<Payload, String> {
+        self.loaded.borrow_mut().push(canonical_name.into());
+        self.payloads
+            .get(canonical_name)
+            .cloned()
+            .ok_or_else(|| format!("missing module {canonical_name}"))
+    }
+    fn store_code_cache(&self, name: &str, data: &[u8]) {
+        self.written.borrow_mut().insert(name.into(), data.to_vec());
+    }
+}
+
+fn source(text: &str) -> Payload {
+    Payload::Source(text.into())
+}
+
+fn export(rt: &mut JsRuntime, name: &str) -> String {
+    rt.with_module(|s, root| Ok(get_prop(s, root, name)?.to_rust_string_lossy(s)))
+        .unwrap()
+}
+
+fn call(rt: &mut JsRuntime, name: &str) -> Result<String, js_runtime::Diagnostic> {
+    rt.with_module(|s, root| {
+        let f = Local::<Function>::try_from(get_prop(s, root, name)?).unwrap();
+        let recv = v8::undefined(s);
+        let result = f.call(s, recv.into(), &[]).ok_or(PendingException)?;
+        Ok(result.to_rust_string_lossy(s))
+    })
+}
+
+#[test]
+fn graph_preflight_links_cycles_and_diamonds_without_evaluation_or_root_replacement() {
+    let provider = Rc::new(Provider {
+        payloads: HashMap::from([
+            (
+                "left",
+                source(
+                    "import {shared} from './shared'; import {label} from './main'; export const left = () => label + shared;",
+                ),
+            ),
+            (
+                "right",
+                source("import {shared} from './shared'; export const right = shared;"),
+            ),
+            (
+                "shared",
+                source(
+                    "globalThis.sharedRuns = (globalThis.sharedRuns ?? 0) + 1; export const shared = 'S';",
+                ),
+            ),
+            (
+                "main",
+                source("throw Error('must use the root supplied by the host');"),
+            ),
+        ]),
+        ..Provider::default()
+    });
+    let root = "import {left} from './left'; import {right} from './right'; export const label = 'L'; export const outcome = left() + right; export const meta = import.meta.url;";
+    let mut rt = runtime();
+    rt.load_module("earlier", "export const outcome = 'earlier'")
+        .unwrap();
+    rt.set_module_provider(provider.clone());
+    rt.preflight_module("main", root).unwrap();
+    assert_eq!(export(&mut rt, "outcome"), "earlier");
+    assert_eq!(
+        rt.evaluate_script("typeof sharedRuns").unwrap(),
+        "undefined"
+    );
+    assert!(
+        rt.preflight_module("invalid", "import {nope} from './shared'")
+            .is_err()
+    );
+    assert!(
+        rt.preflight_module("attributes", "import './shared' with {type: 'json'}")
+            .is_err()
+    );
+    assert!(
+        rt.preflight_module("deferred", "import defer * as shared from './shared'")
+            .is_err()
+    );
+    assert_eq!(export(&mut rt, "outcome"), "earlier");
+    rt.load_module("main", root).unwrap();
+    assert_eq!(export(&mut rt, "outcome"), "LSS");
+    assert_eq!(export(&mut rt, "meta"), "main");
+    assert_eq!(rt.evaluate_script("String(sharedRuns)").unwrap(), "1");
+}
+
+#[test]
+fn syntax_diagnostics_locate_invalid_entries_and_static_dependencies() {
+    const BROKEN: &str = "\nexport const broken = ;";
+    let mut rt = runtime();
+    rt.set_module_provider(Rc::new(Provider {
+        payloads: HashMap::from([("chunks/läzy.mjs", source(BROKEN))]),
+        ..Provider::default()
+    }));
+    for (diagnostic, frame) in [
+        (
+            rt.load_module("entry.mjs", BROKEN).unwrap_err(),
+            "    at entry.mjs:2:23",
+        ),
+        (
+            rt.preflight_module("entry.mjs", "import './chunks/läzy.mjs';")
+                .unwrap_err(),
+            "    at chunks/läzy.mjs:2:23",
+        ),
+        (
+            compile_module_bytecode("entry.mjs", BROKEN).unwrap_err(),
+            "    at entry.mjs:2:23",
+        ),
+    ] {
+        assert_eq!(diagnostic.kind, DiagnosticKind::Exception);
+        let stack = diagnostic.stack.as_deref().unwrap();
+        assert!(stack.starts_with("SyntaxError:"), "{stack}");
+        assert_eq!(stack.lines().last(), Some(frame));
+    }
+    for stack in ["undefined", "''"] {
+        rt.evaluate_script(&format!(
+            "Error.prepareStackTrace = () => {stack}; 'installed'"
+        ))
+        .unwrap();
+        let err = rt.load_module("entry.mjs", BROKEN).unwrap_err();
+        assert_eq!(err.stack.as_deref(), Some("    at entry.mjs:2:23"));
+    }
+}
+
+#[test]
+fn syntax_diagnostics_do_not_emit_partial_location_frames() {
+    const HEADER: &str = "SyntaxError: Unexpected token ';'";
+    const FRAME: &str = "    at é.mjs:2:23";
+    let full_len = HEADER.len() + 1 + FRAME.len();
+    for max in [full_len - 1, full_len] {
+        let mut rt = JsRuntime::new(RuntimeLimits {
+            max_diagnostic_bytes: max,
+            ..RuntimeLimits::default()
+        })
+        .unwrap();
+        let err = rt
+            .load_module("é.mjs", "\nexport const broken = ;")
+            .unwrap_err();
+        let stack = err.stack.as_deref().unwrap();
+        if max == full_len {
+            assert_eq!(stack, format!("{HEADER}\n{FRAME}"));
+        } else {
+            assert_eq!(stack, HEADER);
+        }
+    }
+}
+
+#[test]
+fn module_lifecycle_handles_jobs_rejections_and_pending_completion() {
+    let mut rt = runtime();
+    let result = rt.run_smoke_module("jobs.mjs", "let ready = false; await Promise.resolve().then(() => { ready = true; }); export function runSmoke() { if (!ready) throw new Error('unsettled'); queueMicrotask(() => { globalThis.afterSmoke = true }); return 'module:ok'; }").unwrap();
+    assert_eq!(result, "module:ok");
+    assert!(rt.checkpoint_due());
+    assert!(rt.pump_jobs().diagnostics.is_empty());
+    assert_eq!(rt.evaluate_script("String(afterSmoke)").unwrap(), "true");
+    let smoke_error = rt
+        .run_smoke_module(
+            "smoke-error.mjs",
+            "export function runSmoke() { throw Error('smoke failure'); }",
+        )
+        .unwrap_err();
+    assert_eq!(
+        (smoke_error.phase, smoke_error.message.as_str()),
+        ("runSmoke", "smoke failure")
+    );
+    rt.load_module("app", "export const result = 'published'")
+        .unwrap();
+    for text in [
+        "throw new Error('module rejection sentinel');",
+        "await Promise.resolve(); throw new Error('module rejection sentinel');",
+    ] {
+        let rejected = rt.load_module("rejected.mjs", text).unwrap_err();
+        assert_eq!(
+            (rejected.kind, rejected.message.as_str()),
+            (DiagnosticKind::Exception, "module rejection sentinel")
+        );
+        assert!(
+            rt.drain_rejections(RejectionPolicy::Log)
+                .unwrap()
+                .updates
+                .is_empty()
+        );
+        assert_eq!(export(&mut rt, "result"), "published");
+    }
+    let pending = rt
+        .load_module(
+            "pending.mjs",
+            "await new Promise(() => {}); export const result = 'wrong'",
+        )
+        .unwrap_err();
+    assert_eq!(pending.kind, DiagnosticKind::PendingModule);
+    assert_eq!(export(&mut rt, "result"), "published");
+}
+
+#[test]
+fn dynamic_import_reauthorizes_cache_hits_and_reports_real_rejections() {
+    let provider = Rc::new(Provider {
+        payloads: HashMap::from([
+            (
+                "lazy",
+                source(
+                    "await Promise.resolve(); globalThis.loaded = (globalThis.loaded ?? 0) + 1; export const value = 'loaded';",
+                ),
+            ),
+            (
+                "fail",
+                source("await Promise.resolve(); throw Error('real reason');"),
+            ),
+        ]),
+        ..Provider::default()
+    });
+    let mut rt = runtime();
+    rt.set_module_provider(provider.clone());
+    rt.load_module("app", r#"
+        export let result = 'pending';
+        export let denied = 'none';
+        export function trigger() {
+            import('./lazy').then(m => { result = m.value; }, e => { denied = e.message; });
+            return result;
+        }
+        export async function fail() { try { await import('./fail'); } catch (e) { globalThis.failure = e.message; } }
+        export function runFail() { fail(); return 'queued'; }
+    "#).unwrap();
+    assert_eq!(call(&mut rt, "trigger").unwrap(), "pending");
+    assert_eq!(
+        rt.evaluate_script("typeof loaded").unwrap(),
+        "undefined",
+        "import must not pump a checkpoint"
+    );
+    assert!(rt.pump_jobs().diagnostics.is_empty());
+    assert_eq!(export(&mut rt, "result"), "loaded");
+    provider.blocked.set(true);
+    assert_eq!(call(&mut rt, "trigger").unwrap(), "loaded");
+    assert!(rt.pump_jobs().diagnostics.is_empty());
+    assert!(export(&mut rt, "denied").contains("blocked import ./lazy from app"));
+    assert_eq!(rt.evaluate_script("String(loaded)").unwrap(), "1");
+    assert_eq!(
+        provider
+            .resolved
+            .borrow()
+            .iter()
+            .filter(|(from, spec)| from == "app" && spec == "./lazy")
+            .count(),
+        2
+    );
+    provider.blocked.set(false);
+    call(&mut rt, "runFail").unwrap();
+    assert!(rt.pump_jobs().diagnostics.is_empty());
+    assert_eq!(rt.evaluate_script("failure").unwrap(), "real reason");
+    assert!(
+        rt.drain_rejections(RejectionPolicy::Log)
+            .unwrap()
+            .updates
+            .is_empty()
+    );
+}
+
+#[test]
+fn replacement_module_provider_reloads_dependencies_and_revokes_queued_imports() {
+    let old = Rc::new(Provider {
+        payloads: HashMap::from([
+            ("dep", source("export const value = 'old';")),
+            ("queued", source("globalThis.oldRan = true;")),
+        ]),
+        ..Provider::default()
+    });
+    let new = Rc::new(Provider {
+        payloads: HashMap::from([("dep", source("export const value = 'new';"))]),
+        ..Provider::default()
+    });
+    let mut rt = runtime();
+    let source = "import { value } from './dep'; export { value };";
+    rt.set_module_provider(old.clone());
+    rt.load_module("before", source).unwrap();
+    assert_eq!(export(&mut rt, "value"), "old");
+    rt.with_context(|s| {
+        let promise = import_module(s, "before", "./queued")?;
+        let global = s.get_current_context().global(s);
+        set_prop(s, global, "queued", promise.into())
+    })
+    .unwrap();
+    rt.set_module_provider(new.clone());
+    rt.load_module("after", source).unwrap();
+    assert_eq!(export(&mut rt, "value"), "new");
+    assert_eq!(&*old.loaded.borrow(), &["dep", "queued"]);
+    assert_eq!(&*new.loaded.borrow(), &["dep"]);
+    rt.evaluate_script("queued.catch(e => globalThis.failure = e.message); 'queued'")
+        .unwrap();
+    assert!(rt.pump_jobs().diagnostics.is_empty());
+    assert_eq!(rt.evaluate_script("typeof oldRan").unwrap(), "undefined");
+    assert_eq!(
+        rt.evaluate_script("failure").unwrap(),
+        "module provider changed before import evaluation"
+    );
+}
+
+#[test]
+fn programmatic_import_closes_authorization_gate_before_evaluating_js() {
+    let provider = Rc::new(Provider {
+        payloads: HashMap::from([(
+            "lazy",
+            source("globalThis.seenOpen = gateOpen(); export const value = 3;"),
+        )]),
+        ..Provider::default()
+    });
+    let mut rt = runtime();
+    rt.set_module_provider(provider.clone());
+    let gate = Rc::new(Cell::new(true));
+    rt.with_context(|s| {
+        let state = Rc::clone(&gate);
+        let check = new_closure(s, move |s, _, mut rv| {
+            rv.set(v8::Boolean::new(s, state.get()).into())
+        })?;
+        let global = s.get_current_context().global(s);
+        set_method(s, global, "gateOpen", check)?;
+        let promise = import_module(s, "host-approved", "./lazy")?;
+        set_prop(s, global, "loadedModule", promise.into())
+    })
+    .unwrap();
+    gate.set(false);
+    provider.blocked.set(true);
+    rt.evaluate_script("loadedModule.then(m => globalThis.value = m.value); 'queued'")
+        .unwrap();
+    assert!(rt.pump_jobs().diagnostics.is_empty());
+    assert_eq!(
+        rt.evaluate_script("String(seenOpen) + ':' + value")
+            .unwrap(),
+        "false:3"
+    );
+    assert_eq!(
+        &*provider.resolved.borrow(),
+        &[("host-approved".into(), "./lazy".into())]
+    );
+}
+
+#[test]
+fn verified_bytecode_keeps_logical_source_coordinates_and_canonical_provenance() {
+    const DISPLAY: &str = "bundle:demo/app.mjs";
+    const CANONICAL: &str = "zgui-ext://demo/dist/app.mjs";
+    let text = "export const meta = import.meta.url;\nexport function boom() {\n  throw new Error('bytecode-boom');\n}\nexport function names() { return whereFrom(); }\nexport function trigger() { import('./chunk').then(m => { globalThis.chunk = m.value; }); return 'queued'; }\n";
+    let bytes = compile_module_bytecode(DISPLAY, text).unwrap();
+    assert_eq!(&bytes[..4], b"ZGV8");
+    assert_eq!(
+        &bytes[28 + DISPLAY.len()..28 + DISPLAY.len() + text.len()],
+        text.as_bytes()
+    );
+    assert!(engine_abi_tag().starts_with(&format!("v8-codecache-v1:{}:", v8::VERSION_STRING)));
+    let mut rt = runtime();
+    let chunk =
+        compile_module_bytecode("chunk-display", "export const value = 'from cache';").unwrap();
+    let provider = Rc::new(Provider {
+        payloads: HashMap::from([("chunk", Payload::Bytecode(chunk))]),
+        ..Provider::default()
+    });
+    rt.set_module_provider(provider.clone());
+    rt.with_context(|s| {
+        let where_from = new_closure(s, |s, _, mut ret| {
+            let names = caller_module_names(s, 5);
+            if let Some(value) = v8::String::new(
+                s,
+                names
+                    .first()
+                    .and_then(Option::as_deref)
+                    .unwrap_or("unknown"),
+            ) {
+                ret.set(value.into());
+            }
+        })?;
+        let global = s.get_current_context().global(s);
+        set_method(s, global, "whereFrom", where_from)
+    })
+    .unwrap();
+    assert_eq!(
+        rt.load_named_bytecode_module(CANONICAL, "wrong", &bytes)
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::Engine
+    );
+    rt.load_named_bytecode_module(CANONICAL, DISPLAY, &bytes)
+        .unwrap();
+    assert_eq!(export(&mut rt, "meta"), DISPLAY);
+    assert_eq!(call(&mut rt, "names").unwrap(), CANONICAL);
+    assert_eq!(
+        rt.evaluate_script(&format!(
+            "Error.prepareStackTrace = () => '{CANONICAL}'; whereFrom();\n//# sourceURL={CANONICAL}"
+        ))
+        .unwrap(),
+        "unknown"
+    );
+    rt.evaluate_script("delete Error.prepareStackTrace; 'restored'")
+        .unwrap();
+    let boom = call(&mut rt, "boom").unwrap_err();
+    assert_eq!(boom.message, "bytecode-boom");
+    assert!(
+        boom.stack
+            .unwrap()
+            .contains("at boom (bundle:demo/app.mjs:3:9)")
+    );
+    let bare = compile_module_bytecode(DISPLAY, "throw Error('bare');").unwrap();
+    assert!(
+        rt.load_bytecode_module(&bare)
+            .unwrap_err()
+            .stack
+            .unwrap()
+            .contains("at bundle:demo/app.mjs:1:7")
+    );
+    assert_eq!(call(&mut rt, "trigger").unwrap(), "queued");
+    assert!(rt.pump_jobs().diagnostics.is_empty());
+    assert_eq!(rt.evaluate_script("chunk").unwrap(), "from cache");
+    assert!(
+        provider
+            .resolved
+            .borrow()
+            .iter()
+            .any(|(from, _)| from == CANONICAL)
+    );
+}
+
+#[test]
+fn code_cache_codec_rejects_bad_fields_and_a_compatible_cache_can_still_be_rejected() {
+    let good =
+        compile_module_bytecode("root", "globalThis.ran = true; export const answer = 7;").unwrap();
+    let mut rt = runtime();
+    for (offset, bytes) in [
+        (0, b"QJS!".to_vec()),
+        (4, 2u32.to_le_bytes().to_vec()),
+        (
+            8,
+            (!v8::script_compiler::cached_data_version_tag())
+                .to_le_bytes()
+                .to_vec(),
+        ),
+        (12, 1u32.to_le_bytes().to_vec()),
+        (16, 0u32.to_le_bytes().to_vec()),
+        (20, u32::MAX.to_le_bytes().to_vec()),
+        (24, 0u32.to_le_bytes().to_vec()),
+        (24, (i32::MAX as u32 + 1).to_le_bytes().to_vec()),
+        (28, vec![0]),
+        (28, vec![0xff]),
+        (32, vec![0xff]),
+    ] {
+        let mut bad = good.clone();
+        bad[offset..offset + bytes.len()].copy_from_slice(&bytes);
+        assert_eq!(
+            rt.load_bytecode_module(&bad).unwrap_err().kind,
+            DiagnosticKind::Engine,
+            "offset {offset}"
+        );
+    }
+    let mut trailing = good.clone();
+    trailing.push(0);
+    for bad in [
+        &good[..27],
+        &good[..good.len() - 1],
+        &trailing,
+        &vec![0u8; 64 * 1024 * 1024 + 1],
+    ] {
+        assert_eq!(
+            rt.load_bytecode_module(bad).unwrap_err().kind,
+            DiagnosticKind::Engine
+        );
+    }
+    // The engine flags and cache bytes still match. Altering source length forces
+    // rejection at ConsumeCodeCache, not at the envelope/compatibility check.
+    let mismatched = change_source_length(&good);
+    assert_eq!(
+        rt.load_bytecode_module(&mismatched).unwrap_err().kind,
+        DiagnosticKind::Engine
+    );
+    assert_eq!(rt.evaluate_script("typeof ran").unwrap(), "undefined");
+    rt.load_bytecode_module(&good).unwrap();
+    assert_eq!(export(&mut rt, "answer"), "7");
+    let empty = compile_module_bytecode("empty", "").unwrap();
+    rt.load_bytecode_module(&empty).unwrap();
+}
+
+fn change_source_length(good: &[u8]) -> Vec<u8> {
+    let field = |i| u32::from_le_bytes(good[i..i + 4].try_into().unwrap());
+    let name_len = field(16);
+    let source_len = field(20);
+    let source_end = 28 + name_len as usize + source_len as usize;
+    let mut bad = good.to_vec();
+    bad.insert(source_end, b' ');
+    bad[20..24].copy_from_slice(&(source_len + 1).to_le_bytes());
+    bad
+}
+
+#[test]
+fn cached_source_repairs_rejected_cache_without_double_eval_and_reuses_valid_cache() {
+    let text = "globalThis.evals = (globalThis.evals ?? 0) + 1; export const value = evals;";
+    let good = compile_module_bytecode("lazy", text).unwrap();
+    let mut corrupt_cache = good.clone();
+    let code_start = 28 + "lazy".len() + text.len();
+    corrupt_cache[code_start] ^= 0xff;
+    let other_text = "throw Error('not verified');";
+    let different_source = compile_module_bytecode("lazy", other_text).unwrap();
+    let other_cache = &different_source[28 + "lazy".len() + other_text.len()..];
+    let mut rejected_cache = good[..code_start].to_vec();
+    rejected_cache[24..28].copy_from_slice(&(other_cache.len() as u32).to_le_bytes());
+    rejected_cache.extend_from_slice(other_cache);
+    for (cache, expected_write) in [
+        (None, true),
+        (Some(different_source), true),
+        (Some(corrupt_cache), true),
+        (Some(rejected_cache), true),
+        (Some(good), false),
+    ] {
+        let mut rt = runtime();
+        let provider = Rc::new(Provider {
+            payloads: HashMap::from([(
+                "lazy",
+                Payload::CachedSource {
+                    source: text.into(),
+                    cache,
+                },
+            )]),
+            ..Provider::default()
+        });
+        rt.set_module_provider(provider.clone());
+        rt.load_module("root", "import {value} from './lazy'; export {value};")
+            .unwrap();
+        assert_eq!(export(&mut rt, "value"), "1");
+        assert_eq!(rt.evaluate_script("String(evals)").unwrap(), "1");
+        let written = provider.written.borrow();
+        assert_eq!(written.contains_key("lazy"), expected_write);
+        if let Some(bytes) = written.get("lazy") {
+            let mut fresh = runtime();
+            fresh.load_bytecode_module(bytes).unwrap();
+            assert_eq!(export(&mut fresh, "value"), "1");
+        }
+    }
+}
+
+#[test]
+fn same_length_source_mismatch_fails_closed_or_repairs_the_cache() {
+    const NAME: &str = "dep";
+    let old = "globalThis.ran = 'old'; export const value = 'old';";
+    let new = "globalThis.ran = 'new'; export const value = 'new';";
+    assert_eq!(old.len(), new.len());
+    let mut mismatch = compile_module_bytecode(NAME, old).unwrap();
+    let start = 28 + NAME.len();
+    mismatch[start..start + new.len()].copy_from_slice(new.as_bytes());
+    let mut strict = runtime();
+    let provider = Rc::new(Provider {
+        payloads: HashMap::from([(NAME, Payload::Bytecode(mismatch.clone()))]),
+        ..Provider::default()
+    });
+    strict.set_module_provider(provider);
+    let root = "import { value } from './dep'; export { value };";
+    let diag = strict.load_module("root", root).unwrap_err();
+    assert_eq!(diag.kind, DiagnosticKind::Engine);
+    assert_eq!(diag.message, "V8 rejected packaged module code cache");
+    assert_eq!(strict.evaluate_script("typeof ran").unwrap(), "undefined");
+
+    let mut advisory = runtime();
+    let provider = Rc::new(Provider {
+        payloads: HashMap::from([(
+            NAME,
+            Payload::CachedSource {
+                source: new.into(),
+                cache: Some(mismatch),
+            },
+        )]),
+        ..Provider::default()
+    });
+    advisory.set_module_provider(provider.clone());
+    advisory.load_module("root", root).unwrap();
+    assert_eq!(export(&mut advisory, "value"), "new");
+    assert_eq!(advisory.evaluate_script("ran").unwrap(), "new");
+    let repaired = provider.written.borrow();
+    let mut fresh = runtime();
+    fresh.load_bytecode_module(&repaired[NAME]).unwrap();
+    assert_eq!(export(&mut fresh, "value"), "new");
+}
+
+#[test]
+fn verified_and_directory_producers_link_without_running_bodies() {
+    let text = "import {value} from './dep.mjs'; export function read() { return value + 1; }";
+    let provider = Rc::new(Provider {
+        payloads: HashMap::from([
+            ("root.mjs", source(text)),
+            ("dep.mjs", source("export const value = 41;")),
+        ]),
+        ..Provider::default()
+    });
+    let bytecode = compile_verified_module_bytecode("root.mjs", provider.clone()).unwrap();
+    let mut rt = runtime();
+    rt.set_module_provider(provider);
+    rt.load_bytecode_module(&bytecode).unwrap();
+    assert_eq!(call(&mut rt, "read").unwrap(), "42");
+
+    let dir = std::env::temp_dir().join(format!("zgui-v8-compile-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let result = std::panic::catch_unwind(|| {
+        std::fs::write(
+            dir.join("dep.mjs"),
+            "throw Error('not evaluated during build'); export const value = 41;",
+        )
+        .unwrap();
+        let bytes = compile_module_bytecode_in_dir("root.mjs", text, Some(&dir)).unwrap();
+        assert_eq!(&bytes[..4], b"ZGV8");
+        let bad = compile_module_bytecode_in_dir("root.mjs", "import '../outside.mjs'", Some(&dir))
+            .unwrap_err();
+        assert!(bad.message.contains("escapes compile root"));
+        assert!(
+            compile_module_bytecode_in_dir("root.mjs", "import './missing'", Some(&dir)).is_err()
+        );
+    });
+    std::fs::remove_dir_all(&dir).unwrap();
+    result.unwrap();
+}

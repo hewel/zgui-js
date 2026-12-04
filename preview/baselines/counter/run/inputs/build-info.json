@@ -1,7 +1,7 @@
 {
   "bun": "1.4.4",
   "cargoLock": {
-    "digest": "sha256:f7c3e60d65d89e33730bf0f3bcc6413127caf3a3631a341578e266e11a75142b",
+    "digest": "sha256:f3388b7d77ef4660d2fbab3f7edd0b8d59936d26cc94b29ee6f7c80c1f43a836",
     "path": "Cargo.lock"
   },
   "conditions": [
@@ -9,10 +9,9 @@
     "production"
   ],
   "engine": {
-    "name": "QuickJS-NG",
-    "revision": "6d46d07d04041b40f4f49eaa7fdebe44c314c699",
-    "rquickjsRevision": "73fcd6062ee615aeb2a4675cd32be67a56e93973",
-    "rquickjsVersion": "0.14.0"
+    "name": "V8",
+    "rustyV8Checksum": "6a976a6e73f566493b20164fa222d2ffe27aace82aa4eb53031818312a3bc877",
+    "rustyV8Version": "158.0.0"
   },
   "graph": {
     "chunks": [
@@ -67,6 +66,7 @@
     "modules": [
       "app/src/main.tsx",
       "packages/@hewel/zgui/dist/button.js",
+      "packages/@hewel/zgui/dist/canvas-buffer.js",
       "packages/@hewel/zgui/dist/components/shared.js",
       "packages/@hewel/zgui/dist/components/state.js",
       "packages/@hewel/zgui/dist/cx.js",
@@ -138,7 +138,7 @@
   },
   "hostApiVersion": 1,
   "lockfile": {
-    "digest": "sha256:522528f7602bdbc0d9e006ba75105a80fbf0f205152a7376b08a19eba457d76e",
+    "digest": "sha256:80bdb9a59995f0ea9d5003496b65d07878012eabdca564b2fcb13fdd725a51b3",
     "path": "bun.lock"
   },
   "packageManager": "bun@1.4.4",

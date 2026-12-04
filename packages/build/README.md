@@ -31,7 +31,7 @@ const watcher = watchApplication(app.app, {
 await watcher.close();
 ```
 
-`buildApplication` typechecks and publishes once. `watchApplication` runs an initial build and publishes each valid rebuild without replacing the last valid `dist` on failure. Call `watcher.close()` to release resources. Passing `bytecode: true` compiles `.qjsb` payloads with the resolved `zgui-host` binary. Passing `preflight: true` or `preflight: "auto"` runs windowless `zgui-host preflight`.
+`buildApplication` typechecks and publishes once. `watchApplication` runs an initial build and publishes each valid rebuild without replacing the last valid `dist` on failure. Call `watcher.close()` to release resources. Passing `bytecode: true` uses the resolved `zgui-host` to compile V8 code-cache containers (`.v8bc`). The package requires a host with the matching `engineAbi`. Passing `preflight: true` or `preflight: "auto"` runs windowless `zgui-host preflight`.
 
 ## Dev, preview, and packaging
 

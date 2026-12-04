@@ -1,9 +1,13 @@
 //! Decode bounded shell toplevel window requests independently of any live native surface.
-use rquickjs::{Ctx, Exception, Function, Object, Persistent, Value, function::Func};
+use js_runtime::{
+    JsResult,
+    v8::{self, Function, Global, Local, Object, PinScope, Value},
+    v8_helpers::{get_prop, throw_range_error, throw_reference_error, throw_type_error},
+};
 use std::{collections::BTreeMap, ops::RangeInclusive, rc::Rc};
 use zgui::{geom::{Css, CssPx, Size}, platform::Decorations};
 
-use super::{DesiredBlur, Lifecycle, MAX_LAYERS, Shell, layer_id, number, owner, popup::duplicate_name, string, valid_name};
+use super::{DesiredBlur, Lifecycle, MAX_LAYERS, Shell, call, function, host_method, layer_id, number, number_prop, object, owner, popup::duplicate_name, string, valid_name};
 
 const MAX_TITLE_BYTES: usize = 4096;
 const MAX_APP_ID_BYTES: usize = 256;
@@ -26,8 +30,8 @@ pub(crate) struct ShellWindowSpec {
 
 pub(super) struct WantedWindow {
     pub(super) spec: ShellWindowSpec,
-    pub(super) attach: Persistent<Function<'static>>,
-    close: Persistent<Function<'static>>,
+    pub(super) attach: Global<Function>,
+    close: Global<Function>,
 }
 
 impl Shell {
@@ -48,103 +52,118 @@ impl Shell {
     }
 
     /// Invoke the window close handler only if its owning declaration still exists.
-    pub(crate) fn dispatch_window_close(&self, ctx: &Ctx<'_>, id: u32) -> rquickjs::Result<()> {
-        let callback = self.windows.borrow().get(&id).map(|window| window.close.clone());
-        if let Some(callback) = callback { callback.restore(ctx)?.call::<_, ()>(())?; }
+    pub(crate) fn dispatch_window_close(&self, s: &mut PinScope<'_, '_>, id: u32) -> JsResult<()> {
+        let callback = self.windows.borrow().get(&id).map(|window| Local::new(s, &window.close));
+        if let Some(callback) = callback { call(s, callback, &[])?; }
         Ok(())
     }
 
-    pub(super) fn install_window<'js>(self: &Rc<Self>, api: &Object<'js>) -> rquickjs::Result<()> {
+    pub(super) fn install_window<'s>(self: &Rc<Self>, s: &mut PinScope<'s, '_>, api: Local<'s, Object>) -> JsResult<()> {
         let weak = Rc::downgrade(self);
-        api.set("openWindow", Func::from(move |ctx: Ctx<'js>, name: Value<'js>, data: Value<'js>, attach: Value<'js>, close: Value<'js>| {
-            let shell = owner(&weak, &ctx)?;
-            shell.require_window_authority(&ctx)?;
-            shell.require_creation(&ctx)?;
-            let name = window_name(&ctx, &name)?;
-            let spec = parse(&ctx, name, data)?;
-            let attach = attach.into_function().ok_or_else(|| Exception::throw_type(&ctx, "window content must be a function"))?;
-            let close = close.into_function().ok_or_else(|| Exception::throw_type(&ctx, "window close handler must be a function"))?;
+        host_method(s, api, "openWindow", move |s, args, mut rv| {
+            let shell = owner(&weak, s)?;
+            shell.require_window_authority(s)?;
+            shell.require_creation(s)?;
+            let name = window_name(s, args.get(0))?;
+            let spec = parse(s, name, args.get(1))?;
+            let attach = function(s, args.get(2), "window content must be a function")?;
+            let close = function(s, args.get(3), "window close handler must be a function")?;
             if shell.layers.borrow().len() + shell.popups.borrow().len() + shell.windows.borrow().len() >= MAX_LAYERS {
-                return Err(Exception::throw_range(&ctx, "shell surface limit reached"));
+                return Err(throw_range_error(s, "shell surface limit reached"));
             }
-            if shell.name_is_taken(&spec.name) { return Err(duplicate_name(&ctx)); }
-            let id = shell.id(&ctx)?;
+            if shell.name_is_taken(&spec.name) { return Err(duplicate_name(s)); }
+            let id = shell.id(s)?;
             shell.windows.borrow_mut().insert(id, WantedWindow {
                 spec,
-                attach: Persistent::save(&ctx, attach),
-                close: Persistent::save(&ctx, close),
+                attach: Global::new(s, attach),
+                close: Global::new(s, close),
             });
             shell.changed();
-            Ok(id)
-        }))?;
+            rv.set(v8::Integer::new_from_unsigned(s, id).into());
+            Ok(())
+        })?;
         let weak = Rc::downgrade(self);
-        api.set("updateWindow", Func::from(move |ctx: Ctx<'js>, id: Value<'js>, data: Value<'js>| {
-            let shell = owner(&weak, &ctx)?;
-            shell.require_window_authority(&ctx)?;
-            shell.require_active(&ctx)?;
-            let id = layer_id(&ctx, &id)?;
+        host_method(s, api, "updateWindow", move |s, args, _| {
+            let shell = owner(&weak, s)?;
+            shell.require_window_authority(s)?;
+            shell.require_active(s)?;
+            let id = layer_id(s, args.get(0))?;
+            let name = shell.windows.borrow().get(&id).map(|window| window.spec.name.clone());
+            let name = name.ok_or_else(|| throw_reference_error(s, "window is no longer owned"))?;
+            // Getter-bearing options can close this window or update its blur registration.
+            let mut spec = parse(s, name, args.get(1))?;
             let mut windows = shell.windows.borrow_mut();
-            let window = windows.get_mut(&id).ok_or_else(|| Exception::throw_reference(&ctx, "window is no longer owned"))?;
-            let mut spec = parse(&ctx, window.spec.name.clone(), data)?;
+            let Some(window) = windows.get_mut(&id) else {
+                drop(windows);
+                return Err(throw_reference_error(s, "window is no longer owned"));
+            };
             if window.spec.app_id != spec.app_id {
-                return Err(Exception::throw_type(&ctx, "changing window appId requires a new shell surface"));
+                drop(windows);
+                return Err(throw_type_error(s, "changing window appId requires a new shell surface"));
             }
             if window.spec.transparent != spec.transparent {
-                return Err(Exception::throw_type(&ctx, "changing window transparency requires a new shell surface"));
+                drop(windows);
+                return Err(throw_type_error(s, "changing window transparency requires a new shell surface"));
             }
             spec.blur = window.spec.blur.clone();
-            if window.spec != spec { window.spec = spec; shell.changed(); }
-            Ok::<(), rquickjs::Error>(())
-        }))?;
+            if window.spec != spec {
+                window.spec = spec;
+                drop(windows);
+                shell.changed();
+            }
+            Ok(())
+        })?;
         let weak = Rc::downgrade(self);
-        api.set("closeWindow", Func::from(move |ctx: Ctx<'js>, id: Value<'js>| {
-            let shell = owner(&weak, &ctx)?;
-            shell.require_window_authority(&ctx)?;
-            if shell.life.get() != Lifecycle::Stopping { shell.require_active(&ctx)?; }
-            if shell.windows.borrow_mut().remove(&layer_id(&ctx, &id)?).is_some() { shell.changed(); }
-            Ok::<(), rquickjs::Error>(())
-        }))
+        host_method(s, api, "closeWindow", move |s, args, _| {
+            let shell = owner(&weak, s)?;
+            shell.require_window_authority(s)?;
+            if shell.life.get() != Lifecycle::Stopping { shell.require_active(s)?; }
+            let id = layer_id(s, args.get(0))?;
+            if shell.windows.borrow_mut().remove(&id).is_some() { shell.changed(); }
+            Ok(())
+        })
     }
 }
 
-fn window_name(ctx: &Ctx<'_>, value: &Value<'_>) -> rquickjs::Result<String> {
-    let name = string(ctx, value, "window surface name")?;
+fn window_name(s: &mut PinScope<'_, '_>, value: Local<'_, Value>) -> JsResult<String> {
+    let name = string(s, value, "window surface name")?;
     if name == "main" || !valid_name(&name) {
-        return Err(Exception::throw_type(ctx, "invalid or reserved window surface name"));
+        return Err(throw_type_error(s, "invalid or reserved window surface name"));
     }
     Ok(name)
 }
 
-fn parse(ctx: &Ctx<'_>, name: String, data: Value<'_>) -> rquickjs::Result<ShellWindowSpec> {
-    let data = data.into_object().ok_or_else(|| Exception::throw_type(ctx, "window options require an object"))?;
-    let title = string(ctx, &data.get("title")?, "title")?;
+fn parse<'s>(s: &mut PinScope<'s, '_>, name: String, data: Local<'s, Value>) -> JsResult<ShellWindowSpec> {
+    let data = object(s, data, "window options require an object")?;
+    let title = get_prop(s, data, "title")?;
+    let title = string(s, title, "title")?;
     if title.len() > MAX_TITLE_BYTES {
-        return Err(Exception::throw_range(ctx, "window title exceeds 4096 UTF-8 bytes"));
+        return Err(throw_range_error(s, "window title exceeds 4096 UTF-8 bytes"));
     }
-    let app_id = optional_string(ctx, &data, "appId", MAX_APP_ID_BYTES)?;
-    let width = required_extent(ctx, &data, "width")?;
-    let height = required_extent(ctx, &data, "height")?;
-    let min_width = optional_extent(ctx, &data, "minWidth")?;
-    let min_height = optional_extent(ctx, &data, "minHeight")?;
-    let max_width = optional_extent(ctx, &data, "maxWidth")?;
-    let max_height = optional_extent(ctx, &data, "maxHeight")?;
+    let app_id = optional_string(s, data, "appId", MAX_APP_ID_BYTES)?;
+    let width = required_extent(s, data, "width")?;
+    let height = required_extent(s, data, "height")?;
+    let min_width = optional_extent(s, data, "minWidth")?;
+    let min_height = optional_extent(s, data, "minHeight")?;
+    let max_width = optional_extent(s, data, "maxWidth")?;
+    let max_height = optional_extent(s, data, "maxHeight")?;
     if let (Some(min), Some(max)) = (min_width, max_width)
         && min.0 > max.0
     {
-        return Err(Exception::throw_range(ctx, "window minWidth cannot exceed maxWidth"));
+        return Err(throw_range_error(s, "window minWidth cannot exceed maxWidth"));
     }
     if let (Some(min), Some(max)) = (min_height, max_height)
         && min.0 > max.0
     {
-        return Err(Exception::throw_range(ctx, "window minHeight cannot exceed maxHeight"));
+        return Err(throw_range_error(s, "window minHeight cannot exceed maxHeight"));
     }
     let min_size = (min_width.is_some() || min_height.is_some())
         .then(|| Size::new(min_width.unwrap_or(CssPx(0.0)), min_height.unwrap_or(CssPx(0.0))));
     let max_size = (max_width.is_some() || max_height.is_some())
         .then(|| Size::new(max_width.unwrap_or(CssPx(0.0)), max_height.unwrap_or(CssPx(0.0))));
-    let resizable = optional_flag(ctx, &data, "resizable", true)?;
-    let decorations = decorations(ctx, &data)?;
-    let transparent = optional_flag(ctx, &data, "transparent", false)?;
+    let resizable = optional_flag(s, data, "resizable", true)?;
+    let decorations = decorations(s, data)?;
+    let transparent = optional_flag(s, data, "transparent", false)?;
     Ok(ShellWindowSpec {
         name,
         title,
@@ -159,47 +178,48 @@ fn parse(ctx: &Ctx<'_>, name: String, data: Value<'_>) -> rquickjs::Result<Shell
     })
 }
 
-fn required_extent(ctx: &Ctx<'_>, data: &Object<'_>, key: &str) -> rquickjs::Result<CssPx> {
-    let value = number(ctx, &data.get(key)?, key)?;
+fn required_extent<'s>(s: &mut PinScope<'s, '_>, data: Local<'s, Object>, key: &str) -> JsResult<CssPx> {
+    let value = number_prop(s, data, key, key)?;
     if !EXTENT_RANGE.contains(&value) {
-        return Err(Exception::throw_range(ctx, &format!("window {key} out of range")));
+        return Err(throw_range_error(s, &format!("window {key} out of range")));
     }
     Ok(CssPx(value as f32))
 }
 
-fn optional_extent(ctx: &Ctx<'_>, data: &Object<'_>, key: &str) -> rquickjs::Result<Option<CssPx>> {
-    let value: Value = data.get(key)?;
-    if value.is_undefined() || value.is_null() { return Ok(None); }
-    let value = number(ctx, &value, key)?;
+fn optional_extent<'s>(s: &mut PinScope<'s, '_>, data: Local<'s, Object>, key: &str) -> JsResult<Option<CssPx>> {
+    let value = get_prop(s, data, key)?;
+    if value.is_null_or_undefined() { return Ok(None); }
+    let value = number(s, value, key)?;
     if !EXTENT_RANGE.contains(&value) {
-        return Err(Exception::throw_range(ctx, &format!("window {key} out of range")));
+        return Err(throw_range_error(s, &format!("window {key} out of range")));
     }
     Ok(Some(CssPx(value as f32)))
 }
 
-fn optional_string(ctx: &Ctx<'_>, data: &Object<'_>, key: &str, max_bytes: usize) -> rquickjs::Result<Option<String>> {
-    let value: Value = data.get(key)?;
-    if value.is_undefined() || value.is_null() { return Ok(None); }
-    let text = string(ctx, &value, key)?;
+fn optional_string<'s>(s: &mut PinScope<'s, '_>, data: Local<'s, Object>, key: &str, max_bytes: usize) -> JsResult<Option<String>> {
+    let value = get_prop(s, data, key)?;
+    if value.is_null_or_undefined() { return Ok(None); }
+    let text = string(s, value, key)?;
     if text.is_empty() || text.len() > max_bytes {
-        return Err(Exception::throw_range(ctx, &format!("window {key} must be 1..={max_bytes} UTF-8 bytes")));
+        return Err(throw_range_error(s, &format!("window {key} must be 1..={max_bytes} UTF-8 bytes")));
     }
     Ok(Some(text))
 }
 
-fn optional_flag(ctx: &Ctx<'_>, data: &Object<'_>, key: &str, default: bool) -> rquickjs::Result<bool> {
-    let value: Value = data.get(key)?;
-    if value.is_undefined() || value.is_null() { return Ok(default); }
-    value.as_bool().ok_or_else(|| Exception::throw_type(ctx, &format!("window {key} must be a boolean")))
+fn optional_flag<'s>(s: &mut PinScope<'s, '_>, data: Local<'s, Object>, key: &str, default: bool) -> JsResult<bool> {
+    let value = get_prop(s, data, key)?;
+    if value.is_null_or_undefined() { return Ok(default); }
+    Local::<v8::Boolean>::try_from(value).map(|v| v.is_true())
+        .map_err(|_| throw_type_error(s, &format!("window {key} must be a boolean")))
 }
 
-fn decorations(ctx: &Ctx<'_>, data: &Object<'_>) -> rquickjs::Result<Decorations> {
-    let value: Value = data.get("decorations")?;
-    if value.is_undefined() || value.is_null() { return Ok(Decorations::Full); }
-    Ok(match string(ctx, &value, "decorations")?.as_str() {
+fn decorations<'s>(s: &mut PinScope<'s, '_>, data: Local<'s, Object>) -> JsResult<Decorations> {
+    let value = get_prop(s, data, "decorations")?;
+    if value.is_null_or_undefined() { return Ok(Decorations::Full); }
+    Ok(match string(s, value, "decorations")?.as_str() {
         "full" => Decorations::Full,
         "none" => Decorations::None,
         "no-title-bar" => Decorations::NoTitleBar,
-        _ => return Err(Exception::throw_type(ctx, "invalid window decorations")),
+        _ => return Err(throw_type_error(s, "invalid window decorations")),
     })
 }

@@ -89,6 +89,9 @@ fn preflight_workers(package: &Package) -> Result<(), Box<dyn Error>> {
         let mut config = match payload {
             VerifiedModulePayload::Source(source) => WorkerConfig::new(name, module_id, source),
             VerifiedModulePayload::Bytecode(bytes) => WorkerConfig::new(name, module_id, "").with_bytecode(bytes),
+            VerifiedModulePayload::CachedSource { .. } => {
+                return Err(format!("sealed worker {name:?} must use source or packaged bytecode").into());
+            }
         };
         config.max_binary_message_bytes = package
             .manifest

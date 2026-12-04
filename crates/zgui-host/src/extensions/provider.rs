@@ -1,7 +1,7 @@
 //! Composite verified module provider combining:
 //! 1) Shared runtime bare-specifier allowlist (6 core slots + pluggable host table; shell-host excluded),
 //! 2) Base shell sealed package graph (`Package`),
-//! 3) Generic extension virtual namespace `zgui-ext://<ext_id>/<rel_path>` with optional `.zsqb` bytecode cache.
+//! 3) Verified extension sources in `zgui-ext://<ext_id>/<rel_path>` with an optional private V8 cache.
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
@@ -10,7 +10,7 @@ use std::{
 
 use js_runtime::{VerifiedModulePayload, VerifiedModuleProvider};
 
-use super::manifest::{VerifiedOverlay, resolve_relative_in_extension};
+use super::manifest::{VerifiedOverlay, is_bytecode_path, resolve_relative_in_extension};
 use crate::bytecode_cache::{BytecodeCache, compute_cache_key};
 
 pub(crate) const CORE_SHARED_RUNTIME_SPECIFIERS: [&str; 6] = [
@@ -165,9 +165,9 @@ fn is_valid_js_identifier(ident: &str) -> bool {
         )
 }
 
-fn split_verified_ext_uri<'a>(overlay: &'a VerifiedOverlay, canonical: &str) -> Option<(&'a str, String)> {
+fn split_verified_ext_uri<'a>(overlay: &'a VerifiedOverlay, canonical: &str) -> Option<(&'a str, &'a str)> {
     let module = overlay.modules_by_name.get(canonical)?;
-    Some((module.extension_id.as_str(), module.rel_path.clone()))
+    Some((&module.extension_id, &module.rel_path))
 }
 
 #[derive(Clone)]
@@ -196,14 +196,17 @@ impl CompositeVerifiedModuleProvider {
         }
     }
 
-    fn source_only_view(&self) -> Rc<dyn VerifiedModuleProvider> {
-        Rc::new(Self {
-            base_provider: Rc::clone(&self.base_provider),
-            overlay: self.overlay.clone(),
-            shared_runtime: Rc::clone(&self.shared_runtime),
-            bytecode_cache: None,
-            approved_load_gate: Rc::clone(&self.approved_load_gate),
-        })
+    fn cache_record(&self, canonical_name: &str) -> Option<(&BytecodeCache, String, [u8; 32])> {
+        let cache = self.bytecode_cache.as_deref()?;
+        let module = self.overlay.as_ref()?.modules_by_name.get(canonical_name)?;
+        let abi = js_runtime::engine_abi_tag();
+        let key = compute_cache_key(
+            &abi,
+            canonical_name,
+            &module.sha256,
+            &module.resolved_import_graph_digest,
+        );
+        Some((cache, abi, key))
     }
 }
 
@@ -216,13 +219,13 @@ impl VerifiedModuleProvider for CompositeVerifiedModuleProvider {
             let Some((ext_id, base_rel)) = split_verified_ext_uri(overlay, referrer) else {
                 return Err(format!("unrecognized extension module referrer: {referrer}"));
             };
-            if specifier.to_ascii_lowercase().ends_with(".qjsb") {
+            if is_bytecode_path(specifier) {
                 return Err(format!(
-                    "extension {ext_id:?} must not import .qjsb bytecode: {specifier:?}"
+                    "extension {ext_id:?} must not import bytecode (.v8bc or legacy): {specifier:?}"
                 ));
             }
             if specifier.starts_with("./") || specifier.starts_with("../") {
-                let target_rel = resolve_relative_in_extension(&base_rel, specifier).ok_or_else(|| {
+                let target_rel = resolve_relative_in_extension(base_rel, specifier).ok_or_else(|| {
                     format!("extension {ext_id:?} relative import escapes bundle root: {specifier:?}")
                 })?;
                 let allowed_paths = overlay
@@ -270,26 +273,12 @@ impl VerifiedModuleProvider for CompositeVerifiedModuleProvider {
             let module = overlay.modules_by_name.get(canonical_name).ok_or_else(|| {
                 format!("extension module {canonical_name:?} not verified in active overlay")
             })?;
-            if let Some(cache) = &self.bytecode_cache {
-                let abi = js_runtime::quickjs_abi_tag();
-                let key = compute_cache_key(
-                    &abi,
-                    canonical_name,
-                    &module.sha256,
-                    &module.resolved_import_graph_digest,
-                );
-                if let Some(cached_bytecode) = cache.get(&abi, &key) {
-                    return Ok(VerifiedModulePayload::Bytecode(cached_bytecode));
-                }
-                if let Ok(compiled) = js_runtime::compile_verified_module_bytecode(
-                    canonical_name,
-                    self.source_only_view(),
-                ) {
-                    cache.put(&abi, &key, &compiled);
-                    return Ok(VerifiedModulePayload::Bytecode(compiled));
-                }
-            }
-            return Ok(VerifiedModulePayload::Source(module.source.to_string()));
+            let cache = self.cache_record(canonical_name)
+                .and_then(|(cache, abi, key)| cache.get(&abi, &key));
+            return Ok(VerifiedModulePayload::CachedSource {
+                source: module.source.to_string(),
+                cache,
+            });
         }
 
         if self.shared_runtime.borrow().is_allowed(canonical_name) {
@@ -298,6 +287,14 @@ impl VerifiedModuleProvider for CompositeVerifiedModuleProvider {
         }
 
         self.base_provider.load(canonical_name)
+    }
+
+    fn store_code_cache(&self, canonical_name: &str, container: &[u8]) {
+        if let Some((cache, abi, key)) = self.cache_record(canonical_name) {
+            // The runtime writes back only on a miss or rejection. Atomically replace any
+            // rejected record under the same verified source and graph key.
+            cache.put(&abi, &key, container);
+        }
     }
 }
 
@@ -352,7 +349,7 @@ mod tests {
         let ext_dir = dir.join("ext-a");
         let other_dir = dir.join("ext-b");
         let cache_dir = dir.join("bcache");
-        let entry_src = "import { helper } from '../chunks/helper.mjs'; export function answer() { return helper() + 1; }\n";
+        let entry_src = "import { helper } from '../chunks/helper.mjs'; globalThis.evaluations = (globalThis.evaluations ?? 0) + 1; export function answer() { return helper() + 1; }\n";
         let chunk_src = "export function helper() { return 40; }\n";
         let css = ".extPanel { background: #112233; }\n";
         let digest_a = write_test_extension(&ext_dir, entry_src, chunk_src, css, "1.0");
@@ -417,7 +414,7 @@ mod tests {
         assert!(provider.resolve(entry_ref, "node:fs").is_err());
         assert!(provider.resolve(entry_ref, "solid-js/web").is_err());
 
-        // Relative closed-graph allowed; unverified, escaping, cross-extension, and .qjsb denied.
+        // Relative closed-graph allowed; unverified, escaping, cross-extension, and bytecode denied.
         assert_eq!(
             provider.resolve(entry_ref, "../chunks/helper.mjs").unwrap(),
             "zgui-ext://acme/weather/dist/chunks/helper.mjs"
@@ -425,7 +422,9 @@ mod tests {
         assert!(provider.resolve(entry_ref, "../undeclared.mjs").is_err());
         assert!(provider.resolve(entry_ref, "../../../../etc/passwd").is_err());
         assert!(provider.resolve(entry_ref, "zgui-ext://acme/other/dist/entries/panel.mjs").is_err());
-        assert!(provider.resolve(entry_ref, "./foo.qjsb").is_err());
+        for forbidden in ["./foo.v8bc", "./foo.V8BC", "./.v8bc", "./foo.qjsb"] {
+            assert!(provider.resolve(entry_ref, forbidden).unwrap_err().contains("bytecode"));
+        }
 
         // Direct zgui-ext:// import from base shell is denied unless gate is open for an approved entry.
         assert!(provider.resolve("app.mjs", entry_ref).is_err());
@@ -434,22 +433,62 @@ mod tests {
         assert!(provider.resolve("app.mjs", "zgui-ext://acme/weather/dist/chunks/helper.mjs").is_err());
         gate.set(false);
 
-        // First load compiles & caches bytecode cleanly; second load hits cache.
-        let payload = provider.load(entry_ref).expect("compile and cache bytecode");
-        assert!(matches!(payload, VerifiedModulePayload::Bytecode(_)));
-        let module = overlay.modules_by_name.get(entry_ref).unwrap();
-        let key = compute_cache_key(
-            &js_runtime::quickjs_abi_tag(),
-            entry_ref,
-            &module.sha256,
-            &module.resolved_import_graph_digest,
-        );
+        let provider = Rc::new(provider);
+        let run = || {
+            let mut runtime = js_runtime::JsRuntime::new(Default::default()).unwrap();
+            runtime.set_module_provider(provider.clone());
+            gate.set(true);
+            let pending = runtime.with_context(|s| {
+                let promise = js_runtime::v8_helpers::import_module(s, "app.mjs", entry_ref)?;
+                Ok(promise.state())
+            });
+            gate.set(false);
+            assert_eq!(pending.unwrap(), js_runtime::v8::PromiseState::Pending);
+            assert_eq!(runtime.evaluate_script("String(globalThis.evaluations)").unwrap(), "undefined");
+            assert!(runtime.pump_jobs().diagnostics.is_empty());
+            assert_eq!(runtime.evaluate_script("String(globalThis.evaluations)").unwrap(), "1");
+        };
+
+        assert!(matches!(
+            provider.load(entry_ref).unwrap(),
+            VerifiedModulePayload::CachedSource { source, cache: None } if source == entry_src
+        ));
+        run();
+        let (_, abi, key) = provider.cache_record(entry_ref).unwrap();
+        assert!(matches!(
+            provider.load(entry_ref).unwrap(),
+            VerifiedModulePayload::CachedSource { cache: Some(_), .. }
+        ));
+        run();
+
+        // Valid outer record with a payload the runtime rejects: use authoritative source and refresh.
+        cache.put(&abi, &key, b"not a V8 code cache");
+        run();
+        assert!(cache.get(&abi, &key).unwrap().starts_with(b"ZGV8"));
+
+        fs::write(cache.entry_path(&key), b"corrupt record").unwrap();
+        assert!(matches!(
+            provider.load(entry_ref).unwrap(),
+            VerifiedModulePayload::CachedSource { cache: None, .. }
+        ));
+        assert!(!cache.entry_path(&key).exists());
+        run();
         assert!(cache.entry_path(&key).exists());
 
-        // Corrupt cached .zsqb: get unlinks corrupt file and next load recompiles seamlessly from source.
-        fs::write(cache.entry_path(&key), b"corrupt-bytes").unwrap();
-        let recovered = provider.load(entry_ref).expect("corrupt cache falls back to source recompile");
-        assert!(matches!(recovered, VerifiedModulePayload::Bytecode(_)));
+        let manifest_path = ext_dir.join("dist/manifest.build.json");
+        let mut build: serde_json::Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        for forbidden in ["dist/foreign.v8bc", "dist/foreign.V8BC", "dist/.v8bc", "dist/foreign.qjsb"] {
+            build["files"][forbidden] = serde_json::json!(&digest_a);
+            fs::write(&manifest_path, serde_json::to_vec(&build).unwrap()).unwrap();
+            let Err((message, _)) = VerifiedOverlay::load_from_bytes(
+                &serde_json::to_vec(&overlay_json).unwrap(),
+                super::super::manifest::SharedRuntimeAbi::CURRENT,
+            ) else {
+                panic!("accepted a precompiled extension artifact: {forbidden}");
+            };
+            assert!(message.contains("forbids bytecode"), "{message}");
+            build["files"].as_object_mut().unwrap().remove(forbidden);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

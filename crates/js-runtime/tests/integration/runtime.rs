@@ -1,522 +1,871 @@
-use js_runtime::{DiagnosticKind, JsRuntime, RejectionPolicy, RuntimeLimits};
-use rquickjs::Function;
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
+    panic::{AssertUnwindSafe, catch_unwind, panic_any},
     rc::Rc,
+    sync::{Arc, Barrier, atomic::Ordering, mpsc},
     time::{Duration, Instant},
 };
 
-fn runtime() -> JsRuntime {
-    JsRuntime::new(RuntimeLimits::default()).unwrap()
-}
+use js_runtime::{
+    Brand, DiagnosticKind, JsRuntime, MIN_MEMORY_LIMIT_BYTES, PendingException, RejectionPolicy,
+    RuntimeLimits, VerifiedModulePayload, VerifiedModuleProvider, new_branded, new_closure,
+    read_brand, register_teardown_hook, set_tracked_slot,
+    v8::{self, Function, Global, Local},
+    v8_helpers::{alloc_string, get_prop, set_method, set_prop},
+};
 
-fn defer_js(runtime: &mut JsRuntime, source: &str) {
-    runtime
-        .with_context(|ctx| ctx.eval::<Function, _>(source)?.defer(()))
-        .unwrap();
+use super::eval;
+
+const ENTRY: Duration = Duration::from_secs(1);
+const SHORT: Duration = Duration::from_millis(25);
+
+pub(super) fn runtime() -> JsRuntime {
+    JsRuntime::new(RuntimeLimits::default()).unwrap()
 }
 
 #[test]
 fn script_calls_native_function_and_preserves_exceptions() {
     let mut runtime = runtime();
     let text = Rc::new(RefCell::new(String::new()));
-    let target = text.clone();
+    let target = Rc::clone(&text);
     runtime
-        .with_context(|ctx| {
-            let callback = Function::new(ctx.clone(), move |value: String| {
+        .with_context(|s| {
+            let f = new_closure(s, move |s, args, _| {
+                let value = args.get(0).to_rust_string_lossy(s);
                 *target.borrow_mut() = value;
             })?;
-            ctx.globals().set("setNativeText", callback)
+            let global = s.get_current_context().global(s);
+            set_method(s, global, "setNativeText", f)
         })
         .unwrap();
     assert_eq!(
-        runtime.evaluate_script("setNativeText('native text'); 'updated'").unwrap(),
+        runtime
+            .evaluate_script("setNativeText('native text'); 'updated'")
+            .unwrap(),
         "updated"
     );
     assert_eq!(&*text.borrow(), "native text");
-
-    let error = runtime
-        .evaluate_script("function broken() { throw new Error('script sentinel'); } broken();")
-        .unwrap_err();
+    let stack = runtime
+        .evaluate_script(
+            "function broken() { return new Error('script sentinel'); } globalThis.failure = broken(); failure.stack;",
+        )
+        .unwrap();
+    let error = runtime.evaluate_script("throw failure;").unwrap_err();
     assert_eq!(error.kind, DiagnosticKind::Exception);
     assert_eq!(error.message, "script sentinel");
-    assert!(error.stack.as_deref().unwrap().contains("broken"));
-
-    let thrown_str = runtime.evaluate_script("throw 'thrown string sentinel'").unwrap_err();
-    assert_eq!(thrown_str.message, "thrown string sentinel");
-
-    // Owned diagnostics do not poison subsequent entries or depend on runtime lifetime.
+    assert!(stack.lines().any(|line| line.starts_with("    at broken ")));
+    assert_eq!(error.stack.as_deref(), Some(stack.as_str()));
+    assert_eq!(
+        runtime
+            .evaluate_script("throw 'thrown string sentinel'")
+            .unwrap_err()
+            .message,
+        "thrown string sentinel"
+    );
     assert_eq!(runtime.evaluate_script("'recovered'").unwrap(), "recovered");
     drop(runtime);
     assert_eq!(error.message, "script sentinel");
 }
 
 #[test]
-fn module_lifecycle_handles_jobs_rejections_and_pending_completion() {
-    let mut rt = runtime();
-    let result = rt
-        .run_smoke_module(
-            "jobs.mjs",
-            "let ready = false; await Promise.resolve().then(() => { ready = true; });
-             export function runSmoke() { if (!ready) throw new Error('unsettled'); return 'module:ok'; }",
-        )
+fn alternating_isolates_can_be_dropped_fifo_or_in_a_hash_map() {
+    let mut first = runtime();
+    let mut second = runtime();
+    first.evaluate_script("globalThis.value = 'first'").unwrap();
+    second
+        .evaluate_script("globalThis.value = 'second'")
         .unwrap();
-    assert_eq!(result, "module:ok");
-
-    let rejected = runtime()
-        .run_smoke_module(
-            "rejected.mjs",
-            "throw new Error('module rejection sentinel'); export function runSmoke() { return 'bad'; }",
-        )
-        .unwrap_err();
-    assert_eq!(rejected.kind, DiagnosticKind::Exception);
-    assert_eq!(rejected.message, "module rejection sentinel");
-
-    let pending = runtime()
-        .run_smoke_module(
-            "pending.mjs",
-            "await new Promise(() => {}); export function runSmoke() { return 'bad'; }",
-        )
-        .unwrap_err();
-    assert_eq!(pending.kind, DiagnosticKind::PendingModule);
+    assert_eq!(first.evaluate_script("value").unwrap(), "first");
+    drop(first);
+    assert_eq!(second.evaluate_script("value").unwrap(), "second");
+    let (third, fourth, fifth) = (runtime(), runtime(), runtime());
+    drop(HashMap::from([
+        (1, second),
+        (2, third),
+        (3, fourth),
+        (4, fifth),
+    ]));
+    assert_eq!(runtime().evaluate_script("'alive'").unwrap(), "alive");
 }
 
 #[test]
-fn job_exception_retained_and_later_jobs_still_execute() {
-    let mut runtime = runtime();
-    runtime
-        .with_context(|ctx| {
-            let throwing: Function = ctx.eval("() => { throw new Error('job sentinel'); }")?;
-            let succeeding: Function = ctx.eval("() => { globalThis.jobFinished = true; }")?;
-            throwing.defer(())?;
-            succeeding.defer(())
+fn independent_runtimes_construct_execute_and_drop_on_concurrent_owner_threads() {
+    const OWNERS: usize = 6;
+    let barrier = Barrier::new(OWNERS);
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..OWNERS)
+            .map(|owner| {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    runtime()
+                        .evaluate_script(&format!("String({owner} * 7)"))
+                        .unwrap()
+                })
+            })
+            .collect();
+        for (owner, thread) in threads.into_iter().enumerate() {
+            assert_eq!(thread.join().unwrap(), (owner * 7).to_string());
+        }
+    });
+}
+
+struct DropNote(&'static str, Rc<RefCell<Vec<&'static str>>>);
+
+impl Drop for DropNote {
+    fn drop(&mut self) {
+        self.1.borrow_mut().push(self.0);
+    }
+}
+
+#[test]
+fn nested_callback_drops_wait_for_outer_exit_and_release_guards_after_teardown() {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut outer = runtime();
+    let mut inner = runtime();
+    let mut another = runtime();
+    for (runtime, hook, guard) in [
+        (&mut inner, "inner hook", "inner guard"),
+        (&mut another, "another hook", "another guard"),
+    ] {
+        let hook = DropNote(hook, Rc::clone(&events));
+        runtime
+            .with_context(|s| register_teardown_hook(s, move || drop(hook)))
+            .unwrap();
+        runtime.attach_lifetime_guard(DropNote(guard, Rc::clone(&events)));
+    }
+    let runtimes = RefCell::new(Some((inner, another)));
+    let during = Rc::clone(&events);
+    outer
+        .with_context(|s| {
+            let f = new_closure(s, move |_, _, _| {
+                let (mut inner, another) = runtimes.borrow_mut().take().unwrap();
+                assert_eq!(
+                    inner.evaluate_script("'forbidden'").unwrap_err().message,
+                    "nested JsRuntime entry on same thread is forbidden"
+                );
+                assert_eq!(inner.collect_memory_usage_bytes(), None);
+                drop(inner);
+                drop(another);
+                assert!(
+                    during.borrow().is_empty(),
+                    "teardown ran inside another isolate"
+                );
+                during.borrow_mut().push("callback");
+            })?;
+            let global = s.get_current_context().global(s);
+            set_method(s, global, "retire", f)
         })
         .unwrap();
-    let turn = runtime.pump_jobs();
-    assert_eq!(turn.attempted_jobs, 2);
-    assert!(!turn.has_pending_jobs);
-    assert_eq!(turn.diagnostics.len(), 1);
-    assert_eq!(turn.diagnostics[0].phase, "pending job");
-    assert_eq!(turn.diagnostics[0].message, "job sentinel");
-    assert_eq!(runtime.evaluate_script("jobFinished ? 'yes' : 'no'").unwrap(), "yes");
+    assert_eq!(
+        outer.evaluate_script("retire(); 'finished'").unwrap(),
+        "finished"
+    );
+    assert_eq!(
+        &*events.borrow(),
+        &[
+            "callback",
+            "inner hook",
+            "inner guard",
+            "another hook",
+            "another guard"
+        ]
+    );
 }
 
 #[test]
-fn throwing_jobs_consume_count_budget() {
-    let mut runtime = JsRuntime::new(RuntimeLimits {
-        max_jobs_per_pump: 2,
-        job_timeout: Duration::from_secs(1),
-        ..RuntimeLimits::default()
+fn thread_local_runtime_runs_teardown_during_thread_exit() {
+    struct Notify(&'static str, mpsc::Sender<&'static str>);
+    impl Drop for Notify {
+        fn drop(&mut self) {
+            self.1.send(self.0).unwrap();
+        }
+    }
+
+    thread_local! {
+        static BEFORE: RefCell<Option<Notify>> = const { RefCell::new(None) };
+        static RUNTIME: RefCell<Option<JsRuntime>> = const { RefCell::new(None) };
+        static AFTER: RefCell<Option<Notify>> = const { RefCell::new(None) };
+    }
+
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        BEFORE.replace(Some(Notify("initialized first", tx.clone())));
+        RUNTIME.with(|slot| {
+            let mut rt = runtime();
+            let hook = Notify("teardown", tx.clone());
+            rt.with_context(|s| register_teardown_hook(s, move || drop(hook)))
+                .unwrap();
+            slot.replace(Some(rt));
+        });
+        AFTER.replace(Some(Notify("initialized last", tx)));
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        rx.into_iter().collect::<Vec<_>>(),
+        ["initialized last", "teardown", "initialized first"]
+    );
+}
+
+#[test]
+fn native_callback_panic_cannot_unwind_through_v8_and_teardown_continues_after_panic() {
+    let mut runtime = runtime();
+    let cleaned = Rc::new(Cell::new(false));
+    runtime
+        .with_context(|s| {
+            let f = new_closure(s, |_, _, _| panic!("private callback detail"))?;
+            let global = s.get_current_context().global(s);
+            set_method(s, global, "fail", f)?;
+            let root = Global::new(s, f);
+            let cleaned = Rc::clone(&cleaned);
+            register_teardown_hook(s, move || {
+                drop(root);
+                cleaned.set(true);
+            })?;
+            register_teardown_hook(s, || panic!("private teardown detail"))
+        })
+        .unwrap();
+    let error = runtime
+        .evaluate_script("try { fail() } catch (err) { globalThis.caught = err.message } 'done'")
+        .unwrap_err();
+    assert_eq!(error.kind, DiagnosticKind::Engine);
+    assert_eq!(error.message, "internal native callback panic");
+    assert_eq!(
+        runtime.evaluate_script("caught").unwrap(),
+        "internal native callback panic"
+    );
+    assert!(
+        catch_unwind(AssertUnwindSafe(
+            || runtime.with_context::<()>(|_| panic!("unwind host entry"))
+        ))
+        .is_err()
+    );
+    assert_eq!(
+        runtime.evaluate_script("'after unwind'").unwrap(),
+        "after unwind"
+    );
+    drop(runtime);
+    assert!(cleaned.get());
+}
+
+struct PanickingPayload(u8);
+
+impl Drop for PanickingPayload {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            panic_any(Self(self.0 - 1));
+        }
+    }
+}
+
+#[test]
+fn native_panic_during_diagnostic_formatting_faults_the_current_entry() {
+    let mut rt = runtime();
+    rt.with_context(|s| {
+        let f = new_closure(s, |_, _, _| panic_any(PanickingPayload(2)))?;
+        let global = s.get_current_context().global(s);
+        set_method(s, global, "failNative", f)
     })
     .unwrap();
-    runtime
-        .with_context(|ctx| {
-            let throwing: Function = ctx.eval("() => { throw 'count sentinel'; }")?;
-            for _ in 0..5 {
-                throwing.defer(())?;
-            }
+    let error =
+        r#"Object.defineProperty(new Error("outer"), "message", {get() { failNative(); }})"#;
+    let diag = rt.evaluate_script(&format!("throw {error}")).unwrap_err();
+    assert_eq!(diag.kind, DiagnosticKind::Engine);
+    assert_eq!(diag.message, "internal native callback panic");
+    assert_eq!(rt.evaluate_script("'next entry'").unwrap(), "next entry");
+
+    rt.evaluate_script(&format!("Promise.reject({error}); 'queued'"))
+        .unwrap();
+    assert_eq!(
+        rt.drain_rejections(RejectionPolicy::Log).unwrap_err().kind,
+        DiagnosticKind::Engine
+    );
+    assert_eq!(rt.evaluate_script("'next entry'").unwrap(), "next entry");
+
+    rt.evaluate_script(&format!(
+        "queueMicrotask(() => {{ throw {error}; }}); 'queued'"
+    ))
+    .unwrap();
+    let report = rt.pump_jobs();
+    assert!(
+        report.ran_checkpoint,
+        "formatting dirtied an already-run checkpoint"
+    );
+    assert_eq!(report.diagnostics[0].kind, DiagnosticKind::Engine);
+    assert_eq!(rt.evaluate_script("'next entry'").unwrap(), "next entry");
+}
+
+#[test]
+fn panicking_capture_drops_cannot_skip_slots_or_strand_retired_runtimes() {
+    struct PanickingDrop(DropNote);
+
+    impl Drop for PanickingDrop {
+        fn drop(&mut self) {
+            panic!("drop {}", self.0.0);
+        }
+    }
+
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let note = |name| DropNote(name, Rc::clone(&events));
+    let mut retired = runtime();
+    let mut next = runtime();
+    next.with_context(|s| {
+        let hook = note("next hook");
+        register_teardown_hook(s, move || drop(hook))
+    })
+    .unwrap();
+    retired
+        .with_context(|s| {
+            let global = s.get_current_context().global(s);
+            let callback = PanickingDrop(note("callback capture"));
+            let f = new_closure(s, move |_, _, _| {
+                std::hint::black_box(&callback);
+            })?;
+            set_method(s, global, "callback", f)?;
+            let brand = new_branded(s, Brand::Url, PanickingDrop(note("brand payload")))?;
+            set_prop(s, global, "brand", brand.into())?;
+            let hook = note("same isolate hook");
+            register_teardown_hook(s, move || drop(hook))?;
+            register_teardown_hook(s, || panic_any(PanickingPayload(2)))
+        })
+        .unwrap();
+    retired.attach_lifetime_guard(PanickingDrop(note("lease")));
+    let mut outer = runtime();
+    outer
+        .with_context(|_| {
+            drop(retired);
+            drop(next);
             Ok(())
         })
         .unwrap();
-    let first = runtime.pump_jobs();
-    assert_eq!(first.attempted_jobs, 2);
-    assert_eq!(first.diagnostics.len(), 2);
-    assert!(first.has_pending_jobs && first.budget_exhausted);
-    assert_eq!(runtime.pump_jobs().attempted_jobs, 2);
-    let third = runtime.pump_jobs();
-    assert_eq!(third.attempted_jobs, 1);
-    assert!(!third.has_pending_jobs);
+    assert_eq!(
+        &*events.borrow(),
+        &[
+            "same isolate hook",
+            "callback capture",
+            "brand payload",
+            "lease",
+            "next hook"
+        ]
+    );
+    assert_eq!(runtime().evaluate_script("'fresh'").unwrap(), "fresh");
 }
 
 #[test]
-fn exception_formatting_cannot_run_an_unbounded_getter() {
+fn tracked_slots_and_superseded_pending_providers_drop_before_lifetime_leases() {
+    struct ProviderRoot {
+        _root: v8::Weak<v8::Object>,
+        _note: DropNote,
+    }
+    impl VerifiedModuleProvider for ProviderRoot {
+        fn resolve(&self, _: &str, _: &str) -> Result<String, String> {
+            unreachable!()
+        }
+        fn load(&self, _: &str) -> Result<VerifiedModulePayload, String> {
+            unreachable!()
+        }
+    }
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let note = |name| DropNote(name, Rc::clone(&events));
+    let mut rt = runtime();
+    let (superseded, pending) = rt
+        .with_context(|s| {
+            let object = v8::Object::new(s);
+            let weak = v8::Weak::new(s, object);
+            set_tracked_slot(s, (weak, note("slot")))?;
+            Ok((
+                Rc::new(ProviderRoot {
+                    _root: v8::Weak::new(s, object),
+                    _note: note("superseded"),
+                }),
+                Rc::new(ProviderRoot {
+                    _root: v8::Weak::new(s, object),
+                    _note: note("pending"),
+                }),
+            ))
+        })
+        .unwrap();
+    rt.set_module_provider(superseded);
+    rt.set_module_provider(pending);
+    rt.attach_lifetime_guard(note("lease"));
+    assert!(events.borrow().is_empty());
+    drop(rt);
+    assert_eq!(
+        &*events.borrow(),
+        &["slot", "superseded", "pending", "lease"]
+    );
+}
+
+#[test]
+fn checkpoint_runs_one_fifo_and_preserves_all_ordinary_microtask_errors() {
     let mut runtime = runtime();
-    let error = runtime
-        .evaluate_script("const evil = new Error(); Object.defineProperty(evil, 'message', { get() { while (true) {} } }); throw evil;")
-        .unwrap_err();
-    assert_eq!(error.kind, DiagnosticKind::Exception);
-    assert_eq!(runtime.evaluate_script("'still usable'").unwrap(), "still usable");
+    assert!(!runtime.run_microtasks(ENTRY).unwrap());
+    assert_eq!(
+        runtime
+            .evaluate_script("try { queueMicrotask(1) } catch (e) { e.name }")
+            .unwrap(),
+        "TypeError"
+    );
+    runtime
+        .evaluate_script(
+            r#"
+        globalThis.order = [];
+        queueMicrotask(() => { order.push('q1'); throw new Error('first job'); });
+        Promise.resolve().then(() => order.push('p'));
+        queueMicrotask(() => { order.push('q2'); throw 'second job' });
+        queueMicrotask(() => order.push('q3'));
+        'queued'
+    "#,
+        )
+        .unwrap();
+    assert!(runtime.checkpoint_due());
+    let report = runtime.pump_jobs();
+    assert!(report.ran_checkpoint);
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .map(|d| d.message.as_str())
+            .collect::<Vec<_>>(),
+        ["first job", "second job"]
+    );
+    assert_eq!(
+        runtime.evaluate_script("order.join(',')").unwrap(),
+        "q1,p,q2,q3"
+    );
+    assert!(runtime.run_microtasks(ENTRY).unwrap());
+    assert!(!runtime.run_microtasks(ENTRY).unwrap());
 }
 
 #[test]
-fn engine_memory_limit_is_effective_with_default_allocator() {
-    let mut runtime = JsRuntime::new(RuntimeLimits {
-        memory_limit_bytes: 4 * 1024 * 1024,
-        entry_timeout: Duration::from_secs(2),
+fn runaway_promise_and_queue_microtask_chains_terminate_discard_and_recover() {
+    for schedule in ["Promise.resolve().then(again)", "queueMicrotask(again)"] {
+        let mut rt = runtime();
+        rt.evaluate_script(&format!(
+            "globalThis.count = 0; function again() {{ ++count; {schedule}; }} {schedule}; 'armed'"
+        ))
+        .unwrap();
+        let error = rt.run_microtasks(SHORT).unwrap_err();
+        assert_eq!(error.kind, DiagnosticKind::Interrupted);
+        assert!(error.message.contains("timeout"));
+        assert!(!rt.checkpoint_due());
+        let count = rt.evaluate_script("String(count)").unwrap();
+        assert_ne!(count, "0");
+        rt.evaluate_script("queueMicrotask(() => { globalThis.fresh = true }); 'fresh'")
+            .unwrap();
+        assert!(rt.run_microtasks(ENTRY).unwrap());
+        assert_eq!(
+            rt.evaluate_script("String(fresh) + ':' + count").unwrap(),
+            format!("true:{count}")
+        );
+    }
+}
+
+#[test]
+fn exception_formatting_cannot_run_an_unbounded_getter_or_extend_cleanup() {
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        cleanup_timeout: SHORT,
+        diagnostic_timeout: Duration::from_millis(50),
         ..RuntimeLimits::default()
     })
     .unwrap();
-    let error = runtime
-        .evaluate_script("const allocations = []; while (true) { allocations.push(new ArrayBuffer(64 * 1024)); }")
-        .unwrap_err();
-    assert_ne!(error.kind, DiagnosticKind::Interrupted, "allocator must fail before deadline: {error}");
-    assert!(error.message.to_lowercase().contains("memory"), "{error}");
+    rt.evaluate_script("globalThis.evil = new Error(); Object.defineProperty(evil, 'message', { get() { while (true) {} } }); 'ready'").unwrap();
+    let start = Instant::now();
+    assert_eq!(
+        rt.evaluate_script("throw evil").unwrap_err().kind,
+        DiagnosticKind::Exception
+    );
+    assert_eq!(
+        rt.with_cleanup_context(|s| eval(s, "throw evil").map(|_| ()))
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::Exception
+    );
+    rt.evaluate_script("queueMicrotask(() => { throw evil }); 'queued'")
+        .unwrap();
+    assert_eq!(
+        rt.run_microtasks(SHORT).unwrap_err().kind,
+        DiagnosticKind::Exception
+    );
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        rt.evaluate_script("'still usable'").unwrap(),
+        "still usable"
+    );
 }
 
 #[test]
-fn invalid_unbounded_limits_are_rejected() {
-    assert!(matches!(
-        JsRuntime::new(RuntimeLimits {
-            max_jobs_per_pump: 0,
+fn checkpoints_use_the_explicit_or_job_budget_not_the_entry_budget() {
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        entry_timeout: SHORT,
+        job_timeout: Duration::from_millis(500),
+        ..RuntimeLimits::default()
+    })
+    .unwrap();
+    rt.with_context(|s| {
+        let callback = new_closure(s, |_, _, _| std::thread::sleep(SHORT * 4))?;
+        let global = s.get_current_context().global(s);
+        set_method(s, global, "slowNative", callback)
+    })
+    .unwrap();
+    let queue = "queueMicrotask(() => { slowNative(); count++; }); 'queued'";
+    rt.evaluate_script("globalThis.count = 0; 'ready'").unwrap();
+    rt.evaluate_script(queue).unwrap();
+    assert!(rt.run_microtasks(ENTRY).unwrap());
+    rt.evaluate_script(queue).unwrap();
+    let report = rt.pump_jobs();
+    assert!(report.ran_checkpoint);
+    assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+    assert_eq!(rt.evaluate_script("String(count)").unwrap(), "2");
+    rt.evaluate_script(queue).unwrap();
+    assert_eq!(
+        rt.run_microtasks(SHORT).unwrap_err().kind,
+        DiagnosticKind::Interrupted
+    );
+}
+
+#[test]
+fn expired_owner_deadline_preserves_checkpoint_and_clamps_all_entries() {
+    let mut rt = runtime();
+    rt.evaluate_script("queueMicrotask(() => { globalThis.jobRan = true }); 'queued'")
+        .unwrap();
+    let deadline = Rc::new(Cell::new(Instant::now() - Duration::from_millis(1)));
+    rt.set_enclosing_deadline(Rc::clone(&deadline));
+    assert_eq!(
+        rt.evaluate_script("globalThis.scriptRan = true; 'ran'")
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::BudgetExceeded
+    );
+    let report = rt.pump_jobs();
+    assert!(!report.ran_checkpoint);
+    assert_eq!(report.diagnostics[0].kind, DiagnosticKind::BudgetExceeded);
+    assert!(rt.checkpoint_due());
+    assert_eq!(
+        rt.with_cleanup_context(|s| eval(s, "globalThis.cleanupRan = true").map(|_| ()))
+            .unwrap_err()
+            .kind,
+        DiagnosticKind::BudgetExceeded
+    );
+    deadline.set(Instant::now() + ENTRY);
+    assert!(rt.run_microtasks(ENTRY).unwrap());
+    assert_eq!(
+        rt.evaluate_script("typeof scriptRan + '/' + typeof cleanupRan + '/' + jobRan")
+            .unwrap(),
+        "undefined/undefined/true"
+    );
+    deadline.set(Instant::now());
+    rt.clear_enclosing_deadline();
+    assert_eq!(rt.evaluate_script("'cleared'").unwrap(), "cleared");
+}
+
+#[test]
+fn owner_deadline_interrupts_running_script_checkpoint_cleanup_and_module() {
+    for phase in ["script", "checkpoint", "cleanup", "module"] {
+        let mut rt = JsRuntime::new(RuntimeLimits {
+            entry_timeout: ENTRY,
+            cleanup_timeout: ENTRY,
+            job_timeout: ENTRY,
             ..RuntimeLimits::default()
-        }),
-        Err(error) if error.kind == DiagnosticKind::InvalidLimits
-    ));
-}
-
-#[test]
-fn individual_jobs_report_failure_success_and_empty_without_extra_attempts() {
-    let mut runtime = runtime();
-    runtime
-        .with_context(|ctx| {
-            let throwing: Function = ctx.eval("() => { throw new Error('single job'); }")?;
-            let succeeding: Function = ctx.eval("() => { globalThis.singleJobDone = true; }")?;
-            throwing.defer(())?;
-            succeeding.defer(())
         })
         .unwrap();
-    assert!(runtime.is_job_pending());
-    let error = runtime.execute_job(Duration::from_secs(1)).unwrap_err();
-    assert_eq!(error.phase, "pending job");
-    assert_eq!(error.message, "single job");
-    assert!(runtime.is_job_pending());
-    assert!(runtime.execute_job(Duration::from_secs(1)).unwrap());
-    assert!(!runtime.is_job_pending());
-    assert!(!runtime.execute_job(Duration::from_secs(1)).unwrap());
-    assert_eq!(runtime.evaluate_script("String(singleJobDone)").unwrap(), "true");
+        if phase == "checkpoint" {
+            rt.evaluate_script("queueMicrotask(() => { while (true) {} }); 'queued'")
+                .unwrap();
+        }
+        let deadline = Rc::new(Cell::new(Instant::now() + SHORT));
+        rt.set_enclosing_deadline(Rc::clone(&deadline));
+        let now = Instant::now();
+        let error = match phase {
+            "script" => rt.evaluate_script("while (true) {}").unwrap_err(),
+            "checkpoint" => rt.run_microtasks(ENTRY).unwrap_err(),
+            "cleanup" => rt
+                .with_cleanup_context(|s| eval(s, "while (true) {}").map(|_| ()))
+                .unwrap_err(),
+            _ => rt
+                .load_module("deadline.mjs", "while (true) {}")
+                .unwrap_err(),
+        };
+        assert!(
+            matches!(
+                error.kind,
+                DiagnosticKind::Interrupted | DiagnosticKind::BudgetExceeded
+            ),
+            "{phase}: {error}"
+        );
+        assert!(now.elapsed() < ENTRY);
+        deadline.set(Instant::now() + ENTRY);
+        assert_eq!(rt.evaluate_script("'renewed'").unwrap(), "renewed");
+    }
 }
 
 #[test]
-fn individual_job_interrupts_at_remaining_budget_or_entry_deadline() {
-    let mut runtime = JsRuntime::new(RuntimeLimits {
-        entry_timeout: Duration::from_secs(2),
+fn entry_and_cleanup_timeouts_recover_without_termination_stacks() {
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        entry_timeout: SHORT,
+        cleanup_timeout: SHORT,
         ..RuntimeLimits::default()
     })
     .unwrap();
-    runtime
-        .with_context(|ctx| {
-            ctx.eval::<Function, _>("() => { while (true) {} }")?.defer(())?;
-            ctx.eval::<Function, _>("() => {}")?.defer(())
-        })
-        .unwrap();
-    let start = Instant::now();
-    assert_eq!(runtime.execute_job(Duration::from_millis(5)).unwrap_err().kind, DiagnosticKind::Interrupted);
-    assert!(start.elapsed() < Duration::from_secs(1));
-    assert!(runtime.is_job_pending());
-    assert!(runtime.execute_job(Duration::from_millis(5)).unwrap());
-
-    let mut short_entry = JsRuntime::new(RuntimeLimits {
-        entry_timeout: Duration::from_millis(5),
-        ..RuntimeLimits::default()
-    })
-    .unwrap();
-    defer_js(&mut short_entry, "() => { while (true) {} }");
-    let start = Instant::now();
-    assert_eq!(short_entry.execute_job(Duration::from_secs(2)).unwrap_err().kind, DiagnosticKind::Interrupted);
-    assert!(start.elapsed() < Duration::from_secs(1));
+    let failure = rt
+        .evaluate_script("function loopForever() { while (true) {} } loopForever()")
+        .unwrap_err();
+    assert_eq!(failure.kind, DiagnosticKind::Interrupted);
+    assert!(failure.message.contains("timeout"));
+    assert_eq!(
+        rt.with_cleanup_context(|s| eval(s, "'cleaned'").map(|v| v.to_rust_string_lossy(s)))
+            .unwrap(),
+        "cleaned"
+    );
+    let failure = rt
+        .with_cleanup_context(|s| eval(s, "while (true) {}").map(|_| ()))
+        .unwrap_err();
+    assert_eq!(
+        (failure.phase, failure.kind),
+        ("cleanup", DiagnosticKind::Interrupted)
+    );
+    let failure = rt
+        .load_module("infinite.mjs", "while (true) {}")
+        .unwrap_err();
+    assert_eq!(
+        (failure.phase, failure.kind),
+        ("module evaluation", DiagnosticKind::Interrupted)
+    );
+    assert_eq!(rt.evaluate_script("'recovered'").unwrap(), "recovered");
 }
 
 #[test]
-fn cleanup_interrupts_under_its_own_deadline_and_owner_remains_usable() {
-    let mut runtime = JsRuntime::new(RuntimeLimits {
-        entry_timeout: Duration::from_secs(2),
-        cleanup_timeout: Duration::from_millis(5),
+fn external_cancellation_interrupts_active_js_and_never_leaks_into_next_turn() {
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        entry_timeout: Duration::from_secs(5),
         ..RuntimeLimits::default()
     })
     .unwrap();
-    let start = Instant::now();
-    let error = runtime.with_cleanup_context(|ctx| ctx.eval::<(), _>("while (true) {}")).unwrap_err();
-    assert_eq!(error.kind, DiagnosticKind::Interrupted);
-    assert_eq!(error.phase, "cleanup");
-    assert!(start.elapsed() < Duration::from_secs(1));
-    assert_eq!(runtime.evaluate_script("'after cleanup'").unwrap(), "after cleanup");
+    let cancel = rt.cancel_handle();
+    let (tx, rx) = mpsc::sync_channel(1);
+    rt.with_context(|s| {
+        let start = new_closure(s, move |_, _, _| {
+            tx.send(()).unwrap();
+        })?;
+        let global = s.get_current_context().global(s);
+        set_method(s, global, "start", start)
+    })
+    .unwrap();
+    std::thread::scope(|threads| {
+        let flag = &cancel;
+        threads.spawn(move || {
+            rx.recv_timeout(ENTRY).unwrap();
+            flag.store(true, Ordering::Release);
+        });
+        let now = Instant::now();
+        let error = rt.evaluate_script("start(); while (true) {}").unwrap_err();
+        assert_eq!(error.kind, DiagnosticKind::Interrupted);
+        assert!(error.message.contains("cancelled"));
+        assert!(now.elapsed() < ENTRY);
+    });
+    assert!(rt.is_cancelled());
+    assert_eq!(
+        rt.evaluate_script("'no admission'").unwrap_err().kind,
+        DiagnosticKind::Interrupted
+    );
+    cancel.store(false, Ordering::Release);
+    assert_eq!(rt.evaluate_script("'recovered'").unwrap(), "recovered");
+
+    for _ in 0..16 {
+        let cancel_in_turn = Arc::clone(&cancel);
+        let result = rt.with_context(|_| {
+            cancel_in_turn.store(true, Ordering::Release);
+            Ok(42)
+        });
+        assert!(
+            result == Ok(42)
+                || result
+                    .as_ref()
+                    .is_err_and(|err| err.kind == DiagnosticKind::Interrupted)
+        );
+        cancel.store(false, Ordering::Release);
+        assert_eq!(rt.evaluate_script("'next'").unwrap(), "next");
+    }
 }
 
 #[test]
 fn rejection_later_handling_keeps_identity_and_original_source_diagnostic() {
-    let mut runtime = runtime();
-    runtime
-        .evaluate_script(
-            "function rejectAtSource() { globalThis.reason = new Error('rejection source'); globalThis.rejected = Promise.reject(reason); }
-             rejectAtSource(); 'queued'",
-        )
-        .unwrap();
-    let first = runtime.drain_rejections(RejectionPolicy::Log).unwrap();
-    assert_eq!(first.dropped_rejections, 0);
-    assert_eq!(first.updates.len(), 1);
+    let mut rt = runtime();
+    rt.evaluate_script("function rejectAtSource() { globalThis.reason = new Error('rejection source'); globalThis.rejected = Promise.reject(reason); } rejectAtSource(); 'queued'").unwrap();
+    let first = rt.drain_rejections(RejectionPolicy::Log).unwrap();
     let first = &first.updates[0];
     assert!(!first.handled);
-    assert_eq!(first.diagnostic.phase, "promise rejection");
     assert_eq!(first.diagnostic.message, "rejection source");
-    assert!(first.diagnostic.stack.as_deref().unwrap().contains("rejectAtSource"));
-    assert!(runtime.drain_rejections(RejectionPolicy::Log).unwrap().updates.is_empty());
-
-    runtime
-        .evaluate_script(
-            "Object.defineProperty(reason, 'message', { get() { throw new Error('must not reformat'); } });
-             rejected.catch(() => {}); 'handled'",
-        )
-        .unwrap();
-    let handled = runtime.drain_rejections(RejectionPolicy::Log).unwrap();
+    assert!(
+        first
+            .diagnostic
+            .stack
+            .as_deref()
+            .unwrap()
+            .contains("rejectAtSource")
+    );
+    assert!(
+        rt.drain_rejections(RejectionPolicy::Log)
+            .unwrap()
+            .updates
+            .is_empty()
+    );
+    rt.evaluate_script("Object.defineProperty(reason, 'message', { get() { throw new Error('must not reformat'); } }); rejected.catch(() => {}); 'handled'").unwrap();
+    let handled = rt.drain_rejections(RejectionPolicy::Strict).unwrap();
     assert_eq!(handled.updates.len(), 1);
     assert!(handled.updates[0].handled);
     assert_eq!(handled.updates[0].id, first.id);
     assert_eq!(handled.updates[0].diagnostic, first.diagnostic);
-    drop(runtime);
-    assert_eq!(handled.updates[0].diagnostic.message, "rejection source");
 }
 
 #[test]
 fn same_batch_caught_rejection_cancels_before_formatting_or_eviction() {
-    for policy in [RejectionPolicy::Log, RejectionPolicy::Strict] {
-        let mut runtime = JsRuntime::new(RuntimeLimits {
-            max_tracked_rejections: 1,
-            ..RuntimeLimits::default()
-        })
-        .unwrap();
-        runtime
-            .evaluate_script(
-                "globalThis.getterRuns = 0;
-                 for (let i = 0; i < 6; i++) {
-                     const reason = new Error('transient');
-                     Object.defineProperty(reason, 'message', { get() { getterRuns++; return 'formatted'; } });
-                     Promise.reject(reason).catch(() => {});
-                 } 'ok'",
-            )
-            .unwrap();
-        let report = runtime.drain_rejections(policy).unwrap();
-        assert!(report.updates.is_empty());
-        assert_eq!(report.dropped_rejections, 0);
-        assert_eq!(runtime.evaluate_script("String(getterRuns)").unwrap(), "0");
-    }
-}
-
-#[test]
-fn rejection_formatting_quiesces_nested_rejections_and_bounds_hostile_getters() {
-    let mut rt = runtime();
-    rt.evaluate_script(
-        "const outer = new Error();
-         Object.defineProperty(outer, 'message', { get() { Promise.reject('nested').catch(() => {}); return 'outer rejection'; } });
-         Promise.reject(outer); 'queued'",
-    )
-    .unwrap();
-    let drain = rt.drain_rejections(RejectionPolicy::Log).unwrap();
-    assert_eq!(drain.updates.len(), 1);
-    assert!(!drain.updates[0].handled);
-    assert_eq!(drain.updates[0].diagnostic.message, "outer rejection");
-    assert!(rt.drain_rejections(RejectionPolicy::Log).unwrap().updates.is_empty());
-
-    let mut bounded = JsRuntime::new(RuntimeLimits {
-        max_diagnostic_bytes: 24,
-        diagnostic_timeout: Duration::from_millis(5),
-        ..RuntimeLimits::default()
-    })
-    .unwrap();
-    bounded
-        .evaluate_script(
-            "const evil = new Error();
-             Object.defineProperty(evil, 'message', { get() { while (true) {} } });
-             Promise.reject(evil); Promise.reject('é'.repeat(1000)); 'queued'",
-        )
-        .unwrap();
-    let start = Instant::now();
-    let report = bounded.drain_rejections(RejectionPolicy::Log).unwrap();
-    assert!(start.elapsed() < Duration::from_secs(1));
-    assert_eq!(report.updates.len(), 2);
-    for update in report.updates {
-        assert!(update.diagnostic.message.len() <= 24);
-        assert!(update.diagnostic.stack.as_ref().is_none_or(|s| s.len() <= 24));
-    }
-    assert_eq!(bounded.evaluate_script("'usable'").unwrap(), "usable");
-}
-
-#[test]
-fn rejection_capacity_reports_eviction_and_drop_releases_undrained_roots() {
-    for drain in [true, false] {
-        let mut runtime = JsRuntime::new(RuntimeLimits {
-            max_tracked_rejections: 2,
-            ..RuntimeLimits::default()
-        })
-        .unwrap();
-        runtime
-            .evaluate_script("for (let i = 0; i < 8; i++) Promise.reject(new Error('rejected ' + i)); 'queued'")
-            .unwrap();
-        if drain {
-            let report = runtime.drain_rejections(RejectionPolicy::Log).unwrap();
-            assert_eq!(report.dropped_rejections, 6);
-            assert_eq!(report.updates.len(), 2);
-            assert_eq!(report.updates[0].diagnostic.message, "rejected 6");
-            assert_eq!(report.updates[1].diagnostic.message, "rejected 7");
-            assert_eq!(runtime.drain_rejections(RejectionPolicy::Log).unwrap().dropped_rejections, 0);
-        }
-        drop(runtime);
-    }
-}
-
-#[test]
-fn strict_rejections_fail_on_earliest_unhandled_eviction_or_non_quiescing_getters() {
-    let mut rt = runtime();
-    rt.evaluate_script("Promise.reject(new Error('earliest')); Promise.reject(new Error('second')); 'queued'")
-        .unwrap();
-    assert_eq!(rt.drain_rejections(RejectionPolicy::Strict).unwrap_err().message, "earliest");
-
-    let mut non_quiescing = JsRuntime::new(RuntimeLimits {
-        max_tracked_rejections: 2,
-        diagnostic_timeout: Duration::from_secs(1),
-        ..RuntimeLimits::default()
-    })
-    .unwrap();
-    non_quiescing
-        .evaluate_script(
-            "globalThis.chain = function next() {
-                 const err = new Error('step');
-                 Object.defineProperty(err, 'message', { get() { Promise.reject(next()); return 'step'; } });
-                 return err;
-             };
-             Promise.reject(chain()); 'armed'",
-        )
-        .unwrap();
-    let err = non_quiescing.drain_rejections(RejectionPolicy::Log).unwrap_err();
-    assert_eq!(err.kind, DiagnosticKind::BudgetExceeded);
-    assert_eq!(err.phase, "promise rejection");
-    assert_eq!(err.message, "rejection diagnostics did not quiesce");
-
-    let mut evicted = JsRuntime::new(RuntimeLimits {
+    let mut rt = JsRuntime::new(RuntimeLimits {
         max_tracked_rejections: 1,
         ..RuntimeLimits::default()
     })
     .unwrap();
-    evicted.evaluate_script("Promise.reject(new Error('a')); Promise.reject(new Error('b')); 'overflow'").unwrap();
-    let err = evicted.drain_rejections(RejectionPolicy::Strict).unwrap_err();
-    assert_eq!(err.kind, DiagnosticKind::BudgetExceeded);
-    assert_eq!(err.message, "rejection tracking limit exceeded");
+    rt.evaluate_script(r#"
+        globalThis.getterRuns = 0;
+        Promise.reject('keep');
+        for (let i = 0; i < 6; i++) {
+            const reason = new Error('transient');
+            Object.defineProperty(reason, 'message', { get() { getterRuns++; return 'formatted'; } });
+            Promise.reject(reason).catch(() => {});
+        } 'ok'
+    "#).unwrap();
+    let report = rt.drain_rejections(RejectionPolicy::Log).unwrap();
+    assert_eq!(report.dropped_rejections, 0);
+    assert_eq!(report.updates.len(), 1);
+    assert_eq!(report.updates[0].diagnostic.message, "keep");
+    assert_eq!(rt.evaluate_script("String(getterRuns)").unwrap(), "0");
 }
 
 #[test]
-fn js_turn_forwards_turn_scoped_entries() {
-    let mut runtime = runtime();
-    runtime.load_module("turn.mjs", "export function ping() { return 'pong'; }").unwrap();
-    let mut turn = runtime.turn();
-    assert_eq!(turn.evaluate_script("'script'").unwrap(), "script");
-    assert_eq!(
-        turn.with_module(|_ctx, m| m.get::<_, Function>("ping")?.call::<_, String>(())).unwrap(),
-        "pong"
-    );
-    turn.with_context(|ctx| ctx.eval::<Function, _>("() => { globalThis.ran = true; }")?.defer(()))
-        .unwrap();
-    assert!(turn.execute_job(Duration::from_millis(50)).unwrap());
-    turn.with_cleanup_context(|ctx| ctx.eval::<(), _>("if (!ran) throw Error('missing')")).unwrap();
-}
-
-#[test]
-fn throwing_job_and_cleanup_do_not_extend_deadlines_to_format_accessors() {
-    for cleanup in [false, true] {
-        let mut runtime = JsRuntime::new(RuntimeLimits {
-            entry_timeout: Duration::from_secs(2),
-            cleanup_timeout: Duration::from_millis(5),
-            diagnostic_timeout: Duration::from_secs(1),
-            ..RuntimeLimits::default()
-        })
-        .unwrap();
-        runtime
-            .evaluate_script("globalThis.evil = new Error(); Object.defineProperty(evil, 'message', { get() { while (true) {} } }); 'ready'")
-            .unwrap();
-        if !cleanup {
-            defer_js(&mut runtime, "() => { throw evil; }");
-        }
-        let start = Instant::now();
-        let error = if cleanup {
-            runtime.with_cleanup_context(|ctx| ctx.eval::<(), _>("throw evil")).unwrap_err()
-        } else {
-            runtime.execute_job(Duration::from_millis(5)).unwrap_err()
-        };
-        assert_eq!(error.kind, DiagnosticKind::Exception);
-        assert!(start.elapsed() < Duration::from_millis(500));
-        assert_eq!(runtime.evaluate_script("'usable'").unwrap(), "usable");
-    }
-}
-
-#[test]
-fn self_replenishing_microtask_chain_yields_and_can_be_cancelled_by_next_entry() {
-    let mut runtime = JsRuntime::new(RuntimeLimits {
-        max_jobs_per_pump: 8,
-        job_timeout: Duration::from_secs(1),
+fn rejection_ingress_bounds_roots_and_cancels_exact_pending_identities() {
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        max_tracked_rejections: 1,
         ..RuntimeLimits::default()
     })
     .unwrap();
-    runtime
-        .evaluate_script("globalThis.running = true; globalThis.turns = 0; function again() { ++turns; if (running) queueMicrotask(again); } queueMicrotask(again); 'armed'")
-        .unwrap();
-    let pump = runtime.pump_jobs();
-    assert_eq!(pump.attempted_jobs, 8);
-    assert!(pump.has_pending_jobs && pump.budget_exhausted);
-    assert!(pump.diagnostics.is_empty());
-    assert_eq!(runtime.evaluate_script("running = false; String(turns)").unwrap(), "8");
-    let pump = runtime.pump_jobs();
-    assert_eq!(pump.attempted_jobs, 1);
-    assert!(!pump.has_pending_jobs);
+    rt.evaluate_script(
+        r#"
+        const pending = Array.from({length: 48}, (_, i) => Promise.reject(`reason ${i}`));
+        for (let i = 0; i < pending.length; i++) if (i !== 5) pending[i].catch(() => {});
+        'queued'
+    "#,
+    )
+    .unwrap();
+    let report = rt.drain_rejections(RejectionPolicy::Log).unwrap();
+    assert_eq!(report.dropped_rejections, 32);
+    assert_eq!(report.updates.len(), 1);
+    assert_eq!(report.updates[0].diagnostic.message, "reason 5");
 }
 
 #[test]
-fn owner_deadline_clamps_entries_jobs_and_cleanup_and_can_be_renewed() {
-    let mut runtime = runtime();
-    defer_js(&mut runtime, "() => { globalThis.jobRan = true; }");
-    let deadline = Rc::new(Cell::new(Instant::now() - Duration::from_millis(1)));
-    runtime.set_enclosing_deadline(deadline.clone());
-    assert_eq!(runtime.evaluate_script("globalThis.scriptRan = true; 'ran'").unwrap_err().kind, DiagnosticKind::BudgetExceeded);
-    assert_eq!(runtime.execute_job(Duration::from_secs(1)).unwrap_err().kind, DiagnosticKind::BudgetExceeded);
-    assert!(runtime.is_job_pending(), "expired deadline must not consume queued job");
-    let cleanup_err = runtime.with_cleanup_context(|ctx| ctx.eval::<(), _>("globalThis.cleanupRan = true")).unwrap_err();
-    assert_eq!((cleanup_err.phase, cleanup_err.kind), ("cleanup", DiagnosticKind::BudgetExceeded));
-    deadline.set(Instant::now() + Duration::from_secs(1));
-    assert_eq!(runtime.evaluate_script("String(globalThis.scriptRan) + '/' + String(globalThis.cleanupRan)").unwrap(), "undefined/undefined");
-    assert!(runtime.execute_job(Duration::from_secs(1)).unwrap());
-    assert_eq!(runtime.evaluate_script("String(jobRan)").unwrap(), "true");
-}
-
-#[test]
-fn owner_deadline_interrupts_running_script_job_cleanup_and_module() {
-    for phase in ["script", "job", "cleanup", "module"] {
-        let mut runtime = JsRuntime::new(RuntimeLimits {
-            entry_timeout: Duration::from_secs(2),
-            cleanup_timeout: Duration::from_secs(2),
-            job_timeout: Duration::from_secs(2),
-            ..RuntimeLimits::default()
-        })
-        .unwrap();
-        if phase == "job" {
-            defer_js(&mut runtime, "() => { while (true) {} }");
-        }
-        let deadline = Rc::new(Cell::new(Instant::now() + Duration::from_millis(5)));
-        runtime.set_enclosing_deadline(deadline.clone());
-        let start = Instant::now();
-        let error = match phase {
-            "script" => runtime.evaluate_script("while (true) {}").unwrap_err(),
-            "job" => runtime.execute_job(Duration::from_secs(2)).unwrap_err(),
-            "cleanup" => runtime.with_cleanup_context(|ctx| ctx.eval::<(), _>("while (true) {}")).unwrap_err(),
-            _ => runtime.load_module("deadline.mjs", "while (true) {}").unwrap_err(),
-        };
-        assert!(matches!(error.kind, DiagnosticKind::Interrupted | DiagnosticKind::BudgetExceeded), "{phase}: {error}");
-        if phase == "script" && error.kind == DiagnosticKind::Interrupted {
-            assert!(error.message.contains("interrupted") && error.message.contains("timeout"), "{error}");
-        }
-        assert!(start.elapsed() < Duration::from_millis(500), "{phase} exceeded enclosing deadline");
-        deadline.set(Instant::now() + Duration::from_secs(1));
-        assert_eq!(runtime.evaluate_script("'renewed'").unwrap(), "renewed");
+fn rejection_formatting_quiesces_nested_rejections_and_bounds_hostile_getters() {
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        max_diagnostic_bytes: 24,
+        diagnostic_timeout: SHORT,
+        ..RuntimeLimits::default()
+    })
+    .unwrap();
+    rt.evaluate_script(r#"
+        const outer = new Error();
+        Object.defineProperty(outer, 'message', { get() { Promise.reject('nested').catch(() => {}); return 'outer rejection'; } });
+        Promise.reject(outer);
+        const evil = new Error();
+        Object.defineProperty(evil, 'message', { get() { while (true) {} } });
+        Promise.reject(evil); Promise.reject('é'.repeat(1000)); 'queued'
+    "#).unwrap();
+    let report = rt.drain_rejections(RejectionPolicy::Log).unwrap();
+    assert_eq!(report.updates.len(), 3);
+    assert_eq!(report.updates[0].diagnostic.message, "outer rejection");
+    for update in report.updates {
+        assert!(update.diagnostic.message.len() <= 24);
+        assert!(
+            update
+                .diagnostic
+                .stack
+                .as_ref()
+                .is_none_or(|s| s.len() <= 24)
+        );
     }
+    assert_eq!(rt.evaluate_script("'usable'").unwrap(), "usable");
 }
 
 #[test]
 fn rejection_accessors_cannot_extend_an_expired_owner_deadline() {
-    let mut runtime = runtime();
-    runtime
-        .evaluate_script("globalThis.readMessage = false; const reason = new Error(); Object.defineProperty(reason, 'message', { get() { readMessage = true; while (true) {} } }); Promise.reject(reason); 'queued'")
+    let mut rt = runtime();
+    rt.evaluate_script("globalThis.readMessage = false; const reason = new Error(); Object.defineProperty(reason, 'message', { get() { readMessage = true; while (true) {} } }); Promise.reject(reason); 'queued'").unwrap();
+    rt.set_enclosing_deadline(Rc::new(Cell::new(Instant::now() - SHORT)));
+    assert_eq!(
+        rt.drain_rejections(RejectionPolicy::Log)
+            .unwrap()
+            .updates
+            .len(),
+        1
+    );
+    rt.clear_enclosing_deadline();
+    assert_eq!(rt.evaluate_script("String(readMessage)").unwrap(), "false");
+}
+
+#[test]
+fn rejection_capacity_reports_eviction_and_strict_policy_fails_closed() {
+    for policy in [RejectionPolicy::Log, RejectionPolicy::Strict] {
+        let mut rt = JsRuntime::new(RuntimeLimits {
+            max_tracked_rejections: 2,
+            ..RuntimeLimits::default()
+        })
         .unwrap();
-    let deadline = Rc::new(Cell::new(Instant::now() - Duration::from_millis(1)));
-    runtime.set_enclosing_deadline(deadline.clone());
-    assert_eq!(runtime.drain_rejections(RejectionPolicy::Log).unwrap().updates.len(), 1);
-    deadline.set(Instant::now() + Duration::from_secs(1));
-    assert_eq!(runtime.evaluate_script("String(readMessage)").unwrap(), "false");
+        rt.evaluate_script(
+            "for (let i = 0; i < 8; i++) Promise.reject(new Error('rejected ' + i)); 'queued'",
+        )
+        .unwrap();
+        match policy {
+            RejectionPolicy::Log => {
+                let report = rt.drain_rejections(policy).unwrap();
+                assert_eq!(report.dropped_rejections, 6);
+                assert_eq!(
+                    report
+                        .updates
+                        .iter()
+                        .map(|r| &*r.diagnostic.message)
+                        .collect::<Vec<_>>(),
+                    ["rejected 6", "rejected 7"]
+                );
+            }
+            RejectionPolicy::Strict => assert_eq!(
+                rt.drain_rejections(policy).unwrap_err().message,
+                "rejection tracking limit exceeded"
+            ),
+        }
+    }
+    let mut rt = runtime();
+    rt.evaluate_script("Promise.reject('earliest'); Promise.reject('second'); 'queued'")
+        .unwrap();
+    assert_eq!(
+        rt.drain_rejections(RejectionPolicy::Strict)
+            .unwrap_err()
+            .message,
+        "earliest"
+    );
+}
+
+#[test]
+fn rejection_diagnostics_bound_non_quiescing_getters() {
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        max_tracked_rejections: 2,
+        diagnostic_timeout: ENTRY,
+        ..RuntimeLimits::default()
+    })
+    .unwrap();
+    rt.evaluate_script("function next() { const e = new Error(); Object.defineProperty(e, 'message', { get() { Promise.reject(next()); return 'step'; } }); return e; } Promise.reject(next()); 'armed'").unwrap();
+    let err = rt.drain_rejections(RejectionPolicy::Log).unwrap_err();
+    assert_eq!(err.kind, DiagnosticKind::BudgetExceeded);
+    assert_eq!(err.message, "rejection diagnostics did not quiesce");
 }
 
 #[inline(never)]
@@ -534,198 +883,787 @@ fn at_deep_rust_stack<R>(depth: usize, f: impl FnOnce() -> R) -> R {
 
 #[test]
 fn stack_limit_measures_from_entry_not_creation_depth_and_still_bounds_js_recursion() {
-    let mut runtime = JsRuntime::new(RuntimeLimits {
-        entry_timeout: Duration::from_secs(2),
-        cleanup_timeout: Duration::from_secs(2),
-        job_timeout: Duration::from_secs(2),
+    let mut rt = JsRuntime::new(RuntimeLimits {
         stack_limit_bytes: 256 * 1024,
         ..RuntimeLimits::default()
     })
     .unwrap();
-    // 40 * 8 KiB = 320 KiB > 256 KiB stack_limit_bytes relative to creation depth.
     at_deep_rust_stack(40, || {
-        assert_eq!(runtime.evaluate_script("'ok'").unwrap(), "ok");
-        defer_js(&mut runtime, "() => { Promise.reject(new Error('deep')); }");
-        assert!(runtime.execute_job(Duration::from_secs(1)).unwrap());
-        assert_eq!(runtime.drain_rejections(RejectionPolicy::Log).unwrap().updates.len(), 1);
-        runtime.with_cleanup_context(|ctx| ctx.eval::<(), _>("'cleaned'")).unwrap();
-
-        let err = runtime.evaluate_script("(function f() { return 1 + f(); })()").unwrap_err();
+        assert_eq!(rt.evaluate_script("'ok'").unwrap(), "ok");
+        rt.evaluate_script("queueMicrotask(() => Promise.reject(new Error('deep'))); 'queued'")
+            .unwrap();
+        assert!(rt.run_microtasks(ENTRY).unwrap());
+        assert_eq!(
+            rt.drain_rejections(RejectionPolicy::Log)
+                .unwrap()
+                .updates
+                .len(),
+            1
+        );
+        rt.with_cleanup_context(|s| eval(s, "'cleaned'").map(|_| ()))
+            .unwrap();
+        let err = rt
+            .evaluate_script("(function recurse() { return 1 + recurse(); })()")
+            .unwrap_err();
         assert_eq!(err.kind, DiagnosticKind::Exception);
-        assert!(err.message.to_lowercase().contains("stack"), "expected JS stack overflow, got: {err}");
+        assert!(err.message.to_lowercase().contains("stack"), "{err}");
     });
 }
 
 #[test]
-fn runtime_reports_heap_usage_stack_limit_and_max_entry_duration() {
-    let mut runtime = JsRuntime::new(RuntimeLimits {
-        stack_limit_bytes: 192 * 1024,
+fn array_buffer_partition_caps_and_refunds_and_peak_tracks_retained_memory() {
+    let memory_limit_bytes = MIN_MEMORY_LIMIT_BYTES;
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        memory_limit_bytes,
         ..RuntimeLimits::default()
     })
     .unwrap();
-    assert_eq!(runtime.stack_limit_bytes(), 192 * 1024);
-    assert_eq!(runtime.max_entry_duration(), Duration::ZERO);
-    assert_eq!(runtime.evaluate_script("String(Array.from({ length: 128 }, (_, i) => ({ i })).length)").unwrap(), "128");
-    assert!(runtime.memory_usage_bytes() > 0);
-    assert!(runtime.max_entry_duration() > Duration::ZERO);
-    defer_js(&mut runtime, "() => 42");
-    assert!(runtime.execute_job(Duration::from_millis(50)).unwrap());
-    assert!(runtime.max_entry_duration() > Duration::ZERO);
-}
-
-#[test]
-fn tracked_heap_keeps_a_job_peak_without_sampling_empty_queue_checks() {
-    const ALLOCATION: u64 = 4 * 1024 * 1024;
-    let mut runtime = runtime();
-    runtime.evaluate_script("globalThis.before = new Uint8Array(8 * 1024 * 1024); 'ready'").unwrap();
-    runtime.set_track_peak_memory(true);
-    let budget = Duration::from_millis(100);
-    assert!(!runtime.execute_job(budget).unwrap());
-    assert_eq!(runtime.peak_memory_usage_bytes(), 0);
-
-    runtime
-        .evaluate_script(
-            "before = null;
-             queueMicrotask(() => {
-                 globalThis.retained = new Uint8Array(4 * 1024 * 1024);
-                 queueMicrotask(() => { retained = null; });
-             }); 'scheduled'",
-        )
+    assert_eq!(rt.memory_limit_bytes(), memory_limit_bytes);
+    let cap = rt.array_buffer_limit_bytes();
+    let heap = rt
+        .with_context(|s| Ok(s.get_heap_statistics().heap_size_limit()))
         .unwrap();
-    assert!(runtime.peak_memory_usage_bytes() < ALLOCATION);
-    assert!(runtime.execute_job(budget).unwrap());
-    assert!(runtime.execute_job(budget).unwrap());
-    assert!(runtime.memory_usage_bytes() < ALLOCATION);
-    assert!(runtime.peak_memory_usage_bytes() >= ALLOCATION);
+    assert_eq!(heap + cap, memory_limit_bytes);
+    let baseline = rt.memory_usage_bytes();
+    rt.set_track_peak_memory(true);
+    rt.evaluate_script(&format!(
+        "globalThis.buffer = new ArrayBuffer({cap}); 'retained'"
+    ))
+    .unwrap();
+    assert_eq!(rt.array_buffer_live_bytes(), cap as u64);
+    assert_eq!(rt.array_buffer_peak_bytes(), cap as u64);
+    assert!(rt.peak_memory_usage_bytes() > baseline);
+    assert!(rt.collect_memory_usage_bytes().unwrap() >= cap as u64);
+    rt.evaluate_script(
+        "buffer = null; queueMicrotask(() => { buffer = 'job ran'; }); 'released'",
+    )
+    .unwrap();
+    let peak = rt.peak_memory_usage_bytes();
+    assert!(rt.collect_memory_usage_bytes().unwrap() < cap as u64);
+    assert_eq!(rt.peak_memory_usage_bytes(), peak);
+    assert_eq!(
+        rt.evaluate_script("String(buffer)").unwrap(),
+        "null",
+        "memory collection must not run pending jobs"
+    );
+    assert!(rt.run_microtasks(ENTRY).unwrap());
+    assert_eq!(rt.evaluate_script("buffer").unwrap(), "job ran");
+    assert_eq!(rt.array_buffer_live_bytes(), 0);
+    assert_eq!(
+        rt.evaluate_script(&format!(
+            "buffer = new ArrayBuffer({cap}); String(buffer.byteLength)"
+        ))
+        .unwrap(),
+        cap.to_string()
+    );
+    assert!(rt.max_entry_duration() > Duration::ZERO);
+    rt.reset_max_entry_duration();
+    assert_eq!(rt.max_entry_duration(), Duration::ZERO);
+    assert_eq!(
+        rt.stack_limit_bytes(),
+        RuntimeLimits::standard().stack_limit_bytes
+    );
+    // V8 retries the denial through last-resort GC without poisoning the isolate.
+    let err = rt.evaluate_script("new ArrayBuffer(1)").unwrap_err();
+    assert_eq!(err.kind, DiagnosticKind::Engine);
+    assert_eq!(
+        err.message,
+        "out of memory: ArrayBuffer allocation limit exceeded"
+    );
+    assert_eq!(rt.array_buffer_live_bytes(), cap as u64);
+    assert_eq!(
+        rt.evaluate_script("'normal entry'").unwrap(),
+        "normal entry"
+    );
+    assert_eq!(
+        rt.with_cleanup_context(|s| Ok(eval(s, "'cleanup entry'")?.to_rust_string_lossy(s)))
+            .unwrap(),
+        "cleanup entry"
+    );
 }
 
 #[test]
-fn interrupted_entries_modules_and_jobs_surface_timeout_message_stack_and_recover() {
-    let mut runtime = JsRuntime::new(RuntimeLimits {
-        entry_timeout: Duration::from_millis(5),
-        job_timeout: Duration::from_millis(5),
-        bootstrap_timeout: Duration::from_secs(1),
-        ..RuntimeLimits::default()
-    })
-    .unwrap();
-    let script_err = runtime.evaluate_script("function spinScript() { while (true) {} } spinScript();").unwrap_err();
-    assert_eq!(script_err.kind, DiagnosticKind::Interrupted);
-    assert!(script_err.message.contains("interrupted") && script_err.message.contains("timeout"), "{script_err}");
-    assert!(script_err.stack.as_deref().is_some_and(|s| s.contains("spinScript")), "{script_err:?}");
-    assert_eq!(runtime.evaluate_script("'after interrupt'").unwrap(), "after interrupt");
+fn quota_diagnostics_follow_exception_identity() {
+    const QUOTA: &str = "out of memory: ArrayBuffer allocation limit exceeded";
+    const SPOOF: &str = "Array buffer allocation failed";
+    let mut rt = runtime();
+    let too_big = rt.array_buffer_limit_bytes() + 1;
+    let denial = format!(
+        "try {{ new Uint8Array({too_big}); throw Error('missing denial'); }} catch (e) {{ if (!(e instanceof RangeError)) throw e; }}"
+    );
+    assert_eq!(
+        rt.evaluate_script(&format!("{denial} 'caught'")).unwrap(),
+        "caught"
+    );
+    assert_eq!(
+        rt.evaluate_script("'normal entry'").unwrap(),
+        "normal entry"
+    );
+    for script in [
+        format!("{denial} throw new RangeError('{SPOOF}');"),
+        format!(
+            "new ArrayBuffer({{ valueOf() {{ {denial} throw new RangeError('{SPOOF}'); }} }});"
+        ),
+        format!(
+            "new Uint8Array({{ length: {{ valueOf() {{ {denial} throw new RangeError('{SPOOF}'); }} }} }});"
+        ),
+    ] {
+        let diag = rt.evaluate_script(&script).unwrap_err();
+        assert_eq!(
+            (diag.kind, diag.message.as_str()),
+            (DiagnosticKind::Exception, SPOOF)
+        );
+    }
+    let renamed = rt
+        .evaluate_script(&format!(
+            "try {{ new Uint8Array({too_big}); }} catch (err) {{ err.message = 'renamed'; throw err; }}"
+        ))
+        .unwrap_err();
+    assert_eq!(
+        (renamed.kind, renamed.message.as_str()),
+        (DiagnosticKind::Engine, QUOTA)
+    );
 
-    let mod_err = runtime.load_module("infinite.mjs", "while (true) {}").unwrap_err();
-    assert_eq!((mod_err.kind, mod_err.phase), (DiagnosticKind::Interrupted, "module evaluation"));
-
-    let mut job_runtime = JsRuntime::new(RuntimeLimits {
-        entry_timeout: Duration::from_secs(1),
-        job_timeout: Duration::from_millis(5),
-        ..RuntimeLimits::default()
-    })
+    rt.evaluate_script(&format!(
+        "queueMicrotask(() => {{ new Uint8Array({too_big}); }}); 'queued'"
+    ))
     .unwrap();
-    defer_js(&mut job_runtime, "function spinJob() { while (true) {} } spinJob");
-    let pump = job_runtime.pump_jobs();
-    assert_eq!(pump.attempted_jobs, 1);
-    assert_eq!(pump.diagnostics.len(), 1);
-    let job_err = &pump.diagnostics[0];
-    assert_eq!(job_err.kind, DiagnosticKind::Interrupted);
-    assert!(job_err.message.contains("interrupted") && job_err.message.contains("timeout"), "{job_err}");
-    assert!(job_err.stack.as_deref().is_some_and(|s| s.contains("spinJob")), "{job_err:?}");
+    let checkpoint = rt.pump_jobs();
+    assert!(checkpoint.ran_checkpoint);
+    let [diag] = checkpoint.diagnostics.as_slice() else {
+        panic!(
+            "expected one checkpoint error: {:?}",
+            checkpoint.diagnostics
+        );
+    };
+    assert_eq!(
+        (diag.kind, diag.message.as_str()),
+        (DiagnosticKind::Engine, QUOTA)
+    );
+
+    rt.evaluate_script(&format!(
+        "Promise.resolve().then(() => {{ new Uint8Array({too_big}); }}); 'queued'"
+    ))
+    .unwrap();
+    assert!(rt.pump_jobs().diagnostics.is_empty());
+    let report = rt.drain_rejections(RejectionPolicy::Log).unwrap();
+    let [update] = report.updates.as_slice() else {
+        panic!("expected one rejection: {:?}", report.updates);
+    };
+    assert!(!update.handled);
+    assert_eq!(
+        (update.diagnostic.kind, update.diagnostic.message.as_str()),
+        (DiagnosticKind::Engine, QUOTA)
+    );
 }
 
 #[test]
-fn high_water_cyclic_garbage_is_collected_before_reaching_memory_limit() {
-    let mut runtime = JsRuntime::new(RuntimeLimits {
-        memory_limit_bytes: 8 * 1024 * 1024,
+fn throwing_array_buffer_new_target_prototype_is_not_a_quota_error() {
+    let mut rt = runtime();
+    let cap = rt.array_buffer_limit_bytes();
+    rt.evaluate_script(&format!(
+        r#"
+        const cap = {cap};
+        let retained = new ArrayBuffer(cap);
+        const newTarget = new Proxy(class extends ArrayBuffer {{}}, {{
+            get(target, key, receiver) {{
+                if (key === 'prototype') throw new RangeError('prototype getter failed');
+                return Reflect.get(target, key, receiver);
+            }},
+        }});
+        'retained'
+        "#
+    ))
+    .unwrap();
+    assert_eq!(rt.array_buffer_live_bytes(), cap as u64);
+    let diag = rt
+        .evaluate_script("retained = null; Reflect.construct(ArrayBuffer, [cap], newTarget)")
+        .unwrap_err();
+    assert_eq!(
+        (diag.kind, diag.message.as_str()),
+        (DiagnosticKind::Exception, "prototype getter failed")
+    );
+}
+
+#[test]
+fn quota_diagnostics_cover_buffer_and_typed_array_allocation_operations() {
+    const QUOTA: &str = "out of memory: ArrayBuffer allocation limit exceeded";
+    let mut rt = runtime();
+    let cap = rt.array_buffer_limit_bytes();
+    rt.evaluate_script(&format!(
+        "const shared = new SharedArrayBuffer(512); const fixed = new ArrayBuffer({cap} - 512); \
+         const view = new Uint8Array(fixed, 0, 512); 'partition filled'"
+    ))
+    .unwrap();
+    for script in [
+        "new ArrayBuffer(512)",
+        "new SharedArrayBuffer(512)",
+        "new ArrayBuffer(8, { maxByteLength: 8 })",
+        "new SharedArrayBuffer(8, { maxByteLength: 8 })",
+        "fixed.slice(0, 512)",
+        "shared.slice()",
+        "view.slice()",
+        "Uint8Array.from(view)",
+        "Uint8Array.of(...view)",
+        "fixed.transfer(512)",
+        "fixed.transferToFixedLength(512)",
+    ] {
+        let diag = rt.evaluate_script(script).unwrap_err();
+        assert_eq!(
+            (diag.kind, diag.message.as_str()),
+            (DiagnosticKind::Engine, QUOTA),
+            "{script}"
+        );
+    }
+    let diag = rt
+        .with_context(|s| js_runtime::v8_helpers::alloc_bytes(s, &[0; 512]).map(|_| ()))
+        .unwrap_err();
+    assert_eq!(
+        (diag.kind, diag.message.as_str()),
+        (DiagnosticKind::Engine, QUOTA)
+    );
+    let diag = rt
+        .with_context(|s| js_runtime::v8_helpers::alloc_float32_array(s, &[0.0; 128]).map(|_| ()))
+        .unwrap_err();
+    assert_eq!(
+        (diag.kind, diag.message.as_str()),
+        (DiagnosticKind::Engine, QUOTA)
+    );
+    assert_eq!(rt.array_buffer_live_bytes(), cap as u64);
+}
+
+#[test]
+fn array_buffer_denial_recovers_above_eighty_percent_managed_heap_occupancy() {
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        memory_limit_bytes: 192 * 1024 * 1024,
         entry_timeout: Duration::from_secs(2),
         ..RuntimeLimits::default()
     })
     .unwrap();
-    runtime
-        .evaluate_script(
-            "globalThis.pinned = new Uint8Array(5600 * 1024); globalThis.pinned.fill(1);
-             for (let i = 0; i < 4096; i++) { const a = {}; const b = { a }; a.b = b; } 'pinned'",
+    let too_big = rt.array_buffer_limit_bytes() + 1;
+    rt.evaluate_script("globalThis.kept = []; 'initialized'")
+        .unwrap();
+    rt.with_context(|s| {
+        // Large objects avoid normal-page fragmentation masking live occupancy.
+        let source = alloc_string(s, "kept.push(Array(131_072).fill(42));")?;
+        let script = v8::Script::compile(s, source, None).ok_or(PendingException)?;
+        let limit = s.get_heap_statistics().heap_size_limit();
+        let target = limit * 81 / 100;
+        for _ in 0..512 {
+            if script.run(s).is_none() {
+                let used = s.get_heap_statistics().used_heap_size();
+                panic!("managed heap filled before the buffer test: {used} / {limit}");
+            }
+            if s.get_heap_statistics().used_heap_size() > target {
+                s.low_memory_notification();
+                if s.get_heap_statistics().used_heap_size() > target {
+                    return Ok(());
+                }
+            }
+        }
+        panic!("failed to retain more than 80% of the managed heap");
+    })
+    .unwrap();
+    let diag = rt
+        .evaluate_script(&format!("new ArrayBuffer({too_big})"))
+        .unwrap_err();
+    assert_eq!(
+        (diag.kind, diag.message.as_str()),
+        (
+            DiagnosticKind::Engine,
+            "out of memory: ArrayBuffer allocation limit exceeded"
         )
-        .expect("pin live baseline above two-thirds of heap limit");
+    );
+    assert_eq!(
+        rt.evaluate_script("kept = null; 'recovered'").unwrap(),
+        "recovered"
+    );
+}
 
-    for turn in 0..8 {
-        let out = runtime
-            .evaluate_script(
-                "for (let i = 0; i < 96; i++) { const a = { buf: new Uint8Array(16 * 1024) }; const b = { peer: a }; a.peer = b; } 'ok'",
-            )
-            .unwrap_or_else(|err| panic!("turn {turn} prematurely failed with OOM: {err}"));
-        assert_eq!(out, "ok");
+#[test]
+fn page_backed_buffers_share_the_rounded_partition_and_release_committed_bytes() {
+    const MIB: usize = 1024 * 1024;
+    // SAFETY: sysconf with _SC_PAGESIZE takes no further arguments.
+    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+        .ok()
+        .filter(|&size| size != 0)
+        .unwrap_or(4096);
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        memory_limit_bytes: 96 * MIB,
+        ..RuntimeLimits::default()
+    })
+    .unwrap();
+    let cap = rt.array_buffer_limit_bytes();
+    let page_cap = cap / page * page;
+    let heap = rt
+        .with_context(|s| Ok(s.get_heap_statistics().heap_size_limit()))
+        .unwrap();
+    assert_eq!(heap + cap, 96 * MIB);
+    assert!(cap >= 48 * MIB);
+    assert_eq!(
+        rt.evaluate_script("typeof WebAssembly").unwrap(),
+        "undefined"
+    );
+    assert_eq!(
+        rt.evaluate_script(
+            r#"
+            let exposed = false;
+            try {
+                Object.prototype.apply = () => { exposed = true; };
+                for (const Buffer of [ArrayBuffer, SharedArrayBuffer]) {
+                    try { Buffer(1); } catch (e) { if (!(e instanceof TypeError)) throw e; }
+                }
+            } finally { delete Object.prototype.apply; }
+            String(exposed)
+        "#
+        )
+        .unwrap(),
+        "false"
+    );
+    rt.evaluate_script(
+        r#"
+        const target = new Proxy(function () {}, {
+            get: function prototypeGetter() {
+                if (prototypeGetter.caller !== null) throw Error('private adapter exposed');
+                throw Error('prototype getter');
+            }
+        });
+        try {
+            Reflect.construct(ArrayBuffer, [16, {maxByteLength: 32}], target);
+            throw Error('missing constructor failure');
+        } catch (e) { if (e.message !== 'prototype getter') throw e; }
+        'refunded'
+    "#,
+    )
+    .unwrap();
+    assert_eq!(rt.array_buffer_live_bytes(), 0);
+    let baseline = rt.memory_usage_bytes();
+    rt.evaluate_script(&format!(
+        r#"
+        const Buffer = ArrayBuffer.prototype.constructor;
+        if (Buffer !== ArrayBuffer) throw Error('raw constructor escaped');
+        class Resizable extends Buffer {{}}
+        globalThis.rab = new Resizable(0, {{maxByteLength: {page_cap}}});
+        if (!(rab instanceof Resizable) || !rab.resizable) throw Error('newTarget or options lost');
+        'created'
+    "#
+    ))
+    .unwrap();
+    assert_eq!(rt.array_buffer_live_bytes(), 0);
+    rt.evaluate_script(&format!("rab.resize({MIB}); 'committed'"))
+        .unwrap();
+    assert_eq!(rt.array_buffer_live_bytes(), MIB as u64);
+    assert!(rt.memory_usage_bytes() >= baseline + MIB as u64);
+    rt.evaluate_script(&format!("rab.resize({}); 'grown'", 2 * MIB))
+        .unwrap();
+    assert_eq!(rt.array_buffer_live_bytes(), 2 * MIB as u64);
+    rt.evaluate_script(&format!(
+        r#"
+        globalThis.fixed = new ArrayBuffer({});
+        try {{ rab.resize({page_cap}); throw Error('missing denial'); }}
+        catch (e) {{ if (!(e instanceof RangeError) || rab.byteLength !== {}) throw e; }}
+        'unchanged'
+    "#,
+        page_cap - 2 * MIB,
+        2 * MIB
+    ))
+    .unwrap();
+    let diag = rt
+        .evaluate_script("rab.resize(rab.byteLength + 1)")
+        .unwrap_err();
+    assert_eq!(
+        (diag.kind, diag.message.as_str()),
+        (
+            DiagnosticKind::Engine,
+            "out of memory: ArrayBuffer allocation limit exceeded"
+        )
+    );
+    rt.evaluate_script("fixed = null; rab.resize(0); 'shrunk'")
+        .unwrap();
+    rt.with_context(|s| {
+        s.low_memory_notification();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rt.array_buffer_live_bytes(), 0);
+    for (len, bytes) in [
+        (8, page),
+        (16, page),
+        (page + 1, 2 * page),
+        (page, page),
+        (0, 0),
+        (8, page),
+    ] {
+        rt.evaluate_script(&format!("rab.resize({len}); 'resized'"))
+            .unwrap();
+        assert_eq!(rt.array_buffer_live_bytes(), bytes as u64, "resize({len})");
+    }
+    assert_eq!(rt.evaluate_script("const old = rab; new Uint8Array(old)[0] = 42; rab = old.transfer(16); [old.detached, rab.resizable, new Uint8Array(rab)[0]].join(':')").unwrap(), "true:true:42");
+    assert_eq!(rt.array_buffer_live_bytes(), page as u64);
+    rt.evaluate_script("globalThis.copy = rab.transferToFixedLength(4); 'fixed'")
+        .unwrap();
+    assert_eq!(rt.array_buffer_live_bytes(), 4);
+    rt.evaluate_script(
+        "copy = null; rab = new ArrayBuffer(7, {maxByteLength: 8}); rab = null; 'released'",
+    )
+    .unwrap();
+    rt.with_context(|s| {
+        s.low_memory_notification();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rt.array_buffer_live_bytes(), 0);
+
+    rt.evaluate_script(&format!(r#"
+        if (SharedArrayBuffer.prototype.constructor !== SharedArrayBuffer) throw Error('raw constructor escaped');
+        for (const C of [ArrayBuffer, SharedArrayBuffer]) {{
+            try {{ new C(1, {{maxByteLength: {}}}); throw Error('missing reservation denial'); }}
+            catch (e) {{ if (!(e instanceof RangeError) || e.message !== 'Array buffer allocation failed') throw e; }}
+        }}
+        globalThis.gsab = new SharedArrayBuffer(0, {{maxByteLength: {page_cap}}});
+        'created'
+    "#, page_cap + 1)).unwrap();
+    assert_eq!(rt.array_buffer_live_bytes(), 0);
+    for (len, bytes) in [(8, page), (16, page), (page + 1, 2 * page)] {
+        rt.evaluate_script(&format!("gsab.grow({len}); 'grown'"))
+            .unwrap();
+        assert_eq!(rt.array_buffer_live_bytes(), bytes as u64, "grow({len})");
+    }
+    rt.evaluate_script(&format!(
+        r#"
+        globalThis.fixed = new SharedArrayBuffer({});
+        try {{ gsab.grow({}); throw Error('missing denial'); }}
+        catch (e) {{ if (!(e instanceof RangeError) || gsab.byteLength !== {}) throw e; }}
+        'unchanged'
+    "#,
+        cap - 2 * page,
+        2 * page + 1,
+        page + 1,
+    ))
+    .unwrap();
+    assert_eq!(rt.array_buffer_live_bytes(), cap as u64);
+    rt.evaluate_script("fixed = null; gsab = null; 'released'")
+        .unwrap();
+    rt.with_context(|s| {
+        s.low_memory_notification();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rt.array_buffer_live_bytes(), 0);
+}
+
+#[test]
+fn transfer_refunds_committed_pages_before_the_next_fixed_allocation() {
+    const MIB: usize = 1024 * 1024;
+    const FIXED_BYTES: usize = 512 * 64;
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        memory_limit_bytes: 32 * MIB,
+        ..RuntimeLimits::default()
+    })
+    .unwrap();
+    let cap = rt.array_buffer_limit_bytes();
+    let fill = cap - FIXED_BYTES - MIB;
+    rt.evaluate_script(&format!(
+        r#"
+        const retained = Array.from({{length: 600}}, () => new ArrayBuffer(0, {{maxByteLength: 8}}));
+        const fixed = Array.from({{length: 512}}, () => new ArrayBuffer(64));
+        const source = new ArrayBuffer({MIB}, {{maxByteLength: {MIB}}});
+        globalThis.stale = new ArrayBuffer({MIB}, {{maxByteLength: {MIB}}});
+        const growth = new ArrayBuffer(0, {{maxByteLength: {MIB}}});
+        'ready'
+        "#
+    ))
+    .unwrap();
+    assert_eq!(
+        rt.evaluate_script(&format!(
+            r#"
+            const moved = source.transfer(0);
+            if (!source.detached || !moved.resizable || moved.byteLength !== 0) {{
+                throw Error("unexpected transfer result");
+            }}
+            // No checkpoint or telemetry sweep between the transfer and admission.
+            const fill = new ArrayBuffer({fill});
+            String(fill.byteLength)
+            "#
+        ))
+        .unwrap(),
+        fill.to_string()
+    );
+    assert_eq!(
+        rt.evaluate_script("new ArrayBuffer(1)")
+            .unwrap_err()
+            .message,
+        "out of memory: ArrayBuffer allocation limit exceeded"
+    );
+
+    // Native detachment leaves a stale charge until a scan. Growth at the cap
+    // must reconcile and retry without a preceding telemetry sweep.
+    rt.with_context(|s| {
+        let global = s.get_current_context().global(s);
+        let stale = Local::<v8::ArrayBuffer>::try_from(get_prop(s, global, "stale")?).unwrap();
+        assert_eq!(stale.detach(None), Some(true));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        rt.evaluate_script(&format!("growth.resize({MIB}); String(growth.byteLength)"))
+            .unwrap(),
+        MIB.to_string()
+    );
+    assert_eq!(rt.array_buffer_live_bytes(), cap as u64);
+
+    rt.with_context(|s| {
+        let global = s.get_current_context().global(s);
+        let detach = new_closure(s, |_, args, _| {
+            let buffer = Local::<v8::ArrayBuffer>::try_from(args.get(0)).unwrap();
+            assert_eq!(buffer.detach(None), Some(true));
+        })?;
+        set_method(s, global, "detach", detach)
+    })
+    .unwrap();
+    assert_eq!(
+        rt.evaluate_script(&format!(
+            r#"
+            try {{
+                growth.resize({{ valueOf() {{ detach(growth); return 1; }} }});
+                throw Error("resize accepted a detached receiver");
+            }} catch (error) {{
+                if (!(error instanceof TypeError)) throw error;
+            }}
+            String(new ArrayBuffer({MIB}).byteLength)
+            "#
+        ))
+        .unwrap(),
+        MIB.to_string()
+    );
+}
+
+#[test]
+fn limits_reject_underfloor_and_invalid_deadlines() {
+    for limits in [
+        RuntimeLimits {
+            memory_limit_bytes: MIN_MEMORY_LIMIT_BYTES - 1,
+            ..RuntimeLimits::default()
+        },
+        RuntimeLimits {
+            entry_timeout: Duration::ZERO,
+            ..RuntimeLimits::default()
+        },
+        RuntimeLimits {
+            diagnostic_timeout: Duration::MAX,
+            ..RuntimeLimits::default()
+        },
+    ] {
+        assert_eq!(
+            JsRuntime::new(limits).unwrap_err().kind,
+            DiagnosticKind::InvalidLimits
+        );
     }
 }
 
 #[test]
-fn host_bulk_allocations_reclaim_same_turn_cyclic_garbage_before_failing() {
-    let mut runtime = JsRuntime::new(RuntimeLimits {
-        memory_limit_bytes: 8 * 1024 * 1024,
+fn managed_heap_oom_is_sticky_and_native_teardown_still_runs_in_child() {
+    const CHILD: &str = "ZGUI_RUNTIME_OOM_CHILD";
+    let Some(case) = std::env::var_os(CHILD) else {
+        for case in ["heap", "buffer-then-heap"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runtime::managed_heap_oom_is_sticky_and_native_teardown_still_runs_in_child",
+                    "--nocapture",
+                ])
+                .env(CHILD, case)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{case}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("heap guard verified"));
+        }
+        return;
+    };
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        memory_limit_bytes: MIN_MEMORY_LIMIT_BYTES,
         entry_timeout: Duration::from_secs(2),
-        ..RuntimeLimits::standard()
+        ..RuntimeLimits::default()
     })
     .unwrap();
-    assert_eq!(runtime.memory_limit_bytes(), 8 * 1024 * 1024);
-
-    let churn = "for (let i = 0; i < 80; i++) { const a = { buf: new Uint8Array(64 * 1024) }; const b = { peer: a }; a.peer = b; }";
-    let summary = runtime
-        .with_context(|ctx| {
-            ctx.eval::<(), _>(churn)?;
-            let bytes = js_runtime::alloc_bytes(&ctx, &vec![0xAB; 4 * 1024 * 1024])?;
-            let len = bytes.len();
-            drop(bytes);
-
-            ctx.eval::<(), _>(churn)?;
-            let js_str = js_runtime::alloc_string(&ctx, &"x".repeat(4 * 1024 * 1024))?;
-            let str_len = js_str.to_string()?.len();
-            drop(js_str);
-
-            let parsed = js_runtime::parse_json_bytes(&ctx, br#"{"ok":true,"count":42}"#)?;
-            let count: i32 = parsed.into_object().expect("json object").get("count")?;
-            assert!(js_runtime::parse_json_bytes(&ctx, b"{\"bad\":\"\0\"}").is_err());
-            if ctx.has_exception() {
-                let exc = ctx.catch().into_exception().expect("SyntaxError exception");
-                assert_eq!(exc.as_object().get::<_, String>("name")?, "SyntaxError");
-            }
-            Ok(format!("{len}:{str_len}:{count}"))
-        })
-        .expect("bulk host allocations must run GC retry before failing");
-    assert_eq!(summary, format!("{}:{}:42", 4 * 1024 * 1024, 4 * 1024 * 1024));
+    let cleaned = Rc::new(Cell::new(false));
+    rt.with_context(|s| {
+        let cleaned = Rc::clone(&cleaned);
+        register_teardown_hook(s, move || cleaned.set(true))?;
+        let check_heap = new_closure(s, |s, _, _| {
+            let stats = s.get_heap_statistics();
+            assert!(stats.used_heap_size() < stats.heap_size_limit() / 2);
+        })?;
+        let global = s.get_current_context().global(s);
+        set_method(s, global, "checkLowHeapOccupancy", check_heap)
+    })
+    .unwrap();
+    let fill = "while (true) kept.push(Array(128).fill(42));";
+    let script = if case == "heap" {
+        format!("const kept = []; {fill}")
+    } else {
+        format!(
+            // V8 can admit the first large object into young space regardless of
+            // its capacity. Keep it live and allocate until V8 attempts promotion.
+            "for (let i = 0; i < 10; ++i) {{ try {{ new ArrayBuffer({}); throw Error('missing denial'); }} catch (e) {{ if (!(e instanceof RangeError)) throw e; }} }} checkLowHeapOccupancy(); const kept = [Array(900_000).fill(42)]; {fill}",
+            rt.array_buffer_limit_bytes() + 1
+        )
+    };
+    let err = rt.evaluate_script(&script).unwrap_err();
+    assert_eq!(
+        (err.kind, err.message.as_str()),
+        (DiagnosticKind::Engine, "out of memory")
+    );
+    assert_eq!(
+        rt.evaluate_script("'must not run'").unwrap_err().message,
+        "out of memory"
+    );
+    assert_eq!(
+        rt.with_cleanup_context::<()>(|_| panic!("poisoned runtime ran cleanup"))
+            .unwrap_err()
+            .message,
+        "out of memory"
+    );
+    drop(rt);
+    assert!(cleaned.get());
+    println!("heap guard verified");
 }
 
 #[test]
-fn gc_threshold_stays_stable_above_live_occupancy_across_non_gc_turns() {
-    let limit = 8 * 1024 * 1024;
-    let mut runtime = JsRuntime::new(RuntimeLimits {
-        memory_limit_bytes: limit,
-        entry_timeout: Duration::from_millis(500),
-        bootstrap_timeout: Duration::from_secs(1),
+fn js_turn_exposes_entries_and_rejects_forged_and_wrong_brand_receivers() {
+    let mut rt = runtime();
+    let mut turn = rt.turn();
+    assert_eq!(
+        turn.with_module(|_, _| Ok(())).unwrap_err().message,
+        "no application module loaded"
+    );
+    turn.with_context(|s| {
+        let wrapper = new_branded(s, Brand::CanvasLease, 7u64)?;
+        let verify = new_closure(s, |s, args, mut rv| {
+            let brand = if args.get(1).is_true() {
+                Brand::NativeNode
+            } else {
+                Brand::CanvasLease
+            };
+            if let Ok(value) = read_brand::<u64>(s, args.get(0), brand) {
+                rv.set(v8::Number::new(s, *value as f64).into());
+            }
+        })?;
+        let global = s.get_current_context().global(s);
+        set_prop(s, global, "wrapper", wrapper.into())?;
+        set_method(s, global, "verify", verify)
+    })
+    .unwrap();
+    assert_eq!(
+        turn.evaluate_script("String(verify(wrapper))").unwrap(),
+        "7"
+    );
+    for source in [
+        "verify({})",
+        "verify(Object.create(wrapper))",
+        "verify(wrapper, true)",
+    ] {
+        assert_eq!(
+            turn.evaluate_script(source).unwrap_err().message,
+            "invalid native object receiver"
+        );
+    }
+    assert!(turn.checkpoint_due());
+    assert!(turn.run_microtasks(ENTRY).unwrap());
+    turn.with_cleanup_context(|s| eval(s, "delete globalThis.wrapper").map(|_| ()))
+        .unwrap();
+    rt.load_module("turn.mjs", "export function ping() {return 'pong'}")
+        .unwrap();
+    assert_eq!(
+        rt.turn()
+            .with_module(|s, root| {
+                let f = Local::<Function>::try_from(get_prop(s, root, "ping")?).unwrap();
+                let receiver = v8::undefined(s);
+                let result = f.call(s, receiver.into(), &[]).ok_or(PendingException)?;
+                Ok(result.to_rust_string_lossy(s))
+            })
+            .unwrap(),
+        "pong"
+    );
+}
+
+#[test]
+fn diagnostics_preserve_utf8_boundaries_and_embedded_nul() {
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        max_diagnostic_bytes: 6,
         ..RuntimeLimits::default()
     })
-    .expect("create runtime");
+    .unwrap();
+    let err = rt.evaluate_script(r"throw '\uD800\x00€xy'").unwrap_err();
+    assert_eq!(err.message, "�\0");
+    let err = rt
+        .evaluate_script("throw Object.assign(new Error(), { stack: '1234€tail' })")
+        .unwrap_err();
+    assert_eq!(err.stack.as_deref(), Some("1234"));
+    rt.with_context(|s| {
+        let value = alloc_string(s, "plain\0text")?;
+        assert_eq!(value.to_rust_string_lossy(s), "plain\0text");
+        Ok(())
+    })
+    .unwrap();
+}
 
-    runtime
-        .load_module(
-            "high-occupancy.js",
-            "export const retained = new Uint8Array(Math.floor(7.1 * 1024 * 1024));
-             for (let i = 0; i < 16; i++) { const tmp = new Uint8Array(64 * 1024); tmp[0] = i; }
-             export function tinyTurn(n) { return retained.byteLength + n; }",
-        )
-        .expect("load high-occupancy module");
+#[test]
+fn native_binary_helpers_honor_subview_offsets_lengths_and_detachment() {
+    use js_runtime::v8_helpers::{
+        alloc_float32_array, read_float32_array, read_uint8_array, with_uint8_array,
+    };
 
-    let live = runtime.memory_usage_bytes() as usize;
-    let clamped = runtime.gc_threshold_bytes();
-    assert!(live > (limit / 20) * 17, "live occupancy ({live}) should exceed 85%");
-    assert!(clamped > live && clamped < limit, "clamped ({clamped}) must sit between live ({live}) and limit ({limit})");
-
-    for step in 0..5 {
-        runtime
-            .with_module(|_ctx, m| {
-                let _: i32 = m.get::<_, Function<'_>>("tinyTurn")?.call((step,))?;
+    let mut rt = runtime();
+    rt.with_context(|s| {
+        let view =
+            Local::<v8::Uint8Array>::try_from(eval(s, "Uint8Array.of(1, 2, 3, 4).subarray(1, 3)")?)
+                .unwrap();
+        assert_eq!(
+            with_uint8_array(s, view, 2, "pixels", |data| Ok(u16::from_be_bytes(
+                data.try_into().unwrap()
+            )))?,
+            0x0203
+        );
+        assert_eq!(read_uint8_array(s, view, 2, "pixels")?, [2, 3]);
+        for len in [4096, 4097] {
+            let buffer = v8::ArrayBuffer::new(s, len);
+            let store = buffer.get_backing_store();
+            let view = v8::Uint8Array::new(s, buffer, 0, len).unwrap();
+            with_uint8_array(s, view, len, "snapshot", |bytes| {
+                store[0].set(7);
+                assert_eq!(bytes[0], 0, "snapshot aliases backing store at {len} bytes");
                 Ok(())
+            })?;
+        }
+        let floats = alloc_float32_array(s, &[3.25, -0.5])?;
+        assert_eq!(
+            read_float32_array::<2>(s, floats, "coordinates")?,
+            [3.25, -0.5]
+        );
+        Ok(())
+    })
+    .unwrap();
+    for text in [
+        "new Uint8Array(3)",
+        "(() => { const a = new Uint8Array(2); a.buffer.transfer(); return a; })()",
+        "new Uint8Array(new SharedArrayBuffer(2))",
+        "new Uint8Array(new ArrayBuffer(2, {maxByteLength: 4}))",
+    ] {
+        let error = rt
+            .with_context::<()>(|s| {
+                let view = Local::<v8::Uint8Array>::try_from(eval(s, text)?).unwrap();
+                with_uint8_array(s, view, 2, "pixels", |_| {
+                    unreachable!("invalid view reached consumer")
+                })
             })
-            .expect("tinyTurn succeeds");
-        assert_eq!(runtime.gc_threshold_bytes(), clamped);
+            .unwrap_err();
+        assert_eq!(error.kind, DiagnosticKind::Exception, "{text}: {error}");
+        assert!(error.message.contains("pixels"), "{text}: {error}");
     }
 }

@@ -106,12 +106,12 @@ pub struct Manifest {
     pub host_api_version: u32,
     pub entry: String,
     pub source_map: String,
-    /// Optional compiled QuickJS bytecode format (`"qjs-bytecode-v1"`).
+    /// Optional source-inclusive V8 code cache format (`"v8-codecache-v1"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytecode_format: Option<String>,
-    /// Optional exact QuickJS bytecode ABI tag matching the linked engine.
+    /// Optional exact code cache ABI tag matching the linked V8 engine and its flags.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quickjs_abi: Option<String>,
+    pub engine_abi: Option<String>,
     /// Optional closed graph of additional JS chunks sealed into `artifactDigests`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chunks: Vec<ChunkEntry>,
@@ -844,10 +844,53 @@ pub(crate) enum EntryPayload {
     Bytecode(Arc<[u8]>),
 }
 
-fn logical_js_path(rel_path: &str) -> String {
+/// Logical `.mjs` origin embedded in a packaged V8 code cache.
+pub(crate) fn logical_js_path(rel_path: &str) -> String {
     rel_path
-        .strip_suffix(".qjsb")
+        .strip_suffix(".v8bc")
         .map_or_else(|| rel_path.to_owned(), |stem| format!("{stem}.mjs"))
+}
+
+// The runtime validates the cache payload; the package additionally binds its
+// ZGV8 origin to the manifest path used to resolve imports.
+fn sealed_bytecode_origin(bytes: &[u8]) -> Result<&str, &'static str> {
+    const HEADER_BYTES: usize = 28;
+    let header = bytes
+        .first_chunk::<HEADER_BYTES>()
+        .ok_or("invalid ZGV8 header")?;
+    let field = |offset| {
+        u32::from_le_bytes(
+            header[offset..offset + 4]
+                .try_into()
+                .expect("four-byte ZGV8 field"),
+        )
+    };
+    if &header[..4] != b"ZGV8" || field(4) != 1 || field(12) != 0 {
+        return Err("invalid ZGV8 header");
+    }
+    if field(8) != js_runtime::v8::script_compiler::cached_data_version_tag() {
+        return Err("incompatible ZGV8 ABI tag");
+    }
+    let (name_len, source_len, cache_len) = (field(16), field(20), field(24));
+    let name_end = HEADER_BYTES
+        .checked_add(name_len as usize)
+        .ok_or("invalid ZGV8 origin length")?;
+    if name_len == 0
+        || cache_len == 0
+        || cache_len > i32::MAX as u32
+        || name_end
+            .checked_add(source_len as usize)
+            .and_then(|end| end.checked_add(cache_len as usize))
+            != Some(bytes.len())
+    {
+        return Err("invalid ZGV8 field lengths");
+    }
+    let name = std::str::from_utf8(&bytes[HEADER_BYTES..name_end])
+        .map_err(|_| "invalid ZGV8 origin UTF-8")?;
+    if name.contains('\0') {
+        return Err("NUL in ZGV8 origin");
+    }
+    Ok(name)
 }
 
 pub struct Package {
@@ -878,7 +921,7 @@ impl Package {
             || a.entry != b.entry
             || a.source_map != b.source_map
             || a.bytecode_format != b.bytecode_format
-            || a.quickjs_abi != b.quickjs_abi
+            || a.engine_abi != b.engine_abi
             || a.chunks != b.chunks
             || a.workers != b.workers
             || a.assets != b.assets
@@ -968,10 +1011,7 @@ impl Package {
         {
             return Err("unsupported style system/profile or invalid config digest".into());
         }
-        let is_bytecode = match (
-            manifest.bytecode_format.as_deref(),
-            manifest.quickjs_abi.as_deref(),
-        ) {
+        let is_bytecode = match (manifest.bytecode_format.as_deref(), manifest.engine_abi.as_deref()) {
             (None, None) => false,
             (Some(fmt), Some(abi)) => {
                 if fmt != js_runtime::BYTECODE_FORMAT {
@@ -981,10 +1021,10 @@ impl Package {
                     )
                     .into());
                 }
-                let expected_abi = js_runtime::quickjs_abi_tag();
+                let expected_abi = js_runtime::engine_abi_tag();
                 if abi != expected_abi {
                     return Err(format!(
-                        "incompatible quickjsAbi {abi:?}; host expects {expected_abi:?}"
+                        "incompatible engineAbi {abi:?}; host expects {expected_abi:?}"
                     )
                     .into());
                 }
@@ -992,11 +1032,11 @@ impl Package {
             }
             _ => {
                 return Err(
-                    "manifest must specify both bytecodeFormat and quickjsAbi together".into(),
+                    "manifest must specify both bytecodeFormat and engineAbi together".into(),
                 );
             }
         };
-        let module_ext = if is_bytecode { ".qjsb" } else { ".mjs" };
+        let module_ext = if is_bytecode { ".v8bc" } else { ".mjs" };
         if !valid_digest(&manifest.build_id) {
             return Err("invalid package buildId".into());
         }
@@ -1155,7 +1195,7 @@ impl Package {
                     return Err(format!("bytecode chunk {} must be non-empty", chunk.path).into());
                 }
             } else {
-                // Validate UTF-8 eagerly, then release bytes until QuickJS lazily loads this chunk.
+                // Validate UTF-8 eagerly, then release bytes until V8 lazily loads this chunk.
                 let _ = std::str::from_utf8(&chunk_bytes)?;
             }
             drop(chunk_bytes);
@@ -1285,20 +1325,20 @@ impl Package {
         })
     }
 
-    /// Canonical entry module identifier used when evaluating the bundle in QuickJS.
+    /// Canonical identifier used by the verified module provider for the package entry.
     #[must_use]
     pub fn generated_entry(&self) -> &str {
         &self.generated_entry
     }
 
-    /// Returns whether this package ships ABI-verified QuickJS bytecode payloads (`.qjsb`).
+    /// Returns whether this package ships `.v8bc` payloads for the host's engine ABI.
     #[must_use]
     pub fn is_bytecode(&self) -> bool {
         self.manifest.bytecode_format.is_some()
     }
 
     /// Consume the initial entry payload buffer so steady-state sessions do not retain
-    /// full JS/bytecode buffers in Rust heap after QuickJS evaluation; retries reload from the
+    /// full JS/bytecode buffers in Rust heap after V8 evaluation; retries reload from the
     /// verified immutable package directory on demand.
     pub(crate) fn take_or_load_entry(&self) -> Result<EntryPayload> {
         if let Some(cached) = self.entry_payload.borrow_mut().take() {
@@ -1379,7 +1419,7 @@ impl Package {
             .as_ref()
     }
 
-    /// Build a closed-graph QuickJS module provider backed strictly by verified
+    /// Build a closed-graph V8 module provider backed strictly by verified
     /// package chunk digests (never reading mutable dist, cwd, or network).
     pub(crate) fn module_provider(self: &Rc<Self>) -> Rc<dyn js_runtime::VerifiedModuleProvider> {
         Rc::new(PackageModuleProvider {
@@ -1438,21 +1478,19 @@ impl Package {
         let normalized = normalize_posix_relative(base_dir, specifier).ok_or_else(|| {
             format!("module specifier escapes sealed package root: {specifier:?}")
         })?;
-        let mapped = if self.is_bytecode()
+        let bytecode_path;
+        let artifact = if self.is_bytecode()
             && let Some(stem) = normalized.strip_suffix(".mjs")
         {
-            format!("{stem}.qjsb")
+            bytecode_path = format!("{stem}.v8bc");
+            &bytecode_path
         } else {
-            normalized.clone()
+            &normalized
         };
-        if normalized == self.manifest.entry || mapped == self.manifest.entry {
+        if artifact == &self.manifest.entry {
             return Ok(self.generated_entry.clone());
         }
-        if let Some(chunk) = self
-            .chunks
-            .get(&normalized)
-            .or_else(|| self.chunks.get(&mapped))
-        {
+        if let Some(chunk) = self.chunks.get(artifact) {
             return Ok(chunk.canonical_name.clone());
         }
         Err(format!(
@@ -1489,6 +1527,15 @@ impl Package {
             ));
         }
         if self.is_bytecode() {
+            let origin = sealed_bytecode_origin(&bytes)
+                .map_err(|error| format!("{}: {error}", chunk.relative_path))?;
+            let expected = logical_js_path(&chunk.relative_path);
+            if origin != expected {
+                return Err(format!(
+                    "{}: bytecode origin mismatch: expected {expected:?}, got {origin:?}",
+                    chunk.relative_path
+                ));
+            }
             Ok(js_runtime::VerifiedModulePayload::Bytecode(bytes))
         } else {
             String::from_utf8(bytes)
@@ -1541,6 +1588,9 @@ impl Package {
             js_runtime::VerifiedModulePayload::Bytecode(_) => Err(format!(
                 "worker {name:?} is compiled bytecode, not UTF-8 source"
             )),
+            js_runtime::VerifiedModulePayload::CachedSource { .. } => {
+                Err(format!("sealed worker {name:?} cannot use a runtime code cache"))
+            }
         }
     }
 
@@ -1587,17 +1637,25 @@ impl Package {
         let mut remapped = None::<String>;
         let mut offset = 0;
         for frame in stack.split_inclusive('\n') {
-            // QuickJS emits named and bare frames. Parse the numeric fields
-            // from the right because package paths may contain colons.
+            // V8 uses bare and parenthesized locations (including async frames).
+            // Parse coordinates from the right: the location can contain colons.
             let location = (|| {
                 let body = frame.strip_suffix('\n').unwrap_or(frame).strip_prefix("    at ")?;
                 let named = body.ends_with(')');
                 let body = body.strip_suffix(')').unwrap_or(body);
                 let (file_line, column) = body.rsplit_once(':')?;
                 let (file, line) = file_line.rsplit_once(':')?;
+                let line = line.parse::<u32>().ok()?.checked_sub(1)?;
+                let column = column.parse::<u32>().ok()?.checked_sub(1)?;
                 let match_prefix = |name: &str| {
                     file.strip_suffix(name)
-                        .filter(|prefix| if named { prefix.ends_with(" (") } else { prefix.is_empty() })
+                        .filter(|prefix| {
+                            if named {
+                                prefix.ends_with(" (")
+                            } else {
+                                matches!(*prefix, "" | "async ")
+                            }
+                        })
                         .map(str::len)
                 };
                 let entry_logical = self.is_bytecode().then(|| logical_js_path(&self.manifest.entry));
@@ -1621,8 +1679,6 @@ impl Package {
                 };
                 let start = "    at ".len() + prefix_len;
                 let length = body.len() - prefix_len;
-                let line = line.parse::<u32>().ok()?.checked_sub(1)?;
-                let column = column.parse::<u32>().ok()?.checked_sub(1)?;
                 let token = decoded_map.lookup_token(line, column)?;
                 if token.get_dst_line() != line {
                     return None;
@@ -2055,10 +2111,10 @@ mod tests {
         #[derive(Deserialize)] struct NetworkCase { value: NetworkCapabilities, expected: Option<NetworkCapabilities>, error: Option<String> }
         #[derive(Deserialize)] struct OverlayCase { base: Capabilities, extra: Option<Capabilities>, file: Option<Capabilities>, expected: Option<Capabilities>, error: Option<String> }
         #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        #[serde(rename_all = "camelCase")]
         struct Corpus {
             manifest_text: Vec<Case<String>>, worker_names: Vec<Case<String>>, worker_counts: Vec<Case<usize>>,
-            bytecode_formats: Vec<Case<String>>, host_paths: Vec<Case<String>>, directories: Vec<Case<Value>>,
+            host_paths: Vec<Case<String>>, directories: Vec<Case<Value>>,
             network: Vec<NetworkCase>, overlays: Vec<OverlayCase>,
         }
 
@@ -2092,18 +2148,6 @@ mod tests {
             raw["workers"] = json!(workers);
             wfx.save(raw);
             assert_eq!(Package::load(&wfx.0).is_ok(), valid, "{value} workers");
-        }
-
-        let bytecode = js_runtime::compile_module_bytecode("app.mjs", "export {};").unwrap();
-        fs::remove_file(fx.0.join("app.mjs")).unwrap();
-        fs::write(fx.0.join("app.qjsb"), bytecode).unwrap();
-        for Case { value, valid } in cases.bytecode_formats {
-            let mut raw = base.clone();
-            raw["entry"] = json!("app.qjsb");
-            raw["bytecodeFormat"] = json!(value);
-            raw["quickjsAbi"] = json!(js_runtime::quickjs_abi_tag());
-            fx.save(raw);
-            assert_eq!(Package::load(&fx.0).is_ok(), valid, "bytecode format {value:?}");
         }
 
         let validate = |raw: Value| -> Result<()> { serde_json::from_value::<Capabilities>(raw)?.validate() };
@@ -2164,7 +2208,7 @@ mod tests {
         let entry_src = "function fail() {\n  throw new Error('module failure');\n}\nexport function runSmoke() {\n  return fail();\n}\n";
         let mut builder = sourcemap::SourceMapBuilder::new(Some("app.mjs"));
         builder.add(1, 0, 0, 0, None, None, false);
-        builder.add(1, 12, 41, 7, Some("src/Counter.tsx"), None, false);
+        builder.add(1, 8, 41, 7, Some("src/Counter.tsx"), None, false);
         builder.add(4, 9, 51, 3, Some("src/Counter.tsx"), None, false);
         let mut entry_map = Vec::new();
         builder.into_sourcemap().to_writer(&mut entry_map).unwrap();
@@ -2174,19 +2218,19 @@ mod tests {
         fs::create_dir_all(fx.0.join("workers")).unwrap();
         let chunk_src = b"export function boom() { throw new Error('lazy boom'); }\n";
         let worker_src = b"export function onMessage(x) { postMessage(x); }\n";
-        fs::write(fx.0.join("chunks/lazy.mjs"), chunk_src).unwrap();
-        fs::write(fx.0.join("chunks/lazy.mjs.map"), br#"{"version":3,"sources":["src/lazy.tsx"],"names":[],"mappings":"AAAA"}"#).unwrap();
+        fs::write(fx.0.join("chunks/lazy:frame.mjs"), chunk_src).unwrap();
+        fs::write(fx.0.join("chunks/lazy:frame.mjs.map"), br#"{"version":3,"sources":["src/lazy.tsx"],"names":[],"mappings":"AAAA"}"#).unwrap();
         fs::write(fx.0.join("workers/compute.mjs"), worker_src).unwrap();
         fs::write(fx.0.join("workers/compute.mjs.map"), br#"{"version":3,"sources":["src/compute.ts"],"names":[],"mappings":"AAAA"}"#).unwrap();
         let mut m = fx.manifest();
-        m["chunks"] = serde_json::json!([{"path":"chunks/lazy.mjs","sourceMap":"chunks/lazy.mjs.map"}]);
+        m["chunks"] = serde_json::json!([{"path":"chunks/lazy:frame.mjs","sourceMap":"chunks/lazy:frame.mjs.map"}]);
         m["workers"] = serde_json::json!([{"name":"compute","path":"workers/compute.mjs","sourceMap":"workers/compute.mjs.map"}]);
         fx.save(m);
 
         let pkg = Rc::new(Package::load(&fx.0).unwrap());
         assert!(pkg.source_map.get().is_none(), "source map must load lazily");
         let provider = pkg.module_provider();
-        let resolved = provider.resolve(pkg.generated_entry(), "./chunks/lazy.mjs").unwrap();
+        let resolved = provider.resolve(pkg.generated_entry(), "./chunks/lazy:frame.mjs").unwrap();
         assert!(matches!(provider.load(&resolved).unwrap(), js_runtime::VerifiedModulePayload::Source(s) if s.as_bytes() == chunk_src));
         for bad in ["../outside.mjs", "node:fs", "./chunks/other.mjs"] {
             assert!(provider.resolve(pkg.generated_entry(), bad).is_err(), "{bad}");
@@ -2203,19 +2247,27 @@ mod tests {
         assert!(mapped.stack.as_deref().unwrap().contains("src/Counter.tsx:42:8"));
         assert_eq!(mapped.generated_stack, diag.stack);
         assert_eq!(pkg.remap_diagnostic(mapped.clone()), mapped);
-        for (file, expected_src) in [(&resolved, "src/lazy.tsx:1:1"), (&worker_path, "src/compute.ts:1:1")] {
-            let remapped = pkg.remap_diagnostic(js_runtime::Diagnostic {
-                kind: js_runtime::DiagnosticKind::Exception, phase: "test", message: "boom".into(),
-                stack: Some(format!("    at fn ({file}:1:1)\n")), generated_stack: None,
-            });
-            assert!(remapped.stack.as_deref().unwrap().contains(expected_src));
-        }
+        let generated = format!(
+            "Error: boom\n    at fn ({resolved}:1:1)\n    at async fn ({resolved}:1:2)\n    at {worker_path}:1:1\n    at async {worker_path}:1:1\n    at zgui-ext://acme/addon/dist/app.mjs:1:1"
+        );
+        let remapped = pkg.remap_diagnostic(js_runtime::Diagnostic {
+            kind: js_runtime::DiagnosticKind::Exception,
+            phase: "test",
+            message: "boom".into(),
+            stack: Some(generated.clone()),
+            generated_stack: None,
+        });
+        assert_eq!(remapped.generated_stack.as_deref(), Some(generated.as_str()));
+        assert_eq!(
+            remapped.stack.as_deref(),
+            Some("Error: boom\n    at fn (src/lazy.tsx:1:1)\n    at async fn (src/lazy.tsx:1:1)\n    at src/compute.ts:1:1\n    at async src/compute.ts:1:1\n    at zgui-ext://acme/addon/dist/app.mjs:1:1"),
+        );
 
         // Post-load disk tampering fails closed on chunk, worker, and lazy source map.
         let fresh = Package::load(&fx.0).unwrap();
         fs::write(fx.0.join("app.mjs.map"), b"{}").unwrap();
         assert_eq!(fresh.remap_diagnostic(diag.clone()), diag);
-        fs::write(fx.0.join("chunks/lazy.mjs"), b"hacked").unwrap();
+        fs::write(fx.0.join("chunks/lazy:frame.mjs"), b"hacked").unwrap();
         assert!(provider.load(&resolved).unwrap_err().contains("integrity mismatch"));
         fs::write(fx.0.join("workers/compute.mjs"), b"hacked").unwrap();
         assert!(pkg.load_worker_source("compute").unwrap_err().contains("integrity mismatch"));
@@ -2237,20 +2289,20 @@ mod tests {
 
         fx.publish(b"placeholder", &entry_map);
         let _ = fs::remove_file(fx.0.join("app.mjs"));
-        fs::write(fx.0.join("app.qjsb"), &entry_bc).unwrap();
+        fs::write(fx.0.join("app.v8bc"), &entry_bc).unwrap();
         fs::create_dir_all(fx.0.join("chunks")).unwrap();
-        fs::write(fx.0.join("chunks/lazy.qjsb"), &chunk_bc).unwrap();
+        fs::write(fx.0.join("chunks/lazy.v8bc"), &chunk_bc).unwrap();
         fs::write(fx.0.join("chunks/lazy.mjs.map"), EMPTY_MAP).unwrap();
         fs::create_dir_all(fx.0.join("workers")).unwrap();
-        fs::write(fx.0.join("workers/calc.qjsb"), &worker_bc).unwrap();
+        fs::write(fx.0.join("workers/calc.v8bc"), &worker_bc).unwrap();
         fs::write(fx.0.join("workers/calc.mjs.map"), EMPTY_MAP).unwrap();
 
         let mut m = fx.manifest();
-        m["entry"] = serde_json::json!("app.qjsb");
+        m["entry"] = serde_json::json!("app.v8bc");
         m["bytecodeFormat"] = serde_json::json!(js_runtime::BYTECODE_FORMAT);
-        m["quickjsAbi"] = serde_json::json!(js_runtime::quickjs_abi_tag());
-        m["chunks"] = serde_json::json!([{"path":"chunks/lazy.qjsb","sourceMap":"chunks/lazy.mjs.map"}]);
-        m["workers"] = serde_json::json!([{"name":"calc","path":"workers/calc.qjsb","sourceMap":"workers/calc.mjs.map"}]);
+        m["engineAbi"] = serde_json::json!(js_runtime::engine_abi_tag());
+        m["chunks"] = serde_json::json!([{"path":"chunks/lazy.v8bc","sourceMap":"chunks/lazy.mjs.map"}]);
+        m["workers"] = serde_json::json!([{"name":"calc","path":"workers/calc.v8bc","sourceMap":"workers/calc.mjs.map"}]);
         fx.save(m.clone());
 
         let pkg = Rc::new(Package::load(&fx.0).unwrap());
@@ -2264,20 +2316,70 @@ mod tests {
         let mut engine = js_runtime::JsRuntime::new(Default::default()).unwrap();
         engine.set_module_provider(pkg.module_provider());
         let EntryPayload::Bytecode(loaded_entry) = pkg.take_or_load_entry().unwrap() else { panic!("expected bytecode") };
-        engine.load_bytecode_module(&loaded_entry).unwrap();
-        let err = engine.with_module(|_, m| m.get::<_, rquickjs::Function>("fail")?.call::<_, ()>(())).unwrap_err();
+        engine.load_named_bytecode_module(pkg.generated_entry(), "app.mjs", &loaded_entry).unwrap();
+        let err = engine.with_module(|s, namespace| {
+            use js_runtime::{PendingException, v8, v8_helpers};
+            let fail = v8_helpers::get_prop(s, namespace, "fail")?;
+            let fail = v8::Local::<v8::Function>::try_from(fail).expect("fixture exports fail");
+            let receiver = v8::undefined(s);
+            fail.call(s, receiver.into(), &[]).ok_or(PendingException)?;
+            Ok(())
+        }).unwrap_err();
         assert!(pkg.remap_diagnostic(err).stack.as_deref().unwrap().contains("src/Main.tsx:20:"));
 
-        // Wrong ABI & tampered bytecode both fail closed.
-        let mut bad_abi = m.clone();
-        bad_abi["quickjsAbi"] = serde_json::json!("qjs-ng-incompatible-abi");
-        fx.save(bad_abi);
-        assert!(Package::load(&fx.0).err().unwrap().to_string().contains("incompatible quickjsAbi"));
+        for missing in ["engineAbi", "bytecodeFormat"] {
+            let mut incomplete = m.clone();
+            incomplete.as_object_mut().unwrap().remove(missing);
+            fx.save(incomplete);
+            let error = Package::load(&fx.0).err().unwrap().to_string();
+            assert!(error.contains("manifest must specify both bytecodeFormat and engineAbi together"), "{error}");
+        }
+        for (field, invalid, expected) in [
+            ("bytecodeFormat", "qjs-bytecode-v1", "unsupported bytecodeFormat"),
+            ("engineAbi", "wrong-v8-abi", "incompatible engineAbi"),
+        ] {
+            let mut bad = m.clone();
+            bad[field] = serde_json::json!(invalid);
+            fx.save(bad);
+            let error = Package::load(&fx.0).err().unwrap().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
         fx.save(m);
         let mut corrupted = entry_bc;
         corrupted[0] ^= 0xff;
-        fs::write(fx.0.join("app.qjsb"), &corrupted).unwrap();
+        fs::write(fx.0.join("app.v8bc"), &corrupted).unwrap();
         assert!(Package::load(&fx.0).err().unwrap().to_string().contains("integrity mismatch"));
+    }
+
+    #[test]
+    fn sealed_bytecode_chunk_rejects_wrong_origin_and_malformed_header() {
+        let fx = Fixture::new();
+        fx.publish_empty();
+        fs::remove_file(fx.0.join("app.mjs")).unwrap();
+        let entry = js_runtime::compile_module_bytecode("app.mjs", "export {};").unwrap();
+        fs::write(fx.0.join("app.v8bc"), entry).unwrap();
+        fs::create_dir(fx.0.join("chunks")).unwrap();
+        fs::write(fx.0.join("chunks/lazy.mjs.map"), EMPTY_MAP).unwrap();
+        let mut manifest = fx.manifest();
+        manifest["entry"] = serde_json::json!("app.v8bc");
+        manifest["bytecodeFormat"] = serde_json::json!(js_runtime::BYTECODE_FORMAT);
+        manifest["engineAbi"] = serde_json::json!(js_runtime::engine_abi_tag());
+        manifest["chunks"] = serde_json::json!([
+            {"path": "chunks/lazy.v8bc", "sourceMap": "chunks/lazy.mjs.map"}
+        ]);
+        let wrong_origin =
+            js_runtime::compile_module_bytecode("chunks/other.mjs", "export {};").unwrap();
+        for (bytes, expected) in [
+            (wrong_origin.as_slice(), "bytecode origin mismatch"),
+            (&wrong_origin[..27], "invalid ZGV8 header"),
+        ] {
+            fs::write(fx.0.join("chunks/lazy.v8bc"), bytes).unwrap();
+            fx.save(manifest.clone());
+            let package = Package::load(&fx.0).unwrap();
+            let id = package.resolve_sealed_import("app.mjs", "./chunks/lazy.mjs").unwrap();
+            let error = package.load_sealed_module(&id).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     #[test]

@@ -6,10 +6,11 @@ use std::{
     rc::Rc,
 };
 
-use rquickjs::{
-    Array, Ctx, Exception, Function, Object, Persistent, TypedArray, Value,
-    function::{Func, Opt},
-    object::Property,
+use js_runtime::{
+    JsResult, PendingException, new_closure, register_teardown_hook,
+    v8::{self, Array, Function, Global, Local, Object, PinScope, Value},
+    v8_helpers::{alloc_string, get_prop, read_uint8_array, set_method, set_prop,
+        throw_range_error, throw_reference_error, throw_type_error},
 };
 use ui_bridge::dnd::DndEventKind;
 use zgui::{
@@ -22,7 +23,7 @@ use zgui::{
 
 use crate::{
     session::{Result as SessionResult, Session},
-    work::DroppedEntries,
+    work::{DroppedEntries, service_error},
 };
 
 const MAX_OUTBOUND_DRAG_ITEMS: usize = 16;
@@ -79,8 +80,8 @@ struct InternalDrag {
     surface: SurfaceId,
     source_node: NodeId,
     types: Vec<String>,
-    payload: Persistent<Value<'static>>,
-    on_end: Option<Persistent<Function<'static>>>,
+    payload: Global<Value>,
+    on_end: Option<Global<Function>>,
     hovered: Vec<NodeId>,
     accepted: Option<(NodeId, DragEffect)>,
 }
@@ -99,24 +100,34 @@ struct OutboundDrag {
     id: u64,
     surface: SurfaceId,
     source_node: NodeId,
-    on_end: Option<Persistent<Function<'static>>>,
+    on_end: Option<Global<Function>>,
+}
+
+#[derive(Default)]
+struct DragRoots {
+    internal: RefCell<Option<InternalDrag>>,
+    outbound: RefCell<Option<OutboundDrag>>,
+}
+
+impl DragRoots {
+    fn clear(&self) {
+        self.internal.borrow_mut().take();
+        self.outbound.borrow_mut().take();
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct DndState {
     next_id: Cell<u64>,
-    internal: RefCell<Option<InternalDrag>>,
+    roots: Rc<DragRoots>,
     external: RefCell<Option<ExternalDrag>>,
-    outbound: RefCell<Option<OutboundDrag>>,
 }
 
 impl DndState {
     pub(crate) fn new() -> Self {
         Self {
             next_id: Cell::new(1),
-            internal: RefCell::new(None),
-            external: RefCell::new(None),
-            outbound: RefCell::new(None),
+            ..Self::default()
         }
     }
 
@@ -128,23 +139,18 @@ impl DndState {
 
     /// Number of active drag operations owned by JS (used for teardown leak detection).
     pub(crate) fn active_count(&self) -> usize {
-        usize::from(self.internal.borrow().is_some()) + usize::from(self.outbound.borrow().is_some())
+        usize::from(self.roots.internal.borrow().is_some()) + usize::from(self.roots.outbound.borrow().is_some())
     }
 
     pub(crate) fn has_active_internal(&self) -> bool {
-        self.internal.borrow().is_some()
+        self.roots.internal.borrow().is_some()
     }
 
-    /// Releases all persistent JS roots before dropping the QuickJS runtime.
+    /// Releases all drag state, including JS roots, before dropping the isolate.
     pub(crate) fn clear(&self) {
-        self.internal.borrow_mut().take();
+        self.roots.clear();
         self.external.borrow_mut().take();
-        self.outbound.borrow_mut().take();
     }
-}
-
-fn data_prop<T>(value: T) -> Property<T> {
-    Property::from(value).writable().enumerable().configurable()
 }
 
 /// Derives safe MIME type strings from dropped paths without exposing raw paths or filenames.
@@ -187,12 +193,66 @@ fn mime_for_path(path: &Path) -> &'static str {
     }
 }
 
-fn types_to_js<'js>(ctx: &Ctx<'js>, types: &[String]) -> rquickjs::Result<Array<'js>> {
-    let arr = Array::new(ctx.clone())?;
-    for (idx, item) in types.iter().enumerate() {
-        arr.set(idx, item.as_str())?;
+fn types_to_js<'s>(s: &mut PinScope<'s, '_>, types: &[String]) -> JsResult<Local<'s, Array>> {
+    let elements = types.iter().map(|item| alloc_string(s, item).map(Into::into))
+        .collect::<JsResult<Vec<Local<'s, Value>>>>()?;
+    Ok(Array::new_with_elements(s, &elements))
+}
+
+fn string_prop<'s>(s: &mut PinScope<'s, '_>, obj: Local<'s, Object>, key: &str, text: &str) -> JsResult<()> {
+    let value = alloc_string(s, text)?;
+    set_prop(s, obj, key, value.into())
+}
+
+fn number_prop<'s>(s: &mut PinScope<'s, '_>, obj: Local<'s, Object>, key: &str, value: f64) -> JsResult<()> {
+    let value = v8::Number::new(s, value);
+    set_prop(s, obj, key, value.into())
+}
+
+fn call_on_end<'s>(
+    s: &mut PinScope<'s, '_>,
+    callback: Global<Function>,
+    result_key: &str,
+    result: bool,
+    effect: DragEffect,
+    reason: &str,
+) -> JsResult<()> {
+    let local = Local::new(s, &callback);
+    drop(callback);
+    let res = Object::new(s);
+    let value = v8::Boolean::new(s, result);
+    set_prop(s, res, result_key, value.into())?;
+    string_prop(s, res, "effect", effect.as_str())?;
+    string_prop(s, res, "reason", reason)?;
+    let receiver = v8::undefined(s).into();
+    local.call(s, receiver, &[res.into()]).ok_or(PendingException)?;
+    Ok(())
+}
+
+fn throw_drag_error<T>(s: &mut PinScope<'_, '_>, code: &str, message: &str) -> JsResult<T> {
+    let err = service_error(s, code, message)?;
+    s.throw_exception(err.into());
+    Err(PendingException)
+}
+
+fn array<'s>(s: &mut PinScope<'s, '_>, value: Local<'s, Value>, message: &str) -> JsResult<Local<'s, Array>> {
+    Local::<Array>::try_from(value).map_err(|_| throw_type_error(s, message))
+}
+
+fn drag_end_callback<'s>(s: &mut PinScope<'s, '_>, options: Local<'s, Object>) -> JsResult<Option<Local<'s, Function>>> {
+    let value = get_prop(s, options, "onEnd")?;
+    if value.is_null_or_undefined() {
+        return Ok(None);
     }
-    Ok(arr)
+    Local::<Function>::try_from(value).map(Some)
+        .map_err(|_| throw_type_error(s, "drag onEnd must be a function"))
+}
+
+#[derive(Clone, Copy)]
+enum DragKind {
+    Internal,
+    Outbound,
+    System,
 }
 
 #[derive(Clone, Copy)]
@@ -218,8 +278,37 @@ impl BoxGeometry {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_drag_event<'js>(
-    ctx: &Ctx<'js>,
+fn drag_event_fields<'s>(
+    s: &mut PinScope<'s, '_>,
+    drag_id: u64,
+    source: &'static str,
+    types: &[String],
+    effect: Option<DragEffect>,
+    file_count: usize,
+    position: Point<CssPx, Css>,
+    geom: BoxGeometry,
+) -> JsResult<Local<'s, Object>> {
+    let ev = Object::new(s);
+    number_prop(s, ev, "dragId", drag_id as f64)?;
+    string_prop(s, ev, "source", source)?;
+    let types = types_to_js(s, types)?;
+    set_prop(s, ev, "types", types.into())?;
+    if let Some(effect) = effect {
+        string_prop(s, ev, "effect", effect.as_str())?;
+    }
+    number_prop(s, ev, "fileCount", file_count as f64)?;
+    number_prop(s, ev, "clientX", f64::from(position.x.0))?;
+    number_prop(s, ev, "clientY", f64::from(position.y.0))?;
+    number_prop(s, ev, "localX", f64::from(position.x.0 - geom.x))?;
+    number_prop(s, ev, "localY", f64::from(position.y.0 - geom.y))?;
+    number_prop(s, ev, "targetWidth", f64::from(geom.width))?;
+    number_prop(s, ev, "targetHeight", f64::from(geom.height))?;
+    Ok(ev)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_drag_event<'s>(
+    s: &mut PinScope<'s, '_>,
     drag_id: u64,
     source: &'static str,
     types: &[String],
@@ -229,133 +318,116 @@ fn build_drag_event<'js>(
     default_effect: DragEffect,
     accepted: Rc<Cell<Option<DragEffect>>>,
     stopped: Rc<Cell<bool>>,
-) -> rquickjs::Result<Object<'js>> {
-    let ev = Object::new(ctx.clone())?;
-    ev.prop("dragId", data_prop(drag_id as f64))?;
-    ev.prop("source", data_prop(source))?;
-    ev.prop("types", data_prop(types_to_js(ctx, types)?))?;
-    ev.prop("fileCount", data_prop(file_count as f64))?;
-    ev.prop("clientX", data_prop(f64::from(position.x.0)))?;
-    ev.prop("clientY", data_prop(f64::from(position.y.0)))?;
-    ev.prop("localX", data_prop(f64::from(position.x.0 - geom.x)))?;
-    ev.prop("localY", data_prop(f64::from(position.y.0 - geom.y)))?;
-    ev.prop("targetWidth", data_prop(f64::from(geom.width)))?;
-    ev.prop("targetHeight", data_prop(f64::from(geom.height)))?;
-    let acc_cell = accepted;
-    ev.prop(
-        "accept",
-        data_prop(Func::from(move |effect: Opt<String>| {
-            acc_cell.set(Some(DragEffect::parse(effect.0.as_deref(), default_effect)));
-        })),
-    )?;
-    let stop_cell = stopped;
-    ev.prop(
-        "stopPropagation",
-        data_prop(Func::from(move || {
-            stop_cell.set(true);
-        })),
-    )?;
+) -> JsResult<Local<'s, Object>> {
+    let ev = drag_event_fields(s, drag_id, source, types, None, file_count, position, geom)?;
+    let accept = new_closure(s, move |s, args, _| {
+        let effect = if args.length() == 0 {
+            default_effect
+        } else if let Ok(value) = Local::<v8::String>::try_from(args.get(0)) {
+            DragEffect::parse(Some(&value.to_rust_string_lossy(s)), default_effect)
+        } else {
+            throw_type_error(s, "drag effect must be a string");
+            return;
+        };
+        accepted.set(Some(effect));
+    })?;
+    set_method(s, ev, "accept", accept)?;
+    let stop = new_closure(s, move |_, _, _| stopped.set(true))?;
+    set_method(s, ev, "stopPropagation", stop)?;
     Ok(ev)
 }
 
 impl Session {
-    /// Installs `globalThis.__zguiDnd` for internal hit-tested drag initiation.
-    pub(crate) fn install_dnd<'js>(self: &Rc<Self>, ctx: &Ctx<'js>) -> rquickjs::Result<()> {
-        let dnd_obj = Object::new(ctx.clone())?;
-        let weak = Rc::downgrade(self);
-        dnd_obj.prop(
-            "startInternalDrag",
-            data_prop(Func::from(
-                move |ctx: Ctx<'js>,
-                      source_node: rquickjs::Class<'js, ui_bridge::NativeNode>,
-                      options: Object<'js>| {
-                    let session = weak
-                        .upgrade()
-                        .ok_or_else(|| Exception::throw_reference(&ctx, "session is disposed"))?;
-                    session.start_internal_drag(&ctx, source_node, options)
-                },
-            )),
-        )?;
-        let weak = Rc::downgrade(self);
-        dnd_obj.prop(
-            "startOutboundDrag",
-            data_prop(Func::from(
-                move |ctx: Ctx<'js>,
-                      source_node: rquickjs::Class<'js, ui_bridge::NativeNode>,
-                      options: Object<'js>| {
-                    let session = weak
-                        .upgrade()
-                        .ok_or_else(|| Exception::throw_reference(&ctx, "session is disposed"))?;
-                    session.start_outbound_drag(&ctx, source_node, options, false)
-                },
-            )),
-        )?;
-        let weak = Rc::downgrade(self);
-        dnd_obj.prop(
-            "startOutboundSystemDrag",
-            data_prop(Func::from(
-                move |ctx: Ctx<'js>,
-                      source_node: rquickjs::Class<'js, ui_bridge::NativeNode>,
-                      options: Object<'js>| {
-                    let session = weak
-                        .upgrade()
-                        .ok_or_else(|| Exception::throw_reference(&ctx, "session is disposed"))?;
-                    session.start_outbound_drag(&ctx, source_node, options, true)
-                },
-            )),
-        )?;
-        ctx.globals().set("__zguiDnd", dnd_obj)?;
-        Ok(())
+    /// Installs `globalThis.__zguiDnd` for internal and platform drag initiation.
+    pub(crate) fn install_dnd(self: &Rc<Self>, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+        let roots = Rc::downgrade(&self.dnd.roots);
+        register_teardown_hook(s, move || {
+            if let Some(roots) = roots.upgrade() {
+                roots.clear();
+            }
+        })?;
+        let dnd_obj = Object::new(s);
+        for (name, kind) in [
+            ("startInternalDrag", DragKind::Internal),
+            ("startOutboundDrag", DragKind::Outbound),
+            ("startOutboundSystemDrag", DragKind::System),
+        ] {
+            let weak = Rc::downgrade(self);
+            let start = new_closure(s, move |s, args, mut rv| {
+                let result = (|| {
+                    let node = ui_bridge::decode_native_node(s, args.get(0))?;
+                    let options = Local::<Object>::try_from(args.get(1))
+                        .map_err(|_| throw_type_error(s, "drag options must be an object"))?;
+                    let session = weak.upgrade()
+                        .ok_or_else(|| throw_reference_error(s, "session is disposed"))?;
+                    match kind {
+                        DragKind::Internal => session.start_internal_drag(s, &node, options),
+                        DragKind::Outbound => session.start_outbound_drag(s, &node, options, false),
+                        DragKind::System => session.start_outbound_drag(s, &node, options, true),
+                    }
+                })();
+                if let Ok(handle) = result {
+                    rv.set(handle.into());
+                }
+            })?;
+            set_method(s, dnd_obj, name, start)?;
+        }
+        let global = s.get_current_context().global(s);
+        set_prop(s, global, "__zguiDnd", dnd_obj.into())
     }
 
     /// Cancels any active platform outbound drag during forced session retirement.
     pub(crate) fn cancel_outbound_drag_on_platform(&self) {
-        if let Some(drag) = self.dnd.outbound.borrow_mut().take()
+        if let Some(drag) = self.dnd.roots.outbound.borrow_mut().take()
             && let Some(surface) = self.platform_surface(drag.surface)
         {
             surface.cancel_outbound_drag();
         }
     }
 
-    fn start_outbound_drag<'js>(
-        self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        source_node: rquickjs::Class<'js, ui_bridge::NativeNode>,
-        options: Object<'js>,
-        system_paths: bool,
-    ) -> rquickjs::Result<Object<'js>> {
+    fn require_drag_start(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
         if self.shutdown_started.get() {
-            return Err(Exception::throw_type(ctx, "drag cannot start during session shutdown"));
+            return Err(throw_type_error(s, "drag cannot start during session shutdown"));
         }
-        if self.dnd.internal.borrow().is_some() || self.dnd.outbound.borrow().is_some() {
-            let err = crate::work::service_error(
-                ctx,
-                "E_DRAG_ACTIVE",
-                "another drag operation is already active",
-            )?;
-            return Err(ctx.throw(err.into_value()));
+        if self.dnd.active_count() != 0 {
+            return throw_drag_error(s, "E_DRAG_ACTIVE", "another drag operation is already active");
         }
-        let (surface_id, native_node) = self.resolve_node_and_surface(ctx, &source_node)?;
-        if self
-            .bridge_for_surface(surface_id)
+        Ok(())
+    }
+
+    fn start_outbound_drag<'s>(
+        self: &Rc<Self>,
+        s: &mut PinScope<'s, '_>,
+        source_node: &ui_bridge::NativeNode,
+        options: Local<'s, Object>,
+        system_paths: bool,
+    ) -> JsResult<Local<'s, Object>> {
+        self.require_drag_start(s)?;
+        let (surface_id, native_node) = self.resolve_node_and_surface(s, source_node)?;
+        if self.bridge_for_surface(surface_id)
             .is_some_and(|bridge| bridge.is_native_node_effectively_inert(native_node))
         {
-            return Err(Exception::throw_type(
-                ctx,
-                "cannot start outbound drag from an inert node",
-            ));
+            return Err(throw_type_error(s, "cannot start outbound drag from an inert node"));
         }
-        let allowed_actions = if let Some(effects) = options.get::<_, Option<Array>>("allowedEffects")? {
-            let len: u32 = effects.as_object().get("length")?;
+        let effects = get_prop(s, options, "allowedEffects")?;
+        let allowed_actions = if effects.is_null_or_undefined() {
+            DragActions::Copy
+        } else {
+            let effects = array(s, effects, "allowedEffects must be an array")?;
+            let len = effects.length();
             if !(1..=2).contains(&len) {
-                return Err(Exception::throw_range(ctx, "allowedEffects must contain 1 or 2 entries"));
+                return Err(throw_range_error(s, "allowedEffects must contain 1 or 2 entries"));
             }
             let (mut copy, mut move_) = (false, false);
-            for index in 0..len as usize {
-                match effects.get::<String>(index)?.as_str() {
+            for index in 0..len {
+                let value = effects.get_index(s, index).ok_or(PendingException)?;
+                let value = Local::<v8::String>::try_from(value).map_err(|_| {
+                    throw_type_error(s, "allowedEffects must contain only copy or move")
+                })?;
+                match value.to_rust_string_lossy(s).as_str() {
                     "copy" => copy = true,
                     "move" => move_ = true,
-                    _ => return Err(Exception::throw_type(ctx, "allowedEffects must contain only copy or move")),
+                    _ => return Err(throw_type_error(s, "allowedEffects must contain only copy or move")),
                 }
             }
             match (copy, move_) {
@@ -364,8 +436,6 @@ impl Session {
                 (true, true) => DragActions::CopyMove,
                 (false, false) => unreachable!("validated a nonempty action set"),
             }
-        } else {
-            DragActions::Copy
         };
         let items = if system_paths {
             let mode = if allowed_actions.contains(DragAction::Move) {
@@ -373,212 +443,138 @@ impl Session {
             } else {
                 host_services::fs::FileMode::Read
             };
-            let uris = self.work.system_drag_uris(ctx, options.get("entries")?, mode)?;
+            let value = get_prop(s, options, "entries")?;
+            let entries = array(s, value, "outbound system drag entries must be an array")?;
+            let uris = self.work.system_drag_uris(s, entries, mode)?;
             vec![("text/uri-list".into(), uris)]
         } else {
-        let items_arr: Array = options.get("items")?;
-        let len: u32 = items_arr.as_object().get("length")?;
-        let len = len as usize;
-        if !(1..=MAX_OUTBOUND_DRAG_ITEMS).contains(&len) {
-            return Err(Exception::throw_range(
-                ctx,
-                "outbound drag items must contain between 1 and 16 MIME entries",
-            ));
-        }
-        let mut items = Vec::with_capacity(len);
-        let mut total_bytes = 0usize;
-        for index in 0..len {
-            let entry: Object = items_arr.get(index)?;
-            let mime: String = entry.get("mime")?;
-            if mime.trim().is_empty() || mime.chars().any(char::is_control) {
-                return Err(Exception::throw_type(ctx, "outbound drag MIME type must be non-empty without control characters"));
-            }
-            let data_val: Value = entry.get("data")?;
-            let bytes = if let Some(s) = data_val.as_string() {
-                s.to_string()?.into_bytes()
-            } else if let Ok(ta) = TypedArray::<u8>::from_value(data_val) {
-                let raw = ta
-                    .as_raw()
-                    .ok_or_else(|| Exception::throw_type(ctx, "outbound drag Uint8Array is detached"))?;
-                // SAFETY: `ta` keeps the JS backing buffer alive during this copy.
-                unsafe { raw.as_ref().to_vec() }
-            } else {
-                return Err(Exception::throw_type(ctx, "outbound drag item.data must be a string or Uint8Array"));
-            };
-            total_bytes = total_bytes.saturating_add(bytes.len());
-            if total_bytes > MAX_OUTBOUND_DRAG_BYTES {
-                let err = crate::work::service_error(
-                    ctx,
-                    "E_LIMIT",
-                    "outbound drag payload exceeds 4 MiB limit",
-                )?;
-                return Err(ctx.throw(err.into_value()));
-            }
-            items.push((mime, bytes));
-        }
-            items
+            let value = get_prop(s, options, "items")?;
+            let items_arr = array(s, value, "outbound drag items must be an array")?;
+            read_outbound_items(s, items_arr)?
         };
-        let on_end: Option<Function> = options.get("onEnd")?;
+        let on_end = drag_end_callback(s, options)?;
+        // Option getters can synchronously start another drag.
+        self.require_drag_start(s)?;
         let Some(native_surface) = self.platform_surface(surface_id) else {
-            let err = crate::work::service_error(
-                ctx,
-                "E_DRAG_NO_LIVE_PRESS",
-                "originating platform surface is unavailable for outbound drag",
-            )?;
-            return Err(ctx.throw(err.into_value()));
+            return throw_drag_error(s, "E_DRAG_NO_LIVE_PRESS",
+                "originating platform surface is unavailable for outbound drag");
         };
+        let handle = self.drag_handle(s, self.dnd.next_id.get(), DragKind::Outbound)?;
         if native_surface
             .begin_outbound_drag(OutboundDragPayload::new(items).with_allowed_actions(allowed_actions))
             .is_err()
         {
-            let err = crate::work::service_error(
-                ctx,
-                "E_DRAG_NO_LIVE_PRESS",
-                "outbound drag requires an active live press on the originating surface",
-            )?;
-            return Err(ctx.throw(err.into_value()));
+            return throw_drag_error(s, "E_DRAG_NO_LIVE_PRESS",
+                "outbound drag requires an active live press on the originating surface");
         }
-
         let drag_id = self.dnd.alloc_id();
         let _ = self.bridges.take_active_gesture_grant();
-        *self.dnd.outbound.borrow_mut() = Some(OutboundDrag {
+        let on_end = on_end.map(|f| Global::new(s, f));
+        *self.dnd.roots.outbound.borrow_mut() = Some(OutboundDrag {
             id: drag_id,
             surface: surface_id,
             source_node: native_node,
-            on_end: on_end.map(|f| Persistent::save(ctx, f)),
+            on_end,
         });
-
-        let handle = Object::new(ctx.clone())?;
-        handle.prop("id", data_prop(drag_id as f64))?;
-        let weak = Rc::downgrade(self);
-        handle.prop(
-            "cancel",
-            data_prop(Func::from(move |ctx: Ctx<'js>| {
-                if let Some(session) = weak.upgrade() {
-                    session.cancel_outbound_drag_in_ctx(&ctx, Some(drag_id), "cancel")?;
-                }
-                Ok::<(), rquickjs::Error>(())
-            })),
-        )?;
         Ok(handle)
     }
 
-    fn cancel_outbound_drag_in_ctx<'js>(
+    fn cancel_outbound_drag_in_ctx(
         &self,
-        ctx: &Ctx<'js>,
+        s: &mut PinScope<'_, '_>,
         expected_id: Option<u64>,
         reason: &'static str,
-    ) -> rquickjs::Result<()> {
-        let should_take = self
-            .dnd
-            .outbound
-            .borrow()
-            .as_ref()
-            .is_some_and(|drag| expected_id.is_none_or(|id| drag.id == id));
-        if !should_take {
-            return Ok(());
-        }
-        let Some(drag) = self.dnd.outbound.borrow_mut().take() else {
+    ) -> JsResult<()> {
+        let Some(drag) = self.dnd.roots.outbound.borrow_mut()
+            .take_if(|drag| expected_id.is_none_or(|id| drag.id == id))
+        else {
             return Ok(());
         };
         if let Some(surface) = self.platform_surface(drag.surface) {
             surface.cancel_outbound_drag();
         }
         if let Some(on_end) = drag.on_end {
-            let res = Object::new(ctx.clone())?;
-            res.prop("accepted", data_prop(false))?;
-            res.prop("effect", data_prop("none"))?;
-            res.prop("reason", data_prop(reason))?;
-            on_end.restore(ctx)?.call::<_, ()>((res,))?;
+            call_on_end(s, on_end, "accepted", false, DragEffect::None, reason)?;
         }
         Ok(())
     }
 
-    fn start_internal_drag<'js>(
+    fn start_internal_drag<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
-        source_node: rquickjs::Class<'js, ui_bridge::NativeNode>,
-        options: Object<'js>,
-    ) -> rquickjs::Result<Object<'js>> {
-        if self.shutdown_started.get() {
-            return Err(Exception::throw_type(ctx, "drag cannot start during session shutdown"));
-        }
-        if self.dnd.internal.borrow().is_some() || self.dnd.outbound.borrow().is_some() {
-            let err = crate::work::service_error(
-                ctx,
-                "E_DRAG_ACTIVE",
-                "another drag operation is already active",
-            )?;
-            return Err(ctx.throw(err.into_value()));
-        }
-        let (surface, native_node) = self.resolve_node_and_surface(ctx, &source_node)?;
-        if self
-            .bridge_for_surface(surface)
+        s: &mut PinScope<'s, '_>,
+        source_node: &ui_bridge::NativeNode,
+        options: Local<'s, Object>,
+    ) -> JsResult<Local<'s, Object>> {
+        self.require_drag_start(s)?;
+        let (surface, native_node) = self.resolve_node_and_surface(s, source_node)?;
+        if self.bridge_for_surface(surface)
             .is_some_and(|bridge| bridge.is_native_node_effectively_inert(native_node))
         {
-            return Err(Exception::throw_type(
-                ctx,
-                "cannot start internal drag from an inert node",
-            ));
+            return Err(throw_type_error(s, "cannot start internal drag from an inert node"));
         }
-        let types_arr: Array = options.get("types")?;
-        let mut types = Vec::with_capacity(types_arr.len());
-        for item in types_arr.iter::<String>() {
-            types.push(item?);
+        let value = get_prop(s, options, "types")?;
+        let types_arr = array(s, value, "drag types must be an array")?;
+        let len = types_arr.length();
+        let mut types = Vec::new();
+        for index in 0..len {
+            let value = types_arr.get_index(s, index).ok_or(PendingException)?;
+            let value = Local::<v8::String>::try_from(value)
+                .map_err(|_| throw_type_error(s, "drag types must contain strings"))?;
+            types.push(value.to_rust_string_lossy(s));
         }
-        let payload_val: Value = options.get("payload")?;
-        let on_end: Option<Function> = options.get("onEnd")?;
+        let payload = get_prop(s, options, "payload")?;
+        let on_end = drag_end_callback(s, options)?;
+        self.require_drag_start(s)?;
         let drag_id = self.dnd.alloc_id();
+        let handle = self.drag_handle(s, drag_id, DragKind::Internal)?;
         let _ = self.bridges.take_active_gesture_grant();
-        *self.dnd.internal.borrow_mut() = Some(InternalDrag {
+        let payload = Global::new(s, payload);
+        let on_end = on_end.map(|f| Global::new(s, f));
+        *self.dnd.roots.internal.borrow_mut() = Some(InternalDrag {
             id: drag_id,
             surface,
             source_node: native_node,
             types,
-            payload: Persistent::save(ctx, payload_val),
-            on_end: on_end.map(|f| Persistent::save(ctx, f)),
+            payload,
+            on_end,
             hovered: Vec::new(),
             accepted: None,
         });
-
-        let handle = Object::new(ctx.clone())?;
-        handle.prop("id", data_prop(drag_id as f64))?;
-        let weak = Rc::downgrade(self);
-        handle.prop(
-            "cancel",
-            data_prop(Func::from(move |ctx: Ctx<'js>| {
-                if let Some(session) = weak.upgrade() {
-                    session.cancel_internal_drag_in_ctx(&ctx, Some(drag_id), "cancel")?;
-                }
-                Ok::<(), rquickjs::Error>(())
-            })),
-        )?;
         Ok(handle)
     }
 
-    fn cancel_internal_drag_in_ctx<'js>(
+    fn drag_handle<'s>(self: &Rc<Self>, s: &mut PinScope<'s, '_>, id: u64, kind: DragKind) -> JsResult<Local<'s, Object>> {
+        let handle = Object::new(s);
+        number_prop(s, handle, "id", id as f64)?;
+        let weak = Rc::downgrade(self);
+        let cancel = new_closure(s, move |s, _, _| {
+            if let Some(session) = weak.upgrade() {
+                let _ = match kind {
+                    DragKind::Internal => session.cancel_internal_drag_in_ctx(s, Some(id), "cancel"),
+                    DragKind::Outbound | DragKind::System => session.cancel_outbound_drag_in_ctx(s, Some(id), "cancel"),
+                };
+            }
+        })?;
+        set_method(s, handle, "cancel", cancel)?;
+        Ok(handle)
+    }
+
+    fn cancel_internal_drag_in_ctx(
         &self,
-        ctx: &Ctx<'js>,
+        s: &mut PinScope<'_, '_>,
         expected_id: Option<u64>,
         reason: &'static str,
-    ) -> rquickjs::Result<()> {
-        let should_take = self
-            .dnd
-            .internal
-            .borrow()
-            .as_ref()
-            .is_some_and(|drag| expected_id.is_none_or(|id| drag.id == id));
-        if !should_take {
-            return Ok(());
-        }
-        let Some(drag) = self.dnd.internal.borrow_mut().take() else {
+    ) -> JsResult<()> {
+        let Some(drag) = self.dnd.roots.internal.borrow_mut()
+            .take_if(|drag| expected_id.is_none_or(|id| drag.id == id))
+        else {
             return Ok(());
         };
         if let Some(bridge) = self.bridge_for_surface(drag.surface) {
             for node in drag.hovered {
-                if let Some(cb) = bridge.dnd_callback(node, DndEventKind::DragLeave) {
+                if let Some(cb) = bridge.dnd_callback(s, node, DndEventKind::DragLeave) {
                     let ev = build_drag_event(
-                        ctx,
+                        s,
                         drag.id,
                         "internal",
                         &drag.types,
@@ -589,16 +585,12 @@ impl Session {
                         Rc::new(Cell::new(None)),
                         Rc::new(Cell::new(false)),
                     )?;
-                    bridge.invoke_event_callback(ctx, cb, ev)?;
+                    bridge.invoke_event_callback(s, cb, ev)?;
                 }
             }
         }
         if let Some(on_end) = drag.on_end {
-            let res = Object::new(ctx.clone())?;
-            res.prop("dropped", data_prop(false))?;
-            res.prop("effect", data_prop("none"))?;
-            res.prop("reason", data_prop(reason))?;
-            on_end.restore(ctx)?.call::<_, ()>((res,))?;
+            call_on_end(s, on_end, "dropped", false, DragEffect::None, reason)?;
         }
         Ok(())
     }
@@ -610,7 +602,7 @@ impl Session {
         }
         let matches = self
             .dnd
-            .internal
+            .roots.internal
             .borrow()
             .as_ref()
             .is_some_and(|d| surface_filter.is_none_or(|s| d.surface == s));
@@ -625,7 +617,7 @@ impl Session {
         };
         self.bridges
             .run(engine.turn(), |js| {
-                js.with_context(|ctx| self.cancel_internal_drag_in_ctx(&ctx, None, reason))
+                js.with_context(|s| self.cancel_internal_drag_in_ctx(s, None, reason))
             })
             .map_err(|error| self.diagnostic(error).into())
     }
@@ -637,7 +629,7 @@ impl Session {
             return Ok(());
         }
         let internal_cancel = {
-            let guard = self.dnd.internal.borrow();
+            let guard = self.dnd.roots.internal.borrow();
             guard.as_ref().and_then(|drag| {
                 let bridge = self.bridge_for_surface(drag.surface);
                 let attached = bridge
@@ -657,7 +649,7 @@ impl Session {
         }
 
         let outbound_cancel = {
-            let guard = self.dnd.outbound.borrow();
+            let guard = self.dnd.roots.outbound.borrow();
             guard.as_ref().and_then(|drag| {
                 let bridge = self.bridge_for_surface(drag.surface);
                 let attached = bridge
@@ -678,8 +670,8 @@ impl Session {
         {
             self.bridges
                 .run(engine.turn(), |js| {
-                    js.with_context(|ctx| {
-                        self.cancel_outbound_drag_in_ctx(&ctx, Some(drag_id), reason)
+                    js.with_context(|s| {
+                        self.cancel_outbound_drag_in_ctx(s, Some(drag_id), reason)
                     })
                 })
                 .map_err(|error| self.diagnostic(error))?;
@@ -720,12 +712,12 @@ impl Session {
             {
                 self.bridges
                     .run(engine.turn(), |js| {
-                        js.with_context(|ctx| {
+                        js.with_context(|s| {
                             for node in inert_nodes {
-                                if let Some(cb) = bridge.dnd_callback(node, DndEventKind::DragLeave)
+                                if let Some(cb) = bridge.dnd_callback(s, node, DndEventKind::DragLeave)
                                 {
                                     let ev = build_drag_event(
-                                        &ctx,
+                                        s,
                                         drag_id,
                                         "external",
                                         &types,
@@ -736,7 +728,7 @@ impl Session {
                                         Rc::new(Cell::new(None)),
                                         Rc::new(Cell::new(false)),
                                     )?;
-                                    bridge.invoke_event_callback(&ctx, cb, ev)?;
+                                    bridge.invoke_event_callback(s, cb, ev)?;
                                 }
                             }
                             Ok(())
@@ -761,7 +753,7 @@ impl Session {
         }
         let has_outbound = self
             .dnd
-            .outbound
+            .roots.outbound
             .borrow()
             .as_ref()
             .is_some_and(|d| d.surface == surface);
@@ -771,7 +763,7 @@ impl Session {
         {
             self.bridges
                 .run(engine.turn(), |js| {
-                    js.with_context(|ctx| self.cancel_outbound_drag_in_ctx(&ctx, None, "surface-lost"))
+                    js.with_context(|s| self.cancel_outbound_drag_in_ctx(s, None, "surface-lost"))
                 })
                 .map_err(|error| self.diagnostic(error))?;
         }
@@ -803,7 +795,7 @@ impl Session {
             return Ok(());
         }
         let (drag_surface, source_node) = {
-            let guard = self.dnd.internal.borrow();
+            let guard = self.dnd.roots.internal.borrow();
             let Some(drag) = guard.as_ref() else {
                 return Ok(());
             };
@@ -841,16 +833,16 @@ impl Session {
         };
         self.bridges
             .run(engine.turn(), |js| {
-                js.with_context(|ctx| {
+                js.with_context(|s| {
                     let (drag_id, types, prev_hovered) = {
-                        let guard = self.dnd.internal.borrow();
+                        let guard = self.dnd.roots.internal.borrow();
                         let Some(drag) = guard.as_ref() else {
                             return Ok(());
                         };
                         (drag.id, drag.types.clone(), drag.hovered.clone())
                     };
                     let accepted = self.dispatch_hover_and_over(
-                        &ctx,
+                        s,
                         &bridge,
                         Some(window),
                         drag_id,
@@ -864,7 +856,7 @@ impl Session {
                         None,
                     )?;
                     if action == PointerAction::Moved {
-                        if let Some(drag) = self.dnd.internal.borrow_mut().as_mut()
+                        if let Some(drag) = self.dnd.roots.internal.borrow_mut().as_mut()
                             && drag.id == drag_id
                         {
                             drag.hovered = chain;
@@ -872,14 +864,14 @@ impl Session {
                         }
                         return Ok(());
                     }
-                    // PointerAction::Released -> commit drop or cancel.
-                    let Some(drag) = self.dnd.internal.borrow_mut().take() else {
+                    // Hover callbacks can cancel and replace this drag before release is committed.
+                    let Some(drag) = self.dnd.roots.internal.borrow_mut().take_if(|drag| drag.id == drag_id) else {
                         return Ok(());
                     };
                     if let Some((target_node, effect)) = accepted {
-                        let drop_payload = drag.payload.restore(&ctx)?;
+                        let drop_payload = Local::new(s, &drag.payload);
                         let dropped = self.dispatch_drop(
-                            &ctx,
+                            s,
                             &bridge,
                             Some(window),
                             drag.id,
@@ -893,17 +885,14 @@ impl Session {
                             None,
                         )?;
                         if let Some(on_end) = drag.on_end {
-                            let res = Object::new(ctx.clone())?;
-                            res.prop("dropped", data_prop(dropped))?;
-                            res.prop("effect", data_prop(if dropped { effect.as_str() } else { "none" }))?;
-                            res.prop("reason", data_prop(if dropped { "drop" } else { "cancel" }))?;
-                            on_end.restore(&ctx)?.call::<_, ()>((res,))?;
+                            let effect = if dropped { effect } else { DragEffect::None };
+                            call_on_end(s, on_end, "dropped", dropped, effect, if dropped { "drop" } else { "cancel" })?;
                         }
                     } else {
                         for node in chain {
-                            if let Some(cb) = bridge.dnd_callback(node, DndEventKind::DragLeave) {
+                            if let Some(cb) = bridge.dnd_callback(s, node, DndEventKind::DragLeave) {
                                 let ev = build_drag_event(
-                                    &ctx,
+                                    s,
                                     drag.id,
                                     "internal",
                                     &drag.types,
@@ -914,15 +903,11 @@ impl Session {
                                     Rc::new(Cell::new(None)),
                                     Rc::new(Cell::new(false)),
                                 )?;
-                                bridge.invoke_event_callback(&ctx, cb, ev)?;
+                                bridge.invoke_event_callback(s, cb, ev)?;
                             }
                         }
                         if let Some(on_end) = drag.on_end {
-                            let res = Object::new(ctx.clone())?;
-                            res.prop("dropped", data_prop(false))?;
-                            res.prop("effect", data_prop("none"))?;
-                            res.prop("reason", data_prop("cancel"))?;
-                            on_end.restore(&ctx)?.call::<_, ()>((res,))?;
+                            call_on_end(s, on_end, "dropped", false, DragEffect::None, "cancel")?;
                         }
                     }
                     Ok(())
@@ -957,7 +942,7 @@ impl Session {
         let mut reply = None;
         self.bridges
             .run(engine.turn(), |js| {
-                js.with_context(|ctx| match event {
+                js.with_context(|s| match event {
                     DragEvent::Entered { position, .. } | DragEvent::Moved { position } => {
                         let mut drag = if let DragEvent::Entered { paths, .. } = event {
                             ExternalDrag {
@@ -977,7 +962,7 @@ impl Session {
                         };
                         let chain = window.chain_at_css(*position);
                         drag.accepted = self.dispatch_hover_and_over(
-                            &ctx,
+                            s,
                             &bridge,
                             Some(window),
                             drag.id,
@@ -1001,9 +986,9 @@ impl Session {
                             return Ok(());
                         };
                         for node in ext.hovered {
-                            if let Some(cb) = bridge.dnd_callback(node, DndEventKind::DragLeave) {
+                            if let Some(cb) = bridge.dnd_callback(s, node, DndEventKind::DragLeave) {
                                 let ev = build_drag_event(
-                                    &ctx,
+                                    s,
                                     ext.id,
                                     "external",
                                     &ext.types,
@@ -1014,7 +999,7 @@ impl Session {
                                     Rc::new(Cell::new(None)),
                                     Rc::new(Cell::new(false)),
                                 )?;
-                                bridge.invoke_event_callback(&ctx, cb, ev)?;
+                                bridge.invoke_event_callback(s, cb, ev)?;
                             }
                         }
                         Ok(())
@@ -1031,7 +1016,7 @@ impl Session {
                             let id = self.dnd.alloc_id();
                             let types = infer_external_mime_types(&self.work, paths);
                             let accepted = self.dispatch_hover_and_over(
-                                &ctx, &bridge, Some(window), id, "external", &types, paths.len(),
+                                s, &bridge, Some(window), id, "external", &types, paths.len(),
                                 *position, DragEffect::Copy, &[], &chain, Some(&mut Vec::new()),
                             )?;
                             (id, types, chain.clone(), accepted)
@@ -1040,20 +1025,20 @@ impl Session {
                             && let Some((target, effect)) = accepted
                             && DragAction::from(effect) == action
                             && let Some(index) = chain.iter().position(|&node| node == target)
-                            && chain[..=index].iter().any(|&node| bridge.dnd_callback(node, DndEventKind::Drop).is_some())
-                            && let Some(entries) = self.work.mint_dropped_handles(&ctx, paths, action)?
+                            && chain[..=index].iter().any(|&node| bridge.dnd_callback(s, node, DndEventKind::Drop).is_some())
+                            && let Some(entries) = self.work.mint_dropped_handles(s, paths, action)?
                         {
                             if self.dispatch_drop(
-                                &ctx, &bridge, Some(window), drag_id, "external", &types, *position,
+                                s, &bridge, Some(window), drag_id, "external", &types, *position,
                                 effect, target, &chain, None, Some(entries),
                             )? {
                                 reply = Some(action);
                             }
                         } else {
                             for node in hovered {
-                                if let Some(cb) = bridge.dnd_callback(node, DndEventKind::DragLeave) {
+                                if let Some(cb) = bridge.dnd_callback(s, node, DndEventKind::DragLeave) {
                                     let ev = build_drag_event(
-                                        &ctx,
+                                        s,
                                         drag_id,
                                         "external",
                                         &types,
@@ -1064,23 +1049,19 @@ impl Session {
                                         Rc::new(Cell::new(None)),
                                         Rc::new(Cell::new(false)),
                                     )?;
-                                    bridge.invoke_event_callback(&ctx, cb, ev)?;
+                                    bridge.invoke_event_callback(s, cb, ev)?;
                                 }
                             }
                         }
                         Ok(())
                     }
                     DragEvent::OutboundFinished { action } => {
-                        let Some(drag) = self.dnd.outbound.borrow_mut().take_if(|drag| drag.surface == surface) else {
+                        let Some(drag) = self.dnd.roots.outbound.borrow_mut().take_if(|drag| drag.surface == surface) else {
                             return Ok(());
                         };
                         let accepted = *action != DragAction::None;
                         if let Some(on_end) = drag.on_end {
-                            let res = Object::new(ctx.clone())?;
-                            res.prop("accepted", data_prop(accepted))?;
-                            res.prop("effect", data_prop(DragEffect::from(*action).as_str()))?;
-                            res.prop("reason", data_prop(if accepted { "finished" } else { "cancel" }))?;
-                            on_end.restore(&ctx)?.call::<_, ()>((res,))?;
+                            call_on_end(s, on_end, "accepted", accepted, (*action).into(), if accepted { "finished" } else { "cancel" })?;
                         }
                         Ok(())
                     }
@@ -1095,9 +1076,9 @@ impl Session {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_hover_and_over<'js>(
+    fn dispatch_hover_and_over(
         &self,
-        ctx: &Ctx<'js>,
+        s: &mut PinScope<'_, '_>,
         bridge: &Rc<ui_bridge::UiBridge>,
         window: Option<&Window>,
         drag_id: u64,
@@ -1109,14 +1090,14 @@ impl Session {
         prev_hovered: &[NodeId],
         chain: &[NodeId],
         mut enter_effects: Option<&mut Vec<(NodeId, DragEffect)>>,
-    ) -> rquickjs::Result<Option<(NodeId, DragEffect)>> {
+    ) -> JsResult<Option<(NodeId, DragEffect)>> {
         // 1. Fire onDragLeave on nodes no longer under the pointer.
         for &node in prev_hovered {
             if !chain.contains(&node)
-                && let Some(cb) = bridge.dnd_callback(node, DndEventKind::DragLeave)
+                && let Some(cb) = bridge.dnd_callback(s, node, DndEventKind::DragLeave)
             {
                 let ev = build_drag_event(
-                    ctx,
+                    s,
                     drag_id,
                     source,
                     types,
@@ -1127,7 +1108,7 @@ impl Session {
                     Rc::new(Cell::new(None)),
                     Rc::new(Cell::new(false)),
                 )?;
-                bridge.invoke_event_callback(ctx, cb, ev)?;
+                bridge.invoke_event_callback(s, cb, ev)?;
             }
         }
         if let Some(effects) = &mut enter_effects {
@@ -1136,11 +1117,11 @@ impl Session {
         // 2. Fire onDragEnter on newly entered nodes (root to leaf).
         for &node in chain {
             if !prev_hovered.contains(&node)
-                && let Some(cb) = bridge.dnd_callback(node, DndEventKind::DragEnter)
+                && let Some(cb) = bridge.dnd_callback(s, node, DndEventKind::DragEnter)
             {
                 let acc_cell = Rc::new(Cell::new(None));
                 let ev = build_drag_event(
-                    ctx,
+                    s,
                     drag_id,
                     source,
                     types,
@@ -1151,7 +1132,7 @@ impl Session {
                     acc_cell.clone(),
                     Rc::new(Cell::new(false)),
                 )?;
-                bridge.invoke_event_callback(ctx, cb, ev)?;
+                bridge.invoke_event_callback(s, cb, ev)?;
                 if let Some(effects) = &mut enter_effects
                     && let Some(effect) = acc_cell.get().filter(|effect| *effect != DragEffect::None)
                 {
@@ -1169,10 +1150,10 @@ impl Session {
             let mut effect = enter_effects.as_deref().and_then(|effects| {
                 effects.iter().find_map(|(entered, effect)| (*entered == node).then_some(*effect))
             });
-            if let Some(cb) = bridge.dnd_callback(node, DndEventKind::DragOver) {
+            if let Some(cb) = bridge.dnd_callback(s, node, DndEventKind::DragOver) {
                 let acc_cell = Rc::new(Cell::new(None));
                 let ev = build_drag_event(
-                    ctx,
+                    s,
                     drag_id,
                     source,
                     types,
@@ -1183,7 +1164,7 @@ impl Session {
                     acc_cell.clone(),
                     stopped.clone(),
                 )?;
-                bridge.invoke_event_callback(ctx, cb, ev)?;
+                bridge.invoke_event_callback(s, cb, ev)?;
                 effect = acc_cell.get().or(effect);
             }
             if accepted.is_none()
@@ -1196,9 +1177,9 @@ impl Session {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dispatch_drop<'js>(
+    fn dispatch_drop<'s>(
         &self,
-        ctx: &Ctx<'js>,
+        s: &mut PinScope<'s, '_>,
         bridge: &Rc<ui_bridge::UiBridge>,
         window: Option<&Window>,
         drag_id: u64,
@@ -1208,9 +1189,9 @@ impl Session {
         effect: DragEffect,
         target_node: NodeId,
         chain: &[NodeId],
-        payload: Option<Value<'js>>,
-        entries: Option<DroppedEntries<'js>>,
-    ) -> rquickjs::Result<bool> {
+        payload: Option<Local<'s, Value>>,
+        entries: Option<DroppedEntries<'s>>,
+    ) -> JsResult<bool> {
         let stopped = Rc::new(Cell::new(false));
         let cancelled = Rc::new(Cell::new(false));
         // Bubble from the accepting target up through its ancestors in `chain`.
@@ -1219,52 +1200,138 @@ impl Session {
             Some(idx) => &chain[..=idx],
             None => chain,
         };
-        let files_len = entries.as_ref().map_or(0, |entries| entries.files.len());
+        let files_len = entries.as_ref().map_or(0, |entries| entries.files.length() as usize);
         for &node in slice.iter().rev() {
             if stopped.get() {
                 break;
             }
-            if let Some(cb) = bridge.dnd_callback(node, DndEventKind::Drop) {
+            if let Some(cb) = bridge.dnd_callback(s, node, DndEventKind::Drop) {
                 let geom = BoxGeometry::from_window(window, node);
-                let ev = Object::new(ctx.clone())?;
-                ev.prop("dragId", data_prop(drag_id as f64))?;
-                ev.prop("source", data_prop(source))?;
-                ev.prop("types", data_prop(types_to_js(ctx, types)?))?;
-                ev.prop("effect", data_prop(effect.as_str()))?;
-                ev.prop("fileCount", data_prop(files_len as f64))?;
-                ev.prop("clientX", data_prop(f64::from(position.x.0)))?;
-                ev.prop("clientY", data_prop(f64::from(position.y.0)))?;
-                ev.prop("localX", data_prop(f64::from(position.x.0 - geom.x)))?;
-                ev.prop("localY", data_prop(f64::from(position.y.0 - geom.y)))?;
-                ev.prop("targetWidth", data_prop(f64::from(geom.width)))?;
-                ev.prop("targetHeight", data_prop(f64::from(geom.height)))?;
-                if let Some(p) = payload.clone() {
-                    ev.prop("payload", data_prop(p))?;
-                } else {
-                    ev.prop("payload", data_prop(Value::new_undefined(ctx.clone())))?;
-                }
+                let ev = drag_event_fields(s, drag_id, source, types, Some(effect), files_len, position, geom)?;
+                let payload = payload.unwrap_or_else(|| v8::undefined(s).into());
+                set_prop(s, ev, "payload", payload)?;
                 let (files, directories, system_entries) = match &entries {
-                    Some(entries) => (entries.files.clone(), entries.directories.clone(), entries.system_entries.clone()),
-                    None => (Array::new(ctx.clone())?, Array::new(ctx.clone())?, Array::new(ctx.clone())?),
+                    Some(entries) => (entries.files, entries.directories, entries.system_entries),
+                    None => (Array::new(s, 0), Array::new(s, 0), Array::new(s, 0)),
                 };
-                ev.prop("files", data_prop(files))?;
-                ev.prop("directories", data_prop(directories))?;
-                ev.prop("systemEntries", data_prop(system_entries))?;
+                set_prop(s, ev, "files", files.into())?;
+                set_prop(s, ev, "directories", directories.into())?;
+                set_prop(s, ev, "systemEntries", system_entries.into())?;
                 let cancelled = Rc::clone(&cancelled);
-                ev.prop(
-                    "preventDefault",
-                    data_prop(Func::from(move || cancelled.set(true))),
-                )?;
+                let prevent = new_closure(s, move |_, _, _| cancelled.set(true))?;
+                set_method(s, ev, "preventDefault", prevent)?;
                 let stop_cell = stopped.clone();
-                ev.prop(
-                    "stopPropagation",
-                    data_prop(Func::from(move || {
-                        stop_cell.set(true);
-                    })),
-                )?;
-                bridge.invoke_event_callback(ctx, cb, ev)?;
+                let stop = new_closure(s, move |_, _, _| stop_cell.set(true))?;
+                set_method(s, ev, "stopPropagation", stop)?;
+                bridge.invoke_event_callback(s, cb, ev)?;
             }
         }
         Ok(!cancelled.get())
+    }
+}
+
+fn read_outbound_items<'s>(
+    s: &mut PinScope<'s, '_>,
+    items: Local<'s, Array>,
+) -> JsResult<Vec<(String, Vec<u8>)>> {
+    let len = items.length();
+    if !(1..=MAX_OUTBOUND_DRAG_ITEMS as u32).contains(&len) {
+        return Err(throw_range_error(s, "outbound drag items must contain between 1 and 16 MIME entries"));
+    }
+    let mut payload = Vec::with_capacity(len as usize);
+    let mut remaining = MAX_OUTBOUND_DRAG_BYTES;
+    for index in 0..len {
+        let value = items.get_index(s, index).ok_or(PendingException)?;
+        let entry = Local::<Object>::try_from(value)
+            .map_err(|_| throw_type_error(s, "outbound drag item must be an object"))?;
+        let mime = get_prop(s, entry, "mime")?;
+        let mime = Local::<v8::String>::try_from(mime)
+            .map_err(|_| throw_type_error(s, "outbound drag MIME type must be a string"))?
+            .to_rust_string_lossy(s);
+        if mime.trim().is_empty() || mime.chars().any(char::is_control) {
+            return Err(throw_type_error(s, "outbound drag MIME type must be non-empty without control characters"));
+        }
+        let data = get_prop(s, entry, "data")?;
+        let bytes = if let Ok(text) = Local::<v8::String>::try_from(data) {
+            if text.length() > remaining || text.utf8_length(s) > remaining {
+                return throw_drag_error(s, "E_LIMIT", "outbound drag payload exceeds 4 MiB limit");
+            }
+            text.to_rust_string_lossy(s).into_bytes()
+        } else if let Ok(view) = Local::<v8::Uint8Array>::try_from(data) {
+            if view.byte_length() > remaining {
+                return throw_drag_error(s, "E_LIMIT", "outbound drag payload exceeds 4 MiB limit");
+            }
+            read_uint8_array(s, view, remaining, "outbound drag Uint8Array")?
+        } else {
+            return Err(throw_type_error(s, "outbound drag item.data must be a string or Uint8Array"));
+        };
+        remaining -= bytes.len();
+        payload.push((mime, bytes));
+    }
+    Ok(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outbound_drag_preserves_view_offsets_and_rejects_invalid_or_oversized_payloads() {
+        let mut rt = js_runtime::JsRuntime::new(js_runtime::RuntimeLimits::default()).unwrap();
+        rt.with_context(|s| {
+            let global = s.get_current_context().global(s);
+            let read = new_closure(s, |s, args, mut rv| {
+                let result = (|| {
+                    let items = array(s, args.get(0), "expected items")?;
+                    read_outbound_items(s, items)
+                })();
+                if let Ok(items) = result {
+                    let receiver = args.get(1);
+                    let Ok(receiver) = Local::<Function>::try_from(receiver) else { return; };
+                    for (mime, bytes) in items {
+                        let Ok(mime) = alloc_string(s, &mime) else { return; };
+                        let Ok(bytes) = js_runtime::v8_helpers::alloc_bytes(s, &bytes) else { return; };
+                        let this = v8::undefined(s).into();
+                        if receiver.call(s, this, &[mime.into(), bytes.into()]).is_none() {
+                            return;
+                        }
+                    }
+                    rv.set(v8::Boolean::new(s, true).into());
+                }
+            })?;
+            set_method(s, global, "readOutbound", read)?;
+            let source = alloc_string(s, r#"
+                const item = (data, mime = 'application/octet-stream') => ({mime, data});
+                const seen = [];
+                readOutbound([item(new Uint8Array([7, 8, 9]).subarray(1)), item('é\0', 'text/plain')],
+                    (mime, bytes) => seen.push(`${mime}:${Array.from(bytes)}`));
+                if (seen.join('|') !== 'application/octet-stream:8,9|text/plain:195,169,0')
+                    throw Error(`unexpected payload: ${seen}`);
+
+                const detached = new Uint8Array(1);
+                detached.buffer.transfer();
+                const reject = (items, expected) => {
+                    try { readOutbound(items, () => { throw Error('delivered invalid payload'); }); }
+                    catch (e) { if ((e.code ?? e.name) === expected) return; throw e; }
+                    throw Error(`expected ${expected}`);
+                };
+                reject([item(detached)], 'TypeError');
+                reject([item(new Uint8Array(new SharedArrayBuffer(1)))], 'TypeError');
+                reject([item(new Uint8Array(new ArrayBuffer(1, { maxByteLength: 2 })))], 'TypeError');
+                reject([item(new DataView(new ArrayBuffer(1)))], 'TypeError');
+                reject([item('data', 'bad\nmime')], 'TypeError');
+                reject([], 'RangeError');
+                reject(Array.from({ length: 17 }, () => item('')), 'RangeError');
+                const exact = item(new Uint8Array(4 * 1024 * 1024));
+                readOutbound([exact], (_, bytes) => {
+                    if (bytes.length !== 4 * 1024 * 1024) throw Error('truncated payload');
+                });
+                reject([exact, item('é')], 'E_LIMIT');
+                reject([item('é'.repeat(2 * 1024 * 1024 + 1))], 'E_LIMIT');
+            "#)?;
+            let script = v8::Script::compile(s, source, None).ok_or(PendingException)?;
+            script.run(s).ok_or(PendingException)?;
+            Ok(())
+        }).unwrap_or_else(|diagnostic| panic!("{diagnostic}"));
     }
 }

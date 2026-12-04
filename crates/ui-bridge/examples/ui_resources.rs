@@ -1,4 +1,4 @@
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use zgui_ui_tokens::{Declarations, Preset, Theme};
 
 // Pinned upstream CSS includes browser/Gecko-only presentation hooks. Adapt them
@@ -11,10 +11,18 @@ fn native_css<'a>(name: &str, css: &'a str) -> std::borrow::Cow<'a, str> {
         _ => None,
     };
     let css = if let Some((from, to)) = adaptation {
-        assert_eq!(css.matches(from).count(), 1, "{name}: pinned native adaptation changed");
+        assert_eq!(
+            css.matches(from).count(),
+            1,
+            "{name}: pinned native adaptation changed"
+        );
         std::borrow::Cow::Owned(css.replacen(from, to, 1))
-    } else { std::borrow::Cow::Borrowed(css) };
-    if let Err(diagnostics) = zgui_style::preflight_stylesheet(&format!("@layer zgui.components {{ {css} }}")) {
+    } else {
+        std::borrow::Cow::Borrowed(css)
+    };
+    if let Err(diagnostics) =
+        zgui_style::preflight_stylesheet(&format!("@layer zgui.components {{ {css} }}"))
+    {
         panic!("{name} cannot be installed by the strict native host: {diagnostics:#?}");
     }
     css
@@ -24,8 +32,12 @@ fn declarations(theme: Theme) -> String {
     let mut out = Declarations::new();
     theme.declare(&mut out);
     let css = out.to_string();
-    if let Err(diagnostics) = zgui_style::preflight_stylesheet(&format!("@layer zgui.tokens {{ :root {{ {css} }} }}")) {
-        panic!("theme declarations cannot be installed by the strict native host: {diagnostics:#?}");
+    if let Err(diagnostics) =
+        zgui_style::preflight_stylesheet(&format!("@layer zgui.tokens {{ :root {{ {css} }} }}"))
+    {
+        panic!(
+            "theme declarations cannot be installed by the strict native host: {diagnostics:#?}"
+        );
     }
     css
 }
@@ -36,23 +48,85 @@ fn main() {
         styles.insert(stringify!($name).into(), json!({"className": zgui_ui::$name::CLASS, "css": native_css(stringify!($name), zgui_ui::$name::CSS)}));
     )* }; }
     sheets!(
-        AccordionStyle, AlertDialogStyle, AlertStyle, AspectRatioStyle, AvatarStyle, BadgeStyle,
-        BreadcrumbStyle, ButtonGroupStyle, ButtonStyle, CalendarStyle, CardStyle, CarouselStyle,
-        ChartStyle, CheckboxStyle, CollapsibleStyle, ComboboxStyle, CommandStyle, ContextMenuStyle,
-        DataTableStyle, DatePickerStyle, DialogStyle, EmptyStyle, FieldGroupStyle, FieldStyle,
-        FieldTextStyle, FormStyle, HoverCardStyle, InputGroupPartStyle, InputGroupStyle,
-        InputOtpStyle, InputStyle, ItemGroupStyle, ItemPartStyle, ItemStyle, KbdStyle, LabelStyle,
-        MenuStyle, MenubarStyle, NativeSelectStyle, NavigationMenuStyle, OverlayStyle,
-        PaginationStyle, PopoverStyle, ProgressStyle, RadioGroupStyle, RadioItemStyle,
-        ResizableStyle, ScrollAreaStyle, SelectStyle, SeparatorStyle, SheetStyle, SidebarBandStyle,
-        SidebarMenuStyle, SidebarStyle, SkeletonStyle, SliderStyle, SpinnerStyle, SwitchStyle,
-        TableStyle, TabsStyle, TextareaStyle, ToastStyle, ToggleGroupStyle, ToggleStyle,
-        TooltipStyle, VirtualListStyle,
+        AccordionStyle,
+        AlertDialogStyle,
+        AlertStyle,
+        AspectRatioStyle,
+        AvatarStyle,
+        BadgeStyle,
+        BreadcrumbStyle,
+        ButtonGroupStyle,
+        ButtonStyle,
+        CalendarStyle,
+        CardStyle,
+        CarouselStyle,
+        ChartStyle,
+        CheckboxStyle,
+        CollapsibleStyle,
+        ComboboxStyle,
+        CommandStyle,
+        ContextMenuStyle,
+        DataTableStyle,
+        DatePickerStyle,
+        DialogStyle,
+        EmptyStyle,
+        FieldGroupStyle,
+        FieldStyle,
+        FieldTextStyle,
+        FormStyle,
+        HoverCardStyle,
+        InputGroupPartStyle,
+        InputGroupStyle,
+        InputOtpStyle,
+        InputStyle,
+        ItemGroupStyle,
+        ItemPartStyle,
+        ItemStyle,
+        KbdStyle,
+        LabelStyle,
+        MenuStyle,
+        MenubarStyle,
+        NativeSelectStyle,
+        NavigationMenuStyle,
+        OverlayStyle,
+        PaginationStyle,
+        PopoverStyle,
+        ProgressStyle,
+        RadioGroupStyle,
+        RadioItemStyle,
+        ResizableStyle,
+        ScrollAreaStyle,
+        SelectStyle,
+        SeparatorStyle,
+        SheetStyle,
+        SidebarBandStyle,
+        SidebarMenuStyle,
+        SidebarStyle,
+        SkeletonStyle,
+        SliderStyle,
+        SpinnerStyle,
+        SwitchStyle,
+        TableStyle,
+        TabsStyle,
+        TextareaStyle,
+        ToastStyle,
+        ToggleGroupStyle,
+        ToggleStyle,
+        TooltipStyle,
+        VirtualListStyle,
     );
     styles.insert("IconStyle".into(), json!({"className": zgui_ui_icons::IconStyle::CLASS, "css": native_css("IconStyle", zgui_ui_icons::IconStyle::CSS)}));
-    let themes: Map<String, Value> = Preset::ALL.iter().map(|preset| (preset.name().into(), json!({
-        "light": declarations(preset.light()), "dark": declarations(preset.dark())
-    }))).collect();
+    let themes: Map<String, Value> = Preset::ALL
+        .iter()
+        .map(|preset| {
+            (
+                preset.name().into(),
+                json!({
+                    "light": declarations(preset.light()), "dark": declarations(preset.dark())
+                }),
+            )
+        })
+        .collect();
     let mut icons = Map::new();
     macro_rules! icons { ($module:ident; $($name:ident),* $(,)?) => { $(
         { let icon = zgui_ui_icons::set::$module::$name;
@@ -63,5 +137,8 @@ fn main() {
     icons!(mark; CHECK, MINUS, PLUS, CROSS, DISC, DOT);
     icons!(status; ALERT_CIRCLE, ALERT_TRIANGLE, INFO, CHECK_CIRCLE, CROSS_CIRCLE);
     icons!(ui; SEARCH, SPINNER, ELLIPSIS, PANEL_LEFT);
-    println!("{}", json!({"revision":"b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6", "styles":styles, "themes":themes, "tokens":Theme::properties(), "icons":icons}));
+    println!(
+        "{}",
+        json!({"revision":"b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6", "styles":styles, "themes":themes, "tokens":Theme::properties(), "icons":icons})
+    );
 }

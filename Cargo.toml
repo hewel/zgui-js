@@ -45,11 +45,7 @@ all = "warn"
 
 [workspace.dependencies]
 zgui = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-rquickjs = { git = "https://github.com/DelSkayn/rquickjs", rev = "73fcd6062ee615aeb2a4675cd32be67a56e93973", default-features = false, features = [
-  "std",
-  "macro",
-  "loader",
-] }
+v8 = "158.0.0"
 libc = "0.2"
 roxmltree = "0.21"
 js-runtime = { path = "crates/js-runtime" }

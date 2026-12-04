@@ -29,7 +29,7 @@ use host_services::{
     },
     unix_socket::HandoffDescriptorRole,
 };
-use rquickjs::{Array, Ctx, Exception, Function, Object, Persistent};
+use js_runtime::{JsResult, v8, v8_helpers::throw_range_error};
 
 use super::{
     Mode, Work,
@@ -83,10 +83,10 @@ pub(super) enum DescriptorSource {
 }
 
 /// Minted handles and system entries returned for an accepted external drag-and-drop.
-pub(crate) struct DroppedEntries<'js> {
-    pub(crate) files: Array<'js>,
-    pub(crate) directories: Array<'js>,
-    pub(crate) system_entries: Array<'js>,
+pub(crate) struct DroppedEntries<'s> {
+    pub(crate) files: v8::Local<'s, v8::Array>,
+    pub(crate) directories: v8::Local<'s, v8::Array>,
+    pub(crate) system_entries: v8::Local<'s, v8::Array>,
 }
 
 #[derive(Clone, Debug)]
@@ -104,7 +104,7 @@ enum WorkspaceWatcher {
 
 struct WorkspaceWatcherEntry {
     watcher: WorkspaceWatcher,
-    callback: Persistent<Function<'static>>,
+    callback: Option<v8::Global<v8::Function>>,
 }
 
 pub(super) struct GrantInfo {
@@ -147,20 +147,20 @@ pub(super) type SystemOutcome = Result<SystemCompleted, ServiceError>;
 
 struct PendingSystem {
     slot: PromiseSlot,
-    on_progress: Option<Persistent<Function<'static>>>,
-    on_conflict: Option<Persistent<Function<'static>>>,
+    on_progress: Option<v8::Global<v8::Function>>,
+    on_conflict: Option<v8::Global<v8::Function>>,
     control: Arc<Control>,
     job: bool,
 }
 
 struct SystemDirectoryWatch {
     directory: SystemDirId,
-    callback: Persistent<Function<'static>>,
+    callback: Option<v8::Global<v8::Function>>,
     watcher: SystemDirectoryWatcher,
 }
 
 struct VolumeWatch {
-    callback: Persistent<Function<'static>>,
+    callback: Option<v8::Global<v8::Function>>,
     control: Arc<Control>,
 }
 
@@ -264,19 +264,21 @@ impl FsCoordinator {
         }
     }
 
-    fn alloc_id(&self, ctx: &Ctx<'_>) -> rquickjs::Result<u64> {
+    fn alloc_id(&self, s: &mut v8::PinScope<'_, '_>) -> JsResult<u64> {
         let id = self.next_id.get();
         let next = id
             .checked_add(1)
-            .ok_or_else(|| Exception::throw_range(ctx, "filesystem service identifiers exhausted"))?;
+            .ok_or_else(|| throw_range_error(s, "filesystem service identifiers exhausted"))?;
         self.next_id.set(next);
         Ok(id)
     }
 
     fn next_internal_id(&self) -> u64 {
         let id = self.next_id.get();
-        self.next_id
-            .set(id.checked_add(1).expect("filesystem identifier space exhausted"));
+        self.next_id.set(
+            id.checked_add(1)
+                .expect("filesystem identifier space exhausted"),
+        );
         id
     }
 
@@ -314,7 +316,9 @@ impl FsCoordinator {
 
     fn preview_worker(&self) -> std::io::Result<&PreviewWorker> {
         let FsBackend::Fixture { preview_worker, .. } = &self.backend else {
-            return Err(std::io::Error::other("preview worker unavailable in live mode"));
+            return Err(std::io::Error::other(
+                "preview worker unavailable in live mode",
+            ));
         };
         if preview_worker.get().is_none() {
             preview_worker
@@ -327,7 +331,9 @@ impl FsCoordinator {
     /// Submit a non-blocking live I/O task onto the shared bounded `FsIoPool`.
     fn submit_live_io(&self, task: worker::Task) -> std::io::Result<()> {
         let FsBackend::Live { pool, .. } = &self.backend else {
-            return Err(std::io::Error::other("live I/O pool unavailable in fixture mode"));
+            return Err(std::io::Error::other(
+                "live I/O pool unavailable in fixture mode",
+            ));
         };
         if pool.get().is_none() {
             pool.set(FsIoPool::new()?)
@@ -369,9 +375,7 @@ impl FsCoordinator {
             }
             let result = run();
             if !cancelled.load(Ordering::Acquire)
-                && tx
-                    .send(FsEvent::WorkspaceDone { op_id, result })
-                    .is_ok()
+                && tx.send(FsEvent::WorkspaceDone { op_id, result }).is_ok()
             {
                 wake_worker();
             }
@@ -406,9 +410,7 @@ impl FsCoordinator {
             }
             let result = run();
             if !cancelled.load(Ordering::Acquire)
-                && tx
-                    .send(FsEvent::WorkspaceDone { op_id, result })
-                    .is_ok()
+                && tx.send(FsEvent::WorkspaceDone { op_id, result }).is_ok()
             {
                 wake_worker();
             }
@@ -575,19 +577,19 @@ impl FsCoordinator {
 
     fn system_scope(
         &self,
-        ctx: &Ctx<'_>,
+        s: &mut v8::PinScope<'_, '_>,
         id: SystemDirId,
         mode: FileMode,
         active: Arc<Vec<Root>>,
-    ) -> rquickjs::Result<Scope> {
+    ) -> JsResult<Scope> {
         let roots = self.system_roots.borrow();
         let root = roots
             .get(&id)
-            .ok_or_else(|| throw_file_error(ctx, "InvalidState", "system directory is closed"))?;
-        self.require_system_mode(ctx, mode)?;
+            .ok_or_else(|| throw_file_error(s, "InvalidState", "system directory is closed"))?;
+        self.require_system_mode(s, mode)?;
         if mode.can_write() && !root.mode().can_write() {
             return Err(throw_file_error(
-                ctx,
+                s,
                 "E_CAPABILITY",
                 "system directory grant is read-only",
             ));
@@ -595,10 +597,10 @@ impl FsCoordinator {
         Ok(Scope::with_roots(root.clone(), active))
     }
 
-    fn require_system_mode(&self, ctx: &Ctx<'_>, mode: FileMode) -> rquickjs::Result<()> {
-        system::require_cap(ctx, self.system_caps.read, "read")?;
+    fn require_system_mode(&self, s: &mut v8::PinScope<'_, '_>, mode: FileMode) -> JsResult<()> {
+        system::require_cap(s, self.system_caps.read, "read")?;
         if mode.can_write() {
-            system::require_cap(ctx, self.system_caps.write, "write")?;
+            system::require_cap(s, self.system_caps.write, "write")?;
         }
         Ok(())
     }
@@ -692,7 +694,25 @@ impl FsCoordinator {
         }
     }
 
+    /// Release isolate roots without touching the native registrations used by shutdown.
+    pub(super) fn clear_v8_handles(&self) {
+        for watch in self.workspace_watchers.borrow_mut().values_mut() {
+            watch.callback.take();
+        }
+        for pending in self.system_pending.borrow_mut().values_mut() {
+            pending.on_progress.take();
+            pending.on_conflict.take();
+        }
+        for watch in self.system_dir_watches.borrow_mut().values_mut() {
+            watch.callback.take();
+        }
+        for watch in self.volume_watches.borrow_mut().values_mut() {
+            watch.callback.take();
+        }
+    }
+
     pub(super) fn clear(&self) {
+        self.clear_v8_handles();
         let ws_watchers = std::mem::take(&mut *self.workspace_watchers.borrow_mut());
         for (_, entry) in ws_watchers {
             match entry.watcher {
@@ -716,9 +736,13 @@ impl FsCoordinator {
 }
 
 impl Work {
-    pub(super) fn install_fs<'js>(self: &Rc<Self>, services: &Object<'js>) -> rquickjs::Result<()> {
-        self.install_workspace_fs(services)?;
-        self.install_system_fs(services)
+    pub(super) fn install_fs<'s>(
+        self: &Rc<Self>,
+        s: &mut v8::PinScope<'s, '_>,
+        services: v8::Local<'s, v8::Object>,
+    ) -> JsResult<()> {
+        self.install_workspace_fs(s, services)?;
+        self.install_system_fs(s, services)
     }
 
     pub(super) fn next_fs_event(&self) -> Option<FsEvent> {
@@ -727,22 +751,22 @@ impl Work {
             .flatten()
     }
 
-    pub(super) fn settle_fs_event<'js>(
+    pub(super) fn settle_fs_event<'s>(
         self: &Rc<Self>,
-        ctx: &Ctx<'js>,
+        s: &mut v8::PinScope<'s, '_>,
         event: FsEvent,
-    ) -> rquickjs::Result<()> {
+    ) -> JsResult<()> {
         if self.mode.get() != Mode::Mounted {
             return Ok(());
         }
         match event {
             FsEvent::WorkspaceDone { op_id, result } => {
-                self.settle_workspace_done(ctx, op_id, result)
+                self.settle_workspace_done(s, op_id, result)
             }
             FsEvent::WorkspaceWatch { watcher_id, events } => {
-                self.settle_workspace_watch(ctx, watcher_id, events)
+                self.settle_workspace_watch(s, watcher_id, events)
             }
-            other => self.settle_system_event(ctx, other),
+            other => self.settle_system_event(s, other),
         }
     }
 }
