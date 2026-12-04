@@ -15,16 +15,18 @@ use js_runtime::{
     RuntimeLimits, v8,
     v8_helpers::{
         alloc_bytes, alloc_string, get_prop, new_closure, parse_json_bytes, read_uint8_array,
-        set_method, set_prop, throw_error, throw_range_error, throw_type_error, with_uint8_array,
+        read_uint8_array_arc, set_method, set_prop, throw_error, throw_range_error,
+        throw_type_error,
     },
 };
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     fmt,
+    ops::ControlFlow,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     },
@@ -1052,19 +1054,21 @@ fn decode_worker_image<'s>(
     let premultiplied = parse_worker_image_premultiplied(s, args.get(3))?;
     let view = v8::Local::<v8::Uint8Array>::try_from(args.get(0))
         .map_err(|_| throw_type_error(s, "postImagePixels bytes must be a Uint8Array"))?;
-    let pixels = with_uint8_array(
+    let pixels = read_uint8_array_arc(
         s,
         view,
         MAX_WORKER_IMAGE_BYTES,
         "worker image pixels",
-        |slice| Ok((slice.len() == expected_len).then(|| Arc::<[u8]>::from(slice))),
-    )?
-    .ok_or_else(|| {
-        throw_range_error(
-            s,
-            "worker RGBA8 image bytes must contain exactly four bytes per pixel",
-        )
-    })?;
+        |s, len| {
+            if len != expected_len {
+                return Err(throw_range_error(
+                    s,
+                    "worker RGBA8 image bytes must contain exactly four bytes per pixel",
+                ));
+            }
+            Ok(())
+        },
+    )?;
     Ok(WorkerPayload::ImagePixels {
         width,
         height,
@@ -1152,6 +1156,7 @@ fn console_noop<'s>(
 pub struct LiveWorkerHandle {
     inbound: Option<SyncSender<WorkerPayload>>,
     outbound: Option<Receiver<WorkerEvent>>,
+    terminal_error: Arc<Mutex<Option<WorkerError>>>,
     cancel: Arc<AtomicBool>,
     max_binary_message_bytes: usize,
     closed: bool,
@@ -1170,13 +1175,15 @@ impl LiveWorkerHandle {
         let (out_tx, out_rx) = mpsc::sync_channel::<WorkerEvent>(OUTBOUND_MAILBOX_CAPACITY);
         let cancel = Arc::new(AtomicBool::new(false));
         let thread_cancel = Arc::clone(&cancel);
+        let terminal_error = Arc::new(Mutex::new(None));
+        let thread_error = Arc::clone(&terminal_error);
         let thread_name = format!("zgui-worker-{}", config.name);
 
         let spawned = thread::Builder::new()
             .name(thread_name)
             .stack_size(WORKER_OS_THREAD_STACK_BYTES)
             .spawn(move || {
-                run_worker_thread(
+                let error = run_worker_thread(
                     config,
                     &thread_cancel,
                     lease,
@@ -1184,8 +1191,11 @@ impl LiveWorkerHandle {
                     &out_tx,
                     wake.as_ref(),
                 );
-                drop(out_tx);
+                if let Some(error) = error {
+                    *thread_error.lock().expect("worker terminal error lock") = Some(error);
+                }
                 drop(in_rx);
+                drop(out_tx);
                 // The owner may already have drained the last event. Wake it for disconnection.
                 if !thread_cancel.load(Ordering::Acquire) {
                     wake();
@@ -1201,6 +1211,7 @@ impl LiveWorkerHandle {
         Ok(Self {
             inbound: Some(in_tx),
             outbound: Some(out_rx),
+            terminal_error,
             cancel,
             max_binary_message_bytes,
             closed: false,
@@ -1237,6 +1248,16 @@ impl LiveWorkerHandle {
             Ok(event) => Some(event),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => {
+                // The producer publishes the terminal error before dropping its sender.
+                // Only consult the slot after disconnection, when all queued events have drained.
+                if let Some(error) = self
+                    .terminal_error
+                    .lock()
+                    .expect("worker terminal error lock")
+                    .take()
+                {
+                    return Some(WorkerEvent::Error(error));
+                }
                 self.closed = true;
                 self.inbound = None;
                 self.outbound = None;
@@ -1274,53 +1295,60 @@ fn run_worker_thread(
     in_rx: &Receiver<WorkerPayload>,
     out_tx: &SyncSender<WorkerEvent>,
     wake: &dyn Fn(),
-) {
-    let send_event = |event: WorkerEvent| -> bool {
-        if cancel.load(Ordering::Acquire) {
-            return false;
+) -> Option<WorkerError> {
+    let send_events = |mut events: Vec<WorkerEvent>| {
+        let terminated = matches!(events.last(), Some(WorkerEvent::Terminated));
+        let terminal = if terminated {
+            events.pop();
+            match events.pop_if(|event| matches!(event, WorkerEvent::Error(_))) {
+                Some(WorkerEvent::Error(error)) => Some(error),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        for event in events {
+            if cancel.load(Ordering::Acquire) {
+                return ControlFlow::Break(None);
+            }
+            match out_tx.try_send(event) {
+                Ok(()) => wake(),
+                Err(TrySendError::Disconnected(_)) => return ControlFlow::Break(None),
+                Err(TrySendError::Full(_)) => {
+                    return ControlFlow::Break(terminal.or_else(|| {
+                        Some(WorkerError::new(
+                            "E_BACKPRESSURE",
+                            "worker outbound mailbox is full",
+                        ))
+                    }));
+                }
+            }
         }
-        match out_tx.try_send(event) {
-            Ok(()) => {
-                wake();
-                true
-            }
-            Err(TrySendError::Full(_)) => {
-                let _ = out_tx.try_send(WorkerEvent::Error(WorkerError::new(
-                    "E_BACKPRESSURE",
-                    "worker outbound mailbox is full",
-                )));
-                wake();
-                false
-            }
-            Err(TrySendError::Disconnected(_)) => false,
+        if terminated {
+            ControlFlow::Break(terminal)
+        } else {
+            ControlFlow::Continue(())
         }
     };
 
     let (mut engine, init_events) =
         match WorkerEngine::initialize(&config, Arc::clone(cancel), lease) {
             Ok(pair) => pair,
-            Err(err) => {
-                let _ = send_event(WorkerEvent::Error(err));
-                return;
-            }
+            Err(error) => return Some(error),
         };
-    for event in init_events {
-        if matches!(event, WorkerEvent::Terminated) || !send_event(event) {
-            return;
-        }
+    if let ControlFlow::Break(error) = send_events(init_events) {
+        return error;
     }
 
     while let Ok(payload) = in_rx.recv() {
         if cancel.load(Ordering::Acquire) {
             break;
         }
-        let events = engine.deliver_message(payload);
-        for event in events {
-            if matches!(event, WorkerEvent::Terminated) || !send_event(event) {
-                return;
-            }
+        if let ControlFlow::Break(error) = send_events(engine.deliver_message(payload)) {
+            return error;
         }
     }
+    None
 }
 
 /// Deterministic lockstep compute worker for preview mode.
@@ -1530,6 +1558,53 @@ mod tests {
     }
 
     #[test]
+    fn live_worker_delivers_backpressure_and_termination_after_full_outbound_backlog() {
+        let budget = WorkerSessionMemoryBudget::default();
+        let config = WorkerConfig::new(
+            "overflow",
+            "workers/overflow.mjs",
+            format!(
+                "for (let i = 0; i < {OUTBOUND_MAILBOX_CAPACITY}; i++) postMessage(i);
+                 export function onMessage() {{ postMessage('overflow'); }}"
+            ),
+        );
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let mut worker = LiveWorkerHandle::spawn(
+            config,
+            &budget,
+            Arc::new(move || {
+                let _ = wake_tx.send(());
+            }),
+        )
+        .unwrap();
+        worker
+            .post_message(WorkerPayload::Json("null".into()))
+            .unwrap();
+        // Don't consume any messages until the worker has attempted to write to the full channel.
+        for _ in 0..=OUTBOUND_MAILBOX_CAPACITY {
+            wake_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        for i in 0..OUTBOUND_MAILBOX_CAPACITY {
+            assert_eq!(
+                worker.try_recv(),
+                Some(WorkerEvent::Message(WorkerPayload::Json(i.to_string())))
+            );
+        }
+        let mut event = worker.try_recv();
+        if event.is_none() {
+            wake_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            event = worker.try_recv();
+        }
+        assert!(
+            matches!(&event, Some(WorkerEvent::Error(error)) if error.code == "E_BACKPRESSURE"),
+            "{event:?}"
+        );
+        assert_eq!(worker.try_recv(), Some(WorkerEvent::Terminated));
+        assert!(worker.is_closed());
+        assert_eq!(worker.try_recv(), None);
+    }
+
+    #[test]
     fn live_worker_terminate_interrupts_infinite_loop_without_blocking() {
         let budget = WorkerSessionMemoryBudget::default();
         let mut config = WorkerConfig::new(
@@ -1707,9 +1782,10 @@ mod tests {
                         return;
                     }
                     if (payload && payload.makeImage) {
-                        const rgba = new Uint8Array(4 * 4 * 4);
+                        const storage = new Uint8Array(64 * 32 * 4 + 2);
+                        const rgba = storage.subarray(1, -1);
                         rgba.fill(200);
-                        postImagePixels(rgba, 4, 4, { premultiplied: true });
+                        postImagePixels(rgba, 64, 32, { premultiplied: true });
                     }
                 }
             "#,
@@ -1751,7 +1827,7 @@ mod tests {
         };
         assert_eq!(
             (width, height, premultiplied, pixels.len()),
-            (4, 4, true, 64)
+            (64, 32, true, 8192)
         );
         assert!(pixels.iter().all(|&b| b == 200));
         worker.terminate();

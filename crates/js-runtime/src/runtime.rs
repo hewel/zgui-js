@@ -26,7 +26,7 @@ use crate::{
     memory::{BoundedArrayBufferAllocator, HeapGuard},
     modules::{self, Input, ModuleRegistry},
     panic_boundary::catch_and_absorb,
-    rejections::{self, RejectionTracker},
+    rejections,
     v8_helpers::{self, get_prop, string_value, throw_type_error},
     watchdog::{Arm, Execution, FireReason, Watchdog},
     web_globals::{self, WebGlobalsSlot},
@@ -47,6 +47,7 @@ pub(crate) struct RuntimeInner {
     peak_memory_bytes: u64,
     sampled_memory_bytes: u64,
     checkpoint_due: bool,
+    rejections_dirty: Rc<Cell<bool>>,
     stack_low: usize,
     allocator: Arc<BoundedArrayBufferAllocator>,
     watchdog: Option<Watchdog>,
@@ -134,7 +135,7 @@ fn dispose_entered(
     catch_and_absorb(|| CallbackArena::uninstall(raw));
     catch_and_absorb(|| BrandRegistry::uninstall(raw));
     catch_and_absorb(|| drop(raw.remove_slot::<ModuleRegistry>()));
-    catch_and_absorb(|| drop(raw.remove_slot::<RejectionTracker>()));
+    rejections::uninstall(raw);
     catch_and_absorb(|| drop(raw.remove_slot::<MicrotaskErrors>()));
     catch_and_absorb(|| drop(raw.remove_slot::<WebGlobalsSlot>()));
     catch_and_absorb(|| ResizableBufferTracker::uninstall(raw));
@@ -224,7 +225,7 @@ extern "C" fn deny_wasm_codegen(_: Local<'_, Context>, _: Local<'_, v8::String>)
 impl JsRuntime {
     /// Construct a runtime with its own cancellation flag.
     pub fn new(limits: RuntimeLimits) -> Result<Self, Diagnostic> {
-        Self::with_cancel_handle(limits, Arc::new(AtomicBool::new(false)))
+        Self::bootstrap(limits, None, web_globals::install)
     }
 
     /// Construct a runtime with a caller-owned, cross-thread cancellation flag.
@@ -232,12 +233,12 @@ impl JsRuntime {
         limits: RuntimeLimits,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, Diagnostic> {
-        Self::bootstrap(limits, cancel, web_globals::install)
+        Self::bootstrap(limits, Some(cancel), web_globals::install)
     }
 
     fn bootstrap(
         limits: RuntimeLimits,
-        cancel: Arc<AtomicBool>,
+        cancel: Option<Arc<AtomicBool>>,
         install: impl for<'s, 'i> FnOnce(&mut PinScope<'s, 'i>) -> JsResult<()>,
     ) -> Result<Self, Diagnostic> {
         let _owner = ThreadBusyGuard::acquire()?;
@@ -264,6 +265,8 @@ impl JsRuntime {
             ));
         }
         const PHASE: &str = "runtime bootstrap";
+        let cancel_observable = cancel.is_some();
+        let cancel = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         if cancel.load(Ordering::Acquire) {
             return Err(Diagnostic::new(
                 DiagnosticKind::Interrupted,
@@ -303,14 +306,18 @@ impl JsRuntime {
             ));
         }
         allocator.set_cap(limits.memory_limit_bytes - effective_heap_limit);
-        let watchdog =
-            Watchdog::new(raw.thread_safe_handle(), Arc::clone(&cancel)).map_err(|err| {
-                Diagnostic::new(
-                    DiagnosticKind::Engine,
-                    PHASE,
-                    format!("could not spawn watchdog: {err}"),
-                )
-            })?;
+        let watchdog = Watchdog::new(
+            raw.thread_safe_handle(),
+            Arc::clone(&cancel),
+            cancel_observable,
+        )
+        .map_err(|err| {
+            Diagnostic::new(
+                DiagnosticKind::Engine,
+                PHASE,
+                format!("could not spawn watchdog: {err}"),
+            )
+        })?;
         bootstrap.heap = Some(HeapGuard::install(raw, Arc::clone(&allocator)));
         let heap = bootstrap.heap.as_ref().expect("heap callback registered");
         raw.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
@@ -323,14 +330,11 @@ impl JsRuntime {
         raw.set_slot(TrackedSlots::default());
         BrandRegistry::install(raw, heap.gc_epoch());
         raw.set_slot(ModuleRegistry::default());
-        raw.set_slot(RejectionTracker::new(limits.max_tracked_rejections));
+        let rejections_dirty = rejections::install(raw, limits.max_tracked_rejections);
         raw.set_slot(QuotaErrorRegistry::default());
         raw.set_slot(WebGlobalsSlot::default());
         let end = Instant::now() + limits.bootstrap_timeout;
-        let execution = Execution {
-            raw,
-            arm: watchdog.arm(end, FireReason::Timeout),
-        };
+        let mut execution = Execution::new(raw, watchdog.arm(end, FireReason::Timeout));
         let result = {
             v8::scope!(let hs, &mut *execution.raw);
             let context = Context::new(hs, Default::default());
@@ -403,6 +407,7 @@ impl JsRuntime {
                 peak_memory_bytes: 0,
                 sampled_memory_bytes: initial.used_heap_size() as u64,
                 checkpoint_due: false,
+                rejections_dirty,
                 stack_low: low,
                 allocator,
                 watchdog: Some(watchdog),
@@ -429,7 +434,13 @@ impl JsRuntime {
     }
 
     pub fn cancel_handle(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.inner().cancel)
+        let inner = self.inner();
+        inner
+            .watchdog
+            .as_ref()
+            .expect("watchdog installed")
+            .observe_cancel();
+        Arc::clone(&inner.cancel)
     }
     pub fn is_cancelled(&self) -> bool {
         self.inner().cancel.load(Ordering::Acquire)
@@ -718,6 +729,11 @@ impl JsRuntime {
         &mut self,
         policy: RejectionPolicy,
     ) -> Result<RejectionDrain, Diagnostic> {
+        const PHASE: &str = "promise rejection";
+        if !self.inner().rejections_dirty.get() {
+            self.check_health(PHASE)?;
+            return Ok(RejectionDrain::default());
+        }
         let cap = self.limits().max_tracked_rejections;
         let max = self.limits().max_diagnostic_bytes;
         let end = entry_deadline(
@@ -726,17 +742,10 @@ impl JsRuntime {
             self.inner().enclosing_deadline.as_deref(),
         );
         self.enter(
-            "promise rejection",
+            PHASE,
             self.limits().diagnostic_timeout,
             Entry::Drain,
             |s, _, dirty| {
-                if !s
-                    .get_slot::<RejectionTracker>()
-                    .expect("rejection tracker installed")
-                    .needs_drain()
-                {
-                    return Ok(Ok(RejectionDrain::default()));
-                }
                 let format = Instant::now() < end;
                 *dirty |= format;
                 Ok(rejections::drain(s, cap, max, policy, format))
@@ -809,6 +818,19 @@ impl JsRuntime {
         self.inner_mut().max_entry_duration = Duration::ZERO;
     }
 
+    fn check_health(&self, phase: &'static str) -> Result<(), Diagnostic> {
+        let heap = self
+            .inner()
+            .heap
+            .as_ref()
+            .expect("heap callback registered");
+        let cancelled = self.is_cancelled().then_some(FireReason::Cancelled);
+        match termination(phase, heap.poisoned(), cancelled, false) {
+            Some(diag) => Err(diag),
+            None => Ok(()),
+        }
+    }
+
     fn enter<T>(
         &mut self,
         phase: &'static str,
@@ -817,16 +839,10 @@ impl JsRuntime {
         f: impl for<'s, 'i> FnOnce(&mut PinScope<'s, 'i>, &Arm<'_>, &mut bool) -> JsResult<T>,
     ) -> Result<T, Diagnostic> {
         let _owner = ThreadBusyGuard::acquire()?;
+        self.inner().allocator.reset_entry();
+        self.check_health(phase)?;
         let inner = self.inner_mut();
-        inner.allocator.reset_entry();
         let heap = inner.heap.as_ref().expect("heap callback registered");
-        let cancelled = inner
-            .cancel
-            .load(Ordering::Acquire)
-            .then_some(FireReason::Cancelled);
-        if let Some(diag) = termination(phase, heap.poisoned(), cancelled, false) {
-            return Err(diag);
-        }
         let start = Instant::now();
         let end = entry_deadline(start, budget, inner.enclosing_deadline.as_deref());
         if end <= start && !matches!(entry, Entry::Drain) {
@@ -863,14 +879,14 @@ impl JsRuntime {
         } else {
             FireReason::Timeout
         };
-        let execution = Execution {
-            raw: entered.raw,
-            arm: inner
+        let mut execution = Execution::new(
+            entered.raw,
+            inner
                 .watchdog
                 .as_ref()
                 .expect("watchdog installed")
                 .arm(end, reason),
-        };
+        );
         match entry {
             Entry::Dirty | Entry::Module => inner.checkpoint_due = true,
             Entry::Checkpoint => inner.checkpoint_due = false,
@@ -1010,19 +1026,15 @@ mod tests {
         let mut parked = JsRuntime::new(RuntimeLimits::default()).unwrap();
         let released = Rc::new(Cell::new(false));
         let observed = Rc::clone(&released);
-        let error = JsRuntime::bootstrap(
-            RuntimeLimits::default(),
-            Arc::new(AtomicBool::new(false)),
-            |s| {
-                let callback = new_closure(s, |_, _, _| {})?;
-                let root = Global::new(s, callback);
-                register_teardown_hook(s, move || {
-                    drop(root);
-                    observed.set(true);
-                })?;
-                Err(v8_helpers::throw_error(s, "bootstrap rollback"))
-            },
-        )
+        let error = JsRuntime::bootstrap(RuntimeLimits::default(), None, |s| {
+            let callback = new_closure(s, |_, _, _| {})?;
+            let root = Global::new(s, callback);
+            register_teardown_hook(s, move || {
+                drop(root);
+                observed.set(true);
+            })?;
+            Err(v8_helpers::throw_error(s, "bootstrap rollback"))
+        })
         .unwrap_err();
         assert_eq!(error.message, "bootstrap rollback");
         assert!(released.get());
@@ -1041,18 +1053,14 @@ mod tests {
 
     #[test]
     fn bootstrap_rejects_a_native_callback_panic_caught_by_js() {
-        let error = JsRuntime::bootstrap(
-            RuntimeLimits::default(),
-            Arc::new(AtomicBool::new(false)),
-            |s| {
-                let callback = new_closure(s, |_, _, _| panic!("bootstrap callback failed"))?;
-                let global = s.get_current_context().global(s);
-                v8_helpers::set_method(s, global, "callback", callback)?;
-                let result = v8_helpers::eval(s, "try { callback(); false } catch { true }")?;
-                assert!(result.is_true(), "JS did not catch the callback exception");
-                Ok(())
-            },
-        )
+        let error = JsRuntime::bootstrap(RuntimeLimits::default(), None, |s| {
+            let callback = new_closure(s, |_, _, _| panic!("bootstrap callback failed"))?;
+            let global = s.get_current_context().global(s);
+            v8_helpers::set_method(s, global, "callback", callback)?;
+            let result = v8_helpers::eval(s, "try { callback(); false } catch { true }")?;
+            assert!(result.is_true(), "JS did not catch the callback exception");
+            Ok(())
+        })
         .unwrap_err();
         assert_eq!(error.kind, DiagnosticKind::Engine);
         assert_eq!(error.message, "internal native callback panic");

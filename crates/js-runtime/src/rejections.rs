@@ -1,6 +1,8 @@
 use std::{
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     num::NonZeroI32,
+    rc::Rc,
 };
 
 use v8::{Global, Local, PinScope, Promise, PromiseRejectEvent, PromiseRejectMessage, Value};
@@ -15,7 +17,7 @@ struct Rejection {
     reported: Option<Diagnostic>,
 }
 
-pub(crate) struct RejectionTracker {
+struct RejectionTracker {
     records: BTreeMap<u64, Rejection>,
     identities: HashMap<NonZeroI32, Vec<u64>>,
     pending: BTreeSet<u64>,
@@ -23,10 +25,11 @@ pub(crate) struct RejectionTracker {
     handled: Vec<RejectionUpdate>,
     next_id: u64,
     dropped: usize,
+    dirty: Rc<Cell<bool>>,
 }
 
 impl RejectionTracker {
-    pub(crate) fn new(cap: usize) -> Self {
+    fn new(cap: usize, dirty: Rc<Cell<bool>>) -> Self {
         Self {
             records: BTreeMap::new(),
             identities: HashMap::new(),
@@ -35,6 +38,7 @@ impl RejectionTracker {
             handled: Vec::new(),
             next_id: 0,
             dropped: 0,
+            dirty,
         }
     }
 
@@ -69,7 +73,7 @@ impl RejectionTracker {
 
     fn insert(
         &mut self,
-        s: &mut PinScope<'_, '_>,
+        s: &PinScope<'_, '_>,
         promise: Local<'_, Promise>,
         reason: Option<Local<'_, Value>>,
     ) {
@@ -111,19 +115,37 @@ impl RejectionTracker {
         !self.handled.is_empty() || !self.pending.is_empty()
     }
 
-    pub(crate) fn needs_drain(&self) -> bool {
-        self.dropped != 0 || self.pending()
+    fn update_dirty(&self) {
+        self.dirty.set(self.dropped != 0 || self.pending());
     }
+}
+
+type TrackerSlot = RefCell<RejectionTracker>;
+
+pub(crate) fn install(isolate: &mut v8::Isolate, cap: usize) -> Rc<Cell<bool>> {
+    let dirty = Rc::new(Cell::new(false));
+    isolate.set_slot(TrackerSlot::new(RejectionTracker::new(
+        cap,
+        Rc::clone(&dirty),
+    )));
+    dirty
+}
+
+pub(crate) fn uninstall(isolate: &mut v8::Isolate) {
+    catch_and_absorb(|| drop(isolate.remove_slot::<TrackerSlot>()));
 }
 
 /// V8 may report a synchronously rejected evaluation before evaluate() returns.
 /// Remove that exact identity and mark it handled before running any microtasks.
 pub(crate) fn observe_evaluation(s: &mut PinScope<'_, '_>, promise: Local<'_, Promise>) {
-    let mut tracker = s
-        .remove_slot::<RejectionTracker>()
-        .expect("rejection tracker installed");
-    tracker.remove(s, promise);
-    s.set_slot(tracker);
+    {
+        let mut tracker = s
+            .get_slot::<TrackerSlot>()
+            .expect("rejection tracker installed")
+            .borrow_mut();
+        tracker.remove(s, promise);
+        tracker.update_dirty();
+    }
     promise.mark_as_handled();
 }
 
@@ -132,8 +154,10 @@ pub(crate) extern "C" fn on_promise_reject(msg: PromiseRejectMessage<'_>) {
     // SAFETY: V8 invokes the callback with a live message on the current isolate.
     v8::callback_scope!(unsafe scope, &msg);
     catch_and_absorb(|| {
-        if let Some(mut tracker) = scope.remove_slot::<RejectionTracker>() {
-            v8::scope!(let s, scope);
+        v8::scope!(let s, scope);
+        if let Some(slot) = s.get_slot::<TrackerSlot>() {
+            let mut tracker = slot.borrow_mut();
+            tracker.dirty.set(true);
             let promise = msg.get_promise();
             match msg.get_event() {
                 PromiseRejectEvent::PromiseRejectWithNoHandler => {
@@ -152,7 +176,7 @@ pub(crate) extern "C" fn on_promise_reject(msg: PromiseRejectMessage<'_>) {
                 }
                 _ => {}
             }
-            s.set_slot(tracker);
+            tracker.update_dirty();
         }
     });
 }
@@ -172,8 +196,9 @@ pub(crate) fn drain(
     for _ in 0..=cap {
         let (mut handled, upper_id, dropped) = {
             let tracker = s
-                .get_slot_mut::<RejectionTracker>()
-                .expect("rejection tracker installed");
+                .get_slot_mut::<TrackerSlot>()
+                .expect("rejection tracker installed")
+                .get_mut();
             // A catch installed in the same batch cancels its rejection before eviction.
             tracker.evict(cap);
             (
@@ -191,22 +216,25 @@ pub(crate) fn drain(
             }
         }
         loop {
-            let tracker = s
-                .get_slot_mut::<RejectionTracker>()
-                .expect("rejection tracker installed");
-            let next = tracker.pending.first().copied().filter(|&id| id < upper_id);
-            let next = next.map(|id| {
-                tracker.pending.remove(&id);
-                (
-                    id,
-                    tracker
-                        .records
-                        .get_mut(&id)
-                        .expect("pending rejection retained")
-                        .reason
-                        .take(),
-                )
-            });
+            let next = {
+                let tracker = s
+                    .get_slot_mut::<TrackerSlot>()
+                    .expect("rejection tracker installed")
+                    .get_mut();
+                let next = tracker.pending.first().copied().filter(|&id| id < upper_id);
+                next.map(|id| {
+                    tracker.pending.remove(&id);
+                    (
+                        id,
+                        tracker
+                            .records
+                            .get_mut(&id)
+                            .expect("pending rejection retained")
+                            .reason
+                            .take(),
+                    )
+                })
+            };
             let Some((id, reason)) = next else {
                 break;
             };
@@ -222,8 +250,9 @@ pub(crate) fn drain(
                 }
             };
             if let Some(record) = s
-                .get_slot_mut::<RejectionTracker>()
+                .get_slot_mut::<TrackerSlot>()
                 .expect("rejection tracker installed")
+                .get_mut()
                 .records
                 .get_mut(&id)
             {
@@ -236,11 +265,15 @@ pub(crate) fn drain(
                 });
             }
         }
-        if !s
-            .get_slot::<RejectionTracker>()
+        let tracker = s
+            .get_slot_mut::<TrackerSlot>()
             .expect("rejection tracker installed")
-            .pending()
-        {
+            .get_mut();
+        if !tracker.pending() {
+            report.dropped_rejections = report
+                .dropped_rejections
+                .saturating_add(std::mem::take(&mut tracker.dropped));
+            tracker.update_dirty();
             report
                 .updates
                 .retain(|update| !cancelled.contains(&update.id));

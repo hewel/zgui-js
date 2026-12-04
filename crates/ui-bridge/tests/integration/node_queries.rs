@@ -88,7 +88,7 @@ fn precedes_is_animating_text_queries_and_focus_reveal_reflect_live_host_state()
     fx.script("if (__zgui.isAnimating(a) !== false || __zgui.isAnimating(b) !== true) throw Error('updated'); 'ok'");
 
     // focus reveal is opt-in behind focus command.
-    fx.script("__zgui.focus(a); __zgui.focus(a, false); 'plain'");
+    fx.script("__zgui.focus(a); __zgui.focus(a, undefined); __zgui.focus(a, false); 'plain'");
     assert_eq!(fx.host.focused().get_untracked(), Some(a));
     assert!(fx.host.scroll_commands().is_empty());
     fx.script("__zgui.focus(a, true); 'revealed'");
@@ -108,8 +108,30 @@ fn precedes_is_animating_text_queries_and_focus_reveal_reflect_live_host_state()
         if (savedText !== '漢字  Save α') throw Error('tree order');
         __zgui.replaceText(last, 'e\u0301𐐷');
         if (__zgui.getTextContent(b) !== 'e\u0301𐐷' || savedText !== '漢字  Save α') throw Error('snapshot mutated');
+        __zgui.setDocumentSelection(b, last, 0);
+        __zgui.setDocumentSelection(b, last, 0, undefined, undefined);
+        try {
+            __zgui.setDocumentSelection(b, last, 0, null);
+            throw Error('null is not an omitted focus node');
+        } catch (error) {
+            if (!(error instanceof TypeError)) throw error;
+        }
         'text'
     "#);
+    fx.script(
+        r#"
+        for (const [input, expected] of [
+            ['𐐷'.repeat(64), '𐐷'.repeat(64)],
+            ['𐐷'.repeat(64) + '\0', '𐐷'.repeat(64) + '\0'],
+            ['\uD800x\uDC00', '�x�'],
+            ['', ''],
+        ]) {
+            __zgui.replaceText(last, input);
+            if (__zgui.getTextContent(b) !== expected) throw Error('wrong replacement text');
+        }
+        'utf8'
+    "#,
+    );
     let first = fx.backend.children(a)[0];
     fx.dom.set_text(first, "Native change");
     fx.script(

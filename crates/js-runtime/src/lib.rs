@@ -19,7 +19,10 @@ mod web_globals;
 
 use std::{fmt, time::Duration};
 
-pub use brands::{Brand, new_branded, read_brand};
+pub use brands::{
+    Brand, new_branded, read_brand, read_brand_with, release_brand, try_read_brand,
+    try_read_brand_with,
+};
 pub use callbacks::{NativeCallback, new_closure, register_teardown_hook, set_tracked_slot};
 pub use code_cache::{
     BYTECODE_FORMAT, compile_module_bytecode, compile_module_bytecode_in_dir,

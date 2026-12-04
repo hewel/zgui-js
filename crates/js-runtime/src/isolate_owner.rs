@@ -1,4 +1,10 @@
-use std::{cell::Cell, collections::VecDeque, ptr};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    marker::PhantomData,
+    mem::ManuallyDrop,
+    rc::Rc,
+};
 
 use crate::{Diagnostic, DiagnosticKind, panic_boundary::catch_and_absorb, runtime::RuntimeInner};
 
@@ -57,13 +63,16 @@ impl Drop for Entered<'_> {
 type Retired = VecDeque<Box<RuntimeInner>>;
 
 thread_local! {
-    // A destructor-free slot is still usable from other TLS destructors.
-    static ACTIVE_RETIRED: Cell<*mut Retired> = const { Cell::new(ptr::null_mut()) };
+    static BUSY: Cell<bool> = const { Cell::new(false) };
+    // Runtime TLS destructors may retire more runtimes. Keep this TLS usable
+    // during thread exit and release any queue allocation in the guard instead.
+    static RETIRED: RefCell<ManuallyDrop<Retired>> = const {
+        RefCell::new(ManuallyDrop::new(VecDeque::new()))
+    };
 }
 
 pub(crate) struct ThreadBusyGuard {
-    // Own the boxed queue through its raw pointer while published in TLS.
-    retired: *mut Retired,
+    _owner_thread: PhantomData<Rc<()>>,
 }
 
 impl ThreadBusyGuard {
@@ -78,51 +87,34 @@ impl ThreadBusyGuard {
     }
 
     pub(crate) fn try_acquire() -> Option<Self> {
-        if !ACTIVE_RETIRED.get().is_null() {
-            return None;
-        }
-        let retired = Box::into_raw(Box::new(VecDeque::new()));
-        ACTIVE_RETIRED.set(retired);
-        Some(Self { retired })
+        (!BUSY.replace(true)).then(|| Self {
+            _owner_thread: PhantomData,
+        })
     }
 }
 
 impl Drop for ThreadBusyGuard {
     fn drop(&mut self) {
-        struct ResetActive(*mut Retired);
-        impl Drop for ResetActive {
-            #[allow(unsafe_code)]
-            fn drop(&mut self) {
-                ACTIVE_RETIRED.set(ptr::null_mut());
-                // SAFETY: This guard owns the allocation and TLS no longer exposes it.
-                unsafe { drop(Box::from_raw(self.0)) };
+        // Pop before dropping: teardown can enqueue other runtimes.
+        while let Some(retired) = RETIRED.with(|queue| {
+            let mut queue = queue.borrow_mut();
+            let retired = queue.pop_front();
+            if retired.is_none() && queue.capacity() != 0 {
+                **queue = VecDeque::new();
             }
-        }
-        let _reset = ResetActive(self.retired);
-        loop {
-            // SAFETY: The queue is owned by this thread's guard. The mutable
-            // borrow ends before disposal can reenter retire() and append to it.
-            #[allow(unsafe_code)]
-            let Some(retired) = (unsafe { &mut *self.retired }).pop_front() else {
-                break;
-            };
+            retired
+        }) {
             catch_and_absorb(|| drop(retired));
         }
+        BUSY.set(false);
     }
 }
 
 pub(crate) fn retire(inner: Box<RuntimeInner>) {
-    let active = ACTIVE_RETIRED.get();
-    if active.is_null() {
-        let _busy = ThreadBusyGuard::acquire().expect("retirement queue is not active");
+    if let Some(_busy) = ThreadBusyGuard::try_acquire() {
         catch_and_absorb(|| drop(inner));
     } else {
-        // SAFETY: The owner-thread guard keeps this queue live, and does not
-        // borrow it across any call that can retire another runtime.
-        #[allow(unsafe_code)]
-        unsafe {
-            (*active).push_back(inner)
-        };
+        RETIRED.with(|queue| queue.borrow_mut().push_back(inner));
     }
 }
 
@@ -133,7 +125,7 @@ const MIN_ENTRY_STACK_BYTES: usize = 32 * 1024;
 #[allow(unsafe_code)]
 pub(crate) fn stack_low() -> Result<usize, Diagnostic> {
     let mut attrs = std::mem::MaybeUninit::uninit();
-    let mut base = ptr::null_mut();
+    let mut base = std::ptr::null_mut();
     let mut size = 0;
     // SAFETY: pthread_self refers to this thread; all out pointers are writable,
     // and attrs is queried and destroyed only if initialization succeeds.

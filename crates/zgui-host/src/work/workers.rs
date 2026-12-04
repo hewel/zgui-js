@@ -17,8 +17,8 @@ use host_services::compute_worker::{
 use js_runtime::{
     JsResult, PendingException, VerifiedModulePayload, new_closure, v8,
     v8_helpers::{
-        alloc_bytes, alloc_string, get_prop, parse_json_bytes, throw_range_error, throw_type_error,
-        with_uint8_array,
+        alloc_bytes, alloc_string, get_prop, parse_json_bytes, read_uint8_array, throw_range_error,
+        throw_type_error,
     },
 };
 use std::{
@@ -532,13 +532,12 @@ impl Work {
                     &format!("worker binary message exceeds {max_binary_bytes} byte limit"),
                 ));
             }
-            with_uint8_array(
+            WorkerPayload::Binary(read_uint8_array(
                 s,
                 view,
                 max_binary_bytes,
                 "worker binary message",
-                |bytes| Ok(WorkerPayload::Binary(bytes.to_vec())),
-            )?
+            )?)
         } else {
             let raw = serialize_plain_js_payload(s, payload)?;
             validate_json_payload(&raw)

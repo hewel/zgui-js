@@ -121,7 +121,6 @@
         "maxRunWallMs",
         "maxStepWallMs",
         "maxJsEntryWallMs",
-        "maxJobsPerPump",
         "maxPumpWallMs",
         "maxSettleTurns",
         "maxFramesPerStep",
@@ -138,7 +137,7 @@
         "maxFramesPerStep": { "type": "integer", "minimum": 1, "maximum": 10000 },
         "maxVirtualDurationMs": { "type": "integer", "minimum": 0, "maximum": 3600000 },
         "maxOutputBytes": { "type": "integer", "minimum": 1, "maximum": 1073741824 },
-        "maxJsHeapBytes": { "type": "integer", "minimum": 262144, "maximum": 1073741824 },
+        "maxJsHeapBytes": { "type": "integer", "minimum": 16777216, "maximum": 1073741824 },
         "maxJsHeapUsedBytes": { "type": "integer", "minimum": 262144, "maximum": 1073741824 },
         "maxJsHeapPostDisposeBytes": {
           "type": "integer",

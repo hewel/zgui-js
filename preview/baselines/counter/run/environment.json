@@ -4,9 +4,9 @@
       "app.css": "sha256:b05068e6e801f30ac62bb436535f8dec95897b1f9a44016227a384cff0b0f425",
       "app.mjs": "sha256:7dd1caf0895066ca1b2a0f4b2b4cc2cc514d52cf8885658401341672b6e4e9c0",
       "app.mjs.map": "sha256:d43b2e936456eafbcea96f59bb70b3dc12c624b6583b15ea017fde7fe086e448",
-      "build-info.json": "sha256:3e8b297b41c0727a67ee42a103bafcb5c44df805c50a97939b2eb5db582f2d05"
+      "build-info.json": "sha256:41e61492da791ee0f864e3aa09519263eca84ccd1936ded70c1115357caeb62f"
     },
-    "buildId": "sha256:5d78096ef8c9b00c95544b83e568958d4567f470bccb7ec70b549237a1718ada",
+    "buildId": "sha256:e28f1e0471f40f010a55776fd81a90344fa73ca1c0a79b010e89b8b46d340ab0",
     "entryDigest": "sha256:7dd1caf0895066ca1b2a0f4b2b4cc2cc514d52cf8885658401341672b6e4e9c0",
     "fonts": [],
     "id": "dev.example.counter",
@@ -64,7 +64,7 @@
   },
   "dependencies": {
     "bunLockDigest": "sha256:80bdb9a59995f0ea9d5003496b65d07878012eabdca564b2fcb13fdd725a51b3",
-    "cargoLockDigest": "sha256:f3388b7d77ef4660d2fbab3f7edd0b8d59936d26cc94b29ee6f7c80c1f43a836",
+    "cargoLockDigest": "sha256:9fbc6a3bbe58f7220adf869aa44a6cb375508f32d87a94525874c4c6c31314ea",
     "javascriptIdentityKind": "exact bun lockfile v2 package resolution keys",
     "jsEngine": "V8",
     "jsEngineAbi": "v8-codecache-v1:15.8.62.23-rusty:ac6a1cc3:x86_64:linux:le:64",
@@ -4435,7 +4435,7 @@
   "host": {
     "profile": "debug",
     "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
-    "sourceTreeDigest": "sha256:58f40cd7bf101dc70d0488e754551bd0bfdf46a2fe58ac0bc5d8f524c4a7ef94",
+    "sourceTreeDigest": "sha256:257a0de949629b473b86c7b6920f7771ec5dd8b362bb04597297338e140f6ad8",
     "sourceTreeScope": "workspace Rust sources, manifests, lockfiles and local native patches; includes test sources",
     "target": "x86_64-unknown-linux-gnu",
     "version": "0.1.8"

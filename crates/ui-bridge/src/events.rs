@@ -7,7 +7,6 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
     rc::{Rc, Weak},
 };
 
@@ -17,6 +16,7 @@ use js_runtime::{
     JsResult, PendingException, set_tracked_slot, v8,
     v8_helpers::{alloc_string, throw_range_error, throw_reference_error, throw_type_error},
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use zgui::{
     view::{DomHandle, EventCx, ListenerId, NodeId},
     vocab::{
@@ -50,9 +50,9 @@ enum OwnerListeners {
 /// Persistent roots are held here, never in closures owned by the native tree.
 pub(crate) struct Events {
     dom: DomHandle,
-    listeners: HashMap<u64, OwnerListeners>,
-    callbacks: HashMap<u64, Global<v8::Function>>,
-    dismiss_callbacks: HashSet<u64>,
+    listeners: FxHashMap<u64, OwnerListeners>,
+    callbacks: FxHashMap<u64, Global<v8::Function>>,
+    dismiss_callbacks: FxHashSet<u64>,
     next_callback: u64,
 }
 
@@ -60,9 +60,9 @@ impl Events {
     pub(crate) fn new(dom: DomHandle) -> Self {
         Self {
             dom,
-            listeners: HashMap::new(),
-            callbacks: HashMap::new(),
-            dismiss_callbacks: HashSet::new(),
+            listeners: FxHashMap::default(),
+            callbacks: FxHashMap::default(),
+            dismiss_callbacks: FxHashSet::default(),
             next_callback: 1,
         }
     }
@@ -80,11 +80,10 @@ impl Events {
         ctx: &mut S<'js, '_>,
         owner: Handle,
         native: NodeId,
-        name: &str,
+        (kind, capture): (EventKind, bool),
         value: Value<'js>,
         dispatcher: Rc<Dispatcher>,
     ) -> JsResult<()> {
-        let (kind, capture) = event_property(ctx, name)?;
         let callback = if value.is_null() || value.is_undefined() {
             None
         } else {
@@ -263,7 +262,7 @@ impl Drop for Events {
     }
 }
 
-fn event_property(ctx: &mut S<'_, '_>, name: &str) -> JsResult<(EventKind, bool)> {
+pub(crate) fn event_property(ctx: &mut S<'_, '_>, name: &str) -> JsResult<(EventKind, bool)> {
     let (name, capture) = name
         .strip_suffix("Capture")
         .map_or((name, false), |name| (name, true));
@@ -897,7 +896,7 @@ impl ActiveDispatch {
 #[derive(Default)]
 struct ActiveDispatches {
     next_key: u32,
-    entries: HashMap<u32, ActiveDispatch>,
+    entries: FxHashMap<u32, ActiveDispatch>,
 }
 
 type DispatchTable = Rc<RefCell<ActiveDispatches>>;

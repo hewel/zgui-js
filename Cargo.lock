@@ -5101,6 +5101,7 @@ name = "ui-bridge"
 version = "0.1.8"
 dependencies = [
  "js-runtime",
+ "rustc-hash 2.1.3",
  "serde_json",
  "zgui",
  "zgui-dom",

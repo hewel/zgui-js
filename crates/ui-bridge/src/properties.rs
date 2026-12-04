@@ -14,10 +14,8 @@ use js_runtime::{
     JsResult, PendingException, v8,
     v8_helpers::{throw_range_error, throw_type_error},
 };
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::Arc;
 use zgui::vocab::prop::drawing;
 use zgui::{
     view::{
@@ -563,13 +561,13 @@ impl StyleState {
 
 #[derive(Default)]
 pub(crate) struct Properties {
-    styles: HashMap<u64, StyleState>,
-    classes: HashMap<u64, ClassState>,
+    styles: FxHashMap<u64, StyleState>,
+    classes: FxHashMap<u64, ClassState>,
     class_dirty: Vec<u64>,
-    semantics: HashMap<u64, Semantics>,
-    initialized_values: HashSet<u64>,
-    secure_tokens: HashSet<u64>,
-    inline_font_tokens: HashSet<u64>,
+    semantics: FxHashMap<u64, Semantics>,
+    initialized_values: FxHashSet<u64>,
+    secure_tokens: FxHashSet<u64>,
+    inline_font_tokens: FxHashSet<u64>,
     font_style_revision: u64,
 }
 impl Properties {
@@ -616,13 +614,25 @@ impl Properties {
                 .is_some_and(|sem| sem.role == Role::PasswordInput)
     }
 
-    fn set_class(&mut self, token: u64, is_internal: bool, raw: Option<Arc<str>>) {
+    pub(crate) fn set_class_text(&mut self, token: u64, is_internal: bool, raw: Option<&str>) {
+        self.set_class(token, is_internal, raw);
+    }
+
+    fn set_class<T: AsRef<str> + Into<Arc<str>>>(
+        &mut self,
+        token: u64,
+        is_internal: bool,
+        raw: Option<T>,
+    ) {
         use std::collections::hash_map::Entry;
-        let value = raw.filter(|v| !v.trim().is_empty());
+        let value = raw.filter(|v| !v.as_ref().trim().is_empty());
         match self.classes.entry(token) {
             Entry::Vacant(slot) => {
                 if let Some(value) = value {
-                    slot.insert(ClassState::FreshSingle { is_internal, value });
+                    slot.insert(ClassState::FreshSingle {
+                        is_internal,
+                        value: value.into(),
+                    });
                     self.class_dirty.push(token);
                 }
             }
@@ -632,10 +642,11 @@ impl Properties {
                     value: cur_value,
                 } => {
                     if *cur_internal == is_internal {
-                        if value.as_deref() == Some(cur_value.as_ref()) {
+                        if value.as_ref().map(AsRef::as_ref) == Some(cur_value.as_ref()) {
                             return;
                         }
                         let prev = Arc::clone(cur_value);
+                        let value = value.map(Into::into);
                         let (canonical, internal) = if is_internal {
                             (None, value)
                         } else {
@@ -650,6 +661,7 @@ impl Properties {
                         self.class_dirty.push(token);
                     } else if let Some(other) = value {
                         let prev = Arc::clone(cur_value);
+                        let other = other.into();
                         let (canonical, internal) = if is_internal {
                             (Some(Arc::clone(&prev)), Some(other))
                         } else {
@@ -670,12 +682,15 @@ impl Properties {
                 } => {
                     if *cur_internal == is_internal {
                         if let Some(next) = value {
-                            *cur_value = next;
+                            if next.as_ref() != cur_value.as_ref() {
+                                *cur_value = next.into();
+                            }
                         } else {
                             slot.remove();
                         }
                     } else if let Some(other) = value {
                         let existing = Arc::clone(cur_value);
+                        let other = other.into();
                         let (canonical, internal) = if is_internal {
                             (Some(existing), Some(other))
                         } else {
@@ -690,6 +705,7 @@ impl Properties {
                     }
                 }
                 ClassState::Complex(complex) => {
+                    let value = value.map(Into::into);
                     if is_internal {
                         complex.internal = value;
                     } else {
@@ -712,6 +728,21 @@ impl Properties {
         } else if was_affecting {
             self.inline_font_tokens.remove(&token);
             self.font_style_revision = self.font_style_revision.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn apply_compiled(
+        &mut self,
+        dom: &DomHandle,
+        node: NodeId,
+        token: u64,
+        mutation: &Mutation,
+    ) -> Result<Option<String>, StyleDiagnostic> {
+        if let Mutation::Class(name, value) = mutation {
+            self.set_class(token, *name != "class", value.as_ref().map(Arc::clone));
+            Ok(None)
+        } else {
+            self.apply(dom, node, token, mutation.clone())
         }
     }
 
@@ -945,8 +976,7 @@ impl Properties {
             return;
         }
         let mut dirty = std::mem::take(&mut self.class_dirty);
-        let mut classes = Vec::new();
-        let mut fingerprint = String::new();
+        let mut scratch = None;
         for token in dirty.drain(..) {
             let Some(native) = resolve(token) else {
                 if let Some(ClassState::Complex(complex)) = self.classes.get_mut(&token) {
@@ -977,6 +1007,8 @@ impl Properties {
                         };
                         continue;
                     }
+                    let (classes, fingerprint): &mut (Vec<ClassName>, String) =
+                        scratch.get_or_insert_with(Default::default);
                     classes.clear();
                     fingerprint.clear();
                     for class in value.split_ascii_whitespace().map(ClassName::new) {
@@ -991,7 +1023,7 @@ impl Properties {
                     if classes.is_empty() {
                         entry.remove();
                     } else {
-                        dom.set_classes(native, &classes);
+                        dom.set_classes(native, classes);
                         let stored = if fingerprint.as_str() == value.as_ref() {
                             Arc::clone(value)
                         } else {
@@ -1005,6 +1037,7 @@ impl Properties {
                 }
                 ClassState::Complex(complex) => {
                     complex.queued = false;
+                    let (classes, fingerprint) = scratch.get_or_insert_with(Default::default);
                     classes.clear();
                     fingerprint.clear();
                     for value in [complex.internal.as_deref(), complex.canonical.as_deref()]
@@ -1023,7 +1056,7 @@ impl Properties {
                     }
                     let next_native = (!fingerprint.is_empty()).then_some(fingerprint.as_str());
                     if complex.native.as_deref() != next_native {
-                        dom.set_classes(native, &classes);
+                        dom.set_classes(native, classes);
                         complex.native = next_native.map(Arc::<str>::from);
                     }
                     match (&complex.internal, &complex.canonical) {

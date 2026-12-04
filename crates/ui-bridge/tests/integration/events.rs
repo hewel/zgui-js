@@ -97,7 +97,7 @@ fn listener_replacement_clearing_capture_and_disposal_manage_native_handlers() {
 
     h.script(
         r#"
-        __zgui.setProperty(root, 'onClick', () => calls.push('second'));
+        __zgui.setPropertyId(root, 40, () => calls.push('second'));
         for (const bad of [{ handleEvent() {} }, [() => {}, { once: true }], true, 42]) {
             let ok = false; try { __zgui.setProperty(root, 'onClick', bad); } catch { ok = true; }
             if (!ok) throw Error('invalid listener accepted');
@@ -130,7 +130,7 @@ fn listener_replacement_clearing_capture_and_disposal_manage_native_handlers() {
 
     // Capture registration across event families, node removal cleanup, and bridge disposal.
     h.script(r#"
-        __zgui.setProperty(root, 'onClick', null);
+        __zgui.setPropertyId(root, 40, null);
         const box = __zgui.createElement('control');
         __zgui.insertNode(root, box, null);
         for (const name of [

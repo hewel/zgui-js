@@ -11,8 +11,8 @@ pub(super) use js_runtime::v8_helpers::{read_uint8_array, set_method, set_prop};
 use js_runtime::{
     JsResult, PendingException, new_closure, register_teardown_hook, v8,
     v8_helpers::{
-        alloc_string, get_prop, read_bounded_utf8, throw_range_error, throw_reference_error,
-        throw_type_error, with_uint8_array,
+        alloc_string, get_prop, read_bounded_utf8, read_uint8_array_arc, throw_range_error,
+        throw_reference_error, throw_type_error,
     },
 };
 use std::{
@@ -1158,12 +1158,12 @@ impl Work {
         if !self.images.can_admit(ImagePool::Direct, len) {
             return Err(throw_range_error(s, "session direct image budget exceeded"));
         }
-        with_uint8_array(
+        read_uint8_array_arc(
             s,
             view,
             MAX_DIRECT_IMAGE_BYTES as usize,
             "image bytes",
-            |bytes| Ok(Arc::from(bytes)),
+            |_, _| Ok(()),
         )
     }
 

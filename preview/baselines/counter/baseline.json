@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
   "run": "run",
-  "artifactsDigest": "sha256:5884fe9a82206ce074c36e4c3d10f47537fb202656af49ed9b97c963565baa19",
+  "artifactsDigest": "sha256:c1cc56032331c51c1c86497dedf42eac858badac9cbc5db1cc5cc159458db378",
   "policyDigest": "sha256:618dc201dcc2cc976d3b0ff41d440eca02b71b68c79b01d10814734b044bbeb9",
   "review": {
     "by": "coding-assistant",
-    "at": "2026-12-04T10:42:00Z",
-    "summary": "Reseal counter baseline for V8 15.8.62.23-rusty runtime migration (exp/v8-runtime). Verified initial.png (51a9fcdd04...) and after-increment.png (420d80053e...) are byte-for-byte identical to the previously reviewed captures.",
-    "buildId": "sha256:5d78096ef8c9b00c95544b83e568958d4567f470bccb7ec70b549237a1718ada",
+    "at": "2026-12-04T11:36:00Z",
+    "summary": "Reseal counter baseline after V8 hot-path tuning added rustc-hash to ui-bridge (Cargo.lock digest update). Verified initial.png (51a9fcdd04...) and after-increment.png (420d80053e...) remain byte-for-byte identical.",
+    "buildId": "sha256:e28f1e0471f40f010a55776fd81a90344fa73ca1c0a79b010e89b8b46d340ab0",
     "captures": [
       {
         "captureId": "initial",

@@ -1,7 +1,7 @@
 {
   "bun": "1.4.4",
   "cargoLock": {
-    "digest": "sha256:f3388b7d77ef4660d2fbab3f7edd0b8d59936d26cc94b29ee6f7c80c1f43a836",
+    "digest": "sha256:9fbc6a3bbe58f7220adf869aa44a6cb375508f32d87a94525874c4c6c31314ea",
     "path": "Cargo.lock"
   },
   "conditions": [

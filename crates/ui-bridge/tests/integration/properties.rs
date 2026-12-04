@@ -895,8 +895,9 @@ fn class_state_transitions_dedup_flip_flop_and_dual_channel_clear_preserve_nativ
     let rev_before = fx.backend.revision();
     fx.script(
         r#"
-        __zgui.setProperty(el, 'class', 'other');
-        __zgui.setProperty(el, 'class', 'card');
+        __zgui.setPropertyId(el, 0, 'card');
+        __zgui.setPropertyId(el, 0, 'other');
+        __zgui.setPropertyId(el, 0, 'card');
         't2'
     "#,
     );
@@ -910,8 +911,8 @@ fn class_state_transitions_dedup_flip_flop_and_dual_channel_clear_preserve_nativ
     // Adding internal SDK channel orders internal before canonical with dedup, then independent clear restores single channel.
     fx.script(
         r#"
-        __zgui.setProperty(el, 'class', 'card extra');
-        __zgui.setProperty(el, '__zguiClass', 'sdk-base card sdk-base');
+        __zgui.setPropertyId(el, 0, 'card extra');
+        __zgui.setPropertyId(el, 1, 'sdk-base card sdk-base');
         't3'
     "#,
     );
@@ -919,7 +920,7 @@ fn class_state_transitions_dedup_flip_flop_and_dual_channel_clear_preserve_nativ
 
     fx.script(
         r#"
-        __zgui.setProperty(el, 'class', null);
+        __zgui.setPropertyId(el, 0, null);
         't4'
     "#,
     );
@@ -928,7 +929,7 @@ fn class_state_transitions_dedup_flip_flop_and_dual_channel_clear_preserve_nativ
     // Clearing the remaining channel clears native classes completely and subsequent re-add works cleanly.
     fx.script(
         r#"
-        __zgui.setProperty(el, '__zguiClass', '   ');
+        __zgui.setPropertyId(el, 1, '   ');
         't5'
     "#,
     );
@@ -936,7 +937,7 @@ fn class_state_transitions_dedup_flip_flop_and_dual_channel_clear_preserve_nativ
 
     fx.script(
         r#"
-        __zgui.setProperty(el, 'class', 'alpha beta alpha');
+        __zgui.setPropertyId(el, 0, 'alpha beta alpha');
         't6'
     "#,
     );

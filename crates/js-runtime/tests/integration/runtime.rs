@@ -3,7 +3,11 @@ use std::{
     collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind, panic_any},
     rc::Rc,
-    sync::{Arc, Barrier, atomic::Ordering, mpsc},
+    sync::{
+        Arc, Barrier,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -22,6 +26,16 @@ const SHORT: Duration = Duration::from_millis(25);
 
 pub(super) fn runtime() -> JsRuntime {
     JsRuntime::new(RuntimeLimits::default()).unwrap()
+}
+
+#[test]
+fn atomics_wait_async_is_unavailable_without_a_foreground_task_runner() {
+    let mut rt = runtime();
+    assert_eq!(
+        rt.evaluate_script("String(Atomics.waitAsync === undefined)")
+            .unwrap(),
+        "true"
+    );
 }
 
 #[test]
@@ -146,6 +160,10 @@ fn nested_callback_drops_wait_for_outer_exit_and_release_guards_after_teardown()
                     "nested JsRuntime entry on same thread is forbidden"
                 );
                 assert_eq!(inner.collect_memory_usage_bytes(), None);
+                assert_eq!(
+                    inner.drain_rejections(RejectionPolicy::Strict).unwrap(),
+                    Default::default()
+                );
                 drop(inner);
                 drop(another);
                 assert!(
@@ -194,9 +212,19 @@ fn thread_local_runtime_runs_teardown_during_thread_exit() {
         BEFORE.replace(Some(Notify("initialized first", tx.clone())));
         RUNTIME.with(|slot| {
             let mut rt = runtime();
-            let hook = Notify("teardown", tx.clone());
-            rt.with_context(|s| register_teardown_hook(s, move || drop(hook)))
+            let mut child = runtime();
+            let child_hook = Notify("deferred child teardown", tx.clone());
+            child
+                .with_context(|s| register_teardown_hook(s, move || drop(child_hook)))
                 .unwrap();
+            let hook = Notify("teardown", tx.clone());
+            rt.with_context(|s| {
+                register_teardown_hook(s, move || {
+                    drop(child);
+                    drop(hook);
+                })
+            })
+            .unwrap();
             slot.replace(Some(rt));
         });
         AFTER.replace(Some(Notify("initialized last", tx)));
@@ -205,7 +233,12 @@ fn thread_local_runtime_runs_teardown_during_thread_exit() {
     .unwrap();
     assert_eq!(
         rx.into_iter().collect::<Vec<_>>(),
-        ["initialized last", "teardown", "initialized first"]
+        [
+            "initialized last",
+            "teardown",
+            "deferred child teardown",
+            "initialized first"
+        ]
     );
 }
 
@@ -691,6 +724,70 @@ fn external_cancellation_interrupts_active_js_and_never_leaks_into_next_turn() {
 }
 
 #[test]
+fn watchdog_handles_bursts_of_turns_timeouts_and_cross_thread_cancels() {
+    const ROUNDS: usize = 32;
+    const SPIN: &str = "(() => { const end = Date.now() + 250; while (Date.now() < end) {} })()";
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut rt = JsRuntime::with_cancel_handle(
+        RuntimeLimits {
+            entry_timeout: Duration::from_secs(5),
+            cleanup_timeout: Duration::from_millis(5),
+            ..RuntimeLimits::default()
+        },
+        Arc::clone(&cancel),
+    )
+    .unwrap();
+    let (tx, rx) = mpsc::sync_channel(0);
+    rt.with_context(|s| {
+        let start = new_closure(s, move |_, _, _| tx.send(()).unwrap())?;
+        let global = s.get_current_context().global(s);
+        set_method(s, global, "start", start)
+    })
+    .unwrap();
+    std::thread::scope(|threads| {
+        let flag = &cancel;
+        threads.spawn(move || {
+            for _ in 0..ROUNDS {
+                rx.recv_timeout(ENTRY).unwrap();
+                flag.store(true, Ordering::Release);
+            }
+        });
+        let cancel_script = format!("start(); {SPIN}; 'missed cancel'");
+        for _ in 0..ROUNDS {
+            for _ in 0..64 {
+                assert_eq!(rt.evaluate_script("'fast'").unwrap(), "fast");
+            }
+            let timed_out = rt
+                .with_cleanup_context(|s| eval(s, SPIN).map(drop))
+                .unwrap_err();
+            assert_eq!(timed_out.kind, DiagnosticKind::Interrupted);
+            assert!(timed_out.message.contains("timeout"));
+
+            let cancelled = rt.evaluate_script(&cancel_script).unwrap_err();
+            assert_eq!(cancelled.kind, DiagnosticKind::Interrupted);
+            assert!(cancelled.message.contains("cancelled"));
+            cancel.store(false, Ordering::Release);
+            assert_eq!(rt.evaluate_script("'recovered'").unwrap(), "recovered");
+        }
+    });
+}
+
+#[test]
+fn clean_rejection_drain_reports_cancellation() {
+    let mut rt = runtime();
+    rt.cancel_handle().store(true, Ordering::Release);
+    let error = rt.drain_rejections(RejectionPolicy::Log).unwrap_err();
+    assert_eq!(
+        (error.kind, error.phase, error.message.as_str()),
+        (
+            DiagnosticKind::Interrupted,
+            "promise rejection",
+            "execution interrupted: cancelled",
+        )
+    );
+}
+
+#[test]
 fn rejection_later_handling_keeps_identity_and_original_source_diagnostic() {
     let mut rt = runtime();
     rt.evaluate_script("function rejectAtSource() { globalThis.reason = new Error('rejection source'); globalThis.rejected = Promise.reject(reason); } rejectAtSource(); 'queued'").unwrap();
@@ -762,6 +859,47 @@ fn rejection_ingress_bounds_roots_and_cancels_exact_pending_identities() {
     assert_eq!(report.dropped_rejections, 32);
     assert_eq!(report.updates.len(), 1);
     assert_eq!(report.updates[0].diagnostic.message, "reason 5");
+}
+
+#[test]
+fn rejection_drain_reports_overflow_even_if_getter_handles_every_rejection() {
+    for policy in [RejectionPolicy::Log, RejectionPolicy::Strict] {
+        let mut rt = JsRuntime::new(RuntimeLimits {
+            max_tracked_rejections: 1,
+            diagnostic_timeout: ENTRY,
+            ..RuntimeLimits::default()
+        })
+        .unwrap();
+        rt.evaluate_script(
+            r#"
+            const reason = new Error();
+            delete reason.stack;
+            Object.defineProperty(reason, 'message', { get() {
+                const nested = Array.from({length: 17}, () => Promise.reject('nested'));
+                for (const promise of nested) promise.catch(() => {});
+                outer.catch(() => {});
+                return 'outer';
+            } });
+            const outer = Promise.reject(reason);
+            'queued'
+            "#,
+        )
+        .unwrap();
+        let drain = rt.drain_rejections(policy);
+        match policy {
+            RejectionPolicy::Log => {
+                let report = drain.unwrap();
+                assert_eq!(report.dropped_rejections, 1);
+                assert!(report.updates.is_empty());
+            }
+            RejectionPolicy::Strict => {
+                let error = drain.unwrap_err();
+                assert_eq!(error.kind, DiagnosticKind::BudgetExceeded);
+                assert_eq!(error.message, "rejection tracking limit exceeded");
+            }
+        }
+        assert_eq!(rt.drain_rejections(policy).unwrap(), Default::default());
+    }
 }
 
 #[test]
@@ -934,10 +1072,8 @@ fn array_buffer_partition_caps_and_refunds_and_peak_tracks_retained_memory() {
     assert_eq!(rt.array_buffer_peak_bytes(), cap as u64);
     assert!(rt.peak_memory_usage_bytes() > baseline);
     assert!(rt.collect_memory_usage_bytes().unwrap() >= cap as u64);
-    rt.evaluate_script(
-        "buffer = null; queueMicrotask(() => { buffer = 'job ran'; }); 'released'",
-    )
-    .unwrap();
+    rt.evaluate_script("buffer = null; queueMicrotask(() => { buffer = 'job ran'; }); 'released'")
+        .unwrap();
     let peak = rt.peak_memory_usage_bytes();
     assert!(rt.collect_memory_usage_bytes().unwrap() < cap as u64);
     assert_eq!(rt.peak_memory_usage_bytes(), peak);
@@ -1528,6 +1664,15 @@ fn managed_heap_oom_is_sticky_and_native_teardown_still_runs_in_child() {
             .unwrap_err()
             .message,
         "out of memory"
+    );
+    let drain_error = rt.drain_rejections(RejectionPolicy::Log).unwrap_err();
+    assert_eq!(
+        (
+            drain_error.kind,
+            drain_error.phase,
+            drain_error.message.as_str()
+        ),
+        (DiagnosticKind::Engine, "promise rejection", "out of memory")
     );
     drop(rt);
     assert!(cleaned.get());

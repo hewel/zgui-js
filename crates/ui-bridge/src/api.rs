@@ -1,8 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
     rc::{Rc, Weak},
-    sync::Arc,
 };
 
 use js_runtime::v8_helpers::{
@@ -10,31 +8,80 @@ use js_runtime::v8_helpers::{
 };
 use js_runtime::{JsResult, PendingException, register_teardown_hook, set_tracked_slot, v8};
 use zgui::view::{NodeId, ScrollTarget};
+use zgui::vocab::EventKind;
 
 use crate::js::{self, Args, Function, Global, L, Object, Return, S, ToValue, Value, closure, put};
 use crate::{
     BlurSubscriptionKind, BridgeError, Handle, NodeRegistry, UiBridge, canvas, css_to_device,
-    decode_native_node, dismiss, events, geometry, host_error, overlay_layer,
-    parse_scroll_behavior, parse_selection_offset, prop_name_from_id, properties, stylesheet_name,
-    valid_host_scale,
+    decode_native_node_handle, dismiss, events, geometry, host_error, overlay_layer,
+    parse_scroll_behavior, parse_selection_offset, prop_name_from_id, stylesheet_name,
+    try_decode_native_node_handle, valid_host_scale,
 };
+
+// An exact JS number holds a 32-bit generation and a 21-bit slot index.
+const SLOT_BITS: u32 = 21;
+const SLOT_MASK: u32 = (1 << SLOT_BITS) - 1;
+
+struct BridgeSlot {
+    generation: u32,
+    owner: Option<Weak<UiBridge>>,
+}
 
 #[derive(Default)]
 struct BridgeTable {
-    next_key: u32,
-    entries: HashMap<u32, Weak<UiBridge>>,
+    entries: Vec<BridgeSlot>,
+    free: Vec<u32>,
 }
+
+impl BridgeTable {
+    fn insert(&mut self, owner: Weak<UiBridge>) -> Option<u64> {
+        if let Some(index) = self.free.pop() {
+            let slot = &mut self.entries[index as usize];
+            slot.generation += 1;
+            slot.owner = Some(owner);
+            return Some((u64::from(slot.generation) << SLOT_BITS) | u64::from(index));
+        }
+        let index = u32::try_from(self.entries.len())
+            .ok()
+            .filter(|&i| i <= SLOT_MASK)?;
+        self.entries.push(BridgeSlot {
+            generation: 0,
+            owner: Some(owner),
+        });
+        Some(u64::from(index))
+    }
+
+    fn get(&self, key: u64) -> Option<&Weak<UiBridge>> {
+        let slot = self.entries.get((key as u32 & SLOT_MASK) as usize)?;
+        if u64::from(slot.generation) != key >> SLOT_BITS {
+            return None;
+        }
+        slot.owner.as_ref()
+    }
+
+    fn remove(&mut self, key: u64) {
+        let index = key as u32 & SLOT_MASK;
+        if let Some(slot) = self.entries.get_mut(index as usize) {
+            slot.owner = None;
+            // Never wrap: JavaScript can retain functions from any previous generation.
+            if slot.generation < u32::MAX {
+                self.free.push(index);
+            }
+        }
+    }
+}
+
 type Table = Rc<RefCell<BridgeTable>>;
 
 pub(super) struct IsolateBinding {
-    key: u32,
+    key: u64,
     table: Weak<RefCell<BridgeTable>>,
 }
 
 impl Drop for IsolateBinding {
     fn drop(&mut self) {
         if let Some(table) = self.table.upgrade() {
-            table.borrow_mut().entries.remove(&self.key);
+            table.borrow_mut().remove(self.key);
         }
     }
 }
@@ -45,14 +92,13 @@ impl UiBridge {
             s.get_slot::<Table>().is_some_and(|table| {
                 table
                     .borrow()
-                    .entries
-                    .get(&binding.key)
+                    .get(binding.key)
                     .is_some_and(|bridge| bridge.ptr_eq(&self.self_weak))
             })
         })
     }
 
-    pub(super) fn bind_isolate(&self, s: &mut S<'_, '_>) -> JsResult<u32> {
+    pub(super) fn bind_isolate(&self, s: &mut S<'_, '_>) -> JsResult<u64> {
         if let Some(binding) = self.binding.get() {
             return if self.is_bound_to(s) {
                 Ok(binding.key)
@@ -72,8 +118,8 @@ impl UiBridge {
             register_teardown_hook(s, move || {
                 if let Some(table) = weak_table.upgrade() {
                     // Native cleanup can drop bindings. Don't hold the table borrow across it.
-                    let entries = std::mem::take(&mut table.borrow_mut().entries);
-                    for weak in entries.into_values() {
+                    let state = std::mem::take(&mut *table.borrow_mut());
+                    for weak in state.entries.into_iter().filter_map(|slot| slot.owner) {
                         js::catch_cleanup(|| {
                             if let Some(bridge) = weak.upgrade() {
                                 bridge.clear_v8_handles();
@@ -84,16 +130,10 @@ impl UiBridge {
             })?;
             table
         };
-        let key = {
-            let mut table = table.borrow_mut();
-            let key = table.next_key;
-            // Never recycle a key: JS may still hold a method of the dropped bridge.
-            table.next_key = key
-                .checked_add(1)
-                .ok_or_else(|| throw_range_error(s, "native bridge identifiers exhausted"))?;
-            table.entries.insert(key, self.self_weak.clone());
-            key
-        };
+        let key = table
+            .borrow_mut()
+            .insert(self.self_weak.clone())
+            .ok_or_else(|| throw_range_error(s, "native bridge identifiers exhausted"))?;
         self.binding.get_or_init(|| IsolateBinding {
             key,
             table: Rc::downgrade(&table),
@@ -102,14 +142,9 @@ impl UiBridge {
     }
 }
 
-fn lookup_owner(s: &mut S<'_, '_>, data: Value<'_>) -> Option<Rc<UiBridge>> {
-    L::<v8::Uint32>::try_from(data).ok().and_then(|key| {
-        s.get_slot::<Table>()?
-            .borrow()
-            .entries
-            .get(&key.value())?
-            .upgrade()
-    })
+fn lookup_owner(s: &S<'_, '_>, data: Value<'_>) -> Option<Rc<UiBridge>> {
+    let key = L::<v8::Number>::try_from(data).ok()?.value() as u64;
+    s.get_slot::<Table>()?.borrow().get(key)?.upgrade()
 }
 
 fn callback_owner(s: &mut S<'_, '_>, data: Value<'_>) -> JsResult<Rc<UiBridge>> {
@@ -137,7 +172,7 @@ macro_rules! api_methods {
             /// Builds the private host API for this mount region without changing globals.
             pub fn api<'s>(self: &Rc<Self>, s: &mut S<'s, '_>) -> JsResult<Object<'s>> {
                 let key = self.bind_isolate(s)?;
-                let data = v8::Integer::new_from_unsigned(s, key);
+                let data = v8::Number::new(s, key as f64);
                 let api = v8::Object::new(s);
                 $(
                     let method = v8::Function::builder($fn).data(data.into()).build(s).ok_or(PendingException)?;
@@ -195,14 +230,14 @@ api_methods! {
         match prop_id {
             0 | 1 => {
                 b.require_turn(s)?;
-                let class = js::optional(s, value, string)?.map(Arc::<str>::from);
-                let (dom, native) = {
-                    let registry = b.registry.borrow();
-                    (registry.dom_handle(), registry.native(handle).map_err(|e| host_error(s, e))?)
-                };
-                let key = if prop_id == 0 { "class" } else { "__zguiClass" };
-                let result = b.properties.borrow_mut().apply(&dom, native, handle.token(), properties::Mutation::Class(key, class));
-                b.style_result(s, result)?;
+                let class = js::optional(s, value, v8_string)?;
+                b.registry.borrow().native(handle).map_err(|e| host_error(s, e))?;
+                let mut properties = b.properties.borrow_mut();
+                if let Some(class) = class {
+                    with_utf8(s, class, |class| properties.set_class_text(handle.token(), prop_id == 1, Some(class)));
+                } else {
+                    properties.set_class_text(handle.token(), prop_id == 1, None);
+                }
                 Ok(())
             }
             39 => {
@@ -213,8 +248,8 @@ api_methods! {
                 b.require_turn(s)?;
                 if !value.is_null_or_undefined() { b.require_creation(s)?; }
                 let native = native(b, s, handle)?;
-                let name = prop_name_from_id(prop_id).expect("event prop id in 40..=51");
-                b.events.borrow_mut().set(s, handle, native, name, value, b.event_dispatcher.clone())
+                let event = event_from_prop_id(prop_id).expect("event prop id in 40..=51");
+                b.events.borrow_mut().set(s, handle, native, event, value, b.event_dispatcher.clone())
             }
             _ => {
                 let name = prop_name_from_id(prop_id).ok_or_else(|| throw_range_error(s, "unsupported native property ID"))?;
@@ -311,9 +346,10 @@ api_methods! {
     }
     "replaceText" => fn replace_text(b, s, a) -> () {
         let handle = node(s, a.get(0))?;
-        let text = string(s, a.get(1))?;
+        let text = v8_string(s, a.get(1))?;
         b.require_turn(s)?;
-        b.registry.borrow_mut().replace_text(handle, &text).map_err(|e| host_error(s, e))
+        with_utf8(s, text, |text| b.registry.borrow_mut().replace_text(handle, text))
+            .map_err(|e| host_error(s, e))
     }
     "isTextNode" => fn is_text_node(b, s, a) -> bool {
         let handle = node(s, a.get(0))?;
@@ -343,7 +379,8 @@ api_methods! {
         b.require_creation(s)?;
         let target = a.get(2);
         if !target.is_undefined() {
-            let handle = js::brand_with_message::<crate::NativeNode>(s, target, js_runtime::Brand::NativeNode, "invalid native stylesheet target")?.handle;
+            let handle = try_decode_native_node_handle(s, target)?
+                .ok_or_else(|| throw_type_error(s, "invalid native stylesheet target"))?;
             let registry = b.registry.borrow();
             registry.native(handle).map_err(|error| host_error(s, error))?;
             if !registry.attached(handle.token()) { return Err(throw_reference_error(s, "native stylesheet target is detached")); }
@@ -375,7 +412,7 @@ api_methods! {
     "focus" => fn focus(b, s, a) -> () {
         let handle = node(s, a.get(0))?;
         let reveal = a.get(1);
-        let reveal = if a.length() < 2 { false } else { js::bool(s, reveal)? };
+        let reveal = !reveal.is_undefined() && js::bool(s, reveal)?;
         b.require_turn(s)?;
         b.host.focus_with_reveal(native(b, s, handle)?, reveal);
         Ok(())
@@ -486,7 +523,8 @@ api_methods! {
     "setDocumentSelection" => fn set_document_selection(b, s, a) -> () {
         let container = node(s, a.get(0))?;
         let anchor = node(s, a.get(1))?;
-        let focus = if a.length() < 4 { anchor } else { node(s, a.get(3))? };
+        let focus = a.get(3);
+        let focus = if focus.is_undefined() { anchor } else { node(s, focus)? };
         b.require_turn(s)?;
         let container = native(b, s, container)?;
         let anchor = native(b, s, anchor)?;
@@ -638,7 +676,8 @@ api_methods! {
         let handle = node(s, a.get(0))?;
         let name = string(s, a.get(1))?;
         let callback = function(s, a.get(2))?;
-        let on_attachment = if a.length() < 4 { None } else { Some(function(s, a.get(3))?) };
+        let on_attachment = a.get(3);
+        let on_attachment = if on_attachment.is_undefined() { None } else { Some(function(s, on_attachment)?) };
         b.require_creation(s)?;
         let native = native(b, s, handle)?;
         let what = geometry::Geometry::kind(s, &name)?;
@@ -723,7 +762,7 @@ fn subscribe<'s>(
 }
 
 fn node(s: &mut S<'_, '_>, value: Value<'_>) -> JsResult<Handle> {
-    Ok(decode_native_node(s, value)?.handle)
+    decode_native_node_handle(s, value)
 }
 
 fn native(b: &UiBridge, s: &mut S<'_, '_>, handle: Handle) -> JsResult<NodeId> {
@@ -753,12 +792,55 @@ fn string(s: &mut S<'_, '_>, value: Value<'_>) -> JsResult<String> {
     js::string(s, value, "expected a string")
 }
 
-fn opt_string(s: &mut S<'_, '_>, args: &Args<'_>, i: i32) -> JsResult<Option<String>> {
-    if i < args.length() {
-        string(s, args.get(i)).map(Some)
-    } else {
-        Ok(None)
+fn v8_string<'s>(s: &mut S<'_, '_>, value: Value<'s>) -> JsResult<L<'s, v8::String>> {
+    L::<v8::String>::try_from(value).map_err(|_| throw_type_error(s, "expected a string"))
+}
+
+fn with_utf8<R>(s: &S<'_, '_>, text: L<'_, v8::String>, f: impl FnOnce(&str) -> R) -> R {
+    let mut bytes = [0; 256];
+    let len = text.length();
+    if len <= bytes.len() {
+        let mut read = 0;
+        let written = text.write_utf8_v2(
+            s,
+            &mut bytes,
+            v8::WriteFlags::kReplaceInvalidUtf8,
+            Some(&mut read),
+        );
+        if read == len {
+            return f(std::str::from_utf8(&bytes[..written]).expect("V8 replaces invalid UTF-8"));
+        }
     }
+    f(&text.to_rust_string_lossy(s))
+}
+
+fn opt_string(s: &mut S<'_, '_>, args: &Args<'_>, i: i32) -> JsResult<Option<String>> {
+    let value = args.get(i);
+    if value.is_undefined() {
+        Ok(None)
+    } else {
+        string(s, value).map(Some)
+    }
+}
+
+// Matches the event subset of PROP_IDS in @hewel/zgui/renderer.
+const fn event_from_prop_id(id: u32) -> Option<(EventKind, bool)> {
+    let kind = match id {
+        40 => EventKind::Click,
+        41 => EventKind::PointerDown,
+        42 => EventKind::PointerMove,
+        43 => EventKind::PointerUp,
+        44 => EventKind::PointerEnter,
+        45 => EventKind::PointerLeave,
+        46 => EventKind::KeyDown,
+        47 => EventKind::KeyUp,
+        48 => EventKind::FocusIn,
+        49 => EventKind::FocusOut,
+        50 => EventKind::Input,
+        51 => EventKind::Change,
+        _ => return None,
+    };
+    Some((kind, false))
 }
 
 fn uint(s: &mut S<'_, '_>, value: Value<'_>) -> JsResult<u32> {
@@ -935,7 +1017,9 @@ mod tests {
             drop(bridge);
             engine
                 .with_context(|s| {
-                    assert_eq!(s.get_slot::<Table>().unwrap().borrow().entries.len(), 1);
+                    let table = s.get_slot::<Table>().unwrap().borrow();
+                    assert_eq!(table.entries.len(), 2);
+                    assert!(table.entries[1].owner.is_none());
                     Ok(())
                 })
                 .unwrap();

@@ -1,6 +1,7 @@
 //! Opaque node identity, synchronous topology, and turn-boundary reclamation.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -208,8 +209,8 @@ pub struct LargeChildrenWarning {
 
 #[derive(Default)]
 struct LargeChildrenWatch {
-    parents: HashSet<u64>,
-    sources: HashMap<u64, String>,
+    parents: FxHashSet<u64>,
+    sources: FxHashMap<u64, String>,
     topology_changed: bool,
 }
 
@@ -271,8 +272,8 @@ impl Record {
 pub struct NodeRegistry {
     dom: DomHandle,
     root: Handle,
-    records: HashMap<u64, Record>,
-    native_tokens: HashMap<NodeId, u64>,
+    records: FxHashMap<u64, Record>,
+    native_tokens: FxHashMap<NodeId, u64>,
     next_token: u64,
     max_nodes: usize,
     pending: Vec<u64>,
@@ -300,13 +301,13 @@ impl NodeRegistry {
             document: root.document(),
             token: 0,
         };
-        let mut records = HashMap::new();
+        let mut records = FxHashMap::default();
         records.insert(0, Record::new(root, Kind::Root));
         Self {
             dom,
             root: handle,
             records,
-            native_tokens: HashMap::from([(root, 0)]),
+            native_tokens: [(root, 0)].into_iter().collect(),
             next_token: 1,
             max_nodes,
             pending: Vec::new(),

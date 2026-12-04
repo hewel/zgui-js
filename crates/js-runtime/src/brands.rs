@@ -1,6 +1,5 @@
 use std::{
     any::Any,
-    collections::HashMap,
     rc::Rc,
     sync::{
         Arc,
@@ -37,23 +36,23 @@ struct BrandEntry {
 const SWEEP_BUDGET: usize = 256;
 
 pub(crate) struct BrandRegistry {
-    next: u64,
-    templates: HashMap<Brand, Global<ObjectTemplate>>,
-    entries: HashMap<u64, BrandEntry>,
-    keys: Vec<u64>,
+    template: Option<Global<ObjectTemplate>>,
+    slots: Vec<Option<BrandEntry>>,
+    free: Vec<u32>,
+    allocations: usize,
     gc_epoch: Arc<AtomicU64>,
     last_gc_epoch: u64,
-    // Some(0) is an unfinished pass if every inspected entry was removed.
+    // An unfinished pass over the slot indices, including vacant slots.
     sweep_cursor: Option<usize>,
 }
 
 impl BrandRegistry {
     pub(crate) fn install(isolate: &mut v8::Isolate, gc_epoch: Arc<AtomicU64>) {
         isolate.set_slot(Self {
-            next: 0,
-            templates: HashMap::new(),
-            entries: HashMap::new(),
-            keys: Vec::new(),
+            template: None,
+            slots: Vec::new(),
+            free: Vec::new(),
+            allocations: 0,
             gc_epoch,
             last_gc_epoch: 0,
             sweep_cursor: None,
@@ -62,42 +61,51 @@ impl BrandRegistry {
 
     pub(crate) fn uninstall(isolate: &mut v8::Isolate) {
         if let Some(registry) = isolate.remove_slot::<Self>() {
-            for entry in registry.entries.into_values() {
+            for entry in registry.slots.into_iter().flatten() {
                 catch_and_absorb(|| drop(entry));
             }
-            drop(registry.templates);
         }
     }
 
     pub(crate) fn sweep(s: &mut PinScope<'_, '_>) {
         let mut removed = Vec::new();
         if let Some(registry) = s.get_slot_mut::<Self>() {
-            let epoch = registry.gc_epoch.load(Ordering::Relaxed);
-            // A newer GC can clear weak handles in the portion already visited.
-            let mut cursor = if registry.last_gc_epoch != epoch {
-                registry.last_gc_epoch = epoch;
-                0
-            } else if let Some(cursor) = registry.sweep_cursor {
+            let mut cursor = if let Some(cursor) = registry.sweep_cursor {
                 cursor
             } else {
-                return;
-            };
-            for _ in 0..SWEEP_BUDGET {
-                let Some(&id) = registry.keys.get(cursor) else {
-                    break;
-                };
-                if registry.entries[&id].object.is_empty() {
-                    registry.keys.swap_remove(cursor);
-                    removed.push(registry.entries.remove(&id).expect("brand key is indexed"));
-                } else {
-                    cursor += 1;
+                let epoch = registry.gc_epoch.load(Ordering::Relaxed);
+                if registry.last_gc_epoch == epoch {
+                    return;
                 }
+                // A GC during this pass must trigger another pass over visited slots.
+                registry.last_gc_epoch = epoch;
+                0
+            };
+            let end = cursor
+                .saturating_add(SWEEP_BUDGET)
+                .min(registry.slots.len());
+            while cursor < end {
+                if registry.slots[cursor]
+                    .as_ref()
+                    .is_some_and(|entry| entry.object.is_empty())
+                {
+                    removed.push(registry.free_slot(cursor as u32));
+                }
+                cursor += 1;
             }
-            registry.sweep_cursor = (cursor < registry.keys.len()).then_some(cursor);
+            registry.sweep_cursor = (cursor < registry.slots.len()).then_some(cursor);
         }
         for entry in removed {
             catch_and_absorb(|| drop(entry));
         }
+    }
+
+    fn free_slot(&mut self, index: u32) -> BrandEntry {
+        let entry = self.slots[index as usize]
+            .take()
+            .expect("occupied brand slot");
+        self.free.push(index);
+        entry
     }
 }
 
@@ -110,17 +118,14 @@ pub fn new_branded<'s, T: 'static>(
     let Some(registry) = s.get_slot_mut::<BrandRegistry>() else {
         return Err(throw_error(s, "native brand registry is unavailable"));
     };
-    let Some(next) = registry.next.checked_add(1) else {
-        return Err(throw_range_error(s, "native brand IDs exhausted"));
-    };
-    let id = std::mem::replace(&mut registry.next, next);
-    if id.is_multiple_of(SWEEP_BUDGET as u64) {
+    registry.allocations = registry.allocations.wrapping_add(1);
+    if registry.allocations.is_multiple_of(SWEEP_BUDGET) {
         BrandRegistry::sweep(s);
     }
     let registry = s
         .get_slot::<BrandRegistry>()
         .expect("brand registry installed");
-    let template = if let Some(template) = registry.templates.get(&brand) {
+    let template = if let Some(template) = &registry.template {
         Local::new(s, template)
     } else {
         let template = ObjectTemplate::new(s);
@@ -130,13 +135,20 @@ pub fn new_branded<'s, T: 'static>(
         let global = Global::new(s, template);
         s.get_slot_mut::<BrandRegistry>()
             .expect("brand registry installed")
-            .templates
-            .insert(brand, global);
+            .template = Some(global);
         template
     };
     let object = template.new_instance(s).ok_or(PendingException)?;
+    let registry = s
+        .get_slot::<BrandRegistry>()
+        .expect("brand registry installed");
+    let reused = registry.free.last().copied();
+    let index = match reused.or_else(|| u32::try_from(registry.slots.len()).ok()) {
+        Some(index) => index,
+        None => return Err(throw_range_error(s, "native brand IDs exhausted")),
+    };
     let tag = v8::Integer::new(s, brand as i32);
-    let value_id = BigInt::new_from_u64(s, id);
+    let value_id = slot_value(s, index);
     if !object.set_internal_field(0, tag.into()) || !object.set_internal_field(1, value_id.into()) {
         return Err(throw_error(s, "could not initialize native object fields"));
     }
@@ -144,15 +156,17 @@ pub fn new_branded<'s, T: 'static>(
     let registry = s
         .get_slot_mut::<BrandRegistry>()
         .expect("brand registry installed");
-    registry.entries.insert(
-        id,
-        BrandEntry {
-            brand,
-            value: Rc::new(value),
-            object: weak,
-        },
-    );
-    registry.keys.push(id);
+    let entry = Some(BrandEntry {
+        brand,
+        value: Rc::new(value),
+        object: weak,
+    });
+    if reused.is_some() {
+        registry.free.pop();
+        registry.slots[index as usize] = entry;
+    } else {
+        registry.slots.push(entry);
+    }
     Ok(object)
 }
 
@@ -162,15 +176,88 @@ pub fn read_brand<T: 'static>(
     value: Local<'_, Value>,
     brand: Brand,
 ) -> JsResult<Rc<T>> {
-    find_brand(s, value, brand).ok_or_else(|| throw_type_error(s, "invalid native object receiver"))
+    try_read_brand(s, value, brand)
+        .ok_or_else(|| throw_type_error(s, "invalid native object receiver"))
 }
 
-fn find_brand<T: 'static>(
+/// Decode an owned payload without throwing for a mismatched wrapper.
+pub fn try_read_brand<T: 'static>(
     s: &PinScope<'_, '_>,
     value: Local<'_, Value>,
     brand: Brand,
 ) -> Option<Rc<T>> {
-    let object = Local::<Object>::try_from(value).ok()?;
+    Local::<Object>::try_from(value)
+        .ok()
+        .and_then(|object| registered_slot(s, object, brand))
+        .and_then(|(_, entry)| Rc::clone(&entry.value).downcast().ok())
+}
+
+/// Borrow a verified wrapper's payload without taking an `Rc` reference.
+///
+/// Returns a pending TypeError for an invalid receiver, brand, or payload type.
+pub fn read_brand_with<T: 'static, R>(
+    s: &mut PinScope<'_, '_>,
+    value: Local<'_, Value>,
+    brand: Brand,
+    f: impl FnOnce(&T) -> R,
+) -> JsResult<R> {
+    try_read_brand_with(s, value, brand, f)?
+        .ok_or_else(|| throw_type_error(s, "invalid native object receiver"))
+}
+
+/// Borrow a verified payload, or return `Ok(None)` without throwing on a mismatch.
+pub fn try_read_brand_with<T: 'static, R>(
+    s: &mut PinScope<'_, '_>,
+    value: Local<'_, Value>,
+    brand: Brand,
+    f: impl FnOnce(&T) -> R,
+) -> JsResult<Option<R>> {
+    Ok(Local::<Object>::try_from(value)
+        .ok()
+        .and_then(|object| registered_slot(s, object, brand))
+        .and_then(|(_, entry)| entry.value.downcast_ref::<T>())
+        .map(f))
+}
+
+/// Invalidate an exact branded wrapper and release the registry's payload reference.
+///
+/// Returns `false` for an unregistered, already released, or mismatched wrapper.
+pub fn release_brand(s: &mut PinScope<'_, '_>, object: Local<'_, Object>, brand: Brand) -> bool {
+    let Some((index, _)) = registered_slot(s, object, brand) else {
+        return false;
+    };
+    let entry = s
+        .get_slot_mut::<BrandRegistry>()
+        .expect("brand registry installed")
+        .free_slot(index);
+    catch_and_absorb(|| drop(entry));
+    true
+}
+
+fn slot_value<'s>(s: &PinScope<'s, '_>, index: u32) -> Local<'s, Value> {
+    if let Ok(index) = i32::try_from(index) {
+        v8::Integer::new(s, index).into()
+    } else {
+        BigInt::new_from_u64(s, u64::from(index)).into()
+    }
+}
+
+fn slot_index(value: Local<'_, Value>) -> Option<u32> {
+    if let Ok(index) = Local::<Int32>::try_from(value) {
+        u32::try_from(index.value()).ok()
+    } else {
+        let (index, lossless) = Local::<BigInt>::try_from(value).ok()?.u64_value();
+        u32::try_from(index)
+            .ok()
+            .filter(|&index| lossless && index > i32::MAX as u32)
+    }
+}
+
+fn registered_slot<'a>(
+    s: &'a PinScope<'_, '_>,
+    object: Local<'_, Object>,
+    brand: Brand,
+) -> Option<(u32, &'a BrandEntry)> {
     if object.internal_field_count() < 2 {
         return None;
     }
@@ -179,20 +266,13 @@ fn find_brand<T: 'static>(
         return None;
     }
     let id = Local::<Value>::try_from(object.get_internal_field(s, 1)?).ok()?;
-    let (id, lossless) = Local::<BigInt>::try_from(id).ok()?.u64_value();
-    if !lossless {
-        return None;
-    }
-    let entry = s.get_slot::<BrandRegistry>()?.entries.get(&id)?;
-    if entry.brand != brand
-        || !entry
-            .object
-            .to_local(s)
-            .is_some_and(|registered| registered == object)
-    {
-        return None;
-    }
-    Rc::clone(&entry.value).downcast().ok()
+    let index = slot_index(id)?;
+    let entry = s
+        .get_slot::<BrandRegistry>()?
+        .slots
+        .get(index as usize)?
+        .as_ref()?;
+    (entry.brand == brand && entry.object.to_local(s) == Some(object)).then_some((index, entry))
 }
 
 #[cfg(test)]
@@ -201,12 +281,10 @@ mod tests {
     use crate::{JsRuntime, RuntimeLimits};
 
     #[test]
-    fn brands_compare_exact_wrapper_identity_and_lossless_u64_ids() {
+    fn brands_compare_exact_wrapper_identity() {
         let mut runtime = JsRuntime::new(RuntimeLimits::default()).unwrap();
         runtime
             .with_context(|s| {
-                let start = (1u64 << 60) + 7;
-                s.get_slot_mut::<BrandRegistry>().unwrap().next = start;
                 for (index, brand) in [
                     Brand::Url,
                     Brand::TextDecoder,
@@ -222,10 +300,7 @@ mod tests {
                     assert_eq!(*read_brand::<usize>(s, value.into(), brand)?, index);
                     let id =
                         Local::<Value>::try_from(value.get_internal_field(s, 1).unwrap()).unwrap();
-                    assert_eq!(
-                        Local::<BigInt>::try_from(id).unwrap().u64_value(),
-                        (start + index as u64, true)
-                    );
+                    assert_eq!(Local::<Int32>::try_from(id).unwrap().value(), index as i32);
                     let template = ObjectTemplate::new(s);
                     assert!(template.set_internal_field_count(2));
                     let forged = template.new_instance(s).unwrap();
@@ -233,8 +308,77 @@ mod tests {
                         let field = value.get_internal_field(s, slot).unwrap();
                         assert!(forged.set_internal_field(slot, field));
                     }
-                    assert!(find_brand::<usize>(s, forged.into(), brand).is_none());
+                    assert_eq!(
+                        try_read_brand_with(s, forged.into(), brand, |n: &usize| *n)?,
+                        None
+                    );
+                    assert!(!release_brand(s, forged, brand));
                 }
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn brand_slot_encoding_preserves_unsigned_indices() {
+        let mut runtime = JsRuntime::new(RuntimeLimits::default()).unwrap();
+        runtime
+            .with_context(|s| {
+                for index in [0, i32::MAX as u32, i32::MAX as u32 + 1, u32::MAX] {
+                    assert_eq!(slot_index(slot_value(s, index)), Some(index));
+                }
+                assert_eq!(slot_index(v8::Integer::new(s, -1).into()), None);
+                assert_eq!(slot_index(BigInt::new_from_i64(s, -1).into()), None);
+                assert_eq!(
+                    slot_index(BigInt::new_from_u64(s, u64::from(u32::MAX) + 1).into()),
+                    None
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn release_drops_the_payload_and_reused_slots_do_not_revive_old_wrappers() {
+        let mut runtime = JsRuntime::new(RuntimeLimits::default()).unwrap();
+        runtime
+            .with_context(|s| {
+                let payload = Rc::new(String::from("native Node"));
+                let brand = Brand::NativeNode;
+                let old = new_branded(s, brand, Rc::clone(&payload))?;
+                let owned = read_brand::<Rc<String>>(s, old.into(), brand)?;
+                let length = read_brand_with(s, old.into(), brand, |value: &Rc<String>| {
+                    assert_eq!(Rc::strong_count(&owned), 2, "borrow cloned the registry Rc");
+                    value.len()
+                })?;
+                assert_eq!(length, 11);
+                assert_eq!(
+                    try_read_brand_with(s, old.into(), brand, |n: &u32| *n)?,
+                    None
+                );
+                drop(owned);
+                assert!(!release_brand(s, old, Brand::CanvasLease));
+                assert!(release_brand(s, old, brand));
+                assert_eq!(
+                    Rc::strong_count(&payload),
+                    1,
+                    "registry held a released payload"
+                );
+                let replacement = new_branded(s, brand, 42u32)?;
+                assert_eq!(
+                    Local::<Value>::try_from(old.get_internal_field(s, 1).unwrap()).unwrap(),
+                    Local::<Value>::try_from(replacement.get_internal_field(s, 1).unwrap())
+                        .unwrap()
+                );
+                assert_eq!(
+                    try_read_brand_with(s, old.into(), brand, |n: &u32| *n)?,
+                    None
+                );
+                assert!(!release_brand(s, old, brand));
+                assert_eq!(
+                    read_brand_with(s, replacement.into(), brand, |n: &u32| *n)?,
+                    42
+                );
                 Ok(())
             })
             .unwrap();
@@ -245,14 +389,23 @@ mod tests {
         let mut runtime = JsRuntime::new(RuntimeLimits::default()).unwrap();
         let dead = Rc::new(());
         let live = Rc::new(());
+        let early = Rc::new(());
         runtime
             .with_context(|s| {
-                let retained = v8::Array::new(s, 300);
+                let retained = v8::Array::new(s, 301);
                 for i in 0..900 {
                     let keep = (300..600).contains(&i);
-                    let payload = if keep { &live } else { &dead };
+                    let payload = if i == 0 {
+                        &early
+                    } else if keep {
+                        &live
+                    } else {
+                        &dead
+                    };
                     let object = new_branded(s, Brand::NativeNode, Rc::clone(payload))?;
-                    if keep {
+                    if i == 0 {
+                        assert_eq!(retained.set_index(s, 300, object.into()), Some(true));
+                    } else if keep {
                         assert_eq!(retained.set_index(s, i - 300, object.into()), Some(true));
                     }
                 }
@@ -260,7 +413,7 @@ mod tests {
                 crate::v8_helpers::set_prop(s, global, "retained", retained.into())
             })
             .unwrap();
-        let epoch = runtime
+        let mut epoch = runtime
             .with_context(|s| {
                 let epoch = Arc::clone(&s.get_slot::<BrandRegistry>().unwrap().gc_epoch);
                 let before = epoch.load(Ordering::Relaxed);
@@ -270,25 +423,42 @@ mod tests {
                 Ok(after)
             })
             .unwrap();
-        let mut remaining = 600;
+        let mut remaining = 599;
         assert_eq!(Rc::strong_count(&dead), remaining + 1);
-        for pass in 0..6 {
+        for pass in 0..10 {
             let report = runtime.pump_jobs();
             assert!(report.ran_checkpoint && report.diagnostics.is_empty());
             let after = Rc::strong_count(&dead) - 1;
             assert!((after..=after + SWEEP_BUDGET).contains(&remaining));
             if pass == 0 {
-                // Swap-removing only dead entries spends the budget without moving the cursor.
-                assert_eq!(after, remaining - SWEEP_BUDGET);
+                assert_eq!(after, remaining - (SWEEP_BUDGET - 1));
+                runtime
+                    .evaluate_script("retained[300] = null; 'released'")
+                    .unwrap();
+                epoch = runtime
+                    .with_context(|s| {
+                        s.low_memory_notification();
+                        let after = s
+                            .get_slot::<BrandRegistry>()
+                            .unwrap()
+                            .gc_epoch
+                            .load(Ordering::Relaxed);
+                        assert!(after > epoch, "V8 GC did not advance the epoch");
+                        Ok(after)
+                    })
+                    .unwrap();
             }
             remaining = after;
+            assert_eq!(Rc::strong_count(&early), if pass < 4 { 2 } else { 1 });
             runtime
                 .with_context(|s| {
                     let registry = s.get_slot::<BrandRegistry>().unwrap();
                     assert_eq!(registry.gc_epoch.load(Ordering::Relaxed), epoch);
                     if pass >= 3 {
                         assert_eq!(remaining, 0);
-                        assert_eq!(registry.sweep_cursor, None, "restarted a pass without GC");
+                        if pass >= 7 {
+                            assert_eq!(registry.sweep_cursor, None, "restarted a pass without GC");
+                        }
                     }
                     Ok(())
                 })

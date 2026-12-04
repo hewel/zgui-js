@@ -18,11 +18,15 @@ use js::{Array, Function, Global, L, Object, S, ToValue, Value, put};
 use js_runtime::v8_helpers::{
     alloc_string, get_prop, throw_range_error, throw_reference_error, throw_type_error,
 };
-use js_runtime::{Brand, JsResult, PendingException, new_branded, read_brand, v8};
+use js_runtime::{
+    Brand, JsResult, PendingException, new_branded, read_brand, read_brand_with, try_read_brand,
+    try_read_brand_with, v8,
+};
 use registry::{BridgeError, Handle, LargeChildrenWarning, NodeRegistry, Snapshot};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     cell::{Cell, OnceCell, RefCell},
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     fmt,
     marker::PhantomData,
     rc::{Rc, Weak},
@@ -41,19 +45,24 @@ pub fn decode_native_node(s: &mut S<'_, '_>, value: Value<'_>) -> JsResult<Rc<Na
     read_brand(s, value, Brand::NativeNode)
 }
 
+fn decode_native_node_handle(s: &mut S<'_, '_>, value: Value<'_>) -> JsResult<Handle> {
+    read_brand_with::<NativeNode, Handle>(s, value, Brand::NativeNode, |node| node.handle)
+}
+
+fn try_decode_native_node_handle(s: &mut S<'_, '_>, value: Value<'_>) -> JsResult<Option<Handle>> {
+    try_read_brand_with::<NativeNode, Handle>(s, value, Brand::NativeNode, |node| node.handle)
+}
+
 /// Decodes a `NativeNode` wrapper without throwing a JS exception for non-nodes.
 /// Preserves V8 execution termination as `Err(PendingException)`.
 pub fn try_decode_native_node(
     s: &mut v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
 ) -> JsResult<Option<Rc<NativeNode>>> {
-    v8::tc_scope!(let tc, s);
-    let result = decode_native_node(tc, value);
-    if tc.has_terminated() {
-        Err(PendingException)
-    } else {
-        Ok(result.ok())
+    if s.is_execution_terminating() {
+        return Err(PendingException);
     }
+    Ok(try_read_brand(s, value, Brand::NativeNode))
 }
 
 /// Bounded capacity for deferred native notifications awaiting a host flush.
@@ -651,6 +660,7 @@ struct CompiledTemplate {
     nodes: Vec<registry::TemplateNodeSpec>,
     props: Vec<(usize, CompiledProp)>,
     exposed: Vec<ExposedNode>,
+    strict_style_error: Option<StyleDiagnostic>,
 }
 
 enum ExposedNode {
@@ -667,7 +677,7 @@ pub struct UiBridge {
     registry: RefCell<NodeRegistry>,
     host: zgui::view::HostHandle,
     port: HostPort,
-    wrappers: RefCell<HashMap<u64, Global<v8::Object>>>,
+    wrappers: RefCell<FxHashMap<u64, Global<v8::Object>>>,
     properties: RefCell<properties::Properties>,
     templates: RefCell<Vec<Rc<CompiledTemplate>>>,
     options: BridgeOptions,
@@ -759,7 +769,7 @@ impl UiBridge {
                 registry: RefCell::new(registry),
                 host,
                 port,
-                wrappers: RefCell::new(HashMap::new()),
+                wrappers: RefCell::default(),
                 properties: RefCell::new(properties::Properties::default()),
                 templates: RefCell::new(Vec::new()),
                 options,
@@ -1613,11 +1623,12 @@ impl UiBridge {
                     .borrow_mut()
                     .set(ctx, handle, native, dnd_kind, value);
             }
+            let event = events::event_property(ctx, name)?;
             return self.events.borrow_mut().set(
                 ctx,
                 handle,
                 native,
-                name,
+                event,
                 value,
                 self.event_dispatcher.clone(),
             );
@@ -1865,11 +1876,12 @@ impl UiBridge {
                     if !value.is_null() && !value.is_undefined() {
                         self.require_creation(ctx)?;
                     }
+                    let event = events::event_property(ctx, &key)?;
                     self.events.borrow_mut().set(
                         ctx,
                         handle,
                         native,
-                        &key,
+                        event,
                         value,
                         self.event_dispatcher.clone(),
                     )?;
@@ -1905,6 +1917,7 @@ impl UiBridge {
 
         let mut nodes: Vec<registry::TemplateNodeSpec> = Vec::with_capacity(node_len);
         let mut props: Vec<(usize, CompiledProp)> = Vec::new();
+        let mut strict_style_error = None;
         for index in 0..node_len {
             let entry = js::index(ctx, raw_nodes, index as u32)?;
             let entry = js::object(ctx, entry, "template node must be an object")?;
@@ -2009,8 +2022,11 @@ impl UiBridge {
                                 }
                                 props.push((index, CompiledProp::Mutation(mutation)));
                             }
+                            Err(diagnostic) if self.options.strict_styles => {
+                                strict_style_error.get_or_insert(diagnostic);
+                            }
                             Err(diagnostic) => {
-                                props.push((index, CompiledProp::InvalidStyle(diagnostic)))
+                                props.push((index, CompiledProp::InvalidStyle(diagnostic)));
                             }
                         }
                     }
@@ -2019,7 +2035,7 @@ impl UiBridge {
         }
 
         let mut exposed = Vec::with_capacity(exposed_len);
-        let mut wrapped = HashSet::new();
+        let mut wrapped = FxHashSet::default();
         for i in 0..exposed_len {
             let idx = L::<v8::Uint32>::try_from(js::index(ctx, raw_exposed, i as u32)?)
                 .map_err(|_| throw_type_error(ctx, "template exposed index must be an integer"))?
@@ -2047,6 +2063,7 @@ impl UiBridge {
             nodes,
             props,
             exposed,
+            strict_style_error,
         }));
         Ok(id)
     }
@@ -2063,12 +2080,7 @@ impl UiBridge {
             .get(template_id as usize)
             .cloned()
             .ok_or_else(|| throw_range_error(ctx, "unknown native template ID"))?;
-        if self.options.strict_styles
-            && let Some(diagnostic) = template.props.iter().find_map(|(_, prop)| match prop {
-                CompiledProp::InvalidStyle(diagnostic) => Some(diagnostic),
-                CompiledProp::Mutation(_) => None,
-            })
-        {
+        if let Some(diagnostic) = &template.strict_style_error {
             self.style_result::<()>(ctx, Err(diagnostic.clone()))?;
         }
 
@@ -2100,6 +2112,7 @@ impl UiBridge {
     ) -> JsResult<Value<'js>> {
         let mut pending_values: Vec<(zgui::view::NodeId, String)> = Vec::new();
         if !template.props.is_empty() {
+            let mut properties = self.properties.borrow_mut();
             for (node_idx, prop) in &template.props {
                 let (handle, native) = created[*node_idx];
                 match prop {
@@ -2126,12 +2139,8 @@ impl UiBridge {
                             .record_dev_source(handle.token(), value.clone());
                     }
                     CompiledProp::Mutation(mutation) => {
-                        let result = self.properties.borrow_mut().apply(
-                            dom,
-                            native,
-                            handle.token(),
-                            mutation.clone(),
-                        );
+                        let result =
+                            properties.apply_compiled(dom, native, handle.token(), mutation);
                         if let Some(value) = self.style_result(ctx, result)?.flatten() {
                             pending_values.push((native, value));
                         }
@@ -2239,13 +2248,14 @@ fn scalar_relation_handle(
     if value.is_null_or_undefined() {
         return Ok(None);
     }
-    let node = js::brand_with_message::<NativeNode>(
-        ctx,
-        value,
-        Brand::NativeNode,
-        &format!("{name} requires a native element node, null, or undefined"),
-    )?;
-    Ok(Some(node.handle))
+    try_decode_native_node_handle(ctx, value)?
+        .map(Some)
+        .ok_or_else(|| {
+            throw_type_error(
+                ctx,
+                &format!("{name} requires a native element node, null, or undefined"),
+            )
+        })
 }
 
 fn relation_handles<'js>(
@@ -2254,13 +2264,12 @@ fn relation_handles<'js>(
     limit: usize,
 ) -> JsResult<Vec<Handle>> {
     let node = |ctx: &mut S<'js, '_>, value: Value<'js>| -> JsResult<Handle> {
-        Ok(js::brand_with_message::<NativeNode>(
-            ctx,
-            value,
-            Brand::NativeNode,
-            "accessibility relations accept only native nodes or arrays of them",
-        )?
-        .handle)
+        try_decode_native_node_handle(ctx, value)?.ok_or_else(|| {
+            throw_type_error(
+                ctx,
+                "accessibility relations accept only native nodes or arrays of them",
+            )
+        })
     };
     if value.is_null() || value.is_undefined() {
         return Ok(Vec::new());
@@ -2285,8 +2294,6 @@ fn relation_handles<'js>(
 /// Compact integer table for high-frequency native properties, matching `PROP_IDS` in `@hewel/zgui/renderer`.
 fn prop_name_from_id(id: u32) -> Option<&'static str> {
     Some(match id {
-        0 => "class",
-        1 => "__zguiClass",
         2 => "style",
         3 => "__zguiStyle",
         4 => "__zguiInvariantStyle",
@@ -2324,19 +2331,6 @@ fn prop_name_from_id(id: u32) -> Option<&'static str> {
         36 => zgui::vocab::prop::drawing::PATHS,
         37 => zgui::vocab::prop::drawing::VIEW_BOX,
         38 => zgui::vocab::prop::drawing::DOCUMENT,
-        39 => zgui::vocab::prop::drawing::CANVAS,
-        40 => "onClick",
-        41 => "onPointerDown",
-        42 => "onPointerMove",
-        43 => "onPointerUp",
-        44 => "onPointerEnter",
-        45 => "onPointerLeave",
-        46 => "onKeyDown",
-        47 => "onKeyUp",
-        48 => "onFocus",
-        49 => "onBlur",
-        50 => "onInput",
-        51 => "onChange",
         _ => return None,
     })
 }

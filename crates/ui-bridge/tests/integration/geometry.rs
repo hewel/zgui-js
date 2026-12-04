@@ -61,7 +61,7 @@ fn geometry_reports_css_pixel_snapshots_and_rejects_nonfinite_inputs() {
         __zgui.insertNode(root, a, null);
         globalThis.samples = { borderBox: [], borderSize: [], contentSize: [], scrollPosition: [] };
         for (const kind of Object.keys(samples)) {
-            __zgui.observeGeometry(a, kind, value => samples[kind].push(value));
+            __zgui.observeGeometry(a, kind, value => samples[kind].push(value), undefined);
         }
         if (samples.borderBox.length !== 0) throw Error('registration invoked callback');
         for (const bad of [

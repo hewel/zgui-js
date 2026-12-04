@@ -211,6 +211,8 @@ fn programmatic_scroll_converts_css_to_device_px_and_validates_arguments() {
         __zgui.scrollIntoView(__child, 'start', 'smooth');
         __zgui.scrollIntoView(__child, 'center', 'instant');
         __zgui.scrollIntoView(__child, 'end', 'instant');
+        __zgui.scrollIntoView(__child);
+        __zgui.scrollIntoView(__child, undefined, undefined);
         for (const bad of [
             () => __zgui.scrollTo(__scroller, NaN, 0, 'instant'),
             () => __zgui.scrollBy(__scroller, 0, Infinity, 'instant'),
@@ -246,6 +248,8 @@ fn programmatic_scroll_converts_css_to_device_px_and_validates_arguments() {
             (child, ScrollTarget::IntoViewStart, ScrollBehavior::Smooth),
             (child, ScrollTarget::IntoViewCenter, ScrollBehavior::Instant),
             (child, ScrollTarget::IntoViewEnd, ScrollBehavior::Instant),
+            (child, ScrollTarget::IntoView, ScrollBehavior::Instant),
+            (child, ScrollTarget::IntoView, ScrollBehavior::Instant),
         ]
     );
 }

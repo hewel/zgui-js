@@ -1,5 +1,7 @@
 //! Scope-bound helpers for native code sharing the runtime's V8 context.
 
+use std::sync::Arc;
+
 use v8::{
     ArrayBuffer, ArrayBufferView, Float32Array, Function, Local as L, Object, PinScope as S,
     PromiseResolver, Uint8Array, Value,
@@ -205,6 +207,26 @@ pub fn read_uint8_array(
     label: &str,
 ) -> JsResult<Vec<u8>> {
     read_view_bytes(s, v.into(), max, label)
+}
+
+/// Snapshot a bounded, fixed Uint8Array directly into its shared allocation.
+/// The caller can reject the validated length before any allocation or copy.
+pub fn read_uint8_array_arc(
+    s: &mut S<'_, '_>,
+    v: L<'_, Uint8Array>,
+    max: usize,
+    label: &str,
+    check_len: impl FnOnce(&mut S<'_, '_>, usize) -> JsResult<()>,
+) -> JsResult<Arc<[u8]>> {
+    let len = view_len(s, v.into(), max, label)?;
+    check_len(s, len)?;
+    // The exact-size TrustedLen iterator builds the Arc slice without a staging Vec.
+    let mut bytes: Arc<[u8]> = std::iter::repeat_n(0, len).collect();
+    let dst = Arc::get_mut(&mut bytes).expect("pixel snapshot has a single owner");
+    if v.copy_contents(dst) != len {
+        return Err(throw_type_error(s, &format!("could not read {label}")));
+    }
+    Ok(bytes)
 }
 
 /// Copy the bytes of a fixed, attached ArrayBuffer.

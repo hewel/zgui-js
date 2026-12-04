@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 zgui.workspace = true
 js-runtime.workspace = true
+rustc-hash.workspace = true
 zgui-static-core = { path = "../zgui-static-core" }
 zgui-profile = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
 

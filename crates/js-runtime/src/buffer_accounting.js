@@ -10,6 +10,10 @@ Object(function installBufferAccounting(construct, resize, transfer, claimQuotaE
   const RangeErrorCtor = RangeError;
   const global = globalThis;
   delete global.WebAssembly;
+  // Asynchronous Atomics waits need a foreground task runner we do not pump.
+  if (typeof global.Atomics === "object" && global.Atomics !== null) {
+    delete global.Atomics.waitAsync;
+  }
 
   const normalize = value => {
     const n = trunc(value);
