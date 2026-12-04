@@ -170,12 +170,19 @@ fn tracker(s: &v8::Isolate) -> &ResizableBufferTracker {
 
 fn reserve_with_reconcile(s: &mut PinScope<'_, '_>, bytes: usize) -> JsResult<Charge> {
     if !tracker(s).allocator.try_charge_external(bytes) {
-        if tracker(s).buffers.is_empty() {
+        if bytes > tracker(s).allocator.total_budget {
             return Err(throw_quota_error(s));
         }
         ResizableBufferTracker::sweep(s);
         if !tracker(s).allocator.try_charge_external(bytes) {
-            return Err(throw_quota_error(s));
+            // Page-backed allocations bypass V8's ArrayBuffer allocator and
+            // its GC retries. Complete sweeping before trying their charge again.
+            s.low_memory_notification();
+            ResizableBufferTracker::sweep(s);
+            sample_heap(s);
+            if s.is_execution_terminating() || !tracker(s).allocator.try_charge_external(bytes) {
+                return Err(throw_quota_error(s));
+            }
         }
     }
     Ok(Charge {
@@ -228,6 +235,11 @@ fn track(s: &mut PinScope<'_, '_>, object: Local<'_, Object>, charge: Charge) {
         .push(Buffer { weak, charge });
 }
 
+pub(crate) fn sample_heap(s: &mut v8::Isolate) {
+    let used = s.get_heap_statistics().used_heap_size();
+    tracker(s).allocator.set_managed_used(used);
+}
+
 fn length(value: Local<'_, Value>) -> usize {
     // Only bootstrap closures call these bindings, with non-negative numeric indices.
     Local::<v8::Number>::try_from(value)
@@ -247,10 +259,11 @@ fn construct<'s>(
     let recv = v8::undefined(s);
     let len = args.get(2);
     let max = args.get(3);
+    sample_heap(s);
     let charge = if max.is_undefined() {
         None
     } else {
-        if reserved_bytes(length(max)) > tracker(s).allocator.cap() {
+        if reserved_bytes(length(max)) > tracker(s).allocator.total_budget {
             return Err(throw_quota_error(s));
         }
         Some(reserve_with_reconcile(s, committed_bytes(length(len)))?)
@@ -304,6 +317,7 @@ fn resize<'s>(
     let delta = if extra == 0 {
         None
     } else {
+        sample_heap(s);
         Some(reserve_with_reconcile(s, extra)?)
     };
     let result = raw.call(s, receiver, &[new_length]);
@@ -329,6 +343,7 @@ fn transfer<'s>(
     let raw = operation(&args);
     let receiver = args.get(1);
     let len = args.get(2);
+    sample_heap(s);
     let charge = if args.get(3).is_true() {
         // V8 allocates the destination before detaching a resizable source.
         Some(reserve_with_reconcile(s, committed_bytes(length(len)))?)
@@ -361,6 +376,10 @@ pub(crate) fn install(
         }
         Ok(v8::undefined(s).into())
     })?;
+    let sample = binding(s, |s, _| {
+        sample_heap(s);
+        Ok(v8::undefined(s).into())
+    })?;
     s.set_slot(ResizableBufferTracker {
         allocator,
         buffers: HashMap::new(),
@@ -376,6 +395,7 @@ pub(crate) fn install(
             resize.into(),
             transfer.into(),
             claim_quota_error.into(),
+            sample.into(),
         ],
     )?;
     Ok(())

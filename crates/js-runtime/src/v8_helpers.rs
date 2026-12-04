@@ -8,13 +8,18 @@ use v8::{
 };
 
 pub use crate::callbacks::new_closure;
-pub use crate::modules::{caller_module_names, import_module, preflight_compile_module};
+pub use crate::modules::{caller_module_names, import_module};
 
 /// V8 reported an exception, termination, or an empty handle.
 #[derive(Clone, Copy, Debug)]
 pub struct PendingException;
 /// A result valid only inside the current V8 entry.
 pub type JsResult<T> = Result<T, PendingException>;
+
+/// Compile and instantiate a temporary graph without changing the application namespace.
+pub fn preflight_compile_module(s: &mut S<'_, '_>, canonical: &str, source: &str) -> JsResult<()> {
+    crate::modules::compile_preflight_graph(s, canonical, source).map(|_| ())
+}
 
 macro_rules! throw {
     ($name:ident, $constructor:ident) => {
@@ -103,6 +108,7 @@ fn property_result(s: &mut S<'_, '_>, result: Option<bool>) -> JsResult<()> {
 }
 
 fn alloc_buffer<'s>(s: &mut S<'s, '_>, len: usize) -> JsResult<L<'s, ArrayBuffer>> {
+    crate::buffer_accounting::sample_heap(s);
     ArrayBuffer::maybe_new(s, len).ok_or_else(|| crate::buffer_accounting::throw_quota_error(s))
 }
 

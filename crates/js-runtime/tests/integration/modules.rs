@@ -381,7 +381,9 @@ fn verified_bytecode_keeps_logical_source_coordinates_and_canonical_provenance()
         &bytes[28 + DISPLAY.len()..28 + DISPLAY.len() + text.len()],
         text.as_bytes()
     );
-    assert!(engine_abi_tag().starts_with(&format!("v8-codecache-v1:{}:", v8::VERSION_STRING)));
+    let abi = engine_abi_tag();
+    assert!(abi.starts_with(&format!("v8-codecache-v1:{}:", v8::VERSION_STRING)));
+    assert!(abi.ends_with(":ptrcomp"), "{abi}");
     let mut rt = runtime();
     let chunk =
         compile_module_bytecode("chunk-display", "export const value = 'from cache';").unwrap();

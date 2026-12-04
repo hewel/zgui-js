@@ -12,9 +12,10 @@ use std::{
 };
 
 use js_runtime::{
-    Brand, DiagnosticKind, JsRuntime, MIN_MEMORY_LIMIT_BYTES, PendingException, RejectionPolicy,
-    RuntimeLimits, VerifiedModulePayload, VerifiedModuleProvider, new_branded, new_closure,
-    read_brand, register_teardown_hook, set_tracked_slot,
+    Brand, DiagnosticKind, JsRuntime, MAX_MEMORY_LIMIT_BYTES, MAX_STACK_LIMIT_BYTES,
+    MIN_MEMORY_LIMIT_BYTES, MIN_STACK_LIMIT_BYTES, PendingException, RejectionPolicy,
+    RuntimeLimits, STANDARD_MEMORY_LIMIT_BYTES, VerifiedModulePayload, VerifiedModuleProvider,
+    new_branded, new_closure, read_brand, register_teardown_hook, set_tracked_slot,
     v8::{self, Function, Global, Local},
     v8_helpers::{alloc_string, get_prop, set_method, set_prop},
 };
@@ -29,7 +30,7 @@ pub(super) fn runtime() -> JsRuntime {
 }
 
 #[test]
-fn atomics_wait_async_is_unavailable_without_a_foreground_task_runner() {
+fn atomics_wait_async_remains_unavailable() {
     let mut rt = runtime();
     assert_eq!(
         rt.evaluate_script("String(Atomics.waitAsync === undefined)")
@@ -160,6 +161,10 @@ fn nested_callback_drops_wait_for_outer_exit_and_release_guards_after_teardown()
                     "nested JsRuntime entry on same thread is forbidden"
                 );
                 assert_eq!(inner.collect_memory_usage_bytes(), None);
+                assert_eq!(
+                    inner.pump_platform_tasks().unwrap_err().message,
+                    "nested JsRuntime entry on same thread is forbidden"
+                );
                 assert_eq!(
                     inner.drain_rejections(RejectionPolicy::Strict).unwrap(),
                     Default::default()
@@ -1049,7 +1054,128 @@ fn stack_limit_measures_from_entry_not_creation_depth_and_still_bounds_js_recurs
 }
 
 #[test]
-fn array_buffer_partition_caps_and_refunds_and_peak_tracks_retained_memory() {
+fn foreground_finalization_callback_is_interrupted_by_watchdog() {
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        entry_timeout: ENTRY,
+        job_timeout: SHORT,
+        ..RuntimeLimits::default()
+    })
+    .unwrap();
+    rt.evaluate_script(
+        "globalThis.cleanup = 'pending';
+         globalThis.registry = new FinalizationRegistry(() => {
+            cleanup = 'started';
+            const stop = Date.now() + 500;
+            while (Date.now() < stop) {}
+            cleanup = 'finished';
+         });
+         registry.register({}, 0);
+         'ready'",
+    )
+    .unwrap();
+    assert!(rt.run_microtasks(ENTRY).unwrap());
+    rt.collect_memory_usage_bytes().unwrap();
+
+    let error = rt.pump_platform_tasks().unwrap_err();
+    assert_eq!(error.kind, DiagnosticKind::Interrupted);
+    assert_eq!(error.message, "execution interrupted: timeout");
+    assert_eq!(rt.evaluate_script("cleanup").unwrap(), "started");
+}
+
+const MIB: usize = 1024 * 1024;
+
+#[test]
+fn standard_heap_and_array_buffers_share_one_memory_budget() {
+    let limits = RuntimeLimits {
+        entry_timeout: ENTRY,
+        ..RuntimeLimits::standard()
+    };
+    let mut rt = JsRuntime::new(limits.clone()).unwrap();
+    assert_eq!(rt.memory_limit_bytes(), STANDARD_MEMORY_LIMIT_BYTES);
+    let grow = "globalThis.kept = []; globalThis.grow = count => {
+        for (let i = 0; i < count; ++i) kept.push(Array(131072).fill(0.5));
+        return String(kept.length);
+    };";
+    assert_eq!(
+        rt.evaluate_script(&format!(
+            "{grow} grow(72);
+             try {{ new ArrayBuffer(72 * 1024 * 1024); throw Error('missing denial'); }}
+             catch (e) {{ if (!(e instanceof RangeError)) throw e; }}
+             String(kept.length)"
+        ))
+        .unwrap(),
+        "72"
+    );
+    assert!(rt.collect_memory_usage_bytes().unwrap() >= 72 * MIB as u64);
+    assert!(rt.array_buffer_limit_bytes() <= 56 * MIB);
+    assert_eq!(rt.evaluate_script("grow(24)").unwrap(), "96");
+    assert_eq!(rt.array_buffer_live_bytes(), 0);
+    assert!(rt.collect_memory_usage_bytes().unwrap() >= 96 * MIB as u64);
+    drop(rt);
+
+    for constructor in [
+        "new ArrayBuffer(96 * 1024 * 1024)",
+        "new ArrayBuffer(96 * 1024 * 1024, {maxByteLength: 96 * 1024 * 1024})",
+    ] {
+        let mut rt = JsRuntime::new(limits.clone()).unwrap();
+        assert_eq!(
+            rt.evaluate_script(&format!(
+                "globalThis.backing = {constructor}; String(backing.byteLength)"
+            ))
+            .unwrap(),
+            (96 * MIB).to_string()
+        );
+        assert_eq!(rt.array_buffer_live_bytes(), 96 * MIB as u64);
+        assert!(rt.array_buffer_limit_bytes() <= 32 * MIB);
+        assert_eq!(
+            rt.evaluate_script(&format!("backing = null; {grow} grow(72)"))
+                .unwrap(),
+            "72",
+            "full GC must reclaim the dead backing store before terminating: {constructor}"
+        );
+        assert_eq!(rt.array_buffer_live_bytes(), 0);
+    }
+
+    let mut rt = JsRuntime::new(limits).unwrap();
+    rt.evaluate_script(&format!(
+        "{grow} globalThis.backing = new ArrayBuffer(80 * 1024 * 1024); 'ready'"
+    ))
+    .unwrap();
+    let error = rt
+        .evaluate_script("grow(96)")
+        .unwrap_err();
+    assert_eq!(
+        (error.kind, error.message.as_str()),
+        (DiagnosticKind::Engine, "out of memory")
+    );
+    assert_eq!(rt.array_buffer_live_bytes(), 80 * MIB as u64);
+    assert_eq!(
+        rt.evaluate_script("'poisoned'").unwrap_err().message,
+        "out of memory"
+    );
+}
+
+#[test]
+fn managed_only_large_object_cannot_exceed_the_shared_budget() {
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        memory_limit_bytes: MIN_MEMORY_LIMIT_BYTES,
+        ..RuntimeLimits::default()
+    })
+    .unwrap();
+    // The first young large object can bypass new-space capacity. With pointer
+    // compression these elements alone occupy 16 MiB, before the rest of the heap.
+    let error = rt
+        .evaluate_script("globalThis.large = Array(4 * 1024 * 1024).fill(1); 'allocated'")
+        .unwrap_err();
+    assert_eq!(
+        (error.kind, error.message.as_str()),
+        (DiagnosticKind::Engine, "out of memory")
+    );
+    assert_eq!(rt.evaluate_script("'poisoned'").unwrap_err().message, "out of memory");
+}
+
+#[test]
+fn shared_budget_refunds_buffers_and_tracks_retained_memory_peak() {
     let memory_limit_bytes = MIN_MEMORY_LIMIT_BYTES;
     let mut rt = JsRuntime::new(RuntimeLimits {
         memory_limit_bytes,
@@ -1057,26 +1183,32 @@ fn array_buffer_partition_caps_and_refunds_and_peak_tracks_retained_memory() {
     })
     .unwrap();
     assert_eq!(rt.memory_limit_bytes(), memory_limit_bytes);
-    let cap = rt.array_buffer_limit_bytes();
-    let heap = rt
-        .with_context(|s| Ok(s.get_heap_statistics().heap_size_limit()))
-        .unwrap();
-    assert_eq!(heap + cap, memory_limit_bytes);
     let baseline = rt.memory_usage_bytes();
+    assert_eq!(
+        rt.array_buffer_limit_bytes() as u64 + baseline,
+        memory_limit_bytes as u64
+    );
+    let buffer_bytes = memory_limit_bytes - 2 * MIB;
     rt.set_track_peak_memory(true);
     rt.evaluate_script(&format!(
-        "globalThis.buffer = new ArrayBuffer({cap}); 'retained'"
+        "globalThis.buffer = new ArrayBuffer({buffer_bytes}); 'retained'"
     ))
     .unwrap();
-    assert_eq!(rt.array_buffer_live_bytes(), cap as u64);
-    assert_eq!(rt.array_buffer_peak_bytes(), cap as u64);
+    assert_eq!(rt.array_buffer_live_bytes(), buffer_bytes as u64);
+    assert_eq!(rt.array_buffer_peak_bytes(), buffer_bytes as u64);
     assert!(rt.peak_memory_usage_bytes() > baseline);
-    assert!(rt.collect_memory_usage_bytes().unwrap() >= cap as u64);
+    let retained = rt.collect_memory_usage_bytes().unwrap();
+    assert!(retained >= buffer_bytes as u64);
+    assert_eq!(
+        rt.array_buffer_limit_bytes() as u64 + retained,
+        memory_limit_bytes as u64
+    );
     rt.evaluate_script("buffer = null; queueMicrotask(() => { buffer = 'job ran'; }); 'released'")
         .unwrap();
     let peak = rt.peak_memory_usage_bytes();
-    assert!(rt.collect_memory_usage_bytes().unwrap() < cap as u64);
+    assert!(rt.collect_memory_usage_bytes().unwrap() < buffer_bytes as u64);
     assert_eq!(rt.peak_memory_usage_bytes(), peak);
+    rt.pump_platform_tasks().unwrap();
     assert_eq!(
         rt.evaluate_script("String(buffer)").unwrap(),
         "null",
@@ -1087,10 +1219,10 @@ fn array_buffer_partition_caps_and_refunds_and_peak_tracks_retained_memory() {
     assert_eq!(rt.array_buffer_live_bytes(), 0);
     assert_eq!(
         rt.evaluate_script(&format!(
-            "buffer = new ArrayBuffer({cap}); String(buffer.byteLength)"
+            "buffer = new ArrayBuffer({buffer_bytes}); String(buffer.byteLength)"
         ))
         .unwrap(),
-        cap.to_string()
+        buffer_bytes.to_string()
     );
     assert!(rt.max_entry_duration() > Duration::ZERO);
     rt.reset_max_entry_duration();
@@ -1100,13 +1232,15 @@ fn array_buffer_partition_caps_and_refunds_and_peak_tracks_retained_memory() {
         RuntimeLimits::standard().stack_limit_bytes
     );
     // V8 retries the denial through last-resort GC without poisoning the isolate.
-    let err = rt.evaluate_script("new ArrayBuffer(1)").unwrap_err();
+    let err = rt
+        .evaluate_script("new ArrayBuffer(2 * 1024 * 1024)")
+        .unwrap_err();
     assert_eq!(err.kind, DiagnosticKind::Engine);
     assert_eq!(
         err.message,
         "out of memory: ArrayBuffer allocation limit exceeded"
     );
-    assert_eq!(rt.array_buffer_live_bytes(), cap as u64);
+    assert_eq!(rt.array_buffer_live_bytes(), buffer_bytes as u64);
     assert_eq!(
         rt.evaluate_script("'normal entry'").unwrap(),
         "normal entry"
@@ -1123,7 +1257,7 @@ fn quota_diagnostics_follow_exception_identity() {
     const QUOTA: &str = "out of memory: ArrayBuffer allocation limit exceeded";
     const SPOOF: &str = "Array buffer allocation failed";
     let mut rt = runtime();
-    let too_big = rt.array_buffer_limit_bytes() + 1;
+    let too_big = rt.memory_limit_bytes();
     let denial = format!(
         "try {{ new Uint8Array({too_big}); throw Error('missing denial'); }} catch (e) {{ if (!(e instanceof RangeError)) throw e; }}"
     );
@@ -1196,7 +1330,7 @@ fn quota_diagnostics_follow_exception_identity() {
 #[test]
 fn throwing_array_buffer_new_target_prototype_is_not_a_quota_error() {
     let mut rt = runtime();
-    let cap = rt.array_buffer_limit_bytes();
+    let cap = rt.memory_limit_bytes() - 2 * MIB;
     rt.evaluate_script(&format!(
         r#"
         const cap = {cap};
@@ -1224,25 +1358,27 @@ fn throwing_array_buffer_new_target_prototype_is_not_a_quota_error() {
 #[test]
 fn quota_diagnostics_cover_buffer_and_typed_array_allocation_operations() {
     const QUOTA: &str = "out of memory: ArrayBuffer allocation limit exceeded";
+    const REQUEST: usize = 64 * 1024;
     let mut rt = runtime();
-    let cap = rt.array_buffer_limit_bytes();
+    rt.collect_memory_usage_bytes().unwrap();
+    let retained = rt.array_buffer_limit_bytes() - REQUEST / 2;
     rt.evaluate_script(&format!(
-        "const shared = new SharedArrayBuffer(512); const fixed = new ArrayBuffer({cap} - 512); \
-         const view = new Uint8Array(fixed, 0, 512); 'partition filled'"
+        "const shared = new SharedArrayBuffer({REQUEST}); \
+         const fixed = new ArrayBuffer({retained} - {REQUEST}); \
+         const view = new Uint8Array(fixed, 0, {REQUEST}); 'retained'"
     ))
     .unwrap();
     for script in [
-        "new ArrayBuffer(512)",
-        "new SharedArrayBuffer(512)",
-        "new ArrayBuffer(8, { maxByteLength: 8 })",
-        "new SharedArrayBuffer(8, { maxByteLength: 8 })",
-        "fixed.slice(0, 512)",
+        "new ArrayBuffer(view.length)",
+        "new SharedArrayBuffer(view.length)",
+        "new ArrayBuffer(view.length, { maxByteLength: view.length })",
+        "new SharedArrayBuffer(view.length, { maxByteLength: view.length })",
+        "fixed.slice(0, view.length)",
         "shared.slice()",
         "view.slice()",
         "Uint8Array.from(view)",
-        "Uint8Array.of(...view)",
-        "fixed.transfer(512)",
-        "fixed.transferToFixedLength(512)",
+        "fixed.transfer(view.length)",
+        "fixed.transferToFixedLength(view.length)",
     ] {
         let diag = rt.evaluate_script(script).unwrap_err();
         assert_eq!(
@@ -1252,20 +1388,40 @@ fn quota_diagnostics_cover_buffer_and_typed_array_allocation_operations() {
         );
     }
     let diag = rt
-        .with_context(|s| js_runtime::v8_helpers::alloc_bytes(s, &[0; 512]).map(|_| ()))
+        .with_context(|s| js_runtime::v8_helpers::alloc_bytes(s, &[0; REQUEST]).map(|_| ()))
         .unwrap_err();
     assert_eq!(
         (diag.kind, diag.message.as_str()),
         (DiagnosticKind::Engine, QUOTA)
     );
     let diag = rt
-        .with_context(|s| js_runtime::v8_helpers::alloc_float32_array(s, &[0.0; 128]).map(|_| ()))
+        .with_context(|s| {
+            js_runtime::v8_helpers::alloc_float32_array(s, &[0.0; REQUEST / 4]).map(|_| ())
+        })
         .unwrap_err();
     assert_eq!(
         (diag.kind, diag.message.as_str()),
         (DiagnosticKind::Engine, QUOTA)
     );
-    assert_eq!(rt.array_buffer_live_bytes(), cap as u64);
+    assert_eq!(rt.array_buffer_live_bytes(), retained as u64);
+    drop(rt);
+
+    // Leave room for the argument list, but not for it and a Float64 backing
+    // store at once. The spread itself must not trigger managed OOM.
+    let mut rt = runtime();
+    rt.evaluate_script("const args = Array(32768).fill(0); 'ready'")
+        .unwrap();
+    rt.collect_memory_usage_bytes().unwrap();
+    let retained = rt.array_buffer_limit_bytes() - 336 * 1024;
+    rt.evaluate_script(&format!(
+        "const fixed = new ArrayBuffer({retained}); 'retained'"
+    ))
+    .unwrap();
+    let diag = rt.evaluate_script("Float64Array.of(...args)").unwrap_err();
+    assert_eq!(
+        (diag.kind, diag.message.as_str()),
+        (DiagnosticKind::Engine, QUOTA)
+    );
 }
 
 #[test]
@@ -1276,7 +1432,7 @@ fn array_buffer_denial_recovers_above_eighty_percent_managed_heap_occupancy() {
         ..RuntimeLimits::default()
     })
     .unwrap();
-    let too_big = rt.array_buffer_limit_bytes() + 1;
+    let too_big = rt.memory_limit_bytes();
     rt.evaluate_script("globalThis.kept = []; 'initialized'")
         .unwrap();
     rt.with_context(|s| {
@@ -1317,8 +1473,7 @@ fn array_buffer_denial_recovers_above_eighty_percent_managed_heap_occupancy() {
 }
 
 #[test]
-fn page_backed_buffers_share_the_rounded_partition_and_release_committed_bytes() {
-    const MIB: usize = 1024 * 1024;
+fn page_backed_buffers_share_the_budget_and_release_committed_bytes() {
     // SAFETY: sysconf with _SC_PAGESIZE takes no further arguments.
     let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
         .ok()
@@ -1329,13 +1484,8 @@ fn page_backed_buffers_share_the_rounded_partition_and_release_committed_bytes()
         ..RuntimeLimits::default()
     })
     .unwrap();
-    let cap = rt.array_buffer_limit_bytes();
-    let page_cap = cap / page * page;
-    let heap = rt
-        .with_context(|s| Ok(s.get_heap_statistics().heap_size_limit()))
-        .unwrap();
-    assert_eq!(heap + cap, 96 * MIB);
-    assert!(cap >= 48 * MIB);
+    let page_cap = rt.memory_limit_bytes() / page * page;
+    let retained = rt.memory_limit_bytes() - 2 * MIB;
     assert_eq!(
         rt.evaluate_script("typeof WebAssembly").unwrap(),
         "undefined"
@@ -1400,12 +1550,12 @@ fn page_backed_buffers_share_the_rounded_partition_and_release_committed_bytes()
         catch (e) {{ if (!(e instanceof RangeError) || rab.byteLength !== {}) throw e; }}
         'unchanged'
     "#,
-        page_cap - 2 * MIB,
+        retained - 2 * MIB,
         2 * MIB
     ))
     .unwrap();
     let diag = rt
-        .evaluate_script("rab.resize(rab.byteLength + 1)")
+        .evaluate_script("rab.resize(rab.byteLength + 2 * 1024 * 1024)")
         .unwrap_err();
     assert_eq!(
         (diag.kind, diag.message.as_str()),
@@ -1472,12 +1622,12 @@ fn page_backed_buffers_share_the_rounded_partition_and_release_committed_bytes()
         catch (e) {{ if (!(e instanceof RangeError) || gsab.byteLength !== {}) throw e; }}
         'unchanged'
     "#,
-        cap - 2 * page,
-        2 * page + 1,
+        retained - 2 * page,
+        2 * page + 2 * MIB,
         page + 1,
     ))
     .unwrap();
-    assert_eq!(rt.array_buffer_live_bytes(), cap as u64);
+    assert_eq!(rt.array_buffer_live_bytes(), retained as u64);
     rt.evaluate_script("fixed = null; gsab = null; 'released'")
         .unwrap();
     rt.with_context(|s| {
@@ -1489,16 +1639,44 @@ fn page_backed_buffers_share_the_rounded_partition_and_release_committed_bytes()
 }
 
 #[test]
+fn page_backed_allocation_and_growth_retry_after_collecting_a_dead_rab() {
+    for (setup, allocate) in [
+        ("", "String(new ArrayBuffer(size, {maxByteLength: size}).byteLength)"),
+        (
+            "const target = new ArrayBuffer(0, {maxByteLength: size});",
+            "target.resize(size); String(target.byteLength)",
+        ),
+        (
+            "const target = new SharedArrayBuffer(0, {maxByteLength: size});",
+            "target.grow(size); String(target.byteLength)",
+        ),
+    ] {
+        let mut rt = JsRuntime::new(RuntimeLimits {
+            memory_limit_bytes: MIN_MEMORY_LIMIT_BYTES,
+            ..RuntimeLimits::default()
+        }).unwrap();
+        let size = 9 * MIB;
+        rt.evaluate_script(&format!(
+            "const size = {size}; let dead = new ArrayBuffer(size, {{maxByteLength: size}}); {setup} 'ready'"
+        )).unwrap();
+        assert_eq!(rt.array_buffer_live_bytes(), size as u64);
+        assert_eq!(
+            rt.evaluate_script(&format!("dead = null; {allocate}")).unwrap(),
+            size.to_string(),
+            "{allocate}",
+        );
+        assert_eq!(rt.evaluate_script("'healthy'").unwrap(), "healthy");
+    }
+}
+
+#[test]
 fn transfer_refunds_committed_pages_before_the_next_fixed_allocation() {
-    const MIB: usize = 1024 * 1024;
     const FIXED_BYTES: usize = 512 * 64;
     let mut rt = JsRuntime::new(RuntimeLimits {
         memory_limit_bytes: 32 * MIB,
         ..RuntimeLimits::default()
     })
     .unwrap();
-    let cap = rt.array_buffer_limit_bytes();
-    let fill = cap - FIXED_BYTES - MIB;
     rt.evaluate_script(&format!(
         r#"
         const retained = Array.from({{length: 600}}, () => new ArrayBuffer(0, {{maxByteLength: 8}}));
@@ -1510,6 +1688,7 @@ fn transfer_refunds_committed_pages_before_the_next_fixed_allocation() {
         "#
     ))
     .unwrap();
+    let fill = rt.array_buffer_limit_bytes() + MIB - MIB / 2;
     assert_eq!(
         rt.evaluate_script(&format!(
             r#"
@@ -1526,7 +1705,7 @@ fn transfer_refunds_committed_pages_before_the_next_fixed_allocation() {
         fill.to_string()
     );
     assert_eq!(
-        rt.evaluate_script("new ArrayBuffer(1)")
+        rt.evaluate_script(&format!("new ArrayBuffer({MIB})"))
             .unwrap_err()
             .message,
         "out of memory: ArrayBuffer allocation limit exceeded"
@@ -1546,7 +1725,10 @@ fn transfer_refunds_committed_pages_before_the_next_fixed_allocation() {
             .unwrap(),
         MIB.to_string()
     );
-    assert_eq!(rt.array_buffer_live_bytes(), cap as u64);
+    assert_eq!(
+        rt.array_buffer_live_bytes(),
+        (FIXED_BYTES + MIB + fill) as u64
+    );
 
     rt.with_context(|s| {
         let global = s.get_current_context().global(s);
@@ -1575,10 +1757,22 @@ fn transfer_refunds_committed_pages_before_the_next_fixed_allocation() {
 }
 
 #[test]
-fn limits_reject_underfloor_and_invalid_deadlines() {
+fn limits_reject_out_of_range_reservations_and_invalid_deadlines() {
     for limits in [
         RuntimeLimits {
             memory_limit_bytes: MIN_MEMORY_LIMIT_BYTES - 1,
+            ..RuntimeLimits::default()
+        },
+        RuntimeLimits {
+            memory_limit_bytes: MAX_MEMORY_LIMIT_BYTES + 1,
+            ..RuntimeLimits::default()
+        },
+        RuntimeLimits {
+            stack_limit_bytes: MIN_STACK_LIMIT_BYTES - 1,
+            ..RuntimeLimits::default()
+        },
+        RuntimeLimits {
+            stack_limit_bytes: MAX_STACK_LIMIT_BYTES + 1,
             ..RuntimeLimits::default()
         },
         RuntimeLimits {
@@ -1594,6 +1788,13 @@ fn limits_reject_underfloor_and_invalid_deadlines() {
             JsRuntime::new(limits).unwrap_err().kind,
             DiagnosticKind::InvalidLimits
         );
+    }
+    for stack_limit_bytes in [MIN_STACK_LIMIT_BYTES, MAX_STACK_LIMIT_BYTES] {
+        let mut rt = JsRuntime::with_cancel_handle(
+            RuntimeLimits { stack_limit_bytes, ..RuntimeLimits::default() },
+            Arc::new(AtomicBool::new(false)),
+        ).unwrap();
+        assert_eq!(rt.evaluate_script("String(6 * 7)").unwrap(), "42");
     }
 }
 
@@ -1647,7 +1848,7 @@ fn managed_heap_oom_is_sticky_and_native_teardown_still_runs_in_child() {
             // V8 can admit the first large object into young space regardless of
             // its capacity. Keep it live and allocate until V8 attempts promotion.
             "for (let i = 0; i < 10; ++i) {{ try {{ new ArrayBuffer({}); throw Error('missing denial'); }} catch (e) {{ if (!(e instanceof RangeError)) throw e; }} }} checkLowHeapOccupancy(); const kept = [Array(900_000).fill(42)]; {fill}",
-            rt.array_buffer_limit_bytes() + 1
+            rt.memory_limit_bytes()
         )
     };
     let err = rt.evaluate_script(&script).unwrap_err();

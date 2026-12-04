@@ -976,7 +976,7 @@ Options:
   --headless                   Run offscreen without a Wayland display
   --scale <FACTOR>             Override initial headless surface scale factor (default 1.0, requires --headless)
   --extensions-overlay <PATH>  Load and watch a verified extensions overlay JSON manifest
-  --bytecode-cache-dir <DIR>   Persistent 0600 V8 code cache directory (64 MiB LRU)
+  --bytecode-cache-dir <DIR>   Persistent 0600 V8 code cache directory (128 MiB LRU)
   --layer-config <FILE>        Mount primary surface as a Wayland layer-shell surface
   --width <PX>                 Override initial primary window width (logical px, default 1024)
   --height <PX>                Override initial primary window height (logical px, default 720)
@@ -1302,12 +1302,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .transpose()?
                     .ok_or("--max-js-heap-bytes requires a byte count")?
                     .parse()?;
-                if bytes < js_runtime::MIN_MEMORY_LIMIT_BYTES {
-                    return Err(format!(
-                        "--max-js-heap-bytes must be at least {} bytes",
-                        js_runtime::MIN_MEMORY_LIMIT_BYTES
-                    )
-                    .into());
+                let (min, max) = (js_runtime::MIN_MEMORY_LIMIT_BYTES, js_runtime::MAX_MEMORY_LIMIT_BYTES);
+                if !(min..=max).contains(&bytes) {
+                    return Err(format!("--max-js-heap-bytes must be between {min} and {max} bytes").into());
                 }
                 max_js_heap_bytes = Some(bytes);
             }
@@ -1317,8 +1314,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .transpose()?
                     .ok_or("--max-js-stack-bytes requires a byte count")?
                     .parse()?;
-                if bytes == 0 {
-                    return Err("--max-js-stack-bytes must be positive".into());
+                let (min, max) = (js_runtime::MIN_STACK_LIMIT_BYTES, js_runtime::MAX_STACK_LIMIT_BYTES);
+                if !(min..=max).contains(&bytes) {
+                    return Err(format!("--max-js-stack-bytes must be between {min} and {max} bytes").into());
                 }
                 max_js_stack_bytes = Some(bytes);
             }

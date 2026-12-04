@@ -1139,14 +1139,15 @@ fn resource_profile_tiers_govern_session_heap_stack_worker_caps_reload_and_overr
             return false;
         });
         const w1 = __zguiServices.spawnWorker("bg", { maxHeapBytes: 64 * 1024 * 1024 });
+        const w2 = __zguiServices.spawnWorker("bg"), w3 = __zguiServices.spawnWorker("bg");
         let pool = "NONE"; try { __zguiServices.spawnWorker("bg", { maxHeapBytes: 16 * 1024 * 1024 }); } catch (e) { pool = e.code; }
-        w1.terminate(); out = `${rng}|${pool}`; return () => {};
+        w1.terminate(); w2.terminate(); w3.terminate(); out = `${rng}|${pool}`; return () => {};
     }"#;
     let ext_js = r#"export const hostApiVersion = 1; export let out = ""; export function mount() {
         const w1 = __zguiServices.spawnWorker("bg", { maxHeapBytes: 128 * 1024 * 1024 });
-        const w2 = __zguiServices.spawnWorker("bg", { maxHeapBytes: 128 * 1024 * 1024 });
+        const w2 = __zguiServices.spawnWorker("bg"), w3 = __zguiServices.spawnWorker("bg");
         let pool = "NONE"; try { __zguiServices.spawnWorker("bg", { maxHeapBytes: 16 * 1024 * 1024 }); } catch (e) { pool = e.code; }
-        w1.terminate(); w2.terminate(); out = `ok|${pool}`; return () => {};
+        w1.terminate(); w2.terminate(); w3.terminate(); out = `ok|${pool}`; return () => {};
     }"#;
     let std1 = Fixture::new(std_js, ":root { color: #111; }").with_worker(worker_src);
     let std2 = Fixture::new(std_js, ":root { color: #222; }").with_worker(worker_src);
@@ -1157,7 +1158,7 @@ fn resource_profile_tiers_govern_session_heap_stack_worker_caps_reload_and_overr
     let s1 = native.prepare(std1.package(), 1).unwrap();
     s1.mount().unwrap();
     let t1 = s1.live_telemetry().unwrap();
-    assert_eq!((t1.js_memory_limit_bytes, t1.js_stack_limit_bytes), (64 * 1024 * 1024, 1024 * 1024));
+    assert_eq!((t1.js_memory_limit_bytes, t1.js_stack_limit_bytes), (128 * 1024 * 1024, 1024 * 1024));
     assert_eq!(string_export(&s1, "out"), "true|E_RESOURCE_LIMIT");
     let _ = s1.retire();
 
@@ -1351,6 +1352,48 @@ fn soft_checkpoint_admission_tail_strict_rejection_and_timer_raf_order() {
     }
     assert_eq!(u32_export(&s4, "ran"), 5);
     let _ = s4.retire();
+}
+
+#[test]
+fn idle_foreground_callback_finishes_its_bridge_turn_and_wakes_for_microtasks() {
+    let fixture = Fixture::new(
+        r#"
+        export const hostApiVersion = 1;
+        export function mount(root) {
+            const label = __zgui.createTextNode('mounted');
+            __zgui.insertNode(root, label, null);
+            const registry = new FinalizationRegistry(() => {
+                __zgui.clearRoot(root);
+                const replacement = __zgui.createTextNode('finalized');
+                __zgui.insertNode(root, replacement, null);
+                queueMicrotask(() => __zgui.replaceText(replacement, 'drained'));
+            });
+            registry.register({}, 0, root);
+            return () => { registry.unregister(root); __zgui.clearRoot(root); };
+        }
+        "#,
+        "",
+    );
+    let native = Native::new();
+    let session = native.prepare(fixture.package(), 1).unwrap();
+    session.mount().unwrap();
+    assert_eq!(native.text(), "mounted");
+    native.wakes.try_iter().for_each(drop);
+
+    session
+        .engine
+        .borrow_mut()
+        .as_mut()
+        .unwrap()
+        .collect_memory_usage_bytes()
+        .unwrap();
+    assert!(session.checkpoint().unwrap());
+    assert_eq!(native.text(), "finalized");
+    assert!(session.has_deliverable_work());
+    assert!(native.wakes.try_recv().is_ok(), "queued microtask must wake the owner");
+
+    assert!(session.checkpoint().unwrap());
+    assert_eq!(native.text(), "drained");
 }
 
 #[test]

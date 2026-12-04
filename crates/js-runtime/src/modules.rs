@@ -522,14 +522,14 @@ fn return_callback_data<'s>(
     rv.set(args.data());
 }
 
-/// Compile and instantiate a temporary graph, without changing the application namespace.
-pub fn preflight_compile_module(
-    s: &mut PinScope<'_, '_>,
+pub(crate) fn compile_preflight_graph<'s>(
+    s: &mut PinScope<'s, '_>,
     canonical: &str,
     source: &str,
-) -> JsResult<()> {
+) -> JsResult<Local<'s, Module>> {
     let (module, id, display) = compile(s, canonical, Input::Source(source), None)?;
-    link(s, canonical, module, id, display, false)
+    link(s, canonical, module, id, display, false)?;
+    Ok(module)
 }
 
 pub(crate) fn link_for_compile<'s>(

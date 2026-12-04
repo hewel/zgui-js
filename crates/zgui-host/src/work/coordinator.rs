@@ -1095,7 +1095,7 @@ pub(in crate::work) mod tests {
     fn slot_failures_reject_recoverable_errors_but_rethrow_quota_and_termination() {
         let mut runtime = JsRuntime::new(Default::default()).unwrap();
         let work = mounted_work(1);
-        let over_limit = runtime.array_buffer_limit_bytes() + 1;
+        let over_limit = runtime.memory_limit_bytes();
         runtime.evaluate_script(&format!(r#"
             try {{ new ArrayBuffer({over_limit}); }} catch (e) {{ globalThis.quota = e; }}
             const message = "Array buffer allocation failed";

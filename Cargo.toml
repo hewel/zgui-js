@@ -45,7 +45,7 @@ all = "warn"
 
 [workspace.dependencies]
 zgui = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-v8 = "158.0.0"
+v8 = { version = "158.0.0", features = ["v8_enable_pointer_compression"] }
 rustc-hash = "2.1"
 libc = "0.2"
 roxmltree = "0.21"

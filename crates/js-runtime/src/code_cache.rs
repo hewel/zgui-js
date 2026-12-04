@@ -18,7 +18,8 @@ use crate::{
 /// Self-contained V8 code cache format sealed by the host's package manifest.
 pub const BYTECODE_FORMAT: &str = "v8-codecache-v1";
 const HEADER: usize = 28;
-const MAX_CONTAINER: usize = 64 * 1024 * 1024;
+/// Maximum size of a complete source-inclusive ZGV8 code cache container.
+pub const MAX_CODE_CACHE_CONTAINER_BYTES: usize = 96 * 1024 * 1024;
 const VERSION: u32 = 1;
 const CACHE_ERROR: &str = "zgui:invalid-v8-cache";
 
@@ -31,7 +32,7 @@ pub fn engine_abi_tag() -> String {
         "be"
     };
     format!(
-        "{BYTECODE_FORMAT}:{}:{:08x}:{ARCH}:{OS}:{endian}:{}",
+        "{BYTECODE_FORMAT}:{}:{:08x}:{ARCH}:{OS}:{endian}:{}:ptrcomp",
         v8::VERSION_STRING,
         sc::cached_data_version_tag(),
         usize::BITS
@@ -47,7 +48,7 @@ pub(crate) struct Container<'a> {
 
 impl<'a> Container<'a> {
     pub(crate) fn decode(bytes: &'a [u8]) -> Result<Self, &'static str> {
-        if bytes.len() > MAX_CONTAINER || bytes.len() < HEADER || &bytes[..4] != b"ZGV8" {
+        if bytes.len() > MAX_CODE_CACHE_CONTAINER_BYTES || bytes.len() < HEADER || &bytes[..4] != b"ZGV8" {
             return Err("invalid ZGV8 header or container size");
         }
         let field = |offset| {
@@ -91,8 +92,8 @@ impl<'a> Container<'a> {
             .checked_add(self.name.len())
             .and_then(|n| n.checked_add(self.source.len()))
             .and_then(|n| n.checked_add(self.cache.len()))
-            .filter(|&n| n <= MAX_CONTAINER)
-            .ok_or("ZGV8 container exceeds 64 MiB")?;
+            .filter(|&n| n <= MAX_CODE_CACHE_CONTAINER_BYTES)
+            .ok_or("ZGV8 container exceeds 96 MiB")?;
         let mut bytes = Vec::with_capacity(total);
         bytes.extend_from_slice(b"ZGV8");
         for field in [

@@ -14,9 +14,9 @@ use std::{
 use v8::{Context, Function, Global, Local, Object, PinScope, PromiseState};
 
 use crate::{
-    CheckpointReport, Diagnostic, DiagnosticKind, JsResult, MIN_MEMORY_LIMIT_BYTES,
-    PendingException, RejectionDrain, RejectionPolicy, RuntimeLimits, SmokeResult,
-    VerifiedModuleProvider,
+    CheckpointReport, Diagnostic, DiagnosticKind, JsResult, MAX_MEMORY_LIMIT_BYTES,
+    MAX_STACK_LIMIT_BYTES, MIN_MEMORY_LIMIT_BYTES, MIN_STACK_LIMIT_BYTES, PendingException,
+    RejectionDrain, RejectionPolicy, RuntimeLimits, SmokeResult, VerifiedModuleProvider,
     brands::BrandRegistry,
     buffer_accounting::{self, QuotaErrorRegistry, ResizableBufferTracker},
     callbacks::{CallbackArena, MicrotaskErrors, TeardownRegistry, TrackedSlots},
@@ -45,13 +45,12 @@ pub(crate) struct RuntimeInner {
     max_entry_duration: Duration,
     track_peak_memory: bool,
     peak_memory_bytes: u64,
-    sampled_memory_bytes: u64,
     checkpoint_due: bool,
     rejections_dirty: Rc<Cell<bool>>,
     stack_low: usize,
     allocator: Arc<BoundedArrayBufferAllocator>,
     watchdog: Option<Watchdog>,
-    heap: Option<Arc<HeapGuard>>,
+    heap: Option<Rc<HeapGuard>>,
     pending_providers: Vec<Rc<dyn VerifiedModuleProvider>>,
     retained_guards: Vec<Box<dyn Any>>,
     context: Option<Global<Context>>,
@@ -93,6 +92,10 @@ impl JsTurn<'_> {
     pub fn run_microtasks(&mut self, budget: Duration) -> Result<bool, Diagnostic> {
         self.0.run_microtasks(budget)
     }
+    /// Pump ready foreground tasks within the host turn deadline.
+    pub fn pump_platform_tasks(&mut self, deadline: Instant) -> Result<bool, Diagnostic> {
+        self.0.pump_platform_tasks_until(deadline)
+    }
     pub fn checkpoint_due(&self) -> bool {
         self.0.checkpoint_due()
     }
@@ -104,7 +107,7 @@ impl JsTurn<'_> {
 /// Own the already-entered isolate during fallible bootstrap, including unwinding.
 struct Bootstrap {
     raw: Option<v8::OwnedIsolate>,
-    heap: Option<Arc<HeapGuard>>,
+    heap: Option<Rc<HeapGuard>>,
     context: Option<Global<Context>>,
 }
 
@@ -119,7 +122,7 @@ impl Drop for Bootstrap {
 fn dispose_entered(
     raw: &mut v8::OwnedIsolate,
     context: Option<Global<Context>>,
-    heap: Option<Arc<HeapGuard>>,
+    heap: Option<Rc<HeapGuard>>,
     pending_providers: Vec<Rc<dyn VerifiedModuleProvider>>,
 ) {
     if let Some(heap) = heap {
@@ -148,6 +151,7 @@ enum Entry {
     Dirty,
     Checkpoint,
     Drain,
+    ForegroundTask(Instant),
     Native,
 }
 
@@ -201,15 +205,28 @@ fn initialize_params(
     allocator: &Arc<BoundedArrayBufferAllocator>,
     stack_limit: usize,
 ) -> v8::CreateParams {
+    let memory_budget = limits.memory_limit_bytes;
+    const MIB: usize = 1024 * 1024;
+    // V8's Scavenger rounds each semi-space to a power of two. The
+    // young generation reserves two semi-spaces and one large-object space.
+    let semi_space = match memory_budget {
+        n if n <= 24 * MIB => MIB,
+        n if n <= 64 * MIB => 2 * MIB,
+        n if n <= 192 * MIB => 4 * MIB,
+        _ => 8 * MIB,
+    };
+    let young = 3 * semi_space;
+    let max_old = memory_budget - young;
     let params = v8::CreateParams::default()
         .allow_atomics_wait(false)
-        .heap_limits(0, limits.memory_limit_bytes / 3)
-        .array_buffer_allocator(BoundedArrayBufferAllocator::v8_allocator(allocator));
-    // V8 also copies the heap budget into a virtual code reservation. Above its
-    // 64 MiB code-range minimum, V8 requires that size to already be page aligned.
-    // Align only that reservation (covers 4, 16 and 64 KiB Linux pages).
-    let code_range = params.code_range_size_in_bytes() & !(64 * 1024 - 1);
-    let params = params.set_code_range_size_in_bytes(code_range);
+        .heap_limits(0, memory_budget)
+        // The first isolate sets the shared code range. Use V8's platform default,
+        // not a reservation derived from whichever heap budget starts first.
+        .set_code_range_size_in_bytes(0)
+        .array_buffer_allocator(BoundedArrayBufferAllocator::v8_allocator(allocator))
+        .set_max_young_generation_size_in_bytes(young)
+        .set_max_old_generation_size_in_bytes(max_old)
+        .set_initial_old_generation_size_in_bytes((max_old / 4).min(32 * MIB));
     #[allow(unsafe_code)]
     // SAFETY: The pointer is a downward stack limit, not dereferenced; the owner
     // computed it within this thread's usable stack above the native reserve.
@@ -255,14 +272,24 @@ impl JsRuntime {
         .any(|d| d.is_zero() || now.checked_add(d).is_none())
             || limits.max_tracked_rejections == 0
             || limits.max_diagnostic_bytes == 0
-            || limits.memory_limit_bytes < MIN_MEMORY_LIMIT_BYTES
-            || limits.stack_limit_bytes == 0
         {
             return Err(Diagnostic::new(
                 DiagnosticKind::InvalidLimits,
                 "configuration",
-                "limits and durations must be nonzero and finite; V8 needs at least 16 MiB",
+                "limits and durations must be nonzero and finite",
             ));
+        }
+        for (name, value, min, max) in [
+            ("memory", limits.memory_limit_bytes, MIN_MEMORY_LIMIT_BYTES, MAX_MEMORY_LIMIT_BYTES),
+            ("stack", limits.stack_limit_bytes, MIN_STACK_LIMIT_BYTES, MAX_STACK_LIMIT_BYTES),
+        ] {
+            if !(min..=max).contains(&value) {
+                return Err(Diagnostic::new(
+                    DiagnosticKind::InvalidLimits,
+                    "configuration",
+                    format!("V8 {name} limit must be between {min} and {max} bytes"),
+                ));
+            }
         }
         const PHASE: &str = "runtime bootstrap";
         let cancel_observable = cancel.is_some();
@@ -281,10 +308,7 @@ impl JsRuntime {
             limits.stack_limit_bytes,
             (&raw const marker) as usize,
         )?;
-        let heap_budget = limits.memory_limit_bytes / 3;
-        let allocator = Arc::new(BoundedArrayBufferAllocator::new(
-            limits.memory_limit_bytes - heap_budget,
-        ));
+        let allocator = Arc::new(BoundedArrayBufferAllocator::new(limits.memory_limit_bytes));
         let params = initialize_params(&limits, &allocator, stack_limit);
         let mut bootstrap = Bootstrap {
             raw: Some(v8::Isolate::new(params)),
@@ -296,16 +320,14 @@ impl JsRuntime {
             .as_mut()
             .expect("bootstrap owns entered isolate");
         let initial = raw.get_heap_statistics();
-        // V8 rounds generations up to page sizes and engine minima.
-        let effective_heap_limit = initial.heap_size_limit();
-        if effective_heap_limit >= limits.memory_limit_bytes {
+        if initial.heap_size_limit() > limits.memory_limit_bytes {
             return Err(Diagnostic::new(
                 DiagnosticKind::InvalidLimits,
                 PHASE,
-                "V8 rounded heap limit leaves no room for ArrayBuffers",
+                "V8 rounded heap limit exceeds the memory budget",
             ));
         }
-        allocator.set_cap(limits.memory_limit_bytes - effective_heap_limit);
+        allocator.set_managed_used(initial.used_heap_size());
         let watchdog = Watchdog::new(
             raw.thread_safe_handle(),
             Arc::clone(&cancel),
@@ -385,6 +407,7 @@ impl JsRuntime {
             }
         };
         let fired = execution.finish();
+        heap.check_budget(execution.raw);
         if let Some(diag) = termination(PHASE, heap.poisoned(), fired, false) {
             return Err(diag);
         }
@@ -405,7 +428,6 @@ impl JsRuntime {
                 max_entry_duration: Duration::ZERO,
                 track_peak_memory: false,
                 peak_memory_bytes: 0,
-                sampled_memory_bytes: initial.used_heap_size() as u64,
                 checkpoint_due: false,
                 rejections_dirty,
                 stack_low: low,
@@ -569,8 +591,14 @@ impl JsRuntime {
             "module preflight",
             self.limits().bootstrap_timeout,
             Entry::Native,
-            |s, _, _| modules::preflight_compile_module(s, canonical_name, source),
+            |s, _, _| {
+                // Keep the instantiated graph live through the post-entry budget
+                // check. Otherwise full GC can reclaim it before measuring it.
+                let root = modules::compile_preflight_graph(s, canonical_name, source)?;
+                Ok(Global::new(s, root))
+            },
         )
+        .map(drop)
     }
 
     pub(crate) fn compile_cache(
@@ -753,13 +781,57 @@ impl JsRuntime {
         )?
     }
 
+    /// Run at most 16 ready V8 foreground tasks without waiting or draining microtasks.
+    ///
+    /// Tasks can invoke JavaScript (for example, FinalizationRegistry cleanup).
+    /// Returns whether any work ran. Call on the owner thread outside JS entries.
+    ///
+    /// # Errors
+    /// Returns a diagnostic on nested entry, interruption, or a poisoned heap.
+    pub fn pump_platform_tasks(&mut self) -> Result<bool, Diagnostic> {
+        self.pump_platform_tasks_until(Instant::now() + self.limits().job_timeout)
+    }
+
+    fn pump_platform_tasks_until(&mut self, deadline: Instant) -> Result<bool, Diagnostic> {
+        const PHASE: &str = "V8 foreground tasks";
+        let end = deadline.min(entry_deadline(
+            Instant::now(),
+            self.limits().job_timeout,
+            self.inner().enclosing_deadline.as_deref(),
+        ));
+        let platform = v8::V8::get_current_platform();
+        let mut ran = false;
+        for _ in 0..16 {
+            if ran && Instant::now() >= end {
+                break;
+            }
+            let did_run = self.enter(
+                PHASE,
+                self.limits().entry_timeout,
+                Entry::ForegroundTask(end),
+                |scope, _, dirty| {
+                    let did_run = v8::Platform::pump_message_loop(&platform, scope, false);
+                    // No public queue-length API; a foreground task may enqueue jobs.
+                    *dirty |= did_run;
+                    Ok(did_run)
+                },
+            )?;
+            if !did_run {
+                break;
+            }
+            ran = true;
+        }
+        self.check_health(PHASE)?;
+        Ok(ran)
+    }
+
     pub fn memory_limit_bytes(&self) -> usize {
         self.limits().memory_limit_bytes
     }
 
-    /// Backing-store budget remaining after V8's rounded managed heap limit.
+    /// Bytes available for new backing stores, based on the latest heap sample.
     pub fn array_buffer_limit_bytes(&self) -> usize {
-        self.inner().allocator.cap()
+        self.inner().allocator.remaining()
     }
 
     /// Samples V8 heap and backing-store usage without requesting garbage collection.
@@ -767,11 +839,11 @@ impl JsRuntime {
         let inner = self.inner_mut();
         if let Some(_owner) = ThreadBusyGuard::try_acquire() {
             let entered = inner.isolate.enter();
-            inner.sampled_memory_bytes = entered.raw.get_heap_statistics().used_heap_size() as u64;
+            inner.allocator.sample_heap(entered.raw);
             v8::scope!(let scope, entered.raw);
             ResizableBufferTracker::sweep(scope);
         }
-        inner.sampled_memory_bytes + inner.allocator.live()
+        inner.allocator.usage()
     }
 
     /// Collects garbage and samples memory on the owner thread without running
@@ -786,8 +858,8 @@ impl JsRuntime {
             v8::scope!(let scope, entered.raw);
             ResizableBufferTracker::sweep(scope);
         }
-        inner.sampled_memory_bytes = entered.raw.get_heap_statistics().used_heap_size() as u64;
-        Some(inner.sampled_memory_bytes + inner.allocator.live())
+        inner.allocator.sample_heap(entered.raw);
+        Some(inner.allocator.usage())
     }
 
     pub fn set_track_peak_memory(&mut self, enabled: bool) {
@@ -845,6 +917,10 @@ impl JsRuntime {
         let heap = inner.heap.as_ref().expect("heap callback registered");
         let start = Instant::now();
         let end = entry_deadline(start, budget, inner.enclosing_deadline.as_deref());
+        let end = match entry {
+            Entry::ForegroundTask(deadline) => end.min(deadline),
+            _ => end,
+        };
         if end <= start && !matches!(entry, Entry::Drain) {
             return Err(Diagnostic::new(
                 DiagnosticKind::BudgetExceeded,
@@ -944,6 +1020,8 @@ impl JsRuntime {
             }
         };
         let fired = execution.finish();
+        let elapsed = start.elapsed();
+        heap.check_budget(execution.raw);
         let interruption = termination(phase, heap.poisoned(), fired, false);
         if matches!(entry, Entry::Module) {
             let modules = execution
@@ -959,15 +1037,11 @@ impl JsRuntime {
             }
         }
         if inner.track_peak_memory {
-            inner.sampled_memory_bytes =
-                execution.raw.get_heap_statistics().used_heap_size() as u64;
             v8::scope!(let scope, &mut *execution.raw);
             ResizableBufferTracker::sweep(scope);
-            inner.peak_memory_bytes = inner
-                .peak_memory_bytes
-                .max(inner.sampled_memory_bytes + inner.allocator.live());
+            inner.peak_memory_bytes = inner.peak_memory_bytes.max(inner.allocator.usage());
         }
-        inner.max_entry_duration = inner.max_entry_duration.max(start.elapsed());
+        inner.max_entry_duration = inner.max_entry_duration.max(elapsed);
         if let Some(diag) = interruption {
             Err(diag)
         } else {
@@ -1020,6 +1094,56 @@ impl Drop for RuntimeInner {
 mod tests {
     use super::*;
     use crate::{new_closure, register_teardown_hook};
+
+    #[test]
+    fn v8_heap_budget_matrix() {
+        const MIB: usize = 1024 * 1024;
+        ensure_v8_initialized();
+        let _owner = ThreadBusyGuard::acquire().unwrap();
+        let stack_low = isolate_owner::stack_low().unwrap();
+        let marker = 0u8;
+        let mut observed_old = [0; 9];
+        for (i, (budget, old, initial_old)) in [
+            (16, 13, 13 * MIB / 4),
+            (32, 26, 26 * MIB / 4),
+            (64, 58, 58 * MIB / 4),
+            (65, 53, 53 * MIB / 4),
+            (128, 116, 29 * MIB),
+            (129, 117, 117 * MIB / 4),
+            (256, 232, 32 * MIB),
+            (512, 488, 32 * MIB),
+            (1024, 1000, 32 * MIB),
+        ]
+        .into_iter()
+        .enumerate() {
+            let limits = RuntimeLimits {
+                memory_limit_bytes: budget * MIB,
+                ..RuntimeLimits::standard()
+            };
+            let allocator = Arc::new(BoundedArrayBufferAllocator::new(limits.memory_limit_bytes));
+            let stack = isolate_owner::entry_stack_limit(
+                stack_low,
+                limits.stack_limit_bytes,
+                (&raw const marker) as usize,
+            )
+            .unwrap();
+            let params = initialize_params(&limits, &allocator, stack);
+            observed_old[i] = params.max_old_generation_size_in_bytes();
+            assert_eq!(observed_old[i], old * MIB, "budget {budget} MiB");
+            assert_eq!(
+                params.initial_old_generation_size_in_bytes(),
+                initial_old,
+                "budget {budget} MiB"
+            );
+            let mut isolate = v8::Isolate::new(params);
+            let effective = isolate.get_heap_statistics().heap_size_limit();
+            println!("{budget} MiB: effective_heap_limit={effective}, max_old={}", observed_old[i]);
+            assert_eq!(effective, limits.memory_limit_bytes, "budget {budget} MiB");
+        }
+        // The specified 6 → 12 MiB young-space step costs 6 MiB at 65 MiB.
+        assert_eq!(observed_old[2] - observed_old[3], 5 * MIB);
+        assert!(observed_old[4] < observed_old[5]);
+    }
 
     #[test]
     fn failed_bootstrap_releases_entered_roots_and_allows_another_runtime() {

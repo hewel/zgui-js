@@ -739,7 +739,7 @@ test(
     const manifest = JSON.parse(await readFile(path.join(dist, "manifest.json"), "utf8"));
     assert.equal(manifest.entry, "app.v8bc");
     assert.equal(manifest.bytecodeFormat, "v8-codecache-v1");
-    assert.match(manifest.engineAbi ?? "", /^v8-codecache-v1:/);
+    assert.match(manifest.engineAbi ?? "", /^v8-codecache-v1:.*:ptrcomp$/);
     assert.equal(Object.hasOwn(manifest.artifactDigests, "app.mjs"), false);
     assert.equal(Object.hasOwn(manifest.artifactDigests, "app.v8bc"), true);
     assert.ok(manifest.chunks.length >= 1);
@@ -892,7 +892,7 @@ const INSPECTOR_SNAPSHOT = {
     maxEntryDurationUs: 310,
     jsHeapBytes: 2_621_440,
     jsHeapLiveBytes: 2_097_152,
-    jsMemoryLimitBytes: 67_108_864,
+    jsMemoryLimitBytes: 134_217_728,
     jsStackLimitBytes: 1_048_576,
   },
   profiler: {
@@ -1018,7 +1018,7 @@ async function runInspectorUiCase(t, { development }) {
     "inspector-frame-phases": "120us / 240us / 410us",
     "inspector-frame-total": "770us",
     "inspector-session-stats": "gen 3 | 14 nodes",
-    "inspector-js-memory": "2 MiB / 64 MiB",
+    "inspector-js-memory": "2 MiB / 128 MiB",
   });
   assert.match(getNode(loadedTree, "inspector-node-redacted").text, /REDACTED/);
 

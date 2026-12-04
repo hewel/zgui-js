@@ -2020,7 +2020,7 @@ mod tests {
     #[test]
     fn conflict_errors_release_the_worker_and_preserve_fatal_exceptions() {
         let mut runtime = JsRuntime::new(Default::default()).unwrap();
-        let over_limit = runtime.array_buffer_limit_bytes() + 1;
+        let over_limit = runtime.memory_limit_bytes();
         runtime
             .evaluate_script(&format!(
                 "globalThis.quota = () => new ArrayBuffer({over_limit}); \

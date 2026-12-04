@@ -988,7 +988,7 @@ test(
       const bm = await readJson(path.join(bcOutDir, "bundle/manifest.json"));
       assert.equal(abi.hostApiVersion, 1);
       assert.equal(abi.engine, "V8");
-      assert.match(abi.engineAbi ?? "", /^v8-codecache-v1:/);
+      assert.match(abi.engineAbi ?? "", /^v8-codecache-v1:.*:ptrcomp$/);
       assert.equal(bm.entry, "app.v8bc");
       assert.equal(bm.bytecodeFormat, "v8-codecache-v1");
       assert.equal(bm.bytecodeFormat, abi.bytecodeFormat);

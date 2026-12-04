@@ -415,14 +415,14 @@ mod tests {
             })
             .unwrap();
 
-        let bytes = runtime.array_buffer_limit_bytes() - 1024;
+        let bytes = runtime.memory_limit_bytes() - 2 * 1024 * 1024;
         runtime
             .evaluate_script(&format!(
                 "globalThis.held = new ArrayBuffer({bytes}); 'held'"
             ))
             .unwrap();
         let diag = runtime
-            .with_context(|s| alloc_indices(s, &[0; 512]).map(|_| ()))
+            .with_context(|s| alloc_indices(s, &vec![0; 512 * 1024]).map(|_| ()))
             .unwrap_err();
         assert_eq!(diag.kind, DiagnosticKind::Engine);
         assert_eq!(

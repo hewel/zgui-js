@@ -21,8 +21,8 @@ export interface WorkerImageHandle extends ImageHandle {
 /** Options for spawning a manifest-declared compute worker. */
 export interface WorkerOptions {
   /**
-   * Per-worker QuickJS heap cap in bytes
-   * (256 KiB..=64 MiB in standard profile, up to 128 MiB in extended profile; default 32 MiB).
+   * Shared worker budget for the JS heap and ArrayBuffer backing stores, in bytes.
+   * Standard: 16–64 MiB (default 32 MiB). Extended: 16–128 MiB (default 64 MiB).
    */
   readonly maxHeapBytes?: number | undefined;
   /** Optional message listener registered before the worker starts executing. */
@@ -36,6 +36,8 @@ export interface WorkerHandle {
   /**
    * Post a bounded plain JSON value (<= 64 KiB, depth <= 32) or binary `Uint8Array`
    * (<= 4 MiB in standard profile, <= 16 MiB in extended profile) to the worker.
+   * Throws `E_BACKPRESSURE` if the inbound queue is full (32 messages or queued
+   * payloads totaling 32 MiB Standard / 64 MiB Extended).
    */
   postMessage(payload: unknown): void;
   /**

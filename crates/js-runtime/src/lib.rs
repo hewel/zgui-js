@@ -25,10 +25,10 @@ pub use brands::{
 };
 pub use callbacks::{NativeCallback, new_closure, register_teardown_hook, set_tracked_slot};
 pub use code_cache::{
-    BYTECODE_FORMAT, compile_module_bytecode, compile_module_bytecode_in_dir,
-    compile_verified_module_bytecode, engine_abi_tag,
+    BYTECODE_FORMAT, MAX_CODE_CACHE_CONTAINER_BYTES, compile_module_bytecode,
+    compile_module_bytecode_in_dir, compile_verified_module_bytecode, engine_abi_tag,
 };
-pub use memory::MIN_MEMORY_LIMIT_BYTES;
+pub use memory::{MAX_MEMORY_LIMIT_BYTES, MIN_MEMORY_LIMIT_BYTES};
 pub use modules::{VerifiedModulePayload, VerifiedModuleProvider};
 pub use platform::{V8PlatformMode, ensure_v8_initialized, init_v8_platform};
 pub use runtime::{JsRuntime, JsTurn};
@@ -39,14 +39,18 @@ pub use web_globals::{
     set_deterministic_crypto, splitmix64_next,
 };
 
-/// Standard managed heap and ArrayBuffer reservation (64 MiB).
-pub const STANDARD_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
-/// Extended managed heap and ArrayBuffer reservation (256 MiB).
+/// Standard shared budget for the managed heap and ArrayBuffers (128 MiB).
+pub const STANDARD_MEMORY_LIMIT_BYTES: usize = 128 * 1024 * 1024;
+/// Extended shared budget for the managed heap and ArrayBuffers (256 MiB).
 pub const EXTENDED_MEMORY_LIMIT_BYTES: usize = 256 * 1024 * 1024;
 /// Standard entry-relative JavaScript stack window (1 MiB).
 pub const STANDARD_STACK_LIMIT_BYTES: usize = 1024 * 1024;
 /// Extended entry-relative JavaScript stack window (2 MiB).
 pub const EXTENDED_STACK_LIMIT_BYTES: usize = 2 * 1024 * 1024;
+/// Smallest configurable JavaScript stack window (32 KiB).
+pub const MIN_STACK_LIMIT_BYTES: usize = 32 * 1024;
+/// Largest configurable JavaScript stack window (16 MiB).
+pub const MAX_STACK_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Resource policy for one JavaScript runtime. Durations bound JS, not native callbacks.
 #[derive(Clone, Debug)]
@@ -59,7 +63,7 @@ pub struct RuntimeLimits {
     pub cleanup_timeout: Duration,
     /// Whole explicit microtask checkpoint budget used by `JsRuntime::pump_jobs`.
     pub job_timeout: Duration,
-    /// Managed heap and bounded backing-store reservation; excludes native host resources.
+    /// Shared budget for the managed heap and ArrayBuffer backing stores, excluding host resources.
     pub memory_limit_bytes: usize,
     /// Entry-relative stack window, clamped to the owner thread's available native stack.
     pub stack_limit_bytes: usize,
@@ -72,7 +76,7 @@ pub struct RuntimeLimits {
 }
 
 impl RuntimeLimits {
-    /// Standard application profile: 64 MiB reservation, 1 MiB stack.
+    /// Standard application profile: 128 MiB reservation, 1 MiB stack.
     #[must_use]
     pub fn standard() -> Self {
         let default_turn_timeout =

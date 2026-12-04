@@ -94,7 +94,7 @@
     "resourceProfile": {
       "enum": ["standard", "extended"],
       "default": "standard",
-      "description": "Coarse-grained base-package resource budget tier (standard: 64 MiB UI heap / 1 MiB stack / 64 MiB worker pool; extended: 256 MiB UI heap / 2 MiB stack / 256 MiB worker pool). Omitted when canonical standard."
+      "description": "Base-package JS budget tier. Standard: 128 MiB UI memory, 1 MiB UI stack, 128 MiB worker pool. Extended: 256 MiB UI memory, 2 MiB UI stack, 256 MiB worker pool. Omitted when canonical standard."
     },
     "capabilities": {
       "type": "object",

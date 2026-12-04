@@ -74,6 +74,30 @@ impl ResourceProfile {
     }
 
     #[must_use]
+    pub const fn default_worker_heap_bytes(self) -> usize {
+        match self {
+            Self::Standard => host_services::compute_worker::DEFAULT_WORKER_HEAP_BYTES,
+            Self::Extended => host_services::compute_worker::EXTENDED_DEFAULT_WORKER_HEAP_BYTES,
+        }
+    }
+
+    #[must_use]
+    pub const fn worker_mailbox_bytes(self) -> usize {
+        match self {
+            Self::Standard => host_services::compute_worker::DEFAULT_STANDARD_MAILBOX_BYTES,
+            Self::Extended => host_services::compute_worker::DEFAULT_EXTENDED_MAILBOX_BYTES,
+        }
+    }
+
+    pub(crate) fn dev_leak_warning_threshold(self, limit_bytes: u64) -> u64 {
+        let cap = match self {
+            Self::Standard => 16 * 1024 * 1024,
+            Self::Extended => 32 * 1024 * 1024,
+        };
+        (limit_bytes / 4).min(cap)
+    }
+
+    #[must_use]
     pub const fn max_worker_heap_bytes(self) -> usize {
         match self {
             Self::Standard => host_services::compute_worker::STANDARD_MAX_WORKER_HEAP_BYTES,
@@ -1047,21 +1071,18 @@ impl Package {
             return Err(format!("package exceeds maximum worker count ({MAX_WORKERS})").into());
         }
         let mut files = BTreeMap::new();
-        let chunk_resources = manifest
-            .chunks
-            .iter()
-            .flat_map(|chunk| [chunk.path.as_str(), chunk.source_map.as_str()]);
-        let worker_resources = manifest
-            .workers
-            .iter()
-            .flat_map(|worker| [worker.path.as_str(), worker.source_map.as_str()]);
-        for name in std::iter::once(manifest.entry.as_str())
-            .chain(std::iter::once(manifest.source_map.as_str()))
-            .chain(chunk_resources)
-            .chain(worker_resources)
+        let modules = std::iter::once(manifest.entry.as_str())
+            .chain(manifest.chunks.iter().map(|chunk| chunk.path.as_str()))
+            .chain(manifest.workers.iter().map(|worker| worker.path.as_str()));
+        let resources = std::iter::once(manifest.source_map.as_str())
+            .chain(manifest.chunks.iter().map(|chunk| chunk.source_map.as_str()))
+            .chain(manifest.workers.iter().map(|worker| worker.source_map.as_str()))
             .chain(manifest.styles.iter().map(String::as_str))
             .chain(manifest.assets.iter().map(String::as_str))
-            .chain(std::iter::once("build-info.json"))
+            .chain(std::iter::once("build-info.json"));
+        for (name, limit) in modules
+            .map(|name| (name, module_resource_limit(name, is_bytecode)))
+            .chain(resources.map(|name| (name, MAX_RESOURCE_BYTES)))
         {
             if name == "manifest.json" || files.contains_key(name) {
                 return Err(format!("duplicate or reserved resource: {name}").into());
@@ -1073,7 +1094,7 @@ impl Package {
             if !valid_digest(expected) {
                 return Err(format!("invalid artifact digest: {name}").into());
             }
-            let bytes = resource(&directory, name)?;
+            let bytes = read_resource(&directory, name, limit)?;
             let actual = digest(&bytes);
             if &actual != expected {
                 return Err(format!(
@@ -1348,7 +1369,7 @@ impl Package {
     }
 
     fn read_verified_entry(&self) -> Result<EntryPayload> {
-        let bytes = resource(&self.directory, &self.manifest.entry)?;
+        let bytes = self.read_module_resource(&self.manifest.entry)?;
         let actual = digest(&bytes);
         if actual != self.entry_digest {
             return Err(format!(
@@ -1362,6 +1383,10 @@ impl Package {
         } else {
             Ok(EntryPayload::Source(Arc::from(String::from_utf8(bytes)?)))
         }
+    }
+
+    fn read_module_resource(&self, name: &str) -> Result<Vec<u8>> {
+        read_resource(&self.directory, name, module_resource_limit(name, self.is_bytecode()))
     }
 
     /// Read and digest-verify a declared JSON metadata artifact (e.g., `build-info.json`)
@@ -1517,8 +1542,7 @@ impl Package {
             .values()
             .find(|c| c.canonical_name == canonical_name)
             .ok_or_else(|| format!("undeclared sealed chunk: {canonical_name:?}"))?;
-        let bytes =
-            resource(&self.directory, &chunk.relative_path).map_err(|err| err.to_string())?;
+        let bytes = self.read_module_resource(&chunk.relative_path).map_err(|err| err.to_string())?;
         let actual = digest(&bytes);
         if actual != chunk.digest {
             return Err(format!(
@@ -1554,8 +1578,7 @@ impl Package {
             .workers
             .get(name)
             .ok_or_else(|| format!("undeclared compute worker: {name:?}"))?;
-        let bytes =
-            resource(&self.directory, &worker.relative_path).map_err(|err| err.to_string())?;
+        let bytes = self.read_module_resource(&worker.relative_path).map_err(|err| err.to_string())?;
         let actual = digest(&bytes);
         if actual != worker.digest {
             return Err(format!(
@@ -1865,7 +1888,19 @@ fn unique_digests<'de, D: serde::Deserializer<'de>>(
 }
 
 fn resource(root: &Path, name: &str) -> Result<Vec<u8>> {
-    bounded_fs::read_contained(root, name, MAX_RESOURCE_BYTES).map_err(|error| match error {
+    read_resource(root, name, MAX_RESOURCE_BYTES)
+}
+
+fn module_resource_limit(name: &str, is_bytecode: bool) -> u64 {
+    if is_bytecode && name.ends_with(".v8bc") {
+        js_runtime::MAX_CODE_CACHE_CONTAINER_BYTES as u64
+    } else {
+        MAX_RESOURCE_BYTES
+    }
+}
+
+fn read_resource(root: &Path, name: &str, limit: u64) -> Result<Vec<u8>> {
+    bounded_fs::read_contained(root, name, limit).map_err(|error| match error {
         BoundedReadError::InvalidPath => {
             format!("resource must be a canonical package-relative path: {name}").into()
         }
@@ -2334,9 +2369,10 @@ mod tests {
             let error = Package::load(&fx.0).err().unwrap().to_string();
             assert!(error.contains("manifest must specify both bytecodeFormat and engineAbi together"), "{error}");
         }
+        let previous_abi = m["engineAbi"].as_str().unwrap().strip_suffix(":ptrcomp").unwrap();
         for (field, invalid, expected) in [
             ("bytecodeFormat", "qjs-bytecode-v1", "unsupported bytecodeFormat"),
-            ("engineAbi", "wrong-v8-abi", "incompatible engineAbi"),
+            ("engineAbi", previous_abi, "incompatible engineAbi"),
         ] {
             let mut bad = m.clone();
             bad[field] = serde_json::json!(invalid);
@@ -2349,6 +2385,50 @@ mod tests {
         corrupted[0] ^= 0xff;
         fs::write(fx.0.join("app.v8bc"), &corrupted).unwrap();
         assert!(Package::load(&fx.0).err().unwrap().to_string().contains("integrity mismatch"));
+    }
+
+    #[test]
+    fn declared_bytecode_size_limit_applies_to_initial_reads_and_entry_reloads() {
+        const MIB: u64 = 1024 * 1024;
+        let fx = Fixture::new();
+        fx.publish_empty();
+        fs::remove_file(fx.0.join("app.mjs")).unwrap();
+        let entry = js_runtime::compile_module_bytecode("app.mjs", "export {};").unwrap();
+        fs::write(fx.0.join("app.v8bc"), &entry).unwrap();
+        let mut manifest = fx.manifest();
+        manifest["entry"] = serde_json::json!("app.v8bc");
+        manifest["bytecodeFormat"] = serde_json::json!(js_runtime::BYTECODE_FORMAT);
+        manifest["engineAbi"] = serde_json::json!(js_runtime::engine_abi_tag());
+        // An asset does not get the larger limit merely by having a .v8bc suffix.
+        manifest["assets"] = serde_json::json!(["asset.v8bc"]);
+        fs::write(fx.0.join("asset.v8bc"), b"asset").unwrap();
+        fx.save(manifest);
+        let pkg = Package::load(&fx.0).unwrap();
+        pkg.take_or_load_entry().unwrap();
+
+        let resize = |name, bytes| {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(fx.0.join(name))
+                .unwrap()
+                .set_len(bytes)
+                .unwrap();
+        };
+        for (size, expected) in [
+            (96 * MIB, "artifact integrity mismatch for app.v8bc"),
+            (96 * MIB + 1, "invalid or oversized resource: app.v8bc"),
+        ] {
+            // At the cap the tampered file reaches verification; beyond it no bytes are read.
+            resize("app.v8bc", size);
+            let initial = Package::load(&fx.0).err().unwrap().to_string();
+            let reload = pkg.take_or_load_entry().err().unwrap().to_string();
+            assert!(initial.contains(expected), "{initial}");
+            assert!(reload.contains(expected), "{reload}");
+        }
+        resize("app.v8bc", entry.len() as u64);
+        resize("asset.v8bc", 64 * MIB + 1);
+        let error = Package::load(&fx.0).err().unwrap().to_string();
+        assert_eq!(error, "invalid or oversized resource: asset.v8bc");
     }
 
     #[test]

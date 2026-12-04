@@ -719,8 +719,8 @@ enum Startup {
 enum DevHeapWatermark {
     #[default]
     Normal,
-    Warning75,
-    Critical85,
+    Warning,
+    Critical,
 }
 
 pub(crate) struct DevWarning {
@@ -754,6 +754,7 @@ pub(crate) struct Session {
     pub(crate) fonts: Fonts,
     telemetry: Cell<Option<RuntimeTelemetry>>,
     dev_heap_watermark: Cell<DevHeapWatermark>,
+    last_dev_heap_gc: Cell<Option<(DevHeapWatermark, Instant)>>,
     dev_warning: RefCell<Option<DevWarning>>,
     pub(crate) shutdown_started: Cell<bool>,
     mount_started: Cell<bool>,
@@ -1118,6 +1119,7 @@ impl Session {
                 shell_stylesheets_vary_fonts: Cell::new(false),
                 telemetry: Cell::new(None),
                 dev_heap_watermark: Cell::default(),
+                last_dev_heap_gc: Cell::new(None),
                 dev_warning: RefCell::new(None),
                 shutdown_started: Cell::new(false),
                 mount_started: Cell::new(false),
@@ -2445,11 +2447,19 @@ impl Session {
             }
         }
         self.check_contract()?;
+        let mut has_more = self.deliverable_work(engine.checkpoint_due())?;
+        let now = Instant::now();
+        if !has_more && now < hard_end {
+            worked |= self
+                .bridges
+                .run(engine.turn(), |js| js.pump_platform_tasks(hard_end))
+                .map_err(|error| self.diagnostic(error))?;
+            has_more = self.deliverable_work(engine.checkpoint_due())?;
+        }
         let checkpoint_due = engine.checkpoint_due();
         if !checkpoint_due {
             self.shell.clear_cleanup_jobs_pending();
         }
-        let has_more = self.deliverable_work(checkpoint_due)?;
         if has_more {
             self.wake_owner();
         }
@@ -3416,6 +3426,10 @@ impl Session {
                 retired.set(RuntimeTelemetry::merge(retired.get(), report.telemetry));
             }
             if self.mount_started.get() && report.before.engine_alive {
+                let profile = self.module.as_package().map_or(
+                    crate::package::ResourceProfile::Standard,
+                    |pkg| pkg.manifest.resource_profile,
+                );
                 eprintln!(
                     "session-disposed: generation={} frames={} resources={:?}",
                     self.generation,
@@ -3425,7 +3439,7 @@ impl Session {
                 if self.policy.dev_state_enabled()
                     && let Some(telemetry) = report.telemetry
                     && telemetry.js_heap_post_dispose_bytes
-                        > telemetry.js_memory_limit_bytes as u64 / 4
+                        > profile.dev_leak_warning_threshold(telemetry.js_memory_limit_bytes as u64)
                 {
                     eprintln!(
                         "dev-memory-leak-warning: generation={} post_dispose_bytes={} limit_bytes={} resources={:?}",
@@ -3466,16 +3480,41 @@ impl Session {
         let peak = engine.peak_memory_usage_bytes();
         let limit = engine.memory_limit_bytes() as u64;
         let watermark = self.dev_heap_watermark.get();
-        let next = if peak >= (limit / 20) * 17 && watermark < DevHeapWatermark::Critical85 {
+        let warning = (limit * 65).div_ceil(100);
+        let critical = (limit * 4).div_ceil(5);
+        let next_threshold = match watermark {
+            DevHeapWatermark::Normal => warning,
+            DevHeapWatermark::Warning => critical,
+            DevHeapWatermark::Critical => u64::MAX,
+        };
+        const HEAP_GC_COOLDOWN: Duration = Duration::from_secs(1);
+        // Repeated spikes at the same threshold share a cooldown, even when
+        // no banner appears. A confirmed warning does not delay escalation.
+        let retained = if peak >= next_threshold
+            && self.last_dev_heap_gc.get().is_none_or(|(checked, last)| {
+                checked != watermark || last.elapsed() >= HEAP_GC_COOLDOWN
+            })
+            && engine.memory_usage_bytes() >= next_threshold
+        {
+            self.last_dev_heap_gc.set(Some((watermark, Instant::now())));
+            engine.collect_memory_usage_bytes()
+        } else {
+            None
+        };
+        let next = if retained.is_some_and(|live| live >= critical)
+            && watermark < DevHeapWatermark::Critical
+        {
             Some((
-                DevHeapWatermark::Critical85,
+                DevHeapWatermark::Critical,
                 BannerSeverity::Error,
                 "critical",
                 "Critical V8 memory",
             ))
-        } else if peak >= (limit / 4) * 3 && watermark < DevHeapWatermark::Warning75 {
+        } else if retained.is_some_and(|live| live >= warning)
+            && watermark < DevHeapWatermark::Warning
+        {
             Some((
-                DevHeapWatermark::Warning75,
+                DevHeapWatermark::Warning,
                 BannerSeverity::Warning,
                 "warning",
                 "High V8 memory",
@@ -3483,12 +3522,11 @@ impl Session {
         } else {
             None
         };
-        if let Some((watermark, severity, label, title)) = next {
+        if let (Some(live), Some((watermark, severity, label, title))) = (retained, next) {
             self.dev_heap_watermark.set(watermark);
             let resources = self
                 .counts_with_work(self.work.resources())
                 .warning_detail();
-            let live = engine.memory_usage_bytes();
             eprintln!(
                 "dev-memory-warning: severity={label} generation={} heap_bytes={live} peak_bytes={peak} limit_bytes={limit} {resources}",
                 self.generation

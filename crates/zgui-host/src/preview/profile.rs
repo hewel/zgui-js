@@ -311,12 +311,17 @@ fn validate(profile: &Profile) -> Result<(u32, u32)> {
         in_range(
             heap_bytes as u64,
             js_runtime::MIN_MEMORY_LIMIT_BYTES as u64,
-            1_073_741_824,
+            js_runtime::MAX_MEMORY_LIMIT_BYTES as u64,
             "limits.maxJsHeapBytes",
         )?;
     }
     if let Some(stack_bytes) = limits.max_js_stack_bytes {
-        in_range(stack_bytes as u64, 32_768, 16_777_216, "limits.maxJsStackBytes")?;
+        in_range(
+            stack_bytes as u64,
+            js_runtime::MIN_STACK_LIMIT_BYTES as u64,
+            js_runtime::MAX_STACK_LIMIT_BYTES as u64,
+            "limits.maxJsStackBytes",
+        )?;
     }
     if let Some(bytes) = limits.max_js_heap_used_bytes {
         in_range(bytes as u64, 262_144, 1_073_741_824, "limits.maxJsHeapUsedBytes")?;
@@ -512,10 +517,15 @@ mod tests {
         validate(&profile).unwrap();
         let resolved = serde_json::to_value(&profile).unwrap();
         assert!(resolved["limits"].get("maxJobsPerPump").is_none());
-        profile.limits.max_js_heap_bytes = Some(js_runtime::MIN_MEMORY_LIMIT_BYTES - 1);
-        assert!(validate(&profile).is_err());
-        profile.limits.max_js_heap_bytes = Some(js_runtime::MIN_MEMORY_LIMIT_BYTES);
-        validate(&profile).unwrap();
+        for (value, valid) in [(16_777_215, false), (16_777_216, true), (1_073_741_824, true), (1_073_741_825, false)] {
+            profile.limits.max_js_heap_bytes = Some(value);
+            assert_eq!(validate(&profile).is_ok(), valid, "maxJsHeapBytes: {value}");
+        }
+        profile.limits.max_js_heap_bytes = None;
+        for (value, valid) in [(32_767, false), (32_768, true), (16_777_216, true), (16_777_217, false)] {
+            profile.limits.max_js_stack_bytes = Some(value);
+            assert_eq!(validate(&profile).is_ok(), valid, "maxJsStackBytes: {value}");
+        }
     }
 
     #[test]

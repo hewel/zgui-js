@@ -81,11 +81,11 @@ impl Waker for NoWake {
 }
 
 fn preflight_workers(package: &Package) -> Result<(), Box<dyn Error>> {
-    let budget = package.manifest.resource_profile.worker_session_budget();
+    let profile = package.manifest.resource_profile;
+    let budget = profile.worker_session_budget();
     for (index, declaration) in package.manifest.workers.iter().enumerate() {
         let name = &declaration.name;
         let (module_id, payload) = package.load_worker_payload(name)?;
-        // WorkerConfig supplies the default heap; WorkerEngine fixes the stack budget.
         let mut config = match payload {
             VerifiedModulePayload::Source(source) => WorkerConfig::new(name, module_id, source),
             VerifiedModulePayload::Bytecode(bytes) => WorkerConfig::new(name, module_id, "").with_bytecode(bytes),
@@ -93,10 +93,9 @@ fn preflight_workers(package: &Package) -> Result<(), Box<dyn Error>> {
                 return Err(format!("sealed worker {name:?} must use source or packaged bytecode").into());
             }
         };
-        config.max_binary_message_bytes = package
-            .manifest
-            .resource_profile
-            .max_worker_binary_message_bytes();
+        config.heap_limit_bytes = profile.default_worker_heap_bytes();
+        config.max_binary_message_bytes = profile.max_worker_binary_message_bytes();
+        config.mailbox_limit_bytes = profile.worker_mailbox_bytes();
         config.deterministic_env = Some(DeterministicWorkerEnv {
             initial_epoch_ms: 0,
             rng_seed: 1,

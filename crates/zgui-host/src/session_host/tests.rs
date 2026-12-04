@@ -892,28 +892,20 @@ fn dev_banner_respects_dev_flag_session_lock_heap_ratchet_and_input_watermark() 
     native.host.show_dev_banner(&mut native.surface, doc, "Build failed", "must never appear on lock");
     assert!(!native.host.has_dev_banner(doc));
 
-    // Exercise the combined memory budget without exhausting V8's backing-store partition.
+    // Cross the 65% and 80% retained watermarks in separate turns.
     let heap_pkg = Fixture::new(r#"export const hostApiVersion = 1; export function mount(root) {
         const mib = 1024 * 1024;
-        function addHeap(heap) {
-            for (let i = 0; i < 7; i++) heap.push(new Array(mib / 8).fill(0.5));
-        }
         function allocate() {
-            const backing = new ArrayBuffer(40 * mib);
-            const heap = [];
-            addHeap(heap);
+            const backing = new ArrayBuffer(84 * mib);
+            const heap = [new Array(mib / 8).fill(0.5)];
             return { heap, backing };
         }
         let retained;
         const btn = __zgui.createElement('control');
-        let tmp;
-        __zgui.setProperty(btn, 'onClick', () => {
-            tmp = allocate();
-            queueMicrotask(() => { tmp.backing.transfer(0); tmp = null; });
-        });
+        __zgui.setProperty(btn, 'onClick', () => { allocate(); });
         __zgui.insertNode(root, btn, null);
         setTimeout(() => { retained = allocate(); }, 1);
-        setTimeout(() => addHeap(retained.heap), 2);
+        setTimeout(() => { retained.extra = new ArrayBuffer(20 * mib); }, 2);
         return () => { retained = null; __zgui.clearRoot(root); };
     }"#, "");
     for build_error in [false, true] {
@@ -941,8 +933,12 @@ fn dev_banner_respects_dev_flag_session_lock_heap_ratchet_and_input_watermark() 
     wm.attach();
     let sess = wm.session();
     click_node(&wm, wm.backend.children(wm.region.root)[0]);
-    assert_eq!(sess.take_dev_warning().unwrap().1.title, "High V8 memory");
+    assert!(sess.take_dev_warning().is_none(), "a transient peak is not a retained watermark");
+    click_node(&wm, wm.backend.children(wm.region.root)[0]);
+    let backing = sess.engine.borrow_mut().as_mut().unwrap().array_buffer_live_bytes();
+    assert!(backing >= 84 * 1024 * 1024, "the next transient spike must not force another full GC");
+    assert!(sess.take_dev_warning().is_none());
     wm.host.checkpoint(&mut wm.surface, no_retry()).unwrap();
     let tel = sess.retire().telemetry.unwrap();
-    assert!(tel.js_heap_bytes >= 48 * 1024 * 1024 && tel.js_heap_live_bytes < tel.js_heap_bytes);
+    assert!(tel.js_heap_bytes >= 84 * 1024 * 1024 && tel.js_heap_live_bytes < tel.js_heap_bytes);
 }

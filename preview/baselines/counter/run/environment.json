@@ -67,7 +67,7 @@
     "cargoLockDigest": "sha256:9fbc6a3bbe58f7220adf869aa44a6cb375508f32d87a94525874c4c6c31314ea",
     "javascriptIdentityKind": "exact bun lockfile v2 package resolution keys",
     "jsEngine": "V8",
-    "jsEngineAbi": "v8-codecache-v1:15.8.62.23-rusty:ac6a1cc3:x86_64:linux:le:64",
+    "jsEngineAbi": "v8-codecache-v1:15.8.62.23-rusty:1b861362:x86_64:linux:le:64:ptrcomp",
     "jsEngineVersion": "15.8.62.23-rusty",
     "resolvedCargoPackages": [
       {
@@ -4435,7 +4435,7 @@
   "host": {
     "profile": "debug",
     "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
-    "sourceTreeDigest": "sha256:257a0de949629b473b86c7b6920f7771ec5dd8b362bb04597297338e140f6ad8",
+    "sourceTreeDigest": "sha256:0ff0a04230389016fd554579a30351a85b3840ce957002702771fc7fa66acd1c",
     "sourceTreeScope": "workspace Rust sources, manifests, lockfiles and local native patches; includes test sources",
     "target": "x86_64-unknown-linux-gnu",
     "version": "0.1.8"

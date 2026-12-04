@@ -14,8 +14,8 @@ const ZV8R_MAGIC: &[u8; 4] = b"ZV8R";
 const ZV8R_FORMAT_VERSION: u32 = 1;
 const CACHE_EXTENSION: &str = "zv8r";
 const FIXED_HEADER_BYTES: usize = 4 + 4 + 2 + 32 + 4 + 32;
-pub(crate) const DEFAULT_MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_CACHE_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_CACHE_ENTRY_BYTES: u64 = 48 * 1024 * 1024;
 
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -364,7 +364,7 @@ mod tests {
         let cache = BytecodeCache::open(&dir, DEFAULT_MAX_CACHE_BYTES).unwrap();
         let abi = "test-abi";
         let key = compute_cache_key(abi, "test.mjs", "source", "graph");
-        let max_payload = MAX_CACHE_ENTRY_BYTES as usize - FIXED_HEADER_BYTES - abi.len();
+        let max_payload = 48 * 1024 * 1024 - FIXED_HEADER_BYTES - abi.len();
         let payload = vec![0xa5; max_payload + 1];
         let path = cache.entry_path(&key);
         cache.put(abi, &key, &payload);

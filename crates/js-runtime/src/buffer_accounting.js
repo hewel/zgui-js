@@ -1,4 +1,4 @@
-Object(function installBufferAccounting(construct, resize, transfer, claimQuotaError) {
+Object(function installBufferAccounting(construct, resize, transfer, claimQuotaError, sampleHeap) {
   "use strict"; // Do not expose the private adapters through caller or stack introspection.
 
   // Capture intrinsics before application code can replace them. Never return
@@ -10,7 +10,7 @@ Object(function installBufferAccounting(construct, resize, transfer, claimQuotaE
   const RangeErrorCtor = RangeError;
   const global = globalThis;
   delete global.WebAssembly;
-  // Asynchronous Atomics waits need a foreground task runner we do not pump.
+  // Asynchronous Atomics waits aren't part of the host's bounded job policy.
   if (typeof global.Atomics === "object" && global.Atomics !== null) {
     delete global.Atomics.waitAsync;
   }
@@ -36,7 +36,10 @@ Object(function installBufferAccounting(construct, resize, transfer, claimQuotaE
     defineProperty(owner, key, {
       value: new ProxyCtor(raw, {
         __proto__: null,
-        apply: callWithQuota,
+        apply(target, receiver, args) {
+          sampleHeap();
+          return callWithQuota(target, receiver, args);
+        },
       }),
     });
   }
@@ -116,6 +119,7 @@ Object(function installBufferAccounting(construct, resize, transfer, claimQuotaE
     const wrapped = new ProxyCtor(raw, {
       __proto__: null,
       construct(target, args, newTarget) {
+        sampleHeap();
         try {
           return reflectConstruct(target, args, newTarget);
         } catch (err) {

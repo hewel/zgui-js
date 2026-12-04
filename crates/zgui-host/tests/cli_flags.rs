@@ -121,6 +121,10 @@ fn help_version_and_cli_flag_validation() {
         assert!(!host().args(args).output().unwrap().status.success(), "expected failure for {args:?}");
     }
     for (args, expected) in [
+        (&["--max-js-heap-bytes", "16777215"][..], "between 16777216 and 1073741824 bytes"),
+        (&["--max-js-heap-bytes", "1073741825"][..], "between 16777216 and 1073741824 bytes"),
+        (&["--max-js-stack-bytes", "32767"][..], "between 32768 and 16777216 bytes"),
+        (&["--max-js-stack-bytes", "16777217"][..], "between 32768 and 16777216 bytes"),
         (&["--bind-socket"][..], "requires name=path"),
         (&["--bind-socket", "niri"][..], "requires name=path"),
         (&["--bind-socket", "2niri=/run/niri.sock"][..], "requires a valid name"),
@@ -135,6 +139,15 @@ fn help_version_and_cli_flag_validation() {
         (&["--bind-image-prefix", "artwork=/one", "--bind-image-prefix", "artwork=/two"][..], "duplicate --bind-image-prefix name"),
     ] {
         fails(host().args(args).output().unwrap(), expected);
+    }
+    for args in [
+        ["--max-js-heap-bytes", "16777216"],
+        ["--max-js-heap-bytes", "1073741824"],
+        ["--max-js-stack-bytes", "32768"],
+        ["--max-js-stack-bytes", "16777216"],
+    ] {
+        let output = host().args(args).arg("--help").output().unwrap();
+        assert!(output.status.success(), "rejected {args:?}: {output:?}");
     }
     for (args, expected) in [
         (&["--bogus"][..], "unknown"),
@@ -201,16 +214,23 @@ fn preflight_validates_startup_globals_authority_and_font_hermeticity() {
 
 #[test]
 fn preflight_enforces_ui_worker_chunk_budgets_and_source_mapped_bootstrap_errors() {
-    // UI heap profile: standard fails 72 MiB, extended passes.
-    let heavy_entry = format!("globalThis.retained = new Uint8Array(72 * 1024 * 1024); {ENTRY}");
+    // Standard rejects 144 MiB of backing stores; Extended admits it.
+    let heavy_entry = format!("globalThis.retained = new Uint8Array(144 * 1024 * 1024); {ENTRY}");
     fails(Bundle::new(&heavy_entry, json!({}), &[]).run(&[]), "out of memory");
     passes(Bundle::new(&heavy_entry, json!({"resourceProfile":"extended"}), &[]).run(&[]));
 
-    // Worker heap is enforced even when UI is extended; multiple workers don't exhaust session pool.
-    let worker_oom = Bundle::new(ENTRY, json!({"resourceProfile":"extended", "workers":[{"name":"bg","path":"worker.mjs","sourceMap":"worker.mjs.map"}]}),
-        &[("worker.mjs", "globalThis.retained = new Uint8Array(40 * 1024 * 1024);"), ("worker.mjs.map", MAP)]).run(&[]);
-    assert!(String::from_utf8_lossy(&worker_oom.stderr).contains("E_WORKER_OOM"));
-    fails(worker_oom, "out of memory");
+    // Worker bootstrap uses the selected worker default, not the UI budget.
+    let worker = |profile: Option<&str>, module| {
+        let mut manifest = json!({"workers":[{"name":"bg","path":"worker.mjs","sourceMap":"worker.mjs.map"}]});
+        if let Some(profile) = profile {
+            manifest["resourceProfile"] = json!(profile);
+        }
+        Bundle::new(ENTRY, manifest, &[("worker.mjs", module), ("worker.mjs.map", MAP)]).run(&[])
+    };
+    let fits_extended = "globalThis.retained = new Uint8Array(48 * 1024 * 1024);";
+    fails(worker(None, fits_extended), "E_WORKER_OOM");
+    passes(worker(Some("extended"), fits_extended));
+    fails(worker(Some("extended"), "globalThis.retained = new Uint8Array(72 * 1024 * 1024);"), "E_WORKER_OOM");
 
     let multi_workers = [("one", "one.mjs", "one.mjs.map"), ("two", "two.mjs", "two.mjs.map"), ("three", "three.mjs", "three.mjs.map")];
     let decls: Vec<_> = multi_workers.iter().map(|(n, p, m)| json!({"name":n,"path":p,"sourceMap":m})).collect();
@@ -225,7 +245,7 @@ fn preflight_enforces_ui_worker_chunk_budgets_and_source_mapped_bootstrap_errors
     fails(chunk_bundle("export const lazy = ;").run(&[]), "src/lazy.ts:1:1");
     fails(chunk_bundle("import './missing.mjs';").run(&[]), "not in the sealed chunk graph");
 
-    let tight_entry = format!("globalThis.retained = new Uint8Array(63 * 1024 * 1024); {ENTRY}");
+    let tight_entry = format!("globalThis.retained = new Uint8Array(127 * 1024 * 1024); {ENTRY}");
     let big_chunk = format!("export const content = '{}';", "x".repeat(2 * 1024 * 1024));
     fails(Bundle::new(&tight_entry, json!({"chunks":[{"path":"chunks/d.mjs","sourceMap":"chunks/d.mjs.map"}]}), &[("chunks/d.mjs", &big_chunk), ("chunks/d.mjs.map", MAP)]).run(&[]), "out of memory");
     passes(Bundle::new(&tight_entry, json!({"resourceProfile":"extended","chunks":[{"path":"chunks/d.mjs","sourceMap":"chunks/d.mjs.map"}]}), &[("chunks/d.mjs", &big_chunk), ("chunks/d.mjs.map", MAP)]).run(&[]));

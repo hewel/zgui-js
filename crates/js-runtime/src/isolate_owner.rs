@@ -6,7 +6,10 @@ use std::{
     rc::Rc,
 };
 
-use crate::{Diagnostic, DiagnosticKind, panic_boundary::catch_and_absorb, runtime::RuntimeInner};
+use crate::{
+    Diagnostic, DiagnosticKind, MIN_STACK_LIMIT_BYTES, panic_boundary::catch_and_absorb,
+    runtime::RuntimeInner,
+};
 
 #[derive(Debug)]
 pub(crate) struct ParkedIsolate(Option<v8::OwnedIsolate>);
@@ -119,7 +122,6 @@ pub(crate) fn retire(inner: Box<RuntimeInner>) {
 }
 
 const NATIVE_STACK_RESERVE_BYTES: usize = 128 * 1024;
-const MIN_ENTRY_STACK_BYTES: usize = 32 * 1024;
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
@@ -139,7 +141,7 @@ pub(crate) fn stack_low() -> Result<usize, Diagnostic> {
             status
         }
     };
-    if status != 0 || base.is_null() || size <= NATIVE_STACK_RESERVE_BYTES + MIN_ENTRY_STACK_BYTES {
+    if status != 0 || base.is_null() || size <= NATIVE_STACK_RESERVE_BYTES + MIN_STACK_LIMIT_BYTES {
         return Err(Diagnostic::new(
             DiagnosticKind::InvalidLimits,
             "configuration",
@@ -150,7 +152,7 @@ pub(crate) fn stack_low() -> Result<usize, Diagnostic> {
 }
 
 pub(crate) fn entry_stack_limit(low: usize, budget: usize, sp: usize) -> Result<usize, Diagnostic> {
-    if sp <= low + MIN_ENTRY_STACK_BYTES {
+    if sp <= low + MIN_STACK_LIMIT_BYTES {
         return Err(Diagnostic::new(
             DiagnosticKind::Engine,
             "runtime",

@@ -37,10 +37,12 @@ use std::{
 pub const MAX_WORKERS_PER_SESSION: usize = 8;
 pub const MIN_WORKER_HEAP_BYTES: usize = js_runtime::MIN_MEMORY_LIMIT_BYTES;
 pub const DEFAULT_WORKER_HEAP_BYTES: usize = 32 * 1024 * 1024;
+/// Default worker JS budget under the Extended profile.
+pub const EXTENDED_DEFAULT_WORKER_HEAP_BYTES: usize = 64 * 1024 * 1024;
 pub const STANDARD_MAX_WORKER_HEAP_BYTES: usize = 64 * 1024 * 1024;
 pub const EXTENDED_MAX_WORKER_HEAP_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_WORKER_HEAP_BYTES: usize = EXTENDED_MAX_WORKER_HEAP_BYTES;
-pub const DEFAULT_AGGREGATE_SESSION_HEAP_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_AGGREGATE_SESSION_HEAP_BYTES: usize = 128 * 1024 * 1024;
 pub const EXTENDED_AGGREGATE_SESSION_HEAP_BYTES: usize = 256 * 1024 * 1024;
 pub const WORKER_STACK_BYTES: usize = 1024 * 1024;
 pub const WORKER_OS_THREAD_STACK_BYTES: usize = 4 * 1024 * 1024;
@@ -56,6 +58,10 @@ pub const MAX_WORKER_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_WORKER_IMAGE_DIMENSION: u32 = 8192;
 pub const INBOUND_MAILBOX_CAPACITY: usize = 32;
 pub const OUTBOUND_MAILBOX_CAPACITY: usize = 32;
+/// Maximum queued payload bytes per mailbox direction under Standard.
+pub const DEFAULT_STANDARD_MAILBOX_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum queued payload bytes per mailbox direction under Extended.
+pub const DEFAULT_EXTENDED_MAILBOX_BYTES: usize = 64 * 1024 * 1024;
 
 pub fn default_turn_timeout() -> Duration {
     Duration::from_millis(if cfg!(debug_assertions) { 250 } else { 100 })
@@ -127,6 +133,76 @@ pub enum WorkerPayload {
     },
 }
 
+impl WorkerPayload {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Json(raw) => raw.len(),
+            Self::Binary(bytes) => bytes.len(),
+            Self::ImagePixels { pixels, .. } => pixels.len(),
+        }
+    }
+}
+
+fn inbound_full() -> WorkerError {
+    WorkerError::new("E_BACKPRESSURE", "worker inbound mailbox is full")
+}
+
+fn outbound_full() -> WorkerError {
+    WorkerError::new("E_BACKPRESSURE", "worker outbound mailbox is full")
+}
+
+/// Owner-thread inbound mailbox, also used before a staged worker is activated.
+pub struct WorkerInbox {
+    messages: VecDeque<WorkerPayload>,
+    bytes: usize,
+    limit_bytes: usize,
+}
+
+impl WorkerInbox {
+    pub fn new(limit_bytes: usize) -> Self {
+        Self {
+            messages: VecDeque::new(),
+            bytes: 0,
+            limit_bytes,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.messages.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
+    /// Enqueue a payload that has already passed per-message validation.
+    pub fn push(&mut self, payload: WorkerPayload) -> Result<(), WorkerError> {
+        let bytes = payload.byte_len();
+        if self.len() == INBOUND_MAILBOX_CAPACITY || bytes > self.limit_bytes - self.bytes {
+            return Err(inbound_full());
+        }
+        self.bytes += bytes;
+        self.messages.push_back(payload);
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Option<WorkerPayload> {
+        let payload = self.messages.pop_front()?;
+        self.bytes -= payload.byte_len();
+        Some(payload)
+    }
+
+    /// Drop all queued payloads and return their credits.
+    pub fn clear(&mut self) {
+        self.messages.clear();
+        self.bytes = 0;
+    }
+
+    pub fn into_messages(self) -> impl Iterator<Item = WorkerPayload> {
+        self.messages.into_iter()
+    }
+}
+
 /// Event delivered from a compute worker to its owning session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkerEvent {
@@ -154,6 +230,8 @@ pub struct WorkerConfig {
     pub bytecode: Option<Vec<u8>>,
     pub heap_limit_bytes: usize,
     pub max_binary_message_bytes: usize,
+    /// In-flight payload bytes allowed independently in each mailbox direction.
+    pub mailbox_limit_bytes: usize,
     pub turn_timeout: Duration,
     pub init_timeout: Duration,
     pub deterministic_env: Option<DeterministicWorkerEnv>,
@@ -172,6 +250,7 @@ impl WorkerConfig {
             bytecode: None,
             heap_limit_bytes: DEFAULT_WORKER_HEAP_BYTES,
             max_binary_message_bytes: STANDARD_MAX_BINARY_MESSAGE_BYTES,
+            mailbox_limit_bytes: DEFAULT_STANDARD_MAILBOX_BYTES,
             turn_timeout: default_turn_timeout(),
             init_timeout: default_init_timeout(),
             deterministic_env: None,
@@ -191,15 +270,77 @@ impl WorkerConfig {
     }
 }
 
-struct MemoryBudgetInner {
+struct ByteBudget {
     limit_bytes: usize,
     used_bytes: AtomicUsize,
+}
+
+impl ByteBudget {
+    fn new(limit_bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit_bytes,
+            used_bytes: AtomicUsize::new(0),
+        })
+    }
+
+    fn reserve(self: &Arc<Self>, bytes: usize) -> Option<ByteReservation> {
+        self.used_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|&total| total <= self.limit_bytes)
+            })
+            .ok()?;
+        Some(ByteReservation { budget: Arc::clone(self), bytes })
+    }
+}
+
+struct ByteReservation {
+    budget: Arc<ByteBudget>,
+    bytes: usize,
+}
+
+impl Drop for ByteReservation {
+    fn drop(&mut self) {
+        self.budget.used_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+struct QueuedPayload {
+    payload: WorkerPayload,
+    reservation: ByteReservation,
+}
+
+impl QueuedPayload {
+    fn new(payload: WorkerPayload, budget: &Arc<ByteBudget>) -> Option<Self> {
+        let reservation = budget.reserve(payload.byte_len())?;
+        Some(Self { payload, reservation })
+    }
+
+    fn into_payload(self) -> WorkerPayload {
+        drop(self.reservation);
+        self.payload
+    }
+}
+
+enum QueuedEvent {
+    Message(QueuedPayload),
+    Error(WorkerError),
+    Terminated,
+}
+
+impl QueuedEvent {
+    fn into_event(self) -> WorkerEvent {
+        match self {
+            Self::Message(queued) => WorkerEvent::Message(queued.into_payload()),
+            Self::Error(error) => WorkerEvent::Error(error),
+            Self::Terminated => WorkerEvent::Terminated,
+        }
+    }
 }
 
 /// Aggregate session-wide heap reservation shared across all workers in one session.
 #[derive(Clone)]
 pub struct WorkerSessionMemoryBudget {
-    inner: Arc<MemoryBudgetInner>,
+    inner: Arc<ByteBudget>,
 }
 
 impl Default for WorkerSessionMemoryBudget {
@@ -221,43 +362,20 @@ impl WorkerSessionMemoryBudget {
 
     pub fn new(limit_bytes: usize) -> Self {
         Self {
-            inner: Arc::new(MemoryBudgetInner {
-                limit_bytes,
-                used_bytes: AtomicUsize::new(0),
-            }),
+            inner: ByteBudget::new(limit_bytes),
         }
     }
 
     pub fn try_reserve(&self, bytes: usize) -> Result<WorkerMemoryLease, WorkerError> {
-        let mut current = self.inner.used_bytes.load(Ordering::Acquire);
-        loop {
-            let next = current
-                .checked_add(bytes)
-                .filter(|&total| total <= self.inner.limit_bytes);
-            let Some(next) = next else {
-                return Err(WorkerError::new(
-                    "E_RESOURCE_LIMIT",
-                    format!(
-                        "aggregate session worker heap budget ({} bytes) exceeded",
-                        self.inner.limit_bytes
-                    ),
-                ));
-            };
-            match self.inner.used_bytes.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Ok(WorkerMemoryLease {
-                        inner: Arc::clone(&self.inner),
-                        bytes,
-                    });
-                }
-                Err(observed) => current = observed,
-            }
-        }
+        self.inner.reserve(bytes)
+            .map(|reservation| WorkerMemoryLease { _reservation: reservation })
+            .ok_or_else(|| WorkerError::new(
+                "E_RESOURCE_LIMIT",
+                format!(
+                    "aggregate session worker heap budget ({} bytes) exceeded",
+                    self.inner.limit_bytes
+                ),
+            ))
     }
 
     pub fn reserved_bytes(&self) -> usize {
@@ -267,16 +385,7 @@ impl WorkerSessionMemoryBudget {
 
 /// RAII reservation held until the worker's isolate is disposed.
 pub struct WorkerMemoryLease {
-    inner: Arc<MemoryBudgetInner>,
-    bytes: usize,
-}
-
-impl Drop for WorkerMemoryLease {
-    fn drop(&mut self) {
-        self.inner
-            .used_bytes
-            .fetch_sub(self.bytes, Ordering::AcqRel);
-    }
+    _reservation: ByteReservation,
 }
 
 /// Validates an inbound owner-to-worker payload against JSON or profile binary limits.
@@ -779,21 +888,27 @@ fn is_non_plain_value(value: v8::Local<'_, v8::Value>) -> bool {
 }
 
 /// Single-threaded V8 worker instance shared by live and deterministic lockstep execution.
-pub struct WorkerEngine {
+struct WorkerEngine {
     runtime: JsRuntime,
     cancel: Arc<AtomicBool>,
-    outbound: Rc<RefCell<VecDeque<WorkerPayload>>>,
-    outbound_overflow: Rc<Cell<bool>>,
+    outbound: Rc<RefCell<WorkerOutbox>>,
     virtual_now_ms: Option<Rc<Cell<u64>>>,
     poisoned: bool,
 }
 
+struct WorkerOutbox {
+    pending: VecDeque<QueuedPayload>,
+    budget: Arc<ByteBudget>,
+    overflow: bool,
+}
+
 impl WorkerEngine {
-    pub fn initialize(
+    fn initialize(
         config: &WorkerConfig,
         cancel: Arc<AtomicBool>,
         lease: WorkerMemoryLease,
-    ) -> Result<(Self, Vec<WorkerEvent>), WorkerError> {
+        outbound_budget: Arc<ByteBudget>,
+    ) -> Result<(Self, Vec<QueuedEvent>), WorkerError> {
         let heap = config.effective_heap_bytes();
         let limits = RuntimeLimits {
             entry_timeout: config.turn_timeout,
@@ -809,8 +924,11 @@ impl WorkerEngine {
         let mut runtime = JsRuntime::with_cancel_handle(limits, Arc::clone(&cancel))
             .map_err(WorkerError::from_diagnostic)?;
         runtime.attach_lifetime_guard(lease);
-        let outbound = Rc::new(RefCell::new(VecDeque::new()));
-        let outbound_overflow = Rc::new(Cell::new(false));
+        let outbound = Rc::new(RefCell::new(WorkerOutbox {
+            pending: VecDeque::new(),
+            budget: outbound_budget,
+            overflow: false,
+        }));
         let virtual_now_ms = config
             .deterministic_env
             .map(|env| Rc::new(Cell::new(env.initial_epoch_ms)));
@@ -820,7 +938,6 @@ impl WorkerEngine {
                 install_worker_globals(
                     s,
                     Rc::clone(&outbound),
-                    Rc::clone(&outbound_overflow),
                     config.max_binary_message_bytes,
                     config.deterministic_env.zip(virtual_now_ms.clone()),
                 )
@@ -838,7 +955,6 @@ impl WorkerEngine {
             runtime,
             cancel,
             outbound,
-            outbound_overflow,
             virtual_now_ms,
             poisoned: false,
         };
@@ -846,18 +962,18 @@ impl WorkerEngine {
         Ok((engine, events))
     }
 
-    pub fn set_virtual_now_ms(&self, now_ms: u64) {
+    fn set_virtual_now_ms(&self, now_ms: u64) {
         if let Some(cell) = &self.virtual_now_ms {
             cell.set(now_ms);
         }
     }
 
-    pub fn deliver_message(&mut self, payload: WorkerPayload) -> Vec<WorkerEvent> {
+    fn deliver_message(&mut self, payload: WorkerPayload) -> Vec<QueuedEvent> {
         if self.poisoned || self.cancel.load(Ordering::Acquire) {
-            return vec![WorkerEvent::Terminated];
+            return vec![QueuedEvent::Terminated];
         }
         if matches!(payload, WorkerPayload::ImagePixels { .. }) {
-            return vec![WorkerEvent::Error(WorkerError::new(
+            return vec![QueuedEvent::Error(WorkerError::new(
                 "E_PAYLOAD_INVALID",
                 "image pixel payloads are only valid from worker to owner",
             ))];
@@ -897,17 +1013,17 @@ impl WorkerEngine {
 
         let mut events = self.pump_and_collect();
         if let Some(diag) = diagnostic
-            && events.as_slice() != [WorkerEvent::Terminated]
+            && !matches!(events.as_slice(), [QueuedEvent::Terminated])
         {
-            events.insert(0, WorkerEvent::Error(WorkerError::from_diagnostic(diag)));
+            events.insert(0, QueuedEvent::Error(WorkerError::from_diagnostic(diag)));
         }
         events
     }
 
-    fn pump_and_collect(&mut self) -> Vec<WorkerEvent> {
+    fn pump_and_collect(&mut self) -> Vec<QueuedEvent> {
         if self.cancel.load(Ordering::Acquire) {
-            self.outbound.borrow_mut().clear();
-            return vec![WorkerEvent::Terminated];
+            self.outbound.borrow_mut().pending.clear();
+            return vec![QueuedEvent::Terminated];
         }
         let mut events = Vec::new();
         let diagnostics = self.runtime.pump_jobs().diagnostics;
@@ -927,33 +1043,26 @@ impl WorkerEngine {
     /// Collect events even if this phase poisoned the isolate, but never enter it again.
     fn collect_phase(
         &mut self,
-        events: &mut Vec<WorkerEvent>,
+        events: &mut Vec<QueuedEvent>,
         diagnostics: impl IntoIterator<Item = Diagnostic>,
     ) -> bool {
         if self.cancel.load(Ordering::Acquire) {
-            self.outbound.borrow_mut().clear();
+            self.outbound.borrow_mut().pending.clear();
             events.clear();
-            events.push(WorkerEvent::Terminated);
+            events.push(QueuedEvent::Terminated);
             return false;
         }
-        events.extend(
-            self.outbound
-                .borrow_mut()
-                .drain(..)
-                .map(WorkerEvent::Message),
-        );
-        if self.outbound_overflow.replace(false) {
-            events.push(WorkerEvent::Error(WorkerError::new(
-                "E_BACKPRESSURE",
-                "worker outbound mailbox capacity exceeded",
-            )));
+        let mut outbound = self.outbound.borrow_mut();
+        events.extend(outbound.pending.drain(..).map(QueuedEvent::Message));
+        if std::mem::take(&mut outbound.overflow) {
+            events.push(QueuedEvent::Error(outbound_full()));
         }
         for diag in diagnostics {
             let fatal = is_managed_heap_oom(&diag);
-            events.push(WorkerEvent::Error(WorkerError::from_diagnostic(diag)));
+            events.push(QueuedEvent::Error(WorkerError::from_diagnostic(diag)));
             if fatal {
                 self.poisoned = true;
-                events.push(WorkerEvent::Terminated);
+                events.push(QueuedEvent::Terminated);
                 return false;
             }
         }
@@ -1000,21 +1109,20 @@ fn parse_worker_image_premultiplied<'s>(
 
 fn push_worker_outbound(
     s: &mut v8::PinScope<'_, '_>,
-    outbound: &RefCell<VecDeque<WorkerPayload>>,
-    outbound_overflow: &Cell<bool>,
+    outbound: &RefCell<WorkerOutbox>,
     payload: WorkerPayload,
 ) -> JsResult<()> {
-    let mut queue = outbound.borrow_mut();
-    if queue.len() >= OUTBOUND_MAILBOX_CAPACITY {
-        outbound_overflow.set(true);
-        drop(queue);
-        return Err(throw_range_error(
-            s,
-            "worker outbound mailbox capacity exceeded",
-        ));
+    {
+        let mut queue = outbound.borrow_mut();
+        if queue.pending.len() < OUTBOUND_MAILBOX_CAPACITY
+            && let Some(queued) = QueuedPayload::new(payload, &queue.budget)
+        {
+            queue.pending.push_back(queued);
+            return Ok(());
+        }
+        queue.overflow = true;
     }
-    queue.push_back(payload);
-    Ok(())
+    Err(throw_range_error(s, "worker outbound mailbox capacity exceeded"))
 }
 
 fn decode_worker_message<'s>(
@@ -1079,25 +1187,23 @@ fn decode_worker_image<'s>(
 
 fn install_worker_globals(
     s: &mut v8::PinScope<'_, '_>,
-    outbound: Rc<RefCell<VecDeque<WorkerPayload>>>,
-    outbound_overflow: Rc<Cell<bool>>,
+    outbound: Rc<RefCell<WorkerOutbox>>,
     max_binary_message_bytes: usize,
     deterministic: Option<(DeterministicWorkerEnv, Rc<Cell<u64>>)>,
 ) -> JsResult<()> {
     let globals = s.get_current_context().global(s);
 
     let post_out = Rc::clone(&outbound);
-    let post_overflow = Rc::clone(&outbound_overflow);
     let post = new_closure(s, move |s, args, _| {
         if let Ok(payload) = decode_worker_message(s, args.get(0), max_binary_message_bytes) {
-            let _ = push_worker_outbound(s, &post_out, &post_overflow, payload);
+            let _ = push_worker_outbound(s, &post_out, payload);
         }
     })?;
     set_method(s, globals, "postMessage", post)?;
 
     let post_image = new_closure(s, move |s, args, _| {
         if let Ok(payload) = decode_worker_image(s, args) {
-            let _ = push_worker_outbound(s, &outbound, &outbound_overflow, payload);
+            let _ = push_worker_outbound(s, &outbound, payload);
         }
     })?;
     set_method(s, globals, "postImagePixels", post_image)?;
@@ -1154,8 +1260,10 @@ fn console_noop<'s>(
 /// Dropping or terminating closes admission immediately, requests a V8 interrupt,
 /// and never blocks the owner thread on `thread::join`.
 pub struct LiveWorkerHandle {
-    inbound: Option<SyncSender<WorkerPayload>>,
-    outbound: Option<Receiver<WorkerEvent>>,
+    inbound: Option<SyncSender<QueuedPayload>>,
+    inbound_budget: Arc<ByteBudget>,
+    outbound: Option<Receiver<QueuedEvent>>,
+    peeked: Option<QueuedEvent>,
     terminal_error: Arc<Mutex<Option<WorkerError>>>,
     cancel: Arc<AtomicBool>,
     max_binary_message_bytes: usize,
@@ -1171,8 +1279,10 @@ impl LiveWorkerHandle {
         let heap = config.effective_heap_bytes();
         let max_binary_message_bytes = config.max_binary_message_bytes;
         let lease = budget.try_reserve(heap)?;
-        let (in_tx, in_rx) = mpsc::sync_channel::<WorkerPayload>(INBOUND_MAILBOX_CAPACITY);
-        let (out_tx, out_rx) = mpsc::sync_channel::<WorkerEvent>(OUTBOUND_MAILBOX_CAPACITY);
+        let inbound_budget = ByteBudget::new(config.mailbox_limit_bytes);
+        let outbound_budget = ByteBudget::new(config.mailbox_limit_bytes);
+        let (in_tx, in_rx) = mpsc::sync_channel(INBOUND_MAILBOX_CAPACITY);
+        let (out_tx, out_rx) = mpsc::sync_channel(OUTBOUND_MAILBOX_CAPACITY);
         let cancel = Arc::new(AtomicBool::new(false));
         let thread_cancel = Arc::clone(&cancel);
         let terminal_error = Arc::new(Mutex::new(None));
@@ -1189,6 +1299,7 @@ impl LiveWorkerHandle {
                     lease,
                     &in_rx,
                     &out_tx,
+                    outbound_budget,
                     wake.as_ref(),
                 );
                 if let Some(error) = error {
@@ -1210,7 +1321,9 @@ impl LiveWorkerHandle {
 
         Ok(Self {
             inbound: Some(in_tx),
+            inbound_budget,
             outbound: Some(out_rx),
+            peeked: None,
             terminal_error,
             cancel,
             max_binary_message_bytes,
@@ -1226,12 +1339,10 @@ impl LiveWorkerHandle {
             return Err(WorkerError::new("E_WORKER_CLOSED", "worker is terminated"));
         };
         validate_inbound_payload(&payload, self.max_binary_message_bytes)?;
-        match tx.try_send(payload) {
+        let queued = QueuedPayload::new(payload, &self.inbound_budget).ok_or_else(inbound_full)?;
+        match tx.try_send(queued) {
             Ok(()) => Ok(()),
-            Err(TrySendError::Full(_)) => Err(WorkerError::new(
-                "E_BACKPRESSURE",
-                "worker inbound mailbox is full",
-            )),
+            Err(TrySendError::Full(_)) => Err(inbound_full()),
             Err(TrySendError::Disconnected(_)) => {
                 self.inbound = None;
                 Err(WorkerError::new("E_WORKER_CLOSED", "worker has exited"))
@@ -1239,7 +1350,30 @@ impl LiveWorkerHandle {
         }
     }
 
+    /// Check for a deliverable event without releasing its mailbox byte charge.
+    pub fn has_events(&mut self) -> bool {
+        if self.peeked.is_none() {
+            self.peeked = self.poll_event();
+        }
+        self.peeked.is_some()
+    }
+
+    /// Whether an earlier readiness check buffered an event for delivery.
+    pub fn has_peeked_event(&self) -> bool {
+        self.peeked.is_some()
+    }
+
     pub fn try_recv(&mut self) -> Option<WorkerEvent> {
+        let event = self.peeked.take().or_else(|| self.poll_event())?;
+        if matches!(event, QueuedEvent::Terminated) {
+            self.closed = true;
+            self.inbound = None;
+            self.outbound = None;
+        }
+        Some(event.into_event())
+    }
+
+    fn poll_event(&mut self) -> Option<QueuedEvent> {
         if self.closed {
             return None;
         }
@@ -1256,12 +1390,9 @@ impl LiveWorkerHandle {
                     .expect("worker terminal error lock")
                     .take()
                 {
-                    return Some(WorkerEvent::Error(error));
+                    return Some(QueuedEvent::Error(error));
                 }
-                self.closed = true;
-                self.inbound = None;
-                self.outbound = None;
-                Some(WorkerEvent::Terminated)
+                Some(QueuedEvent::Terminated)
             }
         }
     }
@@ -1275,6 +1406,7 @@ impl LiveWorkerHandle {
         // Drop channels immediately so the worker thread unblocks and exits detached.
         self.inbound = None;
         self.outbound = None;
+        self.peeked = None;
     }
 
     pub fn is_closed(&self) -> bool {
@@ -1292,16 +1424,17 @@ fn run_worker_thread(
     config: WorkerConfig,
     cancel: &Arc<AtomicBool>,
     lease: WorkerMemoryLease,
-    in_rx: &Receiver<WorkerPayload>,
-    out_tx: &SyncSender<WorkerEvent>,
+    in_rx: &Receiver<QueuedPayload>,
+    out_tx: &SyncSender<QueuedEvent>,
+    outbound_budget: Arc<ByteBudget>,
     wake: &dyn Fn(),
 ) -> Option<WorkerError> {
-    let send_events = |mut events: Vec<WorkerEvent>| {
-        let terminated = matches!(events.last(), Some(WorkerEvent::Terminated));
+    let send_events = |mut events: Vec<QueuedEvent>| {
+        let terminated = matches!(events.last(), Some(QueuedEvent::Terminated));
         let terminal = if terminated {
             events.pop();
-            match events.pop_if(|event| matches!(event, WorkerEvent::Error(_))) {
-                Some(WorkerEvent::Error(error)) => Some(error),
+            match events.pop_if(|event| matches!(event, QueuedEvent::Error(_))) {
+                Some(QueuedEvent::Error(error)) => Some(error),
                 _ => None,
             }
         } else {
@@ -1315,12 +1448,7 @@ fn run_worker_thread(
                 Ok(()) => wake(),
                 Err(TrySendError::Disconnected(_)) => return ControlFlow::Break(None),
                 Err(TrySendError::Full(_)) => {
-                    return ControlFlow::Break(terminal.or_else(|| {
-                        Some(WorkerError::new(
-                            "E_BACKPRESSURE",
-                            "worker outbound mailbox is full",
-                        ))
-                    }));
+                    return ControlFlow::Break(terminal.or_else(|| Some(outbound_full())));
                 }
             }
         }
@@ -1332,7 +1460,7 @@ fn run_worker_thread(
     };
 
     let (mut engine, init_events) =
-        match WorkerEngine::initialize(&config, Arc::clone(cancel), lease) {
+        match WorkerEngine::initialize(&config, Arc::clone(cancel), lease, outbound_budget) {
             Ok(pair) => pair,
             Err(error) => return Some(error),
         };
@@ -1340,11 +1468,11 @@ fn run_worker_thread(
         return error;
     }
 
-    while let Ok(payload) = in_rx.recv() {
+    while let Ok(queued) = in_rx.recv() {
         if cancel.load(Ordering::Acquire) {
             break;
         }
-        if let ControlFlow::Break(error) = send_events(engine.deliver_message(payload)) {
+        if let ControlFlow::Break(error) = send_events(engine.deliver_message(queued.into_payload())) {
             return error;
         }
     }
@@ -1359,8 +1487,9 @@ pub struct LockstepWorker {
     lease: Option<WorkerMemoryLease>,
     cancel: Arc<AtomicBool>,
     max_binary_message_bytes: usize,
-    inbound: VecDeque<WorkerPayload>,
-    outbound: VecDeque<WorkerEvent>,
+    inbound: WorkerInbox,
+    outbound: VecDeque<QueuedEvent>,
+    outbound_budget: Arc<ByteBudget>,
     initialized: bool,
     closed: bool,
 }
@@ -1372,6 +1501,7 @@ impl LockstepWorker {
     ) -> Result<Self, WorkerError> {
         let heap = config.effective_heap_bytes();
         let max_binary_message_bytes = config.max_binary_message_bytes;
+        let mailbox_limit = config.mailbox_limit_bytes;
         let lease = budget.try_reserve(heap)?;
         Ok(Self {
             config: Some(config),
@@ -1379,8 +1509,9 @@ impl LockstepWorker {
             lease: Some(lease),
             cancel: Arc::new(AtomicBool::new(false)),
             max_binary_message_bytes,
-            inbound: VecDeque::new(),
+            inbound: WorkerInbox::new(mailbox_limit),
             outbound: VecDeque::new(),
+            outbound_budget: ByteBudget::new(mailbox_limit),
             initialized: false,
             closed: false,
         })
@@ -1391,14 +1522,7 @@ impl LockstepWorker {
             return Err(WorkerError::new("E_WORKER_CLOSED", "worker is terminated"));
         }
         validate_inbound_payload(&payload, self.max_binary_message_bytes)?;
-        if self.inbound.len() >= INBOUND_MAILBOX_CAPACITY {
-            return Err(WorkerError::new(
-                "E_BACKPRESSURE",
-                "worker inbound mailbox is full",
-            ));
-        }
-        self.inbound.push_back(payload);
-        Ok(())
+        self.inbound.push(payload)
     }
 
     pub fn has_pending_quantum(&self) -> bool {
@@ -1425,18 +1549,20 @@ impl LockstepWorker {
             if let Some(env) = &mut config.deterministic_env {
                 env.initial_epoch_ms = virtual_now_ms;
             }
-            match WorkerEngine::initialize(&config, Arc::clone(&self.cancel), lease) {
+            match WorkerEngine::initialize(
+                &config, Arc::clone(&self.cancel), lease, Arc::clone(&self.outbound_budget),
+            ) {
                 Ok((engine, events)) => {
                     self.engine = Some(engine);
                     self.push_outbound(events);
                 }
                 Err(err) => {
-                    self.push_outbound(vec![WorkerEvent::Error(err), WorkerEvent::Terminated]);
+                    self.push_outbound(vec![QueuedEvent::Error(err), QueuedEvent::Terminated]);
                 }
             }
             return true;
         }
-        let Some(payload) = self.inbound.pop_front() else {
+        let Some(payload) = self.inbound.pop() else {
             return false;
         };
         let Some(engine) = self.engine.as_mut() else {
@@ -1448,10 +1574,10 @@ impl LockstepWorker {
         true
     }
 
-    fn push_outbound(&mut self, mut events: Vec<WorkerEvent>) {
-        if matches!(events.last(), Some(WorkerEvent::Terminated)) {
+    fn push_outbound(&mut self, mut events: Vec<QueuedEvent>) {
+        if matches!(events.last(), Some(QueuedEvent::Terminated)) {
             let terminated = events.pop();
-            let error = if matches!(events.last(), Some(WorkerEvent::Error(_))) {
+            let error = if matches!(events.last(), Some(QueuedEvent::Error(_))) {
                 events.pop()
             } else {
                 None
@@ -1469,10 +1595,7 @@ impl LockstepWorker {
         for event in events {
             if self.outbound.len() >= OUTBOUND_MAILBOX_CAPACITY {
                 self.outbound.pop_back();
-                self.outbound.push_back(WorkerEvent::Error(WorkerError::new(
-                    "E_BACKPRESSURE",
-                    "worker outbound mailbox is full",
-                )));
+                self.outbound.push_back(QueuedEvent::Error(outbound_full()));
                 break;
             }
             self.outbound.push_back(event);
@@ -1480,7 +1603,7 @@ impl LockstepWorker {
     }
 
     pub fn try_recv(&mut self) -> Option<WorkerEvent> {
-        self.outbound.pop_front()
+        self.outbound.pop_front().map(QueuedEvent::into_event)
     }
 
     pub fn terminate(&mut self) {
@@ -1555,6 +1678,41 @@ mod tests {
             WorkerEvent::Message(WorkerPayload::Json(r#"{"sum":42,"isolated":true}"#.into()))
         );
         handle.terminate();
+    }
+
+    #[test]
+    fn live_worker_peek_does_not_refund_outbound_bytes() {
+        let budget = WorkerSessionMemoryBudget::default();
+        let mut config = WorkerConfig::new(
+            "peek",
+            "peek.mjs",
+            "export function onMessage(x) { try { postMessage(x); } catch (e) { if (!(e instanceof RangeError)) throw e; } }",
+        );
+        config.mailbox_limit_bytes = 10;
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let mut worker = LiveWorkerHandle::spawn(
+            config,
+            &budget,
+            Arc::new(move || {
+                let _ = wake_tx.send(());
+            }),
+        )
+        .unwrap();
+        let message = WorkerPayload::Binary(vec![1; 6]);
+        let wait = || wake_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        worker.post_message(message.clone()).unwrap();
+        wait();
+        assert!(worker.has_events());
+        assert!(worker.has_events());
+        worker.post_message(message.clone()).unwrap();
+        wait(); // The second send was attempted before the owner dequeues the first.
+        assert_eq!(worker.try_recv(), Some(WorkerEvent::Message(message.clone())));
+        assert!(matches!(worker.try_recv(), Some(WorkerEvent::Error(e)) if e.code == "E_BACKPRESSURE"));
+
+        worker.post_message(message.clone()).unwrap();
+        wait();
+        assert_eq!(worker.try_recv(), Some(WorkerEvent::Message(message)));
     }
 
     #[test]
@@ -1766,6 +1924,35 @@ mod tests {
     }
 
     #[test]
+    fn mailbox_byte_backpressure_precedes_the_message_cap_and_refunds_on_receive() {
+        let budget = WorkerSessionMemoryBudget::default();
+        let mut config = WorkerConfig::new(
+            "echo",
+            "echo.mjs",
+            "export function onMessage(x) { try { postMessage(x); } catch (e) { if (!(e instanceof RangeError)) throw e; } }",
+        );
+        config.mailbox_limit_bytes = 10;
+        let mut worker = LockstepWorker::new(config, &budget).unwrap();
+        let message = WorkerPayload::Binary(vec![1; 6]);
+        let tail = WorkerPayload::Binary(vec![2; 4]);
+        worker.post_message(message.clone()).unwrap();
+        assert_eq!(worker.post_message(message.clone()).unwrap_err().code, "E_BACKPRESSURE");
+        worker.post_message(tail.clone()).unwrap(); // exactly 10 bytes
+        assert!(worker.step_quantum(0)); // initialize
+        assert!(worker.step_quantum(1)); // move 6 bytes from inbound to outbound
+        worker.post_message(message.clone()).unwrap();
+        assert!(worker.step_quantum(2)); // fills outbound to exactly 10 bytes
+        assert!(worker.step_quantum(3)); // outbound byte limit, only two messages queued
+        assert_eq!(worker.try_recv(), Some(WorkerEvent::Message(message.clone())));
+        assert_eq!(worker.try_recv(), Some(WorkerEvent::Message(tail)));
+        assert!(matches!(worker.try_recv(), Some(WorkerEvent::Error(e)) if e.code == "E_BACKPRESSURE"));
+        worker.post_message(message.clone()).unwrap();
+        assert!(worker.step_quantum(4));
+        assert_eq!(worker.try_recv(), Some(WorkerEvent::Message(message)));
+        assert_eq!(worker.try_recv(), None);
+    }
+
+    #[test]
     fn worker_exchanges_large_binary_uint8array_and_image_pixels() {
         let budget = WorkerSessionMemoryBudget::default();
         let config = WorkerConfig::new(
@@ -1834,23 +2021,23 @@ mod tests {
     }
 
     #[test]
-    fn worker_budgets_support_32mb_default_extended_128mb_heap_and_1mb_stack_on_4mb_os_thread() {
+    fn standard_pool_admits_four_default_workers_and_extended_supports_large_live_workers() {
         let std_budget = WorkerSessionMemoryBudget::standard();
         let cfg_default = WorkerConfig::new("a", "workers/a.mjs", "export function onMessage() {}");
         assert_eq!(cfg_default.heap_limit_bytes, 32 * 1024 * 1024);
-        let _w1 =
-            LockstepWorker::new(cfg_default.clone(), &std_budget).expect("first 32 MiB worker");
-        let _w2 = LockstepWorker::new(cfg_default.clone(), &std_budget)
-            .expect("second 32 MiB worker fits 64 MiB standard pool");
+        let _workers: [_; 4] = std::array::from_fn(|_| {
+            LockstepWorker::new(cfg_default.clone(), &std_budget)
+                .expect("four default workers fit the Standard pool")
+        });
         assert_eq!(
             LockstepWorker::new(cfg_default, &std_budget)
                 .err()
-                .expect("third exceeds 64 MiB")
+                .expect("fifth exceeds the 128 MiB Standard pool")
                 .code,
             "E_RESOURCE_LIMIT"
         );
 
-        // The extended session budget permits a 96 MiB worker to allocate 48 MiB of buffer memory
+        // The Extended session budget permits a 128 MiB worker to allocate 48 MiB of buffer memory
         // and recurse on its dedicated 4 MiB OS thread stack.
         let ext_budget = WorkerSessionMemoryBudget::extended();
         let mut heavy = WorkerConfig::new(
@@ -1872,10 +2059,10 @@ mod tests {
                 }
             "#,
         );
-        heavy.heap_limit_bytes = 96 * 1024 * 1024;
+        heavy.heap_limit_bytes = EXTENDED_MAX_WORKER_HEAP_BYTES;
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
         let mut handle =
-            LiveWorkerHandle::spawn(heavy, &ext_budget, wake).expect("spawn 96 MiB live worker");
+            LiveWorkerHandle::spawn(heavy, &ext_budget, wake).expect("spawn 128 MiB live worker");
         handle
             .post_message(WorkerPayload::Json(r#"{"depth":400}"#.into()))
             .expect("post heavy task");

@@ -9,10 +9,9 @@ use crate::{
     package::{Package, ResourceProfile},
 };
 use host_services::compute_worker::{
-    DEFAULT_WORKER_HEAP_BYTES, DeterministicWorkerEnv, INBOUND_MAILBOX_CAPACITY, LiveWorkerHandle,
-    LockstepWorker, MAX_WORKERS_PER_SESSION, MIN_WORKER_HEAP_BYTES, WorkerConfig, WorkerError,
-    WorkerEvent, WorkerPayload, WorkerSessionMemoryBudget, serialize_plain_js_payload,
-    validate_json_payload,
+    DeterministicWorkerEnv, LiveWorkerHandle, LockstepWorker, MAX_WORKERS_PER_SESSION,
+    MIN_WORKER_HEAP_BYTES, WorkerConfig, WorkerError, WorkerEvent, WorkerInbox, WorkerPayload,
+    WorkerSessionMemoryBudget, serialize_plain_js_payload, validate_json_payload,
 };
 use js_runtime::{
     JsResult, PendingException, VerifiedModulePayload, new_closure, v8,
@@ -41,7 +40,7 @@ enum WorkersBackend {
 enum WorkerHandleKind {
     Staged {
         config: WorkerConfig,
-        queued: VecDeque<WorkerPayload>,
+        queued: WorkerInbox,
     },
     Live(LiveWorkerHandle),
     Lockstep(Box<LockstepWorker>),
@@ -74,8 +73,7 @@ pub(crate) enum WorkerStep {
 
 pub(super) struct WorkersState {
     package: Option<Rc<Package>>,
-    max_worker_heap_bytes: usize,
-    max_binary_message_bytes: usize,
+    profile: ResourceProfile,
     backend: WorkersBackend,
     staging: Cell<bool>,
     entries: RefCell<BTreeMap<u64, WorkerEntry>>,
@@ -99,8 +97,7 @@ impl WorkersState {
         };
         Self {
             package,
-            max_worker_heap_bytes: profile.max_worker_heap_bytes(),
-            max_binary_message_bytes: profile.max_worker_binary_message_bytes(),
+            profile,
             backend,
             staging: Cell::new(false),
             entries: RefCell::new(BTreeMap::new()),
@@ -126,7 +123,7 @@ impl WorkersState {
             let staged = match &mut entry.handle {
                 WorkerHandleKind::Staged { config, queued } => {
                     let cfg = config.clone();
-                    let msgs = std::mem::take(queued);
+                    let msgs = std::mem::replace(queued, WorkerInbox::new(cfg.mailbox_limit_bytes));
                     Some((cfg, msgs))
                 }
                 _ => None,
@@ -137,7 +134,7 @@ impl WorkersState {
             woke = true;
             match self.activate_handle(config, wake) {
                 Ok(mut active) => {
-                    for msg in queued {
+                    for msg in queued.into_messages() {
                         let res = match &mut active {
                             WorkerHandleKind::Live(h) => h.post_message(msg),
                             WorkerHandleKind::Lockstep(h) => h.post_message(msg),
@@ -215,7 +212,7 @@ impl WorkersState {
                         usize::from(worker.has_outbound())
                             + usize::from(worker.has_pending_quantum())
                     }
-                    WorkerHandleKind::Live(_) => 0,
+                    WorkerHandleKind::Live(worker) => usize::from(worker.has_peeked_event()),
                 })
                 .sum::<usize>()
     }
@@ -228,7 +225,7 @@ impl WorkersState {
             return false;
         }
         let mut entries = self.entries.borrow_mut();
-        for (&id, entry) in entries.iter_mut() {
+        for entry in entries.values_mut() {
             match &mut entry.handle {
                 WorkerHandleKind::Lockstep(worker) => {
                     if worker.has_outbound() || worker.has_pending_quantum() {
@@ -236,13 +233,7 @@ impl WorkersState {
                     }
                 }
                 WorkerHandleKind::Live(worker) => {
-                    if let Some(event) = worker.try_recv() {
-                        // Buffer the peeked event so nothing is dropped.
-                        self.buffered.borrow_mut().push_back(WorkerDelivery {
-                            generation: 0,
-                            worker_id: id,
-                            event,
-                        });
+                    if worker.has_events() {
                         return true;
                     }
                 }
@@ -253,10 +244,7 @@ impl WorkersState {
     }
 
     pub(super) fn next_step(&self, generation: u64) -> Option<WorkerStep> {
-        if let Some(mut delivery) = self.buffered.borrow_mut().pop_front() {
-            if delivery.generation == 0 {
-                delivery.generation = generation;
-            }
+        if let Some(delivery) = self.buffered.borrow_mut().pop_front() {
             return Some(WorkerStep::Delivery(delivery));
         }
         if self.staging.get() {
@@ -398,7 +386,8 @@ impl Work {
             throw_service_error(s, code, &msg)
         })?;
 
-        let mut heap_limit_bytes = DEFAULT_WORKER_HEAP_BYTES;
+        let profile = self.workers.profile;
+        let mut heap_limit_bytes = profile.default_worker_heap_bytes();
         let mut initial_on_message = Vec::new();
         let mut initial_on_error = Vec::new();
 
@@ -407,7 +396,7 @@ impl Work {
                 .map_err(|_| throw_type_error(s, "spawnWorker options must be an object"))?;
             let val = get_prop(s, obj, "maxHeapBytes")?;
             if !val.is_undefined() {
-                let max_heap_bytes = self.workers.max_worker_heap_bytes;
+                let max_heap_bytes = profile.max_worker_heap_bytes();
                 let bytes = v8::Local::<v8::Number>::try_from(val)
                     .ok()
                     .map(|n| n.value())
@@ -458,7 +447,8 @@ impl Work {
             }
         };
         config.heap_limit_bytes = heap_limit_bytes;
-        config.max_binary_message_bytes = self.workers.max_binary_message_bytes;
+        config.max_binary_message_bytes = profile.max_worker_binary_message_bytes();
+        config.mailbox_limit_bytes = profile.worker_mailbox_bytes();
 
         let id = self.id(s)?;
         let js_handle = v8::Object::new(s);
@@ -493,7 +483,7 @@ impl Work {
         let handle = if self.workers.staging.get() {
             WorkerHandleKind::Staged {
                 config,
-                queued: VecDeque::new(),
+                queued: WorkerInbox::new(profile.worker_mailbox_bytes()),
             }
         } else {
             self.workers
@@ -524,7 +514,7 @@ impl Work {
         payload: v8::Local<'s, v8::Value>,
     ) -> JsResult<()> {
         let message = if let Ok(view) = v8::Local::<v8::Uint8Array>::try_from(payload) {
-            let max_binary_bytes = self.workers.max_binary_message_bytes;
+            let max_binary_bytes = self.workers.profile.max_worker_binary_message_bytes();
             if view.byte_length() > max_binary_bytes {
                 return Err(throw_service_error(
                     s,
@@ -554,17 +544,7 @@ impl Work {
             ));
         };
         let result = match &mut entry.handle {
-            WorkerHandleKind::Staged { queued, .. } => {
-                if queued.len() >= INBOUND_MAILBOX_CAPACITY {
-                    Err(WorkerError::new(
-                        "E_BACKPRESSURE",
-                        "worker inbound mailbox is full",
-                    ))
-                } else {
-                    queued.push_back(message);
-                    Ok(())
-                }
-            }
+            WorkerHandleKind::Staged { queued, .. } => queued.push(message),
             WorkerHandleKind::Live(worker) => worker.post_message(message),
             WorkerHandleKind::Lockstep(worker) => worker.post_message(message),
         };
