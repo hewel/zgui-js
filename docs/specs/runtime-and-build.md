@@ -44,7 +44,7 @@ Passing `--bytecode` to `zgui-js build` or `zgui-js package` writes entry, lazy 
 
 ## V8 execution model
 
-Each application generation runs in one embedded V8 isolate on the Rust host's owner thread. The host links V8 158 with pointer compression enabled.
+Each application generation runs in one embedded V8 isolate on the Rust host's owner thread. The host links V8 158 with pointer compression enabled, and on Linux glibc builds overrides process-wide `malloc`/`free` with statically linked `jemalloc` (`narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:0`, no background threads) so native allocations avoid `rusty_v8`'s uninitialized PartitionAlloc libc shim while returning idle pages promptly.
 
 ### Runtime globals
 

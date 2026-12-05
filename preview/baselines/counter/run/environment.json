@@ -64,7 +64,7 @@
   },
   "dependencies": {
     "bunLockDigest": "sha256:80bdb9a59995f0ea9d5003496b65d07878012eabdca564b2fcb13fdd725a51b3",
-    "cargoLockDigest": "sha256:9fbc6a3bbe58f7220adf869aa44a6cb375508f32d87a94525874c4c6c31314ea",
+    "cargoLockDigest": "sha256:02d693fe029134a446334522958f2e352b621f7a3178016b3a3dd902154744cd",
     "javascriptIdentityKind": "exact bun lockfile v2 package resolution keys",
     "jsEngine": "V8",
     "jsEngineAbi": "v8-codecache-v1:15.8.62.23-rusty:1b861362:x86_64:linux:le:64:ptrcomp",
@@ -2886,6 +2886,18 @@
         "version": "2.0.21"
       },
       {
+        "checksum": "cd8aa5b2ab86a2cefa406d889139c162cbb230092f7d1d7cbc1716405d852a3b",
+        "name": "tikv-jemalloc-sys",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "version": "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7"
+      },
+      {
+        "checksum": "0359b4327f954e0567e69fb191cf1436617748813819c94b8cd4a431422d053a",
+        "name": "tikv-jemallocator",
+        "source": "registry+https://github.com/rust-lang/crates.io-index",
+        "version": "0.6.1"
+      },
+      {
         "checksum": "89ec4f4eebb4817fde02a411aedc7ac5f66c89c68c49e5d4b17a8139f077af52",
         "name": "timezone_provider",
         "source": "registry+https://github.com/rust-lang/crates.io-index",
@@ -4435,7 +4447,7 @@
   "host": {
     "profile": "debug",
     "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
-    "sourceTreeDigest": "sha256:0ff0a04230389016fd554579a30351a85b3840ce957002702771fc7fa66acd1c",
+    "sourceTreeDigest": "sha256:04334edf89a8f2980b1b85bf9e7f419b3963da75cb50cbbfa2f20b8637814b46",
     "sourceTreeScope": "workspace Rust sources, manifests, lockfiles and local native patches; includes test sources",
     "target": "x86_64-unknown-linux-gnu",
     "version": "0.1.8"

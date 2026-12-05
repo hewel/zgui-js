@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
   "run": "run",
-  "artifactsDigest": "sha256:ff190e916992e96eeffd7c4220b774ac6ec4abe11bb9d4741b6377d57aa55720",
+  "artifactsDigest": "sha256:0e207dd7a4444a5b1f3fa92f321953580364f7aa686e1d85bead627caa4be204",
   "policyDigest": "sha256:618dc201dcc2cc976d3b0ff41d440eca02b71b68c79b01d10814734b044bbeb9",
   "review": {
     "by": "coding-assistant",
-    "at": "2026-12-04T17:08:00Z",
-    "summary": "Reseal counter baseline for V8 pointer compression (v8_enable_pointer_compression) and unified 128/256 MiB budgets. Verified initial.png (51a9fcdd04...) and after-increment.png (420d80053e...) remain byte-for-byte identical.",
+    "at": "2026-12-05T10:10:00Z",
+    "summary": "Reseal counter baseline after adding static tikv-jemallocator to zgui-host (Cargo.lock digest update). Verified initial.png (51a9fcdd04...) and after-increment.png (420d80053e...) remain byte-for-byte identical.",
     "buildId": "sha256:e28f1e0471f40f010a55776fd81a90344fa73ca1c0a79b010e89b8b46d340ab0",
     "captures": [
       {

@@ -1,3 +1,28 @@
+// Override process-wide malloc/free with jemalloc on Linux glibc targets.
+// Besides predictable multi-threaded throughput and prompt MADV_DONTNEED page
+// return for desktop shells, linking jemalloc ahead of rusty_v8's static
+// archive prevents v8_enable_pointer_compression from pulling PartitionAlloc's
+// libc malloc shim (whose ThreadCache is never initialized by rusty_v8).
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+// Keep arena count bounded for 30-45 thread desktop shells and return dirty
+// pages within 1s without spawning jemalloc background threads.
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+#[repr(transparent)]
+struct SyncConstCStr(*const std::ffi::c_char);
+
+// SAFETY: points exclusively to a static NUL-terminated string literal.
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+unsafe impl Sync for SyncConstCStr {}
+
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+#[unsafe(export_name = "malloc_conf")]
+#[used]
+static MALLOC_CONF: SyncConstCStr =
+    SyncConstCStr(c"narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:0".as_ptr());
+
 mod assets;
 mod bounded_fs;
 mod build_status;
