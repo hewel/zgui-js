@@ -4,7 +4,7 @@ use resvg::{tiny_skia, usvg};
 use std::{
     io,
     sync::{
-        Arc, LazyLock,
+        Arc, LazyLock, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -40,11 +40,32 @@ const MAX_SVG_EMBEDDED_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum number of embedded raster images permitted in a single SVG document.
 const MAX_SVG_EMBEDDED_IMAGES: usize = 32;
 
-/// Font database for rendering SVG text with the caller's registered faces.
-#[derive(Debug)]
-pub struct SvgFonts {
+struct ResolvedSvgFonts {
     db: Arc<usvg::fontdb::Database>,
     default_family: String,
+}
+
+struct SvgFontSpec {
+    include_system_fonts: bool,
+    faces: Vec<(zgui_text::FontData, Vec<String>)>,
+}
+
+/// Snapshot of the caller's registered faces, resolved on the first SVG parse.
+pub struct SvgFonts {
+    spec: SvgFontSpec,
+    resolved: OnceLock<ResolvedSvgFonts>,
+    #[cfg(test)]
+    build_count: AtomicUsize,
+}
+
+impl std::fmt::Debug for SvgFonts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SvgFonts")
+            .field("include_system_fonts", &self.spec.include_system_fonts)
+            .field("face_count", &self.spec.faces.len())
+            .field("initialized", &self.resolved.get().is_some())
+            .finish()
+    }
 }
 
 impl SvgFonts {
@@ -64,48 +85,88 @@ impl SvgFonts {
         include_system_fonts: bool,
         faces: impl IntoIterator<Item = (zgui_text::FontData, &'a [String])>,
     ) -> Arc<Self> {
-        let mut faces = faces.into_iter().peekable();
-        let mut db = if include_system_fonts {
-            static SYSTEM: LazyLock<Arc<SvgFonts>> = LazyLock::new(|| {
-                let mut db = usvg::fontdb::Database::new();
-                db.load_system_fonts();
-                let default_family = ensure_generic_families(&mut db, false);
-                Arc::new(SvgFonts {
-                    db: Arc::new(db),
-                    default_family,
-                })
-            });
-            if faces.peek().is_none() {
-                return Arc::clone(&SYSTEM);
-            }
-            (*SYSTEM.db).clone()
-        } else {
-            usvg::fontdb::Database::new()
-        };
-        for (data, aliases) in faces {
-            let ids = db.load_font_source(usvg::fontdb::Source::Binary(data));
-            if !aliases.is_empty() {
-                for id in ids {
-                    let Some(mut face) = db.face(id).cloned() else {
-                        continue;
+        let faces = faces
+            .into_iter()
+            .map(|(data, aliases)| (data, aliases.to_vec()))
+            .collect::<Vec<_>>();
+        if include_system_fonts && faces.is_empty() {
+            static SYSTEM: LazyLock<Arc<SvgFonts>> =
+                LazyLock::new(|| Arc::new(SvgFonts::from_spec(true, Vec::new())));
+            return Arc::clone(&SYSTEM);
+        }
+        Arc::new(Self::from_spec(include_system_fonts, faces))
+    }
+
+    fn from_spec(include_system_fonts: bool, faces: Vec<(zgui_text::FontData, Vec<String>)>) -> Self {
+        Self {
+            spec: SvgFontSpec {
+                include_system_fonts,
+                faces,
+            },
+            resolved: OnceLock::new(),
+            #[cfg(test)]
+            build_count: AtomicUsize::new(0),
+        }
+    }
+
+    fn resolve(&self) -> &ResolvedSvgFonts {
+        self.resolved.get_or_init(|| {
+            #[cfg(test)]
+            self.build_count.fetch_add(1, Ordering::Relaxed);
+
+            let SvgFontSpec {
+                include_system_fonts,
+                faces,
+            } = &self.spec;
+            let mut db = if *include_system_fonts {
+                let system_db = system_fontdb();
+                if faces.is_empty() {
+                    return ResolvedSvgFonts {
+                        db: Arc::clone(system_db),
+                        default_family: system_db
+                            .family_name(&usvg::fontdb::Family::SansSerif)
+                            .to_owned(),
                     };
-                    face.families.extend(
-                        aliases
-                            .iter()
-                            .cloned()
-                            .map(|alias| (alias, usvg::fontdb::Language::English_UnitedStates)),
-                    );
-                    db.remove_face(id);
-                    db.push_face_info(face);
+                }
+                (**system_db).clone()
+            } else {
+                usvg::fontdb::Database::new()
+            };
+            for (data, aliases) in faces {
+                let ids = db.load_font_source(usvg::fontdb::Source::Binary(Arc::clone(data)));
+                if !aliases.is_empty() {
+                    for id in ids {
+                        let Some(mut face) = db.face(id).cloned() else {
+                            continue;
+                        };
+                        face.families.extend(
+                            aliases
+                                .iter()
+                                .cloned()
+                                .map(|alias| (alias, usvg::fontdb::Language::English_UnitedStates)),
+                        );
+                        db.remove_face(id);
+                        db.push_face_info(face);
+                    }
                 }
             }
-        }
-        let default_family = ensure_generic_families(&mut db, !include_system_fonts);
-        Arc::new(SvgFonts {
-            db: Arc::new(db),
-            default_family,
+            let default_family = ensure_generic_families(&mut db, !include_system_fonts);
+            ResolvedSvgFonts {
+                db: Arc::new(db),
+                default_family,
+            }
         })
     }
+}
+
+fn system_fontdb() -> &'static Arc<usvg::fontdb::Database> {
+    static SYSTEM_DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+    SYSTEM_DB.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        ensure_generic_families(&mut db, false);
+        Arc::new(db)
+    })
 }
 
 fn ensure_generic_families(db: &mut usvg::fontdb::Database, force_assign: bool) -> String {
@@ -211,6 +272,7 @@ fn parse_svg(
         ..usvg::Options::default()
     };
     if let Some(fonts) = svg_fonts {
+        let fonts = fonts.resolve();
         options.fontdb = Arc::clone(&fonts.db);
         options.font_family = fonts.default_family.clone();
     }
@@ -306,4 +368,92 @@ fn rasterize(tree: &usvg::Tree, long_edge: u32) -> Result<Decoded, DecodeError> 
         size: Size::new(width, height),
         texels: Arc::new(pixmap.take()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::Barrier, thread};
+
+    fn noto_sans() -> zgui_text::FontData {
+        Arc::new(include_bytes!("../../../preview/fonts/NotoSans-Regular.ttf").as_slice())
+    }
+
+    fn rasterize_text(fonts: &SvgFonts, family: &str) -> Decoded {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40">
+                <text x="10" y="28" font-family="{family}" font-size="22">Hello</text>
+            </svg>"#
+        );
+        SvgImage::sniff(svg.as_bytes(), Limits::default(), Some(fonts))
+            .expect("looks like SVG")
+            .expect("valid SVG")
+            .rasterize(120)
+            .expect("rasterized SVG text")
+    }
+
+    #[test]
+    fn non_svg_and_invalid_xml_do_not_initialize_font_databases() {
+        let system = SvgFonts::new(true, []);
+        assert!(Arc::ptr_eq(&system, &SvgFonts::with_aliases(true, [])));
+        let aliases = ["Diagram Sans".to_owned()];
+        let custom = SvgFonts::with_aliases(false, [(noto_sans(), aliases.as_slice())]);
+        for fonts in [&system, &custom] {
+            assert_eq!(fonts.build_count.load(Ordering::Relaxed), 0);
+            for bytes in [b"\x89PNG\r\n\x1a\n".as_slice(), b"random bytes"] {
+                assert!(SvgImage::sniff(bytes, Limits::default(), Some(fonts)).is_none());
+            }
+            assert!(matches!(
+                SvgImage::sniff(b"<svg", Limits::default(), Some(fonts)),
+                Some(Err(_))
+            ));
+            assert_eq!(fonts.build_count.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn concurrent_text_parses_initialize_one_font_database() {
+        const THREADS: usize = 8;
+        let fonts = SvgFonts::new(false, [noto_sans()]);
+        assert_eq!(fonts.build_count.load(Ordering::Relaxed), 0);
+        let start = Barrier::new(THREADS);
+        thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    start.wait();
+                    let image = rasterize_text(&fonts, "sans-serif");
+                    assert!(image.texels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] == 255));
+                });
+            }
+        });
+        assert_eq!(fonts.build_count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn snapshotted_face_and_alias_render_the_embedded_family_glyphs() {
+        use usvg::fontdb::{Family, Query};
+
+        let expected = rasterize_text(&SvgFonts::new(false, [noto_sans()]), "Noto Sans");
+        let fonts = {
+            let aliases = ["Diagram Sans".to_owned()];
+            SvgFonts::with_aliases(false, [(noto_sans(), aliases.as_slice())])
+        };
+        let actual = rasterize_text(&fonts, "Diagram Sans");
+        let db = &fonts.resolved.get().expect("SVG parsed").db;
+        let embedded = db
+            .query(&Query {
+                families: &[Family::Name("Noto Sans")],
+                ..Query::default()
+            })
+            .expect("embedded family is available");
+        assert_eq!(
+            db.query(&Query {
+                families: &[Family::Name("Diagram Sans")],
+                ..Query::default()
+            }),
+            Some(embedded)
+        );
+        assert!(expected.texels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] == 255));
+        assert_eq!(actual.texels, expected.texels);
+    }
 }
