@@ -94,6 +94,13 @@ pub struct DocumentDom {
     transform_overrides: RefCell<FxHashMap<NodeKey, TransformOverride>>,
     /// Nodes whose imperative transform override changed since the last frame drained them.
     pending_transform_overrides: RefCell<Vec<NodeKey>>,
+    /// Monotonic token counter for active imperative passive batches.
+    next_batch_token: Cell<u64>,
+    /// Open imperative passive batches paired via `begin_write_batch`/`end_write_batch`.
+    ///
+    /// Each entry retains its own shared `RefCell` borrow across open-to-close so closing on drop
+    /// never performs a fallible `self.document.borrow()`.
+    active_batches: RefCell<Vec<(core::num::NonZeroU64, zgui_dom::RcPassiveBatch)>>,
 }
 
 /// What [`DocumentDom::set_attribute_hook`] installs.
@@ -139,6 +146,8 @@ impl DocumentDom {
             attribute_hook: RefCell::new(None),
             transform_overrides: RefCell::new(FxHashMap::default()),
             pending_transform_overrides: RefCell::new(Vec::new()),
+            next_batch_token: Cell::new(0),
+            active_batches: RefCell::new(Vec::new()),
         }
     }
 
@@ -258,7 +267,9 @@ impl DocumentDom {
         // Not borrowed across the call: a sink writes a signal, and a signal write can reach code
         // that registers an observation of its own.
         let sinks = self.observations.borrow().prepare_delivery(node, value);
-        for sink in sinks { sink.deliver(value); }
+        for sink in sinks {
+            sink.deliver(value);
+        }
     }
 
     #[doc = "Measurements with registrations awaiting their next sample."]
@@ -343,6 +354,36 @@ impl DocumentDom {
         self.run_with_poison_fallback(body, |run| self.document.borrow().batch_writes(run))
     }
 
+    /// Opens an imperative passive document batch paired with [`DocumentDom::end_write_batch`].
+    ///
+    /// Returns [`None`] when the document is poisoned so callers turn the RAII guard into a no-op,
+    /// matching [`DocumentDom::batch_writes`].
+    #[track_caller]
+    pub fn begin_write_batch(&self) -> Option<core::num::NonZeroU64> {
+        let batch = Document::begin_rc_passive_batch(Rc::clone(&self.document)).ok()?;
+        let next = self.next_batch_token.get().wrapping_add(1).max(1);
+        self.next_batch_token.set(next);
+        let token = core::num::NonZeroU64::new(next).expect("batch token is non-zero");
+        self.active_batches.borrow_mut().push((token, batch));
+        Some(token)
+    }
+
+    /// Closes the imperative passive document batch identified by `token`.
+    pub fn end_write_batch(&self, token: core::num::NonZeroU64) {
+        let batch = {
+            let mut batches = self.active_batches.borrow_mut();
+            if batches.last().is_some_and(|(id, _)| *id == token) {
+                batches.pop().map(|(_, batch)| batch)
+            } else {
+                batches
+                    .iter()
+                    .rposition(|(id, _)| *id == token)
+                    .map(|index| batches.swap_remove(index).1)
+            }
+        };
+        drop(batch);
+    }
+
     fn run_with_poison_fallback<R>(
         &self,
         body: impl FnOnce() -> R,
@@ -370,9 +411,13 @@ impl DocumentDom {
         &self,
         body: impl FnOnce(&mut zgui_dom::Edit<'_>) -> R,
     ) -> Option<R> {
+        let document = self.document.borrow();
+        if document.is_poisoned() {
+            return None;
+        }
         self.revision.set(self.revision.get().wrapping_add(1));
         let filter = Rc::clone(&self.filter.borrow());
-        self.document.borrow().edit(filter.as_ref(), body).ok()
+        document.edit(filter.as_ref(), body).ok()
     }
 
     /// The handlers, for the methods that add and remove them.

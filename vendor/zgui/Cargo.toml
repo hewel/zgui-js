@@ -70,6 +70,7 @@ zgui-testkit-scene = { path = "../zgui-testkit-scene" }
 zgui = { path = "../zgui" }
 zgui-dom = { path = "../zgui-dom" }
 zgui-layout = { path = "../zgui-layout" }
+zgui-atlas = { path = "../zgui-atlas" }
 zgui-paint = { path = "../zgui-paint" }
 zgui-render-wgpu = { path = "../zgui-render-wgpu" }
 zgui-platform = { path = "../zgui-platform" }

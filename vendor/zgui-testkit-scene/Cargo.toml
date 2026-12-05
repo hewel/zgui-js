@@ -15,6 +15,7 @@ include = ["/src", "/README.md", "/LICENSE", "/NOTICE"]
 
 [patch."https://github.com/zortax/zgui"]
 zgui-vocab = { path = "../zgui-vocab" }
+zgui-atlas = { path = "../zgui-atlas" }
 zgui-platform = { path = "../zgui-platform" }
 zgui-scene = { path = "../zgui-scene" }
 zgui-render = { path = "../zgui-render" }

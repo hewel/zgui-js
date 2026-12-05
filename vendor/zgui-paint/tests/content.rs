@@ -174,6 +174,56 @@ fn a_full_pool_makes_room_for_a_new_picture_by_evicting_a_cold_one() {
     );
 }
 
+/// Adaptive shelf growth keeps a pinned single-frame working set resident under a reduced pool cap.
+#[test]
+fn adaptive_initial_page_size_grows_for_pinned_single_frame_working_set() {
+    const TAGS: [&str; 10] = [
+        "pic0", "pic1", "pic2", "pic3", "pic4", "pic5", "pic6", "pic7", "pic8", "pic9",
+    ];
+    let children = TAGS.iter().map(|tag| Element::new(tag).image()).collect();
+    let tree = Element::new("root").children(children);
+    let mut css =
+        String::from("root { display: flex; flex-direction: row; width: 2000px; height: 200px; } ");
+    for tag in TAGS {
+        css.push_str(&format!(
+            "{tag} {{ display: block; width: 140px; height: 140px; }} "
+        ));
+    }
+    let mut harness = Harness::new(tree, &css);
+    harness.compose(2000.0, 200.0);
+
+    let limits = AtlasLimits {
+        texture_size: 1024,
+        max_texture_size: 4096,
+        max_textures_per_pool: 3,
+        soft_bytes: None,
+    };
+    let mut cache = ContentCache::new(limits);
+    cache.set_initial_texture_size(Some(256));
+    let size = Size::new(140u32, 140u32);
+    for (index, tag) in TAGS.iter().enumerate() {
+        let id = harness.replaced_id(tag);
+        let texels = std::sync::Arc::new(
+            (0..size.width * size.height)
+                .flat_map(|_| [(index as u8) * 20, 100, 200, 255])
+                .collect::<Vec<u8>>(),
+        );
+        cache
+            .set_image_shared(id, index as u64 + 1, size, texels)
+            .expect("well formed");
+    }
+
+    harness.paint_content(&mut cache, &NoRaster);
+    assert_eq!(
+        harness.scene().primitives.color_sprites.len(),
+        10,
+        "every pinned image in the single-frame working set must resolve from the grown atlas"
+    );
+    assert_eq!(cache.atlas().refusals(), 0);
+    assert_eq!(cache.report().tiles, 10);
+    assert!(cache.report().textures <= 3);
+}
+
 /// After a flush, a shared attachment's texels are given back and the tile serves it; a tile
 /// that later goes missing is reported for a re-decode rather than drawn wrong or lost quietly.
 #[test]

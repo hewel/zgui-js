@@ -647,6 +647,47 @@ fn first_extent(
     }
 }
 
+const SMALL_LAYER_ATLAS_TEXTURE_SIZE: i32 = 256;
+const SMALL_LAYER_STRIP_MAX_PX: i32 = 128;
+const SMALL_LAYER_AREA_MAX_PX2: i64 = 256 * 256;
+
+/// Chooses the optional smaller initial atlas shelf page size for a `Layer` extent.
+///
+/// Small or strip-shaped layer surfaces (bars, docks, toasts, OSDs) start each pool with 256px
+/// pages so sparse glyph and icon caches do not commit a 1024×1024 RGBA8 page per surface;
+/// subsequent concurrent pages in the same pool double toward 1024px so the hard-capped
+/// single-frame working set is never shrunk, and resizing a layer larger clears this override.
+pub(crate) fn initial_atlas_texture_size_for_layer_extent(
+    extent: Size<i32, zgui_geom::Device>,
+) -> Option<i32> {
+    let (w, h) = (extent.width, extent.height);
+    if w <= 0 && h <= 0 {
+        // Unconfigured or both-axes-stretched fullscreen layer: never assume small.
+        return None;
+    }
+    let is_small = if w <= 0 || h <= 0 {
+        // Single stretched axis (live Wayland bar/dock, e.g. 0x36 or 48x0):
+        // inspect only the known non-zero axis.
+        w.max(h) <= SMALL_LAYER_STRIP_MAX_PX
+    } else {
+        // Both axes known (preview/headless bar/dock or fixed-size toast/OSD).
+        w.min(h) <= SMALL_LAYER_STRIP_MAX_PX
+            || i64::from(w) * i64::from(h) <= SMALL_LAYER_AREA_MAX_PX2
+    };
+    is_small.then_some(SMALL_LAYER_ATLAS_TEXTURE_SIZE)
+}
+
+/// Chooses the optional initial atlas shelf page size for a surface from its role and extent.
+fn initial_atlas_texture_size_for_surface(
+    role: &zgui_platform::SurfaceRole,
+    first_extent: Size<i32, zgui_geom::Device>,
+) -> Option<i32> {
+    if !matches!(role, zgui_platform::SurfaceRole::Layer(_)) {
+        return None;
+    }
+    initial_atlas_texture_size_for_layer_extent(first_extent)
+}
+
 /// The layout pool an application runs with, resolved the same way as the cascade's.
 fn layout_pool_for(
     requested: Option<usize>,
@@ -792,7 +833,10 @@ impl Runtime {
     ///
     /// Must be called before the runtime is launched.
     pub fn without_primary_surface(&mut self) {
-        assert!(self.clock.is_none(), "the runtime has already been launched");
+        assert!(
+            self.clock.is_none(),
+            "the runtime has already been launched"
+        );
         if let Some(index) = self.primary.take().and_then(|token| self.live_index(token)) {
             self.discard_window(index);
         }
@@ -844,7 +888,13 @@ impl Runtime {
         event: SurfaceEvent,
         before_close: impl FnOnce(&mut Self),
     ) {
-        self.surface_event_with_close_veto(cx, surface, event, || CloseResponse::Close, before_close);
+        self.surface_event_with_close_veto(
+            cx,
+            surface,
+            event,
+            || CloseResponse::Close,
+            before_close,
+        );
     }
 
     /// Delivers a surface event with an external synchronous close-veto check wired into
@@ -1027,7 +1077,9 @@ impl Runtime {
             ));
         }
         if let Some(surface) = live.surface {
-            let window = self.window_mut(surface).ok_or(PlatformError::NoSuchSurface)?;
+            let window = self
+                .window_mut(surface)
+                .ok_or(PlatformError::NoSuchSurface)?;
             let previous = window.surface().size();
             window.surface().reconfigure_layer(&placement, size)?;
             // Offscreen backends may apply the size synchronously without a configure event.
@@ -1065,7 +1117,9 @@ impl Runtime {
             ));
         }
         let surface = live.surface.ok_or(PlatformError::NoSuchSurface)?;
-        let window = self.window_mut(surface).ok_or(PlatformError::NoSuchSurface)?;
+        let window = self
+            .window_mut(surface)
+            .ok_or(PlatformError::NoSuchSurface)?;
         let previous = window.surface().size();
         window.surface().reconfigure_popup(&placement, size)?;
         // Offscreen backends may apply the size synchronously without a configure event.
@@ -1095,7 +1149,9 @@ impl Runtime {
             return Err(zgui_platform::Unsupported.into());
         }
         let surface = live.surface.ok_or(PlatformError::NoSuchSurface)?;
-        let window = self.window_mut(surface).ok_or(PlatformError::NoSuchSurface)?;
+        let window = self
+            .window_mut(surface)
+            .ok_or(PlatformError::NoSuchSurface)?;
         window.set_popup_auto_height(policy);
         Ok(())
     }
@@ -1134,7 +1190,9 @@ impl Runtime {
             return Err(zgui_platform::Unsupported.into());
         }
         let surface = live.surface.ok_or(PlatformError::NoSuchSurface)?;
-        let window = self.window_mut(surface).ok_or(PlatformError::NoSuchSurface)?;
+        let window = self
+            .window_mut(surface)
+            .ok_or(PlatformError::NoSuchSurface)?;
         window.surface().set_title(title);
         window.surface().set_min_size(min_size);
         window.surface().set_max_size(max_size);
@@ -1339,11 +1397,17 @@ impl Runtime {
         );
         handle.set_focused(starts_focused);
         let close = Rc::clone(&self.live[index].spec.close);
+        let adaptive_layer_atlas = matches!(
+            self.live[index].spec.attributes.role,
+            zgui_platform::SurfaceRole::Layer(_)
+        );
+        let initial_atlas_texture_size =
+            initial_atlas_texture_size_for_surface(&self.live[index].spec.attributes.role, size);
         let view = &mut self.live[index].spec.view;
         // Under the application's scope, so that this window's own scope is a child of it: what the
         // application provides above the windows is then visible from inside every one of them.
         let mut window = self.scope.with(|| {
-            Window::open(
+            Window::open_with_atlas_policy(
                 Arc::clone(&surface),
                 document.take().expect("the document is taken once"),
                 renderer,
@@ -1356,6 +1420,8 @@ impl Runtime {
                 &options,
                 handle,
                 close,
+                adaptive_layer_atlas,
+                initial_atlas_texture_size,
                 |cx| view(cx),
             )
         });
@@ -1430,7 +1496,12 @@ impl Runtime {
                 Rc::clone(self.windows_api.capabilities_slot()),
             )
         });
-        self.live.push(LiveWindow { token, spec, surface: None, handle });
+        self.live.push(LiveWindow {
+            token,
+            spec,
+            surface: None,
+            handle,
+        });
         let index = self.live.len() - 1;
         let result = if self.waker.is_some() {
             self.open_live_window(cx, index)
@@ -2029,9 +2100,12 @@ impl AppHandler for Runtime {
     fn idle(&mut self, cx: &dyn PlatformCx) -> IdlePolicy {
         let now = cx.clock().now();
         self.fire_app_timers(cx, now);
-        let mut policy = self.app_timers.deadline().map_or(IdlePolicy::Block, |deadline| {
-            IdlePolicy::until(deadline, now)
-        });
+        let mut policy = self
+            .app_timers
+            .deadline()
+            .map_or(IdlePolicy::Block, |deadline| {
+                IdlePolicy::until(deadline, now)
+            });
         self.parked.clear();
         for window in &mut self.windows {
             let Some(deadline) = window.scheduled_deadline(now) else {
@@ -2109,9 +2183,15 @@ impl AppHandler for Runtime {
 
 #[cfg(test)]
 mod tests {
-    use zgui_geom::{CssPx, DevicePx, Size};
+    use zgui_geom::{Css, CssPx, Device, DevicePx, Point, Rect, Size};
+    use zgui_platform::{
+        Layer, LayerPlacement, MonitorTarget, PopupPlacement, SurfaceId, SurfaceRole,
+    };
 
-    use super::{first_extent, style_pool_width};
+    use super::{
+        SMALL_LAYER_ATLAS_TEXTURE_SIZE, first_extent, initial_atlas_texture_size_for_surface,
+        style_pool_width,
+    };
 
     #[test]
     fn an_unconfigured_surface_starts_at_the_extent_the_window_asked_for() {
@@ -2140,5 +2220,64 @@ mod tests {
         assert_eq!(style_pool_width(Some("1"), None, 8), 1);
         assert_eq!(style_pool_width(Some("many"), Some(3), 8), 3);
         assert_eq!(style_pool_width(Some(" 2 "), None, 8), 2);
+    }
+
+    #[test]
+    fn small_and_strip_layer_surfaces_select_256px_atlas_baseline() {
+        let layer = SurfaceRole::Layer(LayerPlacement::new(Layer::Top));
+
+        for (w, h) in [
+            (640, 36),
+            (1920, 48),
+            (1280, 72),
+            (48, 1080),
+            (0, 36),
+            (48, 0),
+            (0, 128),
+            (128, 0),
+            (240, 120),
+            (200, 200),
+            (256, 256),
+        ] {
+            assert_eq!(
+                initial_atlas_texture_size_for_surface(&layer, Size::<i32, Device>::new(w, h)),
+                Some(SMALL_LAYER_ATLAS_TEXTURE_SIZE),
+                "layer {w}x{h} should start pools at 256px",
+            );
+        }
+
+        for (w, h) in [
+            (0, 0),
+            (1920, 1080),
+            (400, 900),
+            (400, 0),
+            (0, 129),
+            (129, 600),
+            (257, 256),
+        ] {
+            assert_eq!(
+                initial_atlas_texture_size_for_surface(&layer, Size::<i32, Device>::new(w, h)),
+                None,
+                "layer {w}x{h} should start pools at the default 1024px baseline",
+            );
+        }
+
+        let popup = SurfaceRole::Popup(PopupPlacement::below(
+            SurfaceId::new(1),
+            Rect::<CssPx, Css>::new(
+                Point::new(CssPx(0.0), CssPx(0.0)),
+                Size::new(CssPx(32.0), CssPx(32.0)),
+            ),
+        ));
+        let lock = SurfaceRole::Lock(MonitorTarget::from("DP-1"));
+        for role in [SurfaceRole::Toplevel, popup, lock] {
+            for (w, h) in [(640, 36), (200, 200), (0, 36)] {
+                assert_eq!(
+                    initial_atlas_texture_size_for_surface(&role, Size::<i32, Device>::new(w, h)),
+                    None,
+                    "non-layer role {role:?} at {w}x{h} must retain the default 1024px baseline",
+                );
+            }
+        }
     }
 }

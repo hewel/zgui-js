@@ -48,8 +48,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use zgui_dom::host::replaced::{Intrinsic, ReplacedId};
 use zgui_dom::{Document, NodeKey};
 use zgui_geom::{CssPx, Device, Size};
-use zgui_layout::tree::store::LayoutStore;
 use zgui_layout::metrics::image_demand as demand_of;
+use zgui_layout::tree::store::LayoutStore;
 use zgui_paint::ContentCache;
 
 use crate::replaced::IntrinsicTable;
@@ -293,7 +293,12 @@ impl Entry {
     fn target_class(&self, max_dimension: u32) -> Option<Class> {
         let demand = self.demanded?;
         let native = self.intrinsic.map(|size| size.width.max(size.height));
-        Some(zgui_static_core::image_decode_class(demand, native, self.scalable, max_dimension))
+        Some(zgui_static_core::image_decode_class(
+            demand,
+            native,
+            self.scalable,
+            max_dimension,
+        ))
     }
 
     /// The class that should be attached: the smallest attachable one that satisfies the target,
@@ -423,6 +428,9 @@ pub(crate) struct ImageLoader {
     /// The subset of [`ImageLoader::held_bytes`] nothing pins: variants that are not attached,
     /// and every variant of a source no node shows.
     evictable_bytes: u64,
+    /// Count of entries in [`ImageLoader::entries`] with `demanded.is_some()`, kept in sync for
+    /// O(1) [`ImageLoader::is_demand_idle`] checks.
+    demanded_entries: usize,
     requests: FxHashMap<NodeKey, ImageResource>,
     retired: std::collections::VecDeque<ImageResource>,
     next_request: u64,
@@ -454,6 +462,7 @@ impl ImageLoader {
             clock: 0,
             held_bytes: 0,
             evictable_bytes: 0,
+            demanded_entries: 0,
             requests: FxHashMap::default(),
             retired: std::collections::VecDeque::new(),
             next_request: 0,
@@ -519,9 +528,14 @@ impl ImageLoader {
 
     /// Whether `observe_demand` has zero live nodes and zero stale `demanded` entries to clear.
     pub(crate) fn is_demand_idle(&self) -> bool {
-        self.by_node.is_empty()
-            && (self.entries.is_empty()
-                || self.entries.values().all(|entry| entry.demanded.is_none()))
+        debug_assert_eq!(
+            self.demanded_entries,
+            self.entries
+                .values()
+                .filter(|entry| entry.demanded.is_some())
+                .count()
+        );
+        self.by_node.is_empty() && self.demanded_entries == 0
     }
 
     /// Number of live `<image>` nodes currently tracked by this loader.
@@ -671,6 +685,7 @@ impl ImageLoader {
         }
         for (key, entry) in &mut self.entries {
             if !demands.contains_key(key) && entry.demanded.take().is_some() {
+                self.demanded_entries -= 1;
                 self.revision += 1;
             }
         }
@@ -681,7 +696,9 @@ impl ImageLoader {
             if entry.demanded != Some(demand) {
                 self.revision += 1;
             }
-            entry.demanded = Some(demand);
+            if entry.demanded.replace(demand).is_none() {
+                self.demanded_entries += 1;
+            }
             ensure_variant(
                 entry,
                 &key,
@@ -698,10 +715,12 @@ impl ImageLoader {
     /// Whether any live attachment (including a swap placeholder) or cached variant still names `handle`.
     fn handle_in_use(&self, handle: u64) -> bool {
         self.attached_handles.values().any(|&held| held == handle)
-            || self
-                .entries
-                .values()
-                .any(|entry| entry.variants.values().any(|variant| variant.handle == handle))
+            || self.entries.values().any(|entry| {
+                entry
+                    .variants
+                    .values()
+                    .any(|variant| variant.handle == handle)
+            })
     }
 
     /// Drops `handle`'s shared tile once no attachment or cached variant names it, deferring to
@@ -1469,7 +1488,11 @@ impl ImageLoader {
     fn recount(&mut self) {
         let mut held = 0;
         let mut evictable = 0;
+        let mut demanded = 0;
         for entry in self.entries.values() {
+            if entry.demanded.is_some() {
+                demanded += 1;
+            }
             for (class, variant) in &entry.variants {
                 let bytes = variant.held_bytes();
                 held += bytes;
@@ -1481,6 +1504,7 @@ impl ImageLoader {
         }
         self.held_bytes = held;
         self.evictable_bytes = evictable;
+        self.demanded_entries = demanded;
     }
 }
 
@@ -1664,7 +1688,6 @@ fn estimate_pending_decoded_bytes(entry: &Entry, class: Class) -> u64 {
         base
     }
 }
-
 
 /// The intrinsic one probe reports: the source's pixel count, read as CSS pixels.
 ///
@@ -2074,7 +2097,10 @@ mod tests {
         loader.configure(crate::ImagePolicy::package_assets([]).with_blobs(blobs.clone()));
         let mut content = ContentCache::new(zgui_atlas::AtlasLimits::default());
 
-        loader.pending.borrow_mut().push((node, Some(first.clone())));
+        loader
+            .pending
+            .borrow_mut()
+            .push((node, Some(first.clone())));
         assert!(
             !loader.settle(&document, &mut content),
             "RawRgba must settle synchronously without kicking background tasks"
@@ -2185,7 +2211,10 @@ mod tests {
             ])
             .with_fixture_files(
                 &["/fixtures".to_owned()],
-                [("file:///fixtures/f.png".to_owned(), Arc::clone(&fixture_bytes))],
+                [(
+                    "file:///fixtures/f.png".to_owned(),
+                    Arc::clone(&fixture_bytes),
+                )],
             )
             .with_blobs(blobs.clone()),
         );
@@ -2211,7 +2240,10 @@ mod tests {
         assert_eq!(snap.in_flight_pending_decodes, 0);
         assert_eq!(snap.live_sources, 2);
         assert_eq!(snap.orphaned_sources, 0);
-        assert_eq!(snap.ready_variants, 1, "raw RGBA blob attached synchronously");
+        assert_eq!(
+            snap.ready_variants, 1,
+            "raw RGBA blob attached synchronously"
+        );
         assert_eq!(snap.decoded.resident_bytes, 16);
         assert_eq!(snap.decoded.pinned_bytes, 16);
         assert_eq!(snap.decoded.evictable_bytes, 0);
@@ -2250,6 +2282,7 @@ mod tests {
         let release_decode = loader.hold_next_for_tests();
         let red_key = SourceKey::of("red.png");
         loader.entries.get_mut(&red_key).unwrap().demanded = Some(64);
+        loader.recount();
         assert!(!loader.settle(&document, &mut content));
         assert_eq!(loader.probes_kicked(), 1);
         assert_eq!(loader.decodes_kicked(), 1);
@@ -2295,5 +2328,50 @@ mod tests {
             estimate_pending_decoded_bytes(&big, 1024),
             1024 * 512 * 4 + (1024 * 512 * 4) / 3
         );
+    }
+
+    #[test]
+    fn demanded_entries_counter_stays_exact_across_evict_forget_and_replace_policy() {
+        let picture = |side: u32| zgui_image::Decoded {
+            size: Size::new(side, side),
+            texels: Arc::new(vec![0; (side * side * 4) as usize]),
+        };
+        let node = zgui_dom::NodeKey::new(
+            11,
+            zgui_arena::Generation::FIRST,
+            zgui_arena::DomainId::FIRST,
+        );
+        let mut content = ContentCache::new(zgui_atlas::AtlasLimits::default());
+
+        // 1. Evicting orphaned demanded entries decrements demanded_entries until idle.
+        let mut loader = ImageLoader::new(IntrinsicTable::new(), 4096);
+        loader.insert_ready_for_tests("orphan_a.png", &[], picture(4));
+        loader.insert_ready_for_tests("orphan_b.png", &[], picture(4));
+        assert_eq!(loader.demanded_entries, 2);
+        assert!(!loader.is_demand_idle());
+
+        assert_eq!(loader.evict(1, &mut content), 4 * 4 * 4);
+        assert_eq!(loader.demanded_entries, 1);
+        assert!(!loader.is_demand_idle());
+
+        assert_eq!(loader.evict(u64::MAX, &mut content), 4 * 4 * 4);
+        assert_eq!(loader.demanded_entries, 0);
+        assert!(loader.is_demand_idle());
+
+        // 2. `forget` drops orphaned entries while preserving live entries' demanded count.
+        loader.insert_ready_for_tests("live.png", &[node], picture(4));
+        loader.insert_ready_for_tests("orphan_c.png", &[], picture(4));
+        assert_eq!(loader.demanded_entries, 2);
+        assert!(!loader.is_demand_idle());
+
+        loader.forget(&mut content);
+        assert_eq!(loader.demanded_entries, 1);
+        assert!(!loader.is_demand_idle());
+
+        // 3. `replace_policy` drains all entries and returns demanded_entries to zero.
+        let document = Rc::new(RefCell::new(Document::new()));
+        loader.replace_policy(crate::ImagePolicy::default(), &document, &mut content);
+        assert_eq!(loader.demanded_entries, 0);
+        assert!(loader.is_demand_idle());
     }
 }

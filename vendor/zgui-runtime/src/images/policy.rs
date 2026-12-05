@@ -59,6 +59,7 @@ impl ImageLoader {
                 self.retired_tiles.insert(variant.handle);
             }
         }
+        self.demanded_entries = 0;
         self.sweep_retired_tiles(content);
         // Source strings may be identical across packages; the completion domain and every
         // lease are not. Handle/request counters intentionally survive to prevent reuse.

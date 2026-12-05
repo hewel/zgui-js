@@ -6568,7 +6568,6 @@ source = "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff0
 [[package]]
 name = "zgui-atlas"
 version = "0.1.0"
-source = "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6"
 dependencies = [
  "etagere",
  "rustc-hash 2.1.3",

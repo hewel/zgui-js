@@ -6,6 +6,22 @@ use std::rc::Rc;
 
 use crate::dom::Dom;
 
+/// Zero-allocation RAII guard that keeps a passive [`Dom`] write batch open until dropped.
+///
+/// Obtained from [`DomHandle::open_write_batch`]. When the backend does not support batching or
+/// declined to open a batch (for example on a poisoned document), the guard is a no-op.
+#[must_use]
+#[derive(Debug)]
+pub struct WriteBatchGuard(Option<(DomHandle, core::num::NonZeroU64)>);
+
+impl Drop for WriteBatchGuard {
+    fn drop(&mut self) {
+        if let Some((dom, token)) = self.0.take() {
+            dom.0.end_write_batch(token);
+        }
+    }
+}
+
 /// A handle to the installed backend.
 ///
 /// Cloning is a reference-count bump. A reactive binding captures one, because a binding re-runs
@@ -53,6 +69,16 @@ impl DomHandle {
             }
         });
         out.expect("Dom::batch_writes must invoke its body once")
+    }
+
+    /// Opens an imperative passive backend write batch closed when the returned
+    /// [`WriteBatchGuard`] is dropped.
+    pub fn open_write_batch(&self) -> WriteBatchGuard {
+        WriteBatchGuard(
+            self.0
+                .begin_write_batch()
+                .map(|token| (self.clone(), token)),
+        )
     }
 }
 

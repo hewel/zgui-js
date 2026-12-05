@@ -87,7 +87,9 @@ pub use crate::host::{
     SheetLoader, SheetRequest,
 };
 pub use crate::id::{DocumentId, NodeIndex, NodeKey, OptIndex};
-pub use crate::mutate::{Edit, EverythingMatters, Poisoned, SnapshotStore, StyleFilter};
+pub use crate::mutate::{
+    Edit, EverythingMatters, PassiveBatch, Poisoned, RcPassiveBatch, SnapshotStore, StyleFilter,
+};
 pub use crate::node::discipline::CellDisciplined;
 pub use crate::node::inner::NodeInner;
 pub use crate::node::kind::NodeKind;

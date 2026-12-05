@@ -29,7 +29,7 @@ pub mod snapshot;
 pub mod structure;
 
 pub use crate::mutate::edit::Edit;
-pub use crate::mutate::edit::guard::Poisoned;
+pub use crate::mutate::edit::guard::{PassiveBatch, Poisoned, RcPassiveBatch};
 pub use crate::mutate::filter::{EverythingMatters, StyleFilter};
 pub use crate::mutate::hints::HintLog;
 pub use crate::mutate::snapshot::SnapshotStore;

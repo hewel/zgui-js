@@ -315,6 +315,14 @@ impl ContentCache {
         self.atlas.set_soft_bytes(bytes);
     }
 
+    /// Sets an optional smaller initial shelf page size for empty atlas pools.
+    ///
+    /// Subsequent concurrent pages in the same pool double toward `limits.texture_size`, so
+    /// sparse surfaces keep small initial textures without shrinking the hard-capped working set.
+    pub fn set_initial_texture_size(&mut self, size: Option<i32>) {
+        self.atlas.set_initial_texture_size(size);
+    }
+
     /// Attaches decoded texels to a replaced node.
     ///
     /// The texels are premultiplied, gamma-encoded sRGB, four bytes per pixel, tightly packed with

@@ -344,3 +344,275 @@ fn retained_swap_placeholder_tiles_share_safely_and_free_on_completion_or_forget
     }
     app.shut_down();
 }
+
+fn solid_rgba(width: u32, height: u32, rgba: [u8; 4]) -> Arc<[u8]> {
+    Arc::from(rgba.repeat((width * height) as usize))
+}
+
+fn open_atlas_test_window(
+    width: f32,
+    height: f32,
+    role: zgui_platform::SurfaceRole,
+    css: &str,
+    blobs: crate::ImageBlobs,
+    sources: Vec<(&'static str, String)>,
+) -> Harness<Runtime> {
+    let mut app = App::new()
+        .with_size(width, height)
+        .with_stylesheet(css)
+        .with_image_policy(ImagePolicy::package_only([]).with_blobs(blobs))
+        .with_renderer(Box::new(|_, target| {
+            let mut renderer = zgui_testkit_scene::CaptureRenderer::new();
+            renderer.configure(target);
+            Ok(Box::new(renderer))
+        }));
+    app.attributes_mut().role = role;
+    let handler = app
+        .into_handler(move |cx: &mut BuildCx<'_>| {
+            let mut col = zgui_elements::column().class("host");
+            for (class, src) in &sources {
+                col = col.child(zgui_elements::image().class(*class).src(Some(src.clone())));
+            }
+            Box::new(col.into_view().build(cx))
+        })
+        .unwrap();
+    Harness::new(handler)
+}
+
+#[test]
+fn small_layer_atlas_baseline_scales_pages_and_preserves_oversize_mipped_and_toplevel_behavior() {
+    let layer_role = || {
+        zgui_platform::SurfaceRole::Layer(zgui_platform::LayerPlacement::new(
+            zgui_platform::Layer::Top,
+        ))
+    };
+
+    // 1. Empty pool allocates zero atlas textures regardless of baseline.
+    let mut empty_layer = open_atlas_test_window(
+        640.0,
+        36.0,
+        layer_role(),
+        "column { display:flex; }",
+        crate::ImageBlobs::new(100),
+        Vec::new(),
+    );
+    empty_layer.settle(8);
+    {
+        let window = &empty_layer.app().windows()[0];
+        assert_eq!(window.content.atlas().limits().texture_size, 1024);
+        assert_eq!(window.content.atlas().initial_texture_size(), Some(256));
+        assert_eq!(
+            window.content.atlas().limits().soft_bytes,
+            Some(crate::window::ATLAS_SOFT_BYTES),
+        );
+        assert_eq!(window.content.report().textures, 0);
+        assert_eq!(window.content.resident_bytes(), 0);
+    }
+    empty_layer.shut_down();
+
+    // 2. Small strip layer with one small image allocates a single 256×256 RGBA8 page (262,144 B).
+    let blobs = crate::ImageBlobs::new(101);
+    let icon = blobs
+        .register_raw_rgba(32, 32, solid_rgba(32, 32, [255, 0, 0, 255]), true)
+        .unwrap();
+    let mut small_layer = open_atlas_test_window(
+        640.0,
+        36.0,
+        layer_role(),
+        "column { display:flex; flex-direction:row; } image { display:block; width:32px; height:32px; }",
+        blobs.clone(),
+        vec![("icon", icon)],
+    );
+    small_layer.settle(8);
+    let icon_handle = {
+        let window = &small_layer.app().windows()[0];
+        let node = window.nodes_with_class("icon")[0];
+        let key = zgui_view_dom::id::to_document(node).unwrap();
+        let handle = window.images.attached_handle_for_tests(key).unwrap();
+        assert!(window.content.image_tile_resident(handle));
+        assert_eq!(window.content.report().textures, 1);
+        assert_eq!(window.content.resident_bytes(), 256 * 256 * 4);
+        assert_eq!(
+            window.memory_snapshot().atlas_logical.total_logical_bytes,
+            262_144,
+        );
+        handle
+    };
+
+    // 3. Unmipped tile > 256px (300×300 <= 512px) grows the second shelf page to 512×512
+    // cleanly alongside the 256px shelf page without dropping existing tiles or jumping to 1024×1024.
+    let oversize = blobs
+        .register_raw_rgba(300, 300, solid_rgba(300, 300, [0, 255, 0, 255]), true)
+        .unwrap();
+    {
+        let window = &small_layer.app().windows()[0];
+        let dom = DomHandle::from_rc(window.dom().clone());
+        let parent = dom.parent(window.nodes_with_class("icon")[0]).unwrap();
+        let node = dom.create_element(ElementName::new("image"));
+        dom.set_classes(node, &[ClassName::new("oversize")]);
+        dom.set_attribute(node, AttrName::new("src"), Some(&oversize));
+        dom.insert(parent, node, None);
+        window.request_frame();
+    }
+    small_layer.settle(8);
+    let oversize_handle = {
+        let window = &small_layer.app().windows()[0];
+        let node = window.nodes_with_class("oversize")[0];
+        let key = zgui_view_dom::id::to_document(node).unwrap();
+        let handle = window.images.attached_handle_for_tests(key).unwrap();
+        assert!(window.content.image_tile_resident(icon_handle));
+        assert!(window.content.image_tile_resident(handle));
+        assert_eq!(window.content.report().textures, 2);
+        let added_bytes = window.content.resident_bytes() - 256 * 256 * 4;
+        assert_eq!(
+            added_bytes,
+            512 * 512 * 4,
+            "second shelf page on a 256px-initial layer should grow to 512x512, got {added_bytes} bytes",
+        );
+        handle
+    };
+
+    // 4. Standalone mipped image > 512px (600×600) succeeds on a 256px-baseline layer.
+    let mipped = blobs
+        .register_raw_rgba(600, 600, solid_rgba(600, 600, [0, 0, 255, 255]), true)
+        .unwrap();
+    let bytes_before_mipped = small_layer.app().windows()[0].content.resident_bytes();
+    {
+        let window = &small_layer.app().windows()[0];
+        let dom = DomHandle::from_rc(window.dom().clone());
+        let parent = dom.parent(window.nodes_with_class("icon")[0]).unwrap();
+        let node = dom.create_element(ElementName::new("image"));
+        dom.set_classes(node, &[ClassName::new("mipped")]);
+        dom.set_attribute(node, AttrName::new("src"), Some(&mipped));
+        dom.insert(parent, node, None);
+        window.request_frame();
+    }
+    small_layer.settle(8);
+    {
+        let window = &small_layer.app().windows()[0];
+        let node = window.nodes_with_class("mipped")[0];
+        let key = zgui_view_dom::id::to_document(node).unwrap();
+        let mipped_handle = window.images.attached_handle_for_tests(key).unwrap();
+        assert!(window.content.image_tile_resident(icon_handle));
+        assert!(window.content.image_tile_resident(oversize_handle));
+        assert!(window.content.image_tile_resident(mipped_handle));
+        assert_eq!(window.content.report().textures, 3);
+        assert_eq!(
+            window.content.resident_bytes() - bytes_before_mipped,
+            600 * 600 * 4,
+        );
+    }
+    small_layer.shut_down();
+
+    // 5. Overflowing a 256px shelf page grows subsequent pages (256 -> 512 -> 1024) so multiple
+    //    140×140 tiles pack cleanly without burning one 256px page per tile.
+    let overflow_blobs = crate::ImageBlobs::new(102);
+    let tile_a = overflow_blobs
+        .register_raw_rgba(140, 140, solid_rgba(140, 140, [255, 10, 10, 255]), true)
+        .unwrap();
+    let tile_b = overflow_blobs
+        .register_raw_rgba(140, 140, solid_rgba(140, 140, [10, 255, 10, 255]), true)
+        .unwrap();
+    let tile_c = overflow_blobs
+        .register_raw_rgba(140, 140, solid_rgba(140, 140, [10, 10, 255, 255]), true)
+        .unwrap();
+    let mut overflow_layer = open_atlas_test_window(
+        640.0,
+        36.0,
+        layer_role(),
+        "column { display:flex; flex-direction:row; } image { display:block; width:140px; height:140px; }",
+        overflow_blobs,
+        vec![("a", tile_a), ("b", tile_b), ("c", tile_c)],
+    );
+    overflow_layer.settle(8);
+    {
+        let window = &overflow_layer.app().windows()[0];
+        assert_eq!(window.content.atlas().limits().texture_size, 1024);
+        assert_eq!(window.content.atlas().initial_texture_size(), Some(256));
+        assert_eq!(window.content.report().textures, 2);
+        assert_eq!(
+            window.content.resident_bytes(),
+            (256 * 256 + 512 * 512) * 4,
+            "tile A takes 256x256, while tiles B and C pack into the grown 512x512 page",
+        );
+        for class in ["a", "b", "c"] {
+            let node = window.nodes_with_class(class)[0];
+            let key = zgui_view_dom::id::to_document(node).unwrap();
+            let handle = window.images.attached_handle_for_tests(key).unwrap();
+            assert!(
+                window.content.image_tile_resident(handle),
+                "tile {class} must remain resident after adaptive shelf page growth",
+            );
+        }
+    }
+    overflow_layer.shut_down();
+
+    // 6. Resizing a small layer larger clears the 256px initial override so new pools immediately
+    //    allocate full 1024×1024 pages instead of remaining stuck at 256px.
+    let resize_blobs = crate::ImageBlobs::new(104);
+    let resize_icon = resize_blobs
+        .register_raw_rgba(32, 32, solid_rgba(32, 32, [0, 200, 255, 255]), true)
+        .unwrap();
+    let mut resized_layer = open_atlas_test_window(
+        640.0,
+        36.0,
+        layer_role(),
+        "column { display:flex; } image { display:block; width:32px; height:32px; }",
+        resize_blobs,
+        Vec::new(),
+    );
+    resized_layer.settle(8);
+    assert_eq!(
+        resized_layer.app().windows()[0]
+            .content
+            .atlas()
+            .initial_texture_size(),
+        Some(256)
+    );
+    resized_layer.deliver_to_first(zgui_platform::SurfaceEvent::Resized(zgui_geom::Size::new(
+        zgui_geom::DevicePx(1280.0),
+        zgui_geom::DevicePx(720.0),
+    )));
+    resized_layer.settle(8);
+    {
+        let window = &resized_layer.app().windows()[0];
+        assert_eq!(window.content.atlas().initial_texture_size(), None);
+        let dom = DomHandle::from_rc(window.dom().clone());
+        let parent = window.nodes_with_class("host")[0];
+        let node = dom.create_element(ElementName::new("image"));
+        dom.set_classes(node, &[ClassName::new("icon")]);
+        dom.set_attribute(node, AttrName::new("src"), Some(&resize_icon));
+        dom.insert(parent, node, None);
+        window.request_frame();
+    }
+    resized_layer.settle(8);
+    {
+        let window = &resized_layer.app().windows()[0];
+        assert_eq!(window.content.report().textures, 1);
+        assert_eq!(window.content.resident_bytes(), 1024 * 1024 * 4);
+    }
+    resized_layer.shut_down();
+
+    // 7. Toplevel window retains the 1024×1024 baseline even at strip dimensions.
+    let toplevel_blobs = crate::ImageBlobs::new(103);
+    let toplevel_icon = toplevel_blobs
+        .register_raw_rgba(32, 32, solid_rgba(32, 32, [255, 255, 0, 255]), true)
+        .unwrap();
+    let mut toplevel = open_atlas_test_window(
+        640.0,
+        36.0,
+        zgui_platform::SurfaceRole::Toplevel,
+        "column { display:flex; } image { display:block; width:32px; height:32px; }",
+        toplevel_blobs,
+        vec![("icon", toplevel_icon)],
+    );
+    toplevel.settle(8);
+    {
+        let window = &toplevel.app().windows()[0];
+        assert_eq!(window.content.atlas().limits().texture_size, 1024);
+        assert_eq!(window.content.atlas().initial_texture_size(), None);
+        assert_eq!(window.content.report().textures, 1);
+        assert_eq!(window.content.resident_bytes(), 1024 * 1024 * 4);
+    }
+    toplevel.shut_down();
+}

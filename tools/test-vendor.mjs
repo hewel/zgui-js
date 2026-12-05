@@ -97,6 +97,10 @@ const SUITES = [
     args: ["--lib"],
   },
   {
+    crate: "zgui-atlas",
+    args: ["--lib"],
+  },
+  {
     crate: "zgui-render",
     args: ["--lib"],
   },
@@ -141,7 +145,17 @@ const SUITES = [
   },
   {
     crate: "zgui-paint",
-    args: ["--lib", "--test", "vector", "--test", "scrollbar_style", "--test", "acceptance"],
+    args: [
+      "--lib",
+      "--test",
+      "content",
+      "--test",
+      "vector",
+      "--test",
+      "scrollbar_style",
+      "--test",
+      "acceptance",
+    ],
   },
   {
     crate: "zgui-scroll",
@@ -193,7 +207,7 @@ const SUITES = [
   },
   {
     crate: "zgui-view-dom",
-    args: ["--test", "observations"],
+    args: ["--lib", "--test", "observations"],
   },
   {
     crate: "zgui",

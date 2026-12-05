@@ -55,7 +55,9 @@ pub mod style;
 
 use crate::arena::document::Document;
 use crate::arena::store::DocumentStore;
-use crate::mutate::edit::guard::{BatchGuard, PoisonOnUnwind, Poisoned};
+use crate::mutate::edit::guard::{
+    BatchGuard, PassiveBatch, PoisonOnUnwind, Poisoned, RcPassiveBatch,
+};
 use crate::mutate::edit::session::{Batch, EditState};
 use crate::mutate::filter::StyleFilter;
 
@@ -162,6 +164,42 @@ impl Document {
         let outcome = body();
         drop(guard);
         Ok(outcome)
+    }
+
+    /// Opens an imperative passive write-batch guard borrowed from this document.
+    ///
+    /// Shares exact coalescing, redraw, and poison-on-unwind semantics with
+    /// [`Document::batch_writes`], closing automatically when the returned [`PassiveBatch`] drops.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Poisoned`] if an earlier mutating batch on this document panicked.
+    ///
+    /// # Panics
+    ///
+    /// Panics if another thread holds the document's write token.
+    #[track_caller]
+    pub fn begin_passive_batch(&self) -> Result<PassiveBatch<'_>, Poisoned> {
+        PassiveBatch::open(self, core::panic::Location::caller())
+    }
+
+    /// Opens an owned passive write-batch guard over an `Rc<RefCell<Document>>`.
+    ///
+    /// Retains a shared `RefCell` borrow for the lifetime of the returned [`RcPassiveBatch`] so
+    /// closing on drop cannot fail with a borrow conflict or abort during unwind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Poisoned`] if an earlier mutating batch on this document panicked.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `document` is currently mutably borrowed or another thread holds its write token.
+    #[track_caller]
+    pub fn begin_rc_passive_batch(
+        document: std::rc::Rc<std::cell::RefCell<Self>>,
+    ) -> Result<RcPassiveBatch, Poisoned> {
+        RcPassiveBatch::open(document, core::panic::Location::caller())
     }
 
     /// Runs `body`, poisoning this document if it unwinds.
@@ -440,9 +478,7 @@ mod tests {
         );
         document.take_redraw_request();
 
-        let value = document
-            .batch_writes(|| 42usize)
-            .expect("not poisoned");
+        let value = document.batch_writes(|| 42usize).expect("not poisoned");
         assert_eq!(value, 42);
         assert!(
             !document.redraw_requested(),
@@ -499,5 +535,246 @@ mod tests {
         assert!(outcome.is_err());
         assert!(!document.is_poisoned());
         assert!(!document.is_editing());
+    }
+
+    #[test]
+    fn imperative_passive_batch_matches_coalescing_redraw_and_unwind_semantics() {
+        let mut document = Document::new();
+        let root = document.append(
+            document.document_index(),
+            NodeKind::Element,
+            ElementName::new("root"),
+        );
+        document.take_redraw_request();
+
+        // Untouched imperative batch closes on drop and requests no redraw.
+        {
+            let _batch = document.begin_passive_batch().expect("not poisoned");
+            assert!(document.is_editing());
+        }
+        assert!(!document.is_editing());
+        assert!(!document.redraw_requested());
+
+        // Early return (`?`) drops the guard cleanly and flushes touched edits once.
+        let early_return = (|| -> Result<(), ()> {
+            let _batch = document.begin_passive_batch().expect("not poisoned");
+            document
+                .edit(&EverythingMatters, |edit| {
+                    let node = edit.create_element(ElementName::new("row"));
+                    edit.insert_before(root, node, None);
+                })
+                .expect("not poisoned");
+            assert!(!document.redraw_requested());
+            Err(())
+        })();
+        assert_eq!(early_return, Err(()));
+        assert!(!document.is_editing());
+        assert!(document.take_redraw_request());
+        assert!(!document.take_redraw_request());
+
+        // Untouched unwind closes on drop without a wrapper and does not poison the document.
+        let untouched_unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _batch = document.begin_passive_batch().expect("not poisoned");
+            panic!("untouched panic");
+        }));
+        assert!(untouched_unwind.is_err());
+        assert!(!document.is_poisoned());
+        assert!(!document.is_editing());
+        assert!(!document.redraw_requested());
+
+        // Touched imperative batch coalesces nested passive/edit scopes into one redraw.
+        let outer = document.begin_passive_batch().expect("not poisoned");
+        let inner = document.begin_passive_batch().expect("not poisoned");
+        document
+            .edit(&EverythingMatters, |edit| {
+                let first = edit.create_element(ElementName::new("row"));
+                edit.insert_before(root, first, None);
+            })
+            .expect("not poisoned");
+        drop(inner);
+        assert!(
+            !document.redraw_requested(),
+            "dropping an inner passive batch must not flush before the outermost scope closes"
+        );
+        document
+            .batch_writes(|| {
+                document
+                    .edit(&EverythingMatters, |edit| {
+                        let second = edit.create_element(ElementName::new("row"));
+                        edit.insert_before(root, second, None);
+                    })
+                    .expect("not poisoned");
+            })
+            .expect("not poisoned");
+        assert!(!document.redraw_requested());
+        drop(outer);
+        assert!(!document.is_editing());
+        assert!(document.take_redraw_request());
+        assert!(!document.take_redraw_request());
+        assert_eq!(document.store().core(root).child_count(), 3);
+
+        // Touched unwind closes on drop without a wrapper, poisons the doc, and releases the token.
+        let touched_unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _batch = document.begin_passive_batch().expect("not poisoned");
+            document
+                .edit(&EverythingMatters, |edit| {
+                    let third = edit.create_element(ElementName::new("row"));
+                    edit.insert_before(root, third, None);
+                })
+                .expect("not poisoned");
+            panic!("touched panic after edit");
+        }));
+        assert!(touched_unwind.is_err());
+        assert!(document.is_poisoned());
+        assert!(!document.is_editing());
+        assert!(!document.redraw_requested());
+        assert_eq!(
+            document.begin_passive_batch().unwrap_err(),
+            crate::mutate::edit::guard::Poisoned
+        );
+    }
+
+    #[test]
+    fn opening_order_close_and_escaped_batch_keep_write_token_until_depth_zero() {
+        // Move a Document by value before opening batches to ensure no stale stack address matters.
+        let mut document = Document::new();
+        let root = document.append(
+            document.document_index(),
+            NodeKind::Element,
+            ElementName::new("root"),
+        );
+        let document = Box::new(document);
+        document.take_redraw_request();
+
+        // Closing in opening order (outer before inner) must NOT release the write token early.
+        let outer = document.begin_passive_batch().expect("not poisoned");
+        let inner = document.begin_passive_batch().expect("not poisoned");
+        document
+            .edit(&EverythingMatters, |edit| {
+                let first = edit.create_element(ElementName::new("row"));
+                edit.insert_before(root, first, None);
+            })
+            .expect("not poisoned");
+        drop(outer);
+        assert!(
+            document.is_editing(),
+            "write token must stay held while inner batch remains open"
+        );
+        assert!(
+            !document.redraw_requested(),
+            "outer close while depth > 0 must not flush"
+        );
+        // Another thread must still observe contention while `inner` holds depth == 1.
+        std::thread::scope(|scope| {
+            let doc = &*document;
+            let contended = scope
+                .spawn(move || {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = doc.begin_passive_batch();
+                    }))
+                    .is_err()
+                })
+                .join()
+                .expect("worker thread ran");
+            assert!(contended, "second thread must be rejected while depth > 0");
+        });
+        drop(inner);
+        assert!(!document.is_editing());
+        assert!(document.take_redraw_request());
+        assert!(!document.take_redraw_request());
+
+        // An imperative batch opened inside `batch_writes` and returned out of the closure keeps
+        // ownership and defers close_batch until the escaped guard drops.
+        let escaped = document
+            .batch_writes(|| {
+                let batch = document.begin_passive_batch().expect("not poisoned");
+                document
+                    .edit(&EverythingMatters, |edit| {
+                        let second = edit.create_element(ElementName::new("row"));
+                        edit.insert_before(root, second, None);
+                    })
+                    .expect("not poisoned");
+                batch
+            })
+            .expect("not poisoned");
+        assert!(document.is_editing());
+        assert!(!document.redraw_requested());
+        std::thread::scope(|scope| {
+            let doc = &*document;
+            let contended = scope
+                .spawn(move || {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = doc.edit(&EverythingMatters, |_| {});
+                    }))
+                    .is_err()
+                })
+                .join()
+                .expect("worker thread ran");
+            assert!(
+                contended,
+                "escaped imperative batch must still hold write token across threads"
+            );
+        });
+        drop(escaped);
+        assert!(!document.is_editing());
+        assert!(document.take_redraw_request());
+        assert!(!document.take_redraw_request());
+        assert_eq!(document.store().core(root).child_count(), 2);
+    }
+
+    #[test]
+    fn rc_passive_batch_holds_shared_borrow_and_closes_infallibly_on_drop_and_unwind() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let document = Rc::new(RefCell::new(Document::new()));
+        let doc_index = document.borrow().document_index();
+        let root =
+            document
+                .borrow_mut()
+                .append(doc_index, NodeKind::Element, ElementName::new("root"));
+        document.borrow().take_redraw_request();
+
+        // While open, shared borrows work and mutable borrows are rejected immediately at the
+        // offending borrow_mut call rather than failing inside Drop.
+        {
+            let batch = Document::begin_rc_passive_batch(Rc::clone(&document)).expect("open");
+            assert!(document.try_borrow_mut().is_err());
+            assert!(document.borrow().is_editing());
+            document
+                .borrow()
+                .edit(&EverythingMatters, |edit| {
+                    let row = edit.create_element(ElementName::new("row"));
+                    edit.insert_before(root, row, None);
+                })
+                .expect("not poisoned");
+            assert!(!document.borrow().redraw_requested());
+            drop(batch);
+        }
+        assert!(document.try_borrow_mut().is_ok());
+        assert!(!document.borrow().is_editing());
+        assert!(document.borrow().take_redraw_request());
+
+        // Touched unwind drops the guard cleanly, poisons the document, and releases both the
+        // write token and the RefCell borrow.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _batch = Document::begin_rc_passive_batch(Rc::clone(&document)).expect("open");
+            document
+                .borrow()
+                .edit(&EverythingMatters, |edit| {
+                    let row = edit.create_element(ElementName::new("row"));
+                    edit.insert_before(root, row, None);
+                })
+                .expect("not poisoned");
+            panic!("rc passive batch unwind");
+        }));
+        assert!(unwound.is_err());
+        assert!(document.try_borrow_mut().is_ok());
+        assert!(document.borrow().is_poisoned());
+        assert!(!document.borrow().is_editing());
+        assert_eq!(
+            Document::begin_rc_passive_batch(Rc::clone(&document)).unwrap_err(),
+            crate::mutate::edit::guard::Poisoned
+        );
     }
 }

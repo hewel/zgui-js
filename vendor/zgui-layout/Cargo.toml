@@ -86,6 +86,7 @@ undocumented_unsafe_blocks = "warn"
 
 [patch."https://github.com/zortax/zgui"]
 zgui-testkit-scene = { path = "../zgui-testkit-scene" }
+zgui-atlas = { path = "../zgui-atlas" }
 zgui-dom = { path = "../zgui-dom" }
 zgui-layout = { path = "." }
 zgui-style = { path = "../zgui-style" }

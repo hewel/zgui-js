@@ -40,6 +40,7 @@ unsafe_code = "deny"
 fontique = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
 
 [patch."https://github.com/zortax/zgui"]
+zgui-atlas = { path = "../zgui-atlas" }
 zgui-testkit-scene = { path = "../zgui-testkit-scene" }
 zgui-text-parley = { path = "../zgui-text-parley" }
 zgui-vocab = { path = "../zgui-vocab" }

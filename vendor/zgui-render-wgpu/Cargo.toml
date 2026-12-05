@@ -14,6 +14,7 @@ include = ["/src", "/build", "/build.rs", "/README.md", "/LICENSE", "/NOTICE"]
 [workspace]
 
 [patch."https://github.com/zortax/zgui"]
+zgui-atlas = { path = "../zgui-atlas" }
 zgui-testkit-scene = { path = "../zgui-testkit-scene" }
 zgui-vocab = { path = "../zgui-vocab" }
 zgui-scene = { path = "../zgui-scene" }

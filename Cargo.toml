@@ -17,6 +17,7 @@ exclude = [
   "vendor/zgui-view",
   "vendor/zgui",
   "vendor/zgui-text-parley",
+  "vendor/zgui-atlas",
   "vendor/zgui-paint",
   "vendor/zgui-render-wgpu",
   "vendor/zgui-layout",
@@ -118,6 +119,7 @@ zgui-platform = { path = "vendor/zgui-platform" }
 zgui-platform-headless = { path = "vendor/zgui-platform-headless" }
 zgui-platform-wayland = { path = "vendor/zgui-platform-wayland" }
 zgui-view-dom = { path = "vendor/zgui-view-dom" }
+zgui-atlas = { path = "vendor/zgui-atlas" }
 zgui-paint = { path = "vendor/zgui-paint" }
 zgui-render-wgpu = { path = "vendor/zgui-render-wgpu" }
 zgui-layout = { path = "vendor/zgui-layout" }

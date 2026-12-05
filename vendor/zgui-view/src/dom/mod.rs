@@ -20,7 +20,7 @@ use zgui_vocab::{
 use crate::event::EventCx;
 use crate::id::NodeId;
 
-pub use crate::dom::handle::DomHandle;
+pub use crate::dom::handle::{DomHandle, WriteBatchGuard};
 pub use crate::dom::listener_id::ListenerId;
 pub use crate::dom::observe::{ObservationHandle, ObservationSink, Observed, ObservedValue};
 pub use crate::dom::overlay::OverlayLayer;
@@ -122,7 +122,11 @@ pub trait Dom {
     /// Parses all independent contributions before replacing the native inline map.
     /// Empty input clears it. Rejection changes neither declarations nor style hints.
     /// Backends without a native declaration parser reject this operation explicitly.
-    fn replace_inline_style(&self, _el: NodeId, _entries: &[InlineStyle<'_>]) -> Result<(), String> {
+    fn replace_inline_style(
+        &self,
+        _el: NodeId,
+        _entries: &[InlineStyle<'_>],
+    ) -> Result<(), String> {
         Err("this backend does not support atomic inline style transactions".into())
     }
 
@@ -220,6 +224,19 @@ pub trait Dom {
     fn batch_writes(&self, body: &mut dyn FnMut()) {
         body();
     }
+
+    /// Opens an imperative passive write batch when supported by the backend.
+    ///
+    /// Returns a non-zero token when a batch scope was opened that must be passed back to
+    /// [`Dom::end_write_batch`], or [`None`] when batching is unsupported or unavailable (for
+    /// example on a poisoned document). Prefer [`DomHandle::open_write_batch`] so the scope closes
+    /// automatically on early return or unwind.
+    fn begin_write_batch(&self) -> Option<core::num::NonZeroU64> {
+        None
+    }
+
+    /// Closes the passive write batch identified by `token` from [`Dom::begin_write_batch`].
+    fn end_write_batch(&self, _token: core::num::NonZeroU64) {}
 
     /// Monotonic revision bumped on every DOM or transform-override mutation.
     ///

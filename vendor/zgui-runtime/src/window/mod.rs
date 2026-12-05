@@ -679,6 +679,9 @@ pub struct Window {
     /// over there. Comparing what the document has taken against what a frame here has serviced is
     /// what notices that, whichever way the write arrived.
     serviced_revision: Cell<u64>,
+    /// Whether this window represents a `SurfaceRole::Layer` whose initial atlas page size adapts
+    /// when the surface is resized between small/strip and large extents.
+    adaptive_layer_atlas: bool,
 }
 
 impl Window {
@@ -707,6 +710,30 @@ impl Window {
         close: Rc<RefCell<crate::commands::CloseCallbacks>>,
         view: impl FnOnce(&mut zgui_view::BuildCx<'_>) -> Box<dyn Anchor>,
     ) -> Self {
+        Self::open_with_atlas_policy(
+            surface, document, renderer, text, raster, metrics, clock, timers, waker, options,
+            handle, close, false, None, view,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_with_atlas_policy(
+        surface: Arc<dyn Surface>,
+        document: Document,
+        renderer: Box<dyn Renderer>,
+        text: Box<dyn TextEngine>,
+        raster: Arc<dyn zgui_text::GlyphRaster>,
+        metrics: Arc<dyn zgui_text::FontMetricsSource>,
+        clock: Arc<dyn zgui_platform::Clock>,
+        timers: Rc<RefCell<Timers>>,
+        waker: Arc<crate::wake::RuntimeWaker>,
+        options: &WindowContent,
+        handle: crate::windows::WindowHandle,
+        close: Rc<RefCell<crate::commands::CloseCallbacks>>,
+        adaptive_layer_atlas: bool,
+        initial_atlas_texture_size: Option<i32>,
+        view: impl FnOnce(&mut zgui_view::BuildCx<'_>) -> Box<dyn Anchor>,
+    ) -> Self {
         // The document carries the identity the runtime gave this window. Every node handle
         // carries it, which is what stops one window's handle resolving inside another window's
         // tree.
@@ -722,11 +749,16 @@ impl Window {
         let dom = Rc::new(DocumentDom::new(Rc::clone(&document)));
         // The atlas may create textures as large as the device allows, so a photo the device can
         // hold is cached whole rather than clamped to the smallest supported device's limit.
+        let max_texture_size = renderer.capabilities().max_texture_size;
+        let default_limits = zgui_atlas::AtlasLimits::default();
         let atlas_limits = zgui_atlas::AtlasLimits {
-            max_texture_size: renderer.capabilities().max_texture_size,
+            texture_size: default_limits.texture_size.clamp(1, max_texture_size),
+            max_texture_size,
             max_textures_per_pool: ATLAS_MAX_TEXTURES_PER_POOL,
-            ..zgui_atlas::AtlasLimits::default()
+            ..default_limits
         };
+        let mut content = ContentCache::new(atlas_limits.with_soft_bytes(ATLAS_SOFT_BYTES));
+        content.set_initial_texture_size(initial_atlas_texture_size);
         // The `- 2` keeps a maximal decode allocatable once the atlas pads the tile.
         let mut images = crate::images::ImageLoader::new(
             Arc::clone(&replaced_images),
@@ -858,7 +890,7 @@ impl Window {
             painter: Painter::new(),
             verify_replays: zgui_layout::invariants::enabled(),
             check_spatial_dependencies: zgui_scene::invariant::enabled(),
-            content: ContentCache::new(atlas_limits.with_soft_bytes(ATLAS_SOFT_BYTES)),
+            content,
             replaced_surfaces,
             images,
             embed: Box::new(crate::embed::NoEmbeds),
@@ -969,6 +1001,7 @@ impl Window {
             moved_spaces: Vec::new(),
             published_focus: None,
             serviced_revision: Cell::new(0),
+            adaptive_layer_atlas,
             handle,
             cursor: zgui_platform::CursorStyle::Default,
         }

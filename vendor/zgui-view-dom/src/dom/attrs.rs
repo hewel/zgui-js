@@ -96,13 +96,26 @@ impl Dom for DocumentDom {
         self.edit(|edit| edit.set_inline_style(el, css));
     }
 
-    fn replace_inline_style(&self, el: NodeId, entries: &[zgui_view::dom::InlineStyle<'_>]) -> Result<(), String> {
+    fn replace_inline_style(
+        &self,
+        el: NodeId,
+        entries: &[zgui_view::dom::InlineStyle<'_>],
+    ) -> Result<(), String> {
         use zgui_dom::mutate::edit::style::InlineStyle;
-        let index = self.live_index_of(el).ok_or_else(|| "inline style target is not live".to_owned())?;
-        self.edit(|edit| edit.replace_inline_style(index, entries.iter().map(|entry| match entry {
-            zgui_view::dom::InlineStyle::Text(css) => InlineStyle::Text(css),
-            zgui_view::dom::InlineStyle::Declaration(property, value, important) => InlineStyle::Declaration(property, value, *important),
-        })))
+        let index = self
+            .live_index_of(el)
+            .ok_or_else(|| "inline style target is not live".to_owned())?;
+        self.edit(|edit| {
+            edit.replace_inline_style(
+                index,
+                entries.iter().map(|entry| match entry {
+                    zgui_view::dom::InlineStyle::Text(css) => InlineStyle::Text(css),
+                    zgui_view::dom::InlineStyle::Declaration(property, value, important) => {
+                        InlineStyle::Declaration(property, value, *important)
+                    }
+                }),
+            )
+        })
     }
 
     fn set_style_property(&self, el: NodeId, property: &str, value: Option<&str>) {
@@ -257,6 +270,14 @@ impl Dom for DocumentDom {
 
     fn batch_writes(&self, body: &mut dyn FnMut()) {
         Self::batch_writes(self, body);
+    }
+
+    fn begin_write_batch(&self) -> Option<core::num::NonZeroU64> {
+        Self::begin_write_batch(self)
+    }
+
+    fn end_write_batch(&self, token: core::num::NonZeroU64) {
+        Self::end_write_batch(self, token);
     }
 
     fn revision(&self) -> u64 {
@@ -477,5 +498,117 @@ mod tests {
             0,
             "the handler is released all the same"
         );
+    }
+
+    #[test]
+    fn open_write_batch_coalesces_reenters_and_preserves_poison_semantics() {
+        let document = Rc::new(RefCell::new(Document::new()));
+        let dom = Rc::new(DocumentDom::new(Rc::clone(&document)));
+        let handle = zgui_view::DomHandle::from_rc(Rc::clone(&dom) as Rc<dyn Dom>);
+        let root = dom.root_node();
+        document.borrow().take_redraw_request();
+
+        // Untouched guard emits no redraw and does not poison on unwind.
+        {
+            let _guard = handle.open_write_batch();
+            assert!(document.borrow().is_editing());
+        }
+        assert!(!document.borrow().is_editing());
+        assert!(!document.borrow().redraw_requested());
+
+        let untouched_unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = handle.open_write_batch();
+            panic!("untouched view-dom panic");
+        }));
+        assert!(untouched_unwind.is_err());
+        assert!(!document.borrow().is_poisoned());
+        assert!(!document.borrow().is_editing());
+        assert!(!document.borrow().redraw_requested());
+
+        // Nested open_write_batch + batch_writes + edits coalesce into one close_batch() and one
+        // redraw without any RefCell borrow conflict.
+        {
+            let outer = handle.open_write_batch();
+            let inner = handle.open_write_batch();
+            let first = handle.create_element(ElementName::new("row"));
+            handle.insert(root, first, None);
+            drop(inner);
+            assert!(
+                !document.borrow().redraw_requested(),
+                "inner guard drop must not flush before outer guard drops"
+            );
+            handle.batch_writes(|| {
+                let nested = handle.open_write_batch();
+                let second = handle.create_element(ElementName::new("row"));
+                handle.insert(root, second, None);
+                drop(nested);
+            });
+            assert!(!document.borrow().redraw_requested());
+            drop(outer);
+        }
+        assert!(!document.borrow().is_editing());
+        assert!(document.borrow().take_redraw_request());
+        assert!(!document.borrow().take_redraw_request());
+
+        // While a WriteBatchGuard is open, a shared RefCell borrow is retained across open-to-close
+        // so external mutable borrows fail immediately rather than panicking/aborting in Drop.
+        {
+            let outer = handle.open_write_batch();
+            assert!(document.try_borrow_mut().is_err());
+            let inner = handle.open_write_batch();
+            // Dropping in opening order (outer before inner) keeps the write token and RefCell
+            // borrow live until the last guard drops.
+            let first = handle.create_element(ElementName::new("row"));
+            handle.insert(root, first, None);
+            drop(outer);
+            assert!(document.try_borrow_mut().is_err());
+            assert!(document.borrow().is_editing());
+            assert!(
+                !document.borrow().redraw_requested(),
+                "dropping outer guard while inner guard is live must not flush"
+            );
+            let escaped = handle.batch_writes(|| {
+                let escaped = handle.open_write_batch();
+                let second = handle.create_element(ElementName::new("row"));
+                handle.insert(root, second, None);
+                // Dropping `inner` inside `batch_writes` must not release ownership early.
+                drop(inner);
+                assert!(document.borrow().is_editing());
+                escaped
+            });
+            assert!(document.borrow().is_editing());
+            assert!(document.try_borrow_mut().is_err());
+            assert!(!document.borrow().redraw_requested());
+            drop(escaped);
+            assert!(!document.borrow().is_editing());
+            assert!(document.try_borrow_mut().is_ok());
+            assert!(document.borrow().take_redraw_request());
+            assert!(!document.borrow().take_redraw_request());
+        }
+
+        // Touched guard poisons on unwind and releases the write token.
+        let touched_unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = handle.open_write_batch();
+            let row = handle.create_element(ElementName::new("row"));
+            handle.insert(root, row, None);
+            panic!("touched view-dom panic");
+        }));
+        assert!(touched_unwind.is_err());
+        assert!(document.try_borrow_mut().is_ok());
+        assert!(document.borrow().is_poisoned());
+        assert!(!document.borrow().is_editing());
+        assert!(!document.borrow().redraw_requested());
+
+        // Already-poisoned document returns a no-op WriteBatchGuard without panicking or borrowing.
+        let noop_guard = handle.open_write_batch();
+        assert!(!document.borrow().is_editing());
+        assert!(document.try_borrow_mut().is_ok());
+        drop(noop_guard);
+        assert!(!document.borrow().is_editing());
+
+        // Teardown helper on a poisoned document must not spuriously bump Dom::revision.
+        let rev_before = dom.revision();
+        handle.detach(root);
+        assert_eq!(dom.revision(), rev_before);
     }
 }

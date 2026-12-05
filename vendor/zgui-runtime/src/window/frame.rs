@@ -1223,6 +1223,13 @@ impl Window {
             .and_then(|next| next.checked_sub(interval));
         self.pace.answered(now, interval, refresh);
         let size = self.surface.size();
+        if self.adaptive_layer_atlas {
+            let device_extent = Size::new(size.width.0.round() as i32, size.height.0.round() as i32);
+            self.content
+                .set_initial_texture_size(crate::app::initial_atlas_texture_size_for_layer_extent(
+                    device_extent,
+                ));
+        }
         zgui_profile::latency::note_with("w.cfg", || {
             format!(
                 "surface={}x{} scale={} viewport_css={}x{} mhz={:?} interval_us={}",
@@ -1341,6 +1348,13 @@ impl Window {
             return false;
         }
         self.extent = Some(size);
+        if self.adaptive_layer_atlas {
+            let device_extent = Size::new(size.width.0.round() as i32, size.height.0.round() as i32);
+            self.content
+                .set_initial_texture_size(crate::app::initial_atlas_texture_size_for_layer_extent(
+                    device_extent,
+                ));
+        }
         zgui_profile::latency::note_with("w.resize", || {
             format!(
                 "device={}x{} scale={} was_scale={} live_surface={}x{} live_scale={}",

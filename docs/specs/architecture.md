@@ -52,7 +52,7 @@ Each boundary below reflects an explicit engineering tradeoff.
 
 ## Vendored and upstream `zgui` crates
 
-Twenty upstream `zortax/zgui` crates live under `vendor/`, excluded from the root Cargo workspace and wired through `[patch."https://github.com/zortax/zgui"]` in `Cargo.toml`. Run their tests with `bun run test:vendor` or `bun run test:vendor <crate>`. Patch root causes and regression gates live in [`vendor/README.md`](../../vendor/README.md).
+Twenty-one upstream `zortax/zgui` crates live under `vendor/`, excluded from the root Cargo workspace and wired through `[patch."https://github.com/zortax/zgui"]` in `Cargo.toml`. Run their tests with `bun run test:vendor` or `bun run test:vendor <crate>`. Patch root causes and regression gates live in [`vendor/README.md`](../../vendor/README.md).
 
 | Crate                           | Owns                                                                                | Key files                                                                          |
 | ------------------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
@@ -65,6 +65,7 @@ Twenty upstream `zortax/zgui` crates live under `vendor/`, excluded from the roo
 | `vendor/zgui-a11y`              | AccessKit projection, incremental diffing, relations, and inbound AT intents        | `src/world.rs`, `src/build/mod.rs`, `src/project/children.rs`                      |
 | `vendor/zgui-style`             | Stylo cascade, animations, and native CSS preflight profile                         | `src/driver/recalc.rs`, `tests/stylex_profile.rs`                                  |
 | `vendor/zgui-layout`            | Box tree, flex and grid layout, scroll regions, inline `TextMap`, and fragment diff | `src/boxtree/build.rs`, `src/inline/resolved.rs`, `src/fragment/diff/mod.rs`       |
+| `vendor/zgui-atlas`             | Shelf-packed texture atlas pools, adaptive initial page sizing, and LRU eviction    | `src/atlas/mod.rs`, `src/atlas/pool.rs`, `src/atlas/limits.rs`                     |
 | `vendor/zgui-paint`             | Style lowering, `clip-path`, vector and image emit, and atlas cache                 | `src/lower/clip.rs`, `src/walk/mod.rs`                                             |
 | `vendor/zgui-render-wgpu`       | GPU composition, frame upload, and DMA-BUF import                                   | `src/frame/plan.rs`, `src/renderer/draw.rs`                                        |
 | `vendor/zgui-scroll`            | Scroll physics, chaining, and overscroll                                            | `src/scroller/`                                                                    |
@@ -77,7 +78,7 @@ Twenty upstream `zortax/zgui` crates live under `vendor/`, excluded from the roo
 | `vendor/zgui-platform-wayland`  | Wayland SCTK backend for layers, popups, locks, blur, pinch, clipboard, and DnD     | `src/surface/mod.rs`, `src/driver/gestures.rs`, `src/input/dnd.rs`                 |
 | `vendor/zgui`                   | Top-level re-export facade                                                          | `src/lib.rs`                                                                       |
 
-The remaining upstream crates live in the Cargo git checkout rather than `vendor/`: `zgui-wgpu`, `zgui-atlas`, `zgui-image`, `zgui-geom`, `zgui-css`, `zgui-color`, `zgui-bits`, `zgui-edit`, `zgui-anim`, `zgui-elements`, and `zgui-reactive`. Locate their exact checkout paths offline with:
+The remaining upstream crates live in the Cargo git checkout rather than `vendor/`: `zgui-wgpu`, `zgui-image`, `zgui-geom`, `zgui-css`, `zgui-color`, `zgui-bits`, `zgui-edit`, `zgui-anim`, `zgui-elements`, and `zgui-reactive`. Locate their exact checkout paths offline with:
 
 ```sh
 cargo metadata --locked --offline --format-version 1 --filter-platform x86_64-unknown-linux-gnu

@@ -33,10 +33,15 @@ impl RecordingWaker {
 
 impl Waker for RecordingWaker {
     fn wake(&self, reason: WakeReason) {
-        self.pending
-            .lock()
-            .expect("the queue is not poisoned")
-            .push(reason);
+        let mut pending = self.pending.lock().expect("the queue is not poisoned");
+        if matches!(reason, WakeReason::AppWork)
+            && pending
+                .iter()
+                .any(|existing| matches!(existing, WakeReason::AppWork))
+        {
+            return;
+        }
+        pending.push(reason);
     }
 }
 
@@ -62,5 +67,33 @@ mod tests {
         assert_eq!(delivered.len(), 1);
         assert_eq!(delivered[0].surfaces(), [SurfaceId::new(2)]);
         assert_eq!(waker.pending(), 0);
+    }
+
+    #[test]
+    fn repeated_app_work_wakes_coalesce_without_reordering_other_reasons() {
+        let waker = RecordingWaker::default();
+        waker.wake(WakeReason::AppWork);
+        waker.wake(WakeReason::AppWork);
+        waker.wake(WakeReason::ReactiveWork {
+            surfaces: Box::from([SurfaceId::new(1)]),
+        });
+        waker.wake(WakeReason::AppWork);
+        waker.wake(WakeReason::SessionLocked);
+        waker.wake(WakeReason::ReactiveWork {
+            surfaces: Box::from([SurfaceId::new(2)]),
+        });
+
+        let delivered = waker.drain();
+        assert_eq!(delivered.len(), 4);
+        assert!(matches!(delivered[0], WakeReason::AppWork));
+        assert_eq!(delivered[1].surfaces(), [SurfaceId::new(1)]);
+        assert!(matches!(delivered[2], WakeReason::SessionLocked));
+        assert_eq!(delivered[3].surfaces(), [SurfaceId::new(2)]);
+
+        // Draining resets coalescing so a later turn can wake again.
+        waker.wake(WakeReason::AppWork);
+        let next = waker.drain();
+        assert_eq!(next.len(), 1);
+        assert!(matches!(next[0], WakeReason::AppWork));
     }
 }
