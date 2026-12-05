@@ -14,6 +14,7 @@ js-runtime.workspace = true
 ui-bridge.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+rustc-hash.workspace = true
 sha2.workspace = true
 sourcemap.workspace = true
 host-services.workspace = true

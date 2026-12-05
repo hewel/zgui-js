@@ -324,7 +324,9 @@ impl RunLedger {
                     "pssBytes":process_memory.map(|item|item.pss_bytes),
                     "pssAnonBytes":process_memory.map(|item|item.pss_anon_bytes),
                     "pssFileBytes":process_memory.map(|item|item.pss_file_bytes),
+                    "privateCleanBytes":process_memory.map(|item|item.private_clean_bytes),
                     "privateDirtyBytes":process_memory.map(|item|item.private_dirty_bytes),
+                    "ussBytes":process_memory.map(|item|item.uss_bytes),
                     "availability":{
                         "wallDuration":true,
                         "nativeFrames":true,
@@ -333,7 +335,9 @@ impl RunLedger {
                         "mutationCost":false,
                         "rss":process_memory.is_some(),
                         "framePhases":run_telemetry.is_some(),
-                        "checkpoints":run_telemetry.as_ref().is_some_and(|v| !v["checkpoints"].is_null())
+                        "checkpoints":run_telemetry.as_ref().is_some_and(|v| !v["checkpoints"].is_null()),
+                        "workCounts":run_telemetry.as_ref().is_some_and(|v| !v["workCounts"].is_null()),
+                        "memoryLedger":run_telemetry.as_ref().is_some_and(|v| !v["memoryLedger"].is_null())
                     }
                 });
                 if let Some(rt) = &run_telemetry {
@@ -341,6 +345,12 @@ impl RunLedger {
                     metrics["previewOverhead"] = rt["previewOverhead"].clone();
                     if !rt["checkpoints"].is_null() {
                         metrics["checkpoints"] = rt["checkpoints"].clone();
+                    }
+                    if !rt["workCounts"].is_null() {
+                        metrics["workCounts"] = rt["workCounts"].clone();
+                    }
+                    if !rt["memoryLedger"].is_null() {
+                        metrics["memoryLedger"] = rt["memoryLedger"].clone();
                     }
                 }
                 held.json("metrics.json","metrics",&metrics)?;

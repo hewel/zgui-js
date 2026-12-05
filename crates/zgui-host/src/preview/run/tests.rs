@@ -118,3 +118,103 @@ fn heap_gates_and_watchdog_progress() {
     assert_eq!(summary.summary_suffix(), "completed 1/10 steps; in-flight: click-btn");
     assert_eq!(summary.to_details()["avgCompletedStepMs"], 12);
 }
+
+#[test]
+fn ledger_finish_publishes_work_counts_memory_ledger_and_uss_metrics() {
+    use crate::session::{ProcessMemory, RuntimeTelemetry};
+
+    let dir = Directory::new();
+    let out = Rc::new(RefCell::new(Output::create(&dir.0, 1024 * 1024).unwrap()));
+    let mut ledger = RunLedger::new(Instant::now());
+    ledger.identity(json!({"buildId":"b1"}), json!("s-metrics"), true);
+    ledger.record_run_telemetry(json!({
+        "framePhases": {
+            "frames": 2,
+            "presentedFrames": 2,
+            "imageDemandScans": 3,
+            "imageSecondPassScans": 1,
+            "imageDemandNodesScanned": 12,
+            "imageDecodesKicked": 2,
+            "imageProbesKicked": 1
+        },
+        "previewOverhead": { "totalUs": 100 },
+        "checkpoints": { "generation": 1, "outOfFrameCount": 2 },
+        "workCounts": {
+            "generation": 1,
+            "bridgeCalls": 18,
+            "nodesCreated": 6,
+            "nodesRemoved": 1,
+            "bridgesEntered": 3,
+            "docsMutated": 2,
+            "imageDemandScans": 3,
+            "imageSecondPassScans": 1,
+            "imageDemandNodesScanned": 12,
+            "imageDecodesKicked": 2,
+            "imageProbesKicked": 1,
+            "monitorTopologyRebuilds": 1,
+            "surfacesPresented": { "main": 2 }
+        },
+        "memoryLedger": {
+            "schemaVersion": 1,
+            "process": null,
+            "js": { "usedHeapBytes": 1024, "sessions": [] },
+            "cpu": { "encodedUniqueBytes": 512 },
+            "gpu": { "totalDeviceBytes": 4096 },
+            "surfaces": []
+        }
+    }));
+    ledger.observations(
+        1,
+        2,
+        Some(RuntimeTelemetry {
+            js_heap_bytes: 256_000,
+            js_heap_live_bytes: 200_000,
+            js_heap_post_dispose_bytes: 64_000,
+            js_memory_limit_bytes: 67_108_864,
+            process_memory: Some(ProcessMemory {
+                rss_bytes: 50_000,
+                pss_bytes: 40_000,
+                pss_anon_bytes: 30_000,
+                pss_file_bytes: 10_000,
+                private_clean_bytes: 6_000,
+                private_dirty_bytes: 24_000,
+                uss_bytes: 30_000,
+            }),
+            ..Default::default()
+        }),
+        Value::Null,
+    );
+    ledger.cleanup(json!({"verified":true,"clean":true}), None, Some(&out));
+    let res = ledger.finish(Some(&out), None);
+    assert_eq!(res["exitCode"].as_u64(), Some(0));
+
+    let metrics: Value =
+        serde_json::from_slice(&std::fs::read(dir.0.join("metrics.json")).unwrap()).unwrap();
+    assert_eq!(metrics["privateCleanBytes"].as_u64(), Some(6_000));
+    assert_eq!(metrics["privateDirtyBytes"].as_u64(), Some(24_000));
+    assert_eq!(metrics["ussBytes"].as_u64(), Some(30_000));
+    assert_eq!(metrics["availability"]["workCounts"], json!(true));
+    assert_eq!(metrics["availability"]["memoryLedger"], json!(true));
+    assert_eq!(metrics["framePhases"]["imageDemandScans"], json!(3));
+    assert_eq!(metrics["workCounts"]["bridgeCalls"], json!(18));
+    assert_eq!(metrics["workCounts"]["monitorTopologyRebuilds"], json!(1));
+    assert_eq!(metrics["workCounts"]["surfacesPresented"]["main"], json!(2));
+    assert_eq!(metrics["memoryLedger"]["schemaVersion"], json!(1));
+
+    // When no session mounted (workCounts absent), availability flags stay false cleanly.
+    let dir_empty = Directory::new();
+    let out_empty = Rc::new(RefCell::new(Output::create(&dir_empty.0, 1024 * 1024).unwrap()));
+    let mut empty_ledger = RunLedger::new(Instant::now());
+    empty_ledger.record_run_telemetry(json!({
+        "framePhases": { "frames": 0 },
+        "previewOverhead": { "totalUs": 0 }
+    }));
+    let res_empty = empty_ledger.finish(Some(&out_empty), None);
+    assert_eq!(res_empty["exitCode"].as_u64(), Some(0));
+    let metrics_empty: Value =
+        serde_json::from_slice(&std::fs::read(dir_empty.0.join("metrics.json")).unwrap()).unwrap();
+    assert_eq!(metrics_empty["availability"]["workCounts"], json!(false));
+    assert_eq!(metrics_empty["availability"]["memoryLedger"], json!(false));
+    assert!(metrics_empty["workCounts"].is_null());
+    assert!(metrics_empty["memoryLedger"].is_null());
+}

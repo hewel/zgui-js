@@ -54,6 +54,17 @@ impl PoolUsage {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ImagePoolLedgerSnapshot {
+    pub direct_live_bytes: u64,
+    pub direct_reserved_bytes: u64,
+    pub socket_encoded_live_bytes: u64,
+    pub socket_encoded_reserved_bytes: u64,
+    pub socket_raw_live_bytes: u64,
+    pub socket_raw_reserved_bytes: u64,
+}
+
 /// Centralized `live + reserved` accounting across all session `Image handle` pools.
 #[derive(Default)]
 pub(super) struct ImageLedger {
@@ -152,6 +163,20 @@ impl ImageLedger {
         self.direct.set(PoolUsage::default());
         self.socket_encoded.set(PoolUsage::default());
         self.socket_raw.set(PoolUsage::default());
+    }
+
+    pub(super) fn snapshot(&self) -> ImagePoolLedgerSnapshot {
+        let direct = self.direct.get();
+        let socket_encoded = self.socket_encoded.get();
+        let socket_raw = self.socket_raw.get();
+        ImagePoolLedgerSnapshot {
+            direct_live_bytes: direct.live_bytes as u64,
+            direct_reserved_bytes: direct.reserved_bytes as u64,
+            socket_encoded_live_bytes: socket_encoded.live_bytes as u64,
+            socket_encoded_reserved_bytes: socket_encoded.reserved_bytes as u64,
+            socket_raw_live_bytes: socket_raw.live_bytes as u64,
+            socket_raw_reserved_bytes: socket_raw.reserved_bytes as u64,
+        }
     }
 }
 

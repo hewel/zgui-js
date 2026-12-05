@@ -42,6 +42,7 @@ mod instance;
 mod integration;
 mod invocation;
 mod lock_recovery;
+mod memory_ledger;
 mod native_snapshot;
 mod offscreen_capture;
 mod package;
@@ -94,6 +95,13 @@ enum Completion {
     Exit,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MonitorSyncCounts {
+    pub checks: u64,
+    pub snapshots: u64,
+    pub rebuilds: u64,
+}
+
 struct Application {
     native: zgui::runtime::Runtime,
     host: SessionHost,
@@ -112,6 +120,8 @@ struct Application {
     overlay_path: Option<PathBuf>,
     overlay_watcher: Option<extensions::watcher::OverlayWatcher>,
     monitors: Vec<shell::Monitor>,
+    monitors_generation: Option<u64>,
+    monitor_sync_counts: MonitorSyncCounts,
     layer_primary: bool,
     dev_inspector: Option<Rc<inspector::DevInspector>>,
     dev_inspect_path: Option<PathBuf>,
@@ -163,6 +173,8 @@ impl Application {
             overlay_path: None,
             overlay_watcher: None,
             monitors: Vec::new(),
+            monitors_generation: None,
+            monitor_sync_counts: MonitorSyncCounts::default(),
             layer_primary: false,
             dev_inspector: None,
             dev_inspect_path: None,
@@ -187,6 +199,8 @@ impl Application {
             return;
         };
         while let Some(req) = server.try_recv() {
+            let all_sessions: Vec<&session::Session> =
+                self.host.sessions().map(AsRef::as_ref).collect();
             let session = self.host.live_sessions().next().map(AsRef::as_ref);
             let response = match &req.action {
                 inspector::InspectAction::Snapshot {
@@ -194,7 +208,7 @@ impl Application {
                     include_profile,
                 } => inspector.capture_snapshot(
                     &self.native,
-                    session,
+                    &all_sessions,
                     *include_tree,
                     *include_profile,
                     req.surface.as_deref(),
@@ -206,6 +220,9 @@ impl Application {
                     req.surface.as_deref(),
                     token.as_deref(),
                 ),
+                inspector::InspectAction::Memory => {
+                    inspector.capture_memory(&self.native, &all_sessions)
+                }
             };
             req.reply(&response);
         }
@@ -265,9 +282,24 @@ impl Application {
         self.harness.reconcile(&self.host, &external);
     }
 
+    #[cfg(test)]
+    fn monitor_sync_counts(&self) -> MonitorSyncCounts {
+        self.monitor_sync_counts
+    }
+
     fn sync_monitors(&mut self, cx: &dyn PlatformCx) {
+        self.monitor_sync_counts.checks = self.monitor_sync_counts.checks.saturating_add(1);
+        // Load generation before reading `cx.monitors()` so Acquire/Release pairing
+        // with `Headless::set_monitors` never pairs an old snapshot with a new generation.
+        let generation = cx.monitors_generation();
+        if generation.is_some() && generation == self.monitors_generation {
+            return;
+        }
+        self.monitor_sync_counts.snapshots = self.monitor_sync_counts.snapshots.saturating_add(1);
         let live = shell::Monitor::snapshot(&cx.monitors());
+        self.monitors_generation = generation;
         if self.monitors != live {
+            self.monitor_sync_counts.rebuilds = self.monitor_sync_counts.rebuilds.saturating_add(1);
             self.monitors = live;
             self.host.set_monitor_snapshot(&self.monitors);
         }
@@ -761,7 +793,6 @@ impl Application {
         if self.lock_recovery.is_parked() || cx.is_exiting() || self.failure.borrow().is_some() {
             return false;
         }
-        self.sync_monitors(cx);
         let produced = self
             .host
             .service_node_captures(&mut self.native, cx, headless);
@@ -779,8 +810,7 @@ impl AppHandler for Application {
         if let Some(primary) = &self.instance {
             primary.set_waker(cx.waker());
         }
-        self.monitors = shell::Monitor::snapshot(&cx.monitors());
-        self.host.set_monitor_snapshot(&self.monitors);
+        self.monitors_generation = None;
         if self.dev_inspect_server.is_none()
             && let Some(path) = self.dev_inspect_path.clone()
         {
@@ -794,6 +824,7 @@ impl AppHandler for Application {
         self.reconcile_control(cx);
     }
     fn surfaces_lost(&mut self, cx: &dyn PlatformCx) {
+        self.monitors_generation = None;
         self.stop_control(cx);
         self.stop_sessions(cx);
         self.native.surfaces_lost(cx);
@@ -802,9 +833,11 @@ impl AppHandler for Application {
         }
     }
     fn surface_event(&mut self, cx: &dyn PlatformCx, surface: SurfaceId, event: SurfaceEvent) {
-        self.sync_monitors(cx);
         if self.lock_recovery.is_parked() {
             return;
+        }
+        if matches!(event, SurfaceEvent::Destroyed | SurfaceEvent::Closed(_)) {
+            self.sync_monitors(cx);
         }
         if let Some(inspector) = &self.dev_inspector {
             let session = self.host.live_sessions().next().map(AsRef::as_ref);
@@ -840,7 +873,6 @@ impl AppHandler for Application {
         self.reconcile_control(cx);
     }
     fn wake(&mut self, cx: &dyn PlatformCx, reason: WakeReason) {
-        self.sync_monitors(cx);
         match reason {
             WakeReason::ClipboardRead { serial, result } => {
                 if !self.lock_recovery.is_parked()
@@ -952,7 +984,6 @@ impl AppHandler for Application {
             .merge_idle(with_overlay, cx.clock().now())
     }
     fn deadline_reached(&mut self, cx: &dyn PlatformCx) {
-        self.sync_monitors(cx);
         self.native.deadline_reached(cx);
         if self.lock_recovery.is_parked() {
             return;
@@ -986,7 +1017,7 @@ const USAGE: &str = "\
 Usage: zgui-host [OPTIONS] [-- APP_ARGS...]
        zgui-host preview <COMMAND> [OPTIONS]
        zgui-host msg <APP_ID> [ARGS...]
-       zgui-host inspect --socket <PATH> [--op snapshot|tree|profile] [--surface <NAME>]
+       zgui-host inspect --socket <PATH> [--op snapshot|tree|profile|memory] [--surface <NAME>]
        zgui-host compile-bytecode --input <JS> --output <V8BC> [--module-name <NAME>] [--source-dir <DIR>]
        zgui-host preflight --bundle <DIR>
 
@@ -1887,5 +1918,153 @@ mod lock_recovery_tests {
                 .any(|(name, _)| name == "bar"),
             "desktop dismissal must keep layer dismissed"
         );
+    }
+
+    #[test]
+    fn sync_monitors_generation_fast_path_dedups_ordinary_events_and_tracks_hotplug_ordering() {
+        use zgui::{
+            geom::CssPx,
+            vocab::{KeyEvent, KeyState, Modifiers, PointerAction, PointerEvent},
+        };
+
+        const APP_JS: &str = r#"
+            export const hostApiVersion = 1;
+            export function mount() {
+                __zguiShell.openLayer('bar-dp1', { output: 'DP-1', width: 200, height: 32 }, () => () => {});
+                __zguiShell.openLayer('bar-dp2', { output: 'DP-2', width: 200, height: 32 }, () => () => {});
+                __zguiShell.openLayer('bar-dp3', { output: 'DP-3', width: 200, height: 32 }, () => () => {});
+                return () => {};
+            }
+        "#;
+        let dp1 = monitor("DP-1", 1920.0, 1080.0);
+        let dp2 = monitor("DP-2", 2560.0, 1440.0);
+        let dp3 = monitor("DP-3", 1280.0, 720.0);
+        let (_fixture, mut app, cx) = pure_shell_app(
+            APP_JS,
+            LockFaultPolicy::Park,
+            vec![dp1.clone(), dp2.clone()],
+        );
+
+        app.surfaces_available(&cx);
+        let after_start = app.monitor_sync_counts();
+        assert_eq!(after_start.snapshots, 1);
+        assert_eq!(after_start.rebuilds, 1);
+        assert_eq!(app.host.monitor_topology_rebuilds(), 1);
+        assert_eq!(app.monitors.len(), 2);
+
+        let bar1 = app
+            .host
+            .live_sessions()
+            .next()
+            .expect("live shell session")
+            .mount_regions()
+            .into_iter()
+            .find(|(name, _)| name == "bar-dp1")
+            .expect("bar-dp1 mounted")
+            .1
+            .surface;
+
+        let ts = cx.clock().timestamp();
+        app.surface_event(
+            &cx,
+            bar1,
+            SurfaceEvent::Pointer {
+                action: PointerAction::Moved,
+                event: PointerEvent::mouse(Point::new(CssPx(10.0), CssPx(10.0))),
+                modifiers: Modifiers::NONE,
+                timestamp: ts,
+            },
+        );
+        app.surface_event(
+            &cx,
+            bar1,
+            SurfaceEvent::Key {
+                state: KeyState::Pressed,
+                event: KeyEvent::character("a"),
+                modifiers: Modifiers::NONE,
+                timestamp: ts,
+            },
+        );
+        app.surface_event(&cx, bar1, SurfaceEvent::RedrawRequested);
+        app.wake(
+            &cx,
+            WakeReason::ReactiveWork {
+                surfaces: vec![bar1].into_boxed_slice(),
+            },
+        );
+        app.wake(&cx, WakeReason::AppWork);
+        app.deadline_reached(&cx);
+
+        let after_ordinary = app.monitor_sync_counts();
+        assert!(
+            after_ordinary.checks > after_start.checks,
+            "ordinary callbacks should still check generation"
+        );
+        assert_eq!(after_ordinary.snapshots, 1);
+        assert_eq!(after_ordinary.rebuilds, 1);
+        assert_eq!(app.host.monitor_topology_rebuilds(), 1);
+
+        // Hotplug change (DP-2 unplugged, DP-3 plugged) observed on deadline_reached BEFORE
+        // WakeReason::MonitorsChanged triggers exactly +1 snapshot and +1 rebuild.
+        cx.set_monitors(vec![dp1.clone(), dp3.clone()]);
+        app.deadline_reached(&cx);
+        let after_hotplug = app.monitor_sync_counts();
+        assert_eq!(after_hotplug.snapshots, 2);
+        assert_eq!(after_hotplug.rebuilds, 2);
+        assert_eq!(app.host.monitor_topology_rebuilds(), 2);
+        let mounted_after_hotplug: Vec<_> = app
+            .host
+            .live_sessions()
+            .next()
+            .unwrap()
+            .mount_regions()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert!(
+            mounted_after_hotplug.iter().any(|name| name == "bar-dp3"),
+            "bar-dp3 should open when DP-3 plugs in: {mounted_after_hotplug:?}"
+        );
+        assert!(
+            !mounted_after_hotplug.iter().any(|name| name == "bar-dp2"),
+            "bar-dp2 should detach when DP-2 unplugs during topology sync: {mounted_after_hotplug:?}"
+        );
+
+        // Delayed WakeReason::MonitorsChanged hits cached generation with zero extra snapshots.
+        app.wake(&cx, WakeReason::MonitorsChanged);
+        let after_delayed_wake = app.monitor_sync_counts();
+        assert_eq!(after_delayed_wake.snapshots, 2);
+        assert_eq!(after_delayed_wake.rebuilds, 2);
+        assert_eq!(app.host.monitor_topology_rebuilds(), 2);
+
+        // Replugging DP-2 triggers one snapshot and one rebuild and reopens bar-dp2.
+        cx.set_monitors(vec![dp1, dp2, dp3]);
+        app.wake(&cx, WakeReason::MonitorsChanged);
+        let after_replug = app.monitor_sync_counts();
+        assert_eq!(after_replug.snapshots, 3);
+        assert_eq!(after_replug.rebuilds, 3);
+        assert_eq!(app.host.monitor_topology_rebuilds(), 3);
+        assert!(
+            app.host
+                .live_sessions()
+                .next()
+                .unwrap()
+                .mount_regions()
+                .iter()
+                .any(|(name, _)| name == "bar-dp2"),
+            "bar-dp2 should reopen when DP-2 replugs"
+        );
+
+        // Suspend/reopen clears cached generation so one fresh snapshot is taken without
+        // counting a topology rebuild when outputs are unchanged.
+        app.surfaces_lost(&cx);
+        app.surfaces_available(&cx);
+        let after_reopen = app.monitor_sync_counts();
+        assert_eq!(after_reopen.snapshots, 4);
+        assert_eq!(after_reopen.rebuilds, 3);
+        assert_eq!(app.host.monitor_topology_rebuilds(), 3);
+
+        app.shutting_down(&cx);
+        zgui::reactive::shutdown();
     }
 }

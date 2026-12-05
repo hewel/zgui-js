@@ -66,9 +66,18 @@ struct PreviewHost {
     fault: Option<Fault>,
     retired: Option<SessionRetirement>,
     retired_telemetry: Rc<Cell<Option<RuntimeTelemetry>>>,
+    retired_work_counts: Rc<Cell<ui_bridge::WorkCounts>>,
 }
 impl PreviewHost {
     fn session(&self) -> Option<&Rc<Session>> { self.host.sessions().next() }
+    /// Monotonic cumulative bridge work across all retired generations plus active sessions.
+    fn cumulative_bridge_work(&self) -> ui_bridge::WorkCounts {
+        let mut total = self.retired_work_counts.get();
+        for session in self.host.sessions().filter(|session| !session.is_disposed()) {
+            total.saturating_add_assign(session.bridges.work_counts());
+        }
+        total
+    }
     fn fail(&mut self, cx: &dyn PlatformCx, fault: Fault) {
         if self.fault.is_none() { self.fault = Some(fault); }
         self.host.hide_lock_ui();
@@ -210,6 +219,8 @@ pub struct Driver {
     teardown_budget: Duration,
     step_start_frame: Cell<u64>,
     step_start_checkpoints: Cell<(u64, crate::session::CheckpointTelemetry)>,
+    step_start_bridge_work: Cell<ui_bridge::WorkCounts>,
+    step_start_monitor_rebuilds: Cell<u64>,
     limits: Limits,
     dimensions: (u32,u32),
     surface: Surface,
@@ -365,10 +376,12 @@ impl Driver {
         let teardown_budget = step_budget.min(Duration::from_secs(1)).max(limits.cleanup_timeout);
         let shell_opacity = if surface.opaque { SurfaceOpacity::Opaque } else { SurfaceOpacity::Transparent };
         let retired_telemetry = Rc::new(Cell::new(None));
+        let retired_work_counts = Rc::new(Cell::new(ui_bridge::WorkCounts::default()));
         let mut session_policy = SessionPolicy::preview(limits, deadline.clone(), environment.clone(), fixtures.clone())
             .with_reduced_motion(profile.profile.reduced_motion)
             .with_dev_state(dev_state)
             .with_preview_telemetry(Rc::clone(&retired_telemetry), profile.profile.limits.max_js_heap_used_bytes.is_some())
+            .with_retired_work_counts(Rc::clone(&retired_work_counts))
             .with_capture_registry(Some(observers.capture_registry()));
         if let Some(heap_bytes) = profile.profile.limits.max_js_heap_bytes {
             session_policy = session_policy.with_memory_limit_bytes(heap_bytes);
@@ -402,8 +415,9 @@ impl Driver {
             fault: None,
             retired: None,
             retired_telemetry,
+            retired_work_counts,
         })?;
-        let mut driver = Self { pipeline,observers,shell_geometry:BTreeMap::new(),deadline,run_deadline,teardown_budget,step_start_frame:Cell::new(0),step_start_checkpoints:Cell::new((0, crate::session::CheckpointTelemetry::default())),limits:profile.profile.limits.clone(),
+        let mut driver = Self { pipeline,observers,shell_geometry:BTreeMap::new(),deadline,run_deadline,teardown_budget,step_start_frame:Cell::new(0),step_start_checkpoints:Cell::new((0, crate::session::CheckpointTelemetry::default())),step_start_bridge_work:Cell::new(ui_bridge::WorkCounts::default()),step_start_monitor_rebuilds:Cell::new(0),limits:profile.profile.limits.clone(),
             dimensions:(profile.physical_width,profile.physical_height),surface:surface.clone(),
             environment,fixtures,maximum_time_us:start+profile.profile.limits.max_virtual_duration_ms*1000,startup_fault:None,pure_shell,shell_capable,lock_capable,bundle_dir,scenario_dir };
         let setup = if pure_shell { driver.check() } else { driver.bind_main() };
@@ -662,20 +676,28 @@ impl Driver {
     }
     pub fn begin_step(&self, action: u64, timeout_ms: Option<u64>) {
         self.step_start_frame.set(self.observers.begin_step(action));
-        let cp = self
-            .pipeline
-            .app()
+        let app = self.pipeline.app();
+        let cp = app
             .session()
             .map(|s| (s.generation, s.checkpoint_telemetry()))
             .unwrap_or_default();
         self.step_start_checkpoints.set(cp);
+        self.step_start_bridge_work.set(app.cumulative_bridge_work());
+        self.step_start_monitor_rebuilds
+            .set(app.host.monitor_topology_rebuilds());
         self.deadline.set(self.run_deadline.min(Instant::now()+Duration::from_millis(timeout_ms.unwrap_or(self.limits.max_step_wall_ms).min(self.limits.max_step_wall_ms))));
     }
 
     pub fn take_step_telemetry(&mut self) -> Value {
-        let mut telemetry = self.observers.take_step_telemetry();
+        let (mut telemetry, frame_work) = self.observers.take_step_telemetry_with_work();
+        let app = self.pipeline.app();
         let (start_gen, start_cp) = self.step_start_checkpoints.get();
-        if let Some(session) = self.pipeline.app().session() {
+        let start_bw = self.step_start_bridge_work.get();
+        let monitor_rebuilds = app
+            .host
+            .monitor_topology_rebuilds()
+            .saturating_sub(self.step_start_monitor_rebuilds.get());
+        if let Some(session) = app.session() {
             let end_cp = session.checkpoint_telemetry();
             let base = if session.generation == start_gen {
                 start_cp
@@ -694,12 +716,25 @@ impl Driver {
                 "tailOverflows": end_cp.tail_overflows.saturating_sub(base.tail_overflows),
             });
         }
+        if app.session().is_some() || app.host.generation() > 0 {
+            let generation = app
+                .session()
+                .map_or_else(|| app.host.generation(), |s| s.generation);
+            let end_bw = app.cumulative_bridge_work();
+            telemetry["workCounts"] = work_counts_json(
+                generation,
+                end_bw.saturating_sub(start_bw),
+                &frame_work,
+                monitor_rebuilds,
+            );
+        }
         telemetry
     }
 
     pub fn run_telemetry(&self) -> Value {
-        let mut summary = self.observers.run_telemetry();
-        if let Some(session) = self.pipeline.app().session() {
+        let (mut summary, run_work) = self.observers.run_telemetry_with_work();
+        let app = self.pipeline.app();
+        if let Some(session) = app.session() {
             let c = session.checkpoint_telemetry();
             summary["checkpoints"] = json!({
                 "generation": session.generation,
@@ -712,6 +747,26 @@ impl Driver {
                 "softYields": c.soft_yields,
                 "tailOverflows": c.tail_overflows,
             });
+        }
+        if app.session().is_some() || app.host.generation() > 0 {
+            let generation = app
+                .session()
+                .map_or_else(|| app.host.generation(), |s| s.generation);
+            summary["workCounts"] = work_counts_json(
+                generation,
+                app.cumulative_bridge_work(),
+                &run_work,
+                app.host.monitor_topology_rebuilds(),
+            );
+        }
+        let sessions: Vec<&Session> = app.host.sessions().map(AsRef::as_ref).collect();
+        let redact = self.lock_capable
+            && sessions
+                .iter()
+                .any(|session| session.shell.lock_is_retained());
+        let ledger = crate::memory_ledger::MemoryLedger::capture(&app.native, &sessions, redact);
+        if let Ok(value) = serde_json::to_value(ledger) {
+            summary["memoryLedger"] = value;
         }
         summary
     }
@@ -973,6 +1028,29 @@ impl Driver {
     }
 }
 
+fn work_counts_json(
+    generation: u64,
+    bridge: ui_bridge::WorkCounts,
+    frames: &pipeline::FrameWorkSummary,
+    monitor_topology_rebuilds: u64,
+) -> Value {
+    json!({
+        "generation": generation,
+        "bridgeCalls": bridge.bridge_calls,
+        "nodesCreated": bridge.nodes_created,
+        "nodesRemoved": bridge.nodes_removed,
+        "bridgesEntered": bridge.bridges_entered,
+        "docsMutated": bridge.docs_mutated,
+        "imageDemandScans": frames.image_demand_scans,
+        "imageSecondPassScans": frames.image_second_pass_scans,
+        "imageDemandNodesScanned": frames.image_demand_nodes_scanned,
+        "imageDecodesKicked": frames.image_decodes_kicked,
+        "imageProbesKicked": frames.image_probes_kicked,
+        "monitorTopologyRebuilds": monitor_topology_rebuilds,
+        "surfacesPresented": frames.surfaces_presented,
+    })
+}
+
 pub(super) fn evaluate_retirement(report: Option<&SessionRetirement>) -> Option<Fault> {
     let report = report?;
     match &report.failure {
@@ -1158,5 +1236,124 @@ mod tests {
                 && t.js_heap_post_dispose_bytes < t.js_heap_bytes,
             "{t:?}"
         );
+    }
+
+    #[test]
+    fn work_counts_and_memory_ledger_aggregate_steps_and_monitor_rebuilds() {
+        let _guard = lock_headless_driver();
+        let profile = functional_profile(profile::Overrides {
+            width: Some(120),
+            height: Some(80),
+            ..profile::Overrides::default()
+        });
+        let app = Fixture::new(
+            r#"export const hostApiVersion = 1; export function mount(root) {
+                const label = __zgui.createTextNode('initial');
+                __zgui.insertNode(root, label, null);
+                setTimeout(() => {
+                    const tmp = __zgui.createElement('box');
+                    __zgui.insertNode(root, tmp, null);
+                    __zgui.removeNode(root, tmp);
+                    __zgui.replaceText(label, 'mutated');
+                }, 40);
+                return () => __zgui.clearRoot(root);
+            }"#,
+            "",
+        );
+        let mut driver = make_driver(&profile, &app, &MemorySink::new());
+
+        driver.begin_step(0, None);
+        driver.settle(true).unwrap();
+        let step0 = driver.take_step_telemetry();
+        let wc0 = &step0["workCounts"];
+        assert_eq!(wc0["generation"].as_u64(), Some(1));
+        assert!(wc0["surfacesPresented"]["main"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(wc0["monitorTopologyRebuilds"].as_u64(), Some(0));
+        assert!(step0["nativeFrames"]["imageDemandScans"].is_u64());
+
+        // Step 1: timer mutates DOM (creates & removes a node, replaces text).
+        driver.begin_step(1, None);
+        driver.advance(50).unwrap();
+        let step1 = driver.take_step_telemetry();
+        let wc1 = &step1["workCounts"];
+        assert_eq!(wc1["generation"].as_u64(), Some(1));
+        assert!(wc1["bridgeCalls"].as_u64().unwrap_or(0) >= 4);
+        assert_eq!(wc1["nodesCreated"].as_u64(), Some(1));
+        assert_eq!(wc1["nodesRemoved"].as_u64(), Some(1));
+        assert!(wc1["docsMutated"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(wc1["monitorTopologyRebuilds"].as_u64(), Some(0));
+
+        // Step 2: real monitor topology change increments monitorTopologyRebuilds by 1.
+        let monitors = vec![Monitor {
+            id: "DP-1".into(),
+            name: "DP-1".into(),
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            logical_width: Some(1920.0),
+            logical_height: Some(1080.0),
+            scale: 1.0,
+            refresh_rate_milli_hz: Some(60_000),
+        }];
+        driver.begin_step(2, None);
+        driver.set_monitors(&monitors).unwrap();
+        let step2 = driver.take_step_telemetry();
+        assert_eq!(step2["workCounts"]["monitorTopologyRebuilds"].as_u64(), Some(1));
+
+        // Step 3: identical monitor snapshot triggers zero rebuilds.
+        driver.begin_step(3, None);
+        driver.set_monitors(&monitors).unwrap();
+        let step3 = driver.take_step_telemetry();
+        assert_eq!(step3["workCounts"]["monitorTopologyRebuilds"].as_u64(), Some(0));
+
+        // Cumulative run_telemetry includes both workCounts and memoryLedger while live.
+        let run_tel = driver.run_telemetry();
+        assert_eq!(run_tel["workCounts"]["generation"].as_u64(), Some(1));
+        assert_eq!(run_tel["workCounts"]["monitorTopologyRebuilds"].as_u64(), Some(1));
+        assert!(
+            run_tel["workCounts"]["bridgeCalls"].as_u64().unwrap_or(0)
+                > wc1["bridgeCalls"].as_u64().unwrap_or(0)
+        );
+        assert!(run_tel["workCounts"]["surfacesPresented"]["main"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(run_tel["memoryLedger"]["schemaVersion"].as_u64(), Some(1));
+        assert!(run_tel["memoryLedger"]["js"]["usedHeapBytes"].as_u64().unwrap_or(0) > 0);
+        assert!(
+            run_tel["memoryLedger"]["surfaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["surfaceName"] == "main")
+        );
+
+        // Step 4: recreating "main" retires generation 1 (running its disposer clearRoot) and
+        // mounts generation 2. Both step delta and run-level workCounts must stay cumulative
+        // across generations without discarding gen-1 work.
+        let before_recreate_calls = run_tel["workCounts"]["bridgeCalls"].as_u64().unwrap();
+        let before_recreate_created = run_tel["workCounts"]["nodesCreated"].as_u64().unwrap();
+        driver.begin_step(4, None);
+        driver.recreate("main").unwrap();
+        let step4 = driver.take_step_telemetry();
+        let wc4 = &step4["workCounts"];
+        assert_eq!(wc4["generation"].as_u64(), Some(2));
+        // Gen-1 disposer called clearRoot (1 call) + gen-2 mount created/inserted label (2 calls).
+        assert!(
+            wc4["bridgeCalls"].as_u64().unwrap_or(0) >= 3,
+            "recreate step delta must include gen-1 teardown + gen-2 mount calls: {wc4:?}"
+        );
+        let after_recreate = driver.run_telemetry();
+        assert_eq!(after_recreate["workCounts"]["generation"].as_u64(), Some(2));
+        assert_eq!(
+            after_recreate["workCounts"]["bridgeCalls"].as_u64(),
+            Some(before_recreate_calls + wc4["bridgeCalls"].as_u64().unwrap()),
+            "run workCounts must remain cumulative across generation retirement"
+        );
+        assert_eq!(
+            after_recreate["workCounts"]["nodesCreated"].as_u64(),
+            Some(before_recreate_created + wc4["nodesCreated"].as_u64().unwrap())
+        );
+
+        let (_, fault, _) = driver.finish();
+        assert!(fault.is_none(), "{fault:?}");
     }
 }

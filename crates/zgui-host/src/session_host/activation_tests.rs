@@ -137,6 +137,7 @@ impl PlatformCx for GrantingPlatform {
     fn surface(&self, id: SurfaceId) -> Option<Arc<dyn Surface>> { Some(self.wrap(self.headless.surface(id)?, false)) }
     fn surfaces(&self) -> Vec<Arc<dyn Surface>> { self.headless.surfaces().into_iter().map(|s| self.wrap(s, false)).collect() }
     fn monitors(&self) -> Vec<MonitorInfo> { self.headless.monitors() }
+    fn monitors_generation(&self) -> Option<u64> { self.headless.monitors_generation() }
     fn primary_monitor(&self) -> Option<MonitorInfo> { self.headless.primary_monitor() }
     fn create_focus_grab(&self) -> Option<FocusGrabId> { self.headless.create_focus_grab() }
     fn set_focus_grab(&self, grab: FocusGrabId, surfaces: &[SurfaceId]) { self.headless.set_focus_grab(grab, surfaces) }

@@ -258,6 +258,7 @@ pub(crate) struct SessionPolicy {
     reduced_motion: Option<bool>,
     teardown_reporter: Option<TeardownReporter>,
     retired_telemetry: Option<Rc<Cell<Option<RuntimeTelemetry>>>>,
+    retired_work_counts: Option<Rc<Cell<ui_bridge::WorkCounts>>>,
     sample_peak_heap: bool,
     session_lock: Option<SessionLockState>,
     dev_state: bool,
@@ -288,6 +289,7 @@ impl SessionPolicy {
             reduced_motion: None,
             teardown_reporter: None,
             retired_telemetry: None,
+            retired_work_counts: None,
             sample_peak_heap: false,
             session_lock: None,
             dev_state: false,
@@ -337,6 +339,7 @@ impl SessionPolicy {
             reduced_motion: Some(false),
             teardown_reporter: None,
             retired_telemetry: None,
+            retired_work_counts: None,
             sample_peak_heap: false,
             session_lock: None,
             dev_state: false,
@@ -427,6 +430,14 @@ impl SessionPolicy {
     ) -> Self {
         self.retired_telemetry = Some(retired);
         self.sample_peak_heap = sample_peak_heap;
+        self
+    }
+
+    pub(crate) fn with_retired_work_counts(
+        mut self,
+        retired: Rc<Cell<ui_bridge::WorkCounts>>,
+    ) -> Self {
+        self.retired_work_counts = Some(retired);
         self
     }
 
@@ -609,11 +620,13 @@ pub(crate) struct ProcessMemory {
     pub pss_bytes: u64,
     pub pss_anon_bytes: u64,
     pub pss_file_bytes: u64,
+    pub private_clean_bytes: u64,
     pub private_dirty_bytes: u64,
+    pub uss_bytes: u64,
 }
 
 impl ProcessMemory {
-    fn merge(current: Option<Self>, next: Option<Self>) -> Option<Self> {
+    pub(crate) fn merge(current: Option<Self>, next: Option<Self>) -> Option<Self> {
         match (current, next) {
             (None, other) | (other, None) => other,
             (Some(a), Some(b)) => Some(Self {
@@ -621,7 +634,9 @@ impl ProcessMemory {
                 pss_bytes: a.pss_bytes.max(b.pss_bytes),
                 pss_anon_bytes: a.pss_anon_bytes.max(b.pss_anon_bytes),
                 pss_file_bytes: a.pss_file_bytes.max(b.pss_file_bytes),
+                private_clean_bytes: a.private_clean_bytes.max(b.private_clean_bytes),
                 private_dirty_bytes: a.private_dirty_bytes.max(b.private_dirty_bytes),
+                uss_bytes: a.uss_bytes.max(b.uss_bytes),
             }),
         }
     }
@@ -3153,6 +3168,11 @@ impl Session {
         self.shutdown_started.get()
     }
 
+    /// True once `dispose()` has completed and folded final work counts into policy accumulators.
+    pub(crate) fn is_disposed(&self) -> bool {
+        self.retired.borrow().is_some()
+    }
+
     /// Dispose JavaScript while native mount regions still exist, visiting popup children first.
     pub(crate) fn dispose(&self, popups_in_close_order: impl IntoIterator<Item = u32>) {
         if self.retired.borrow().is_some() {
@@ -3295,6 +3315,11 @@ impl Session {
             failure,
             telemetry: self.telemetry.get(),
         };
+        if let Some(retired_work) = &self.policy.retired_work_counts {
+            let mut acc = retired_work.get();
+            acc.saturating_add_assign(self.bridges.work_counts());
+            retired_work.set(acc);
+        }
         *self.retired.borrow_mut() = Some(report);
     }
 
@@ -3591,36 +3616,44 @@ impl Drop for Session {
     }
 }
 
-fn sample_process_memory() -> Option<ProcessMemory> {
+pub(crate) fn parse_smaps_rollup(contents: &str) -> Option<ProcessMemory> {
+    let mut memory = ProcessMemory::default();
+    let mut saw_rss = false;
+    for line in contents.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some(kb_str) = rest.split_whitespace().next() else {
+            continue;
+        };
+        let Ok(kb) = kb_str.parse::<u64>() else {
+            continue;
+        };
+        let bytes = kb.saturating_mul(1024);
+        match key {
+            "Rss" => {
+                memory.rss_bytes = bytes;
+                saw_rss = true;
+            }
+            "Pss" => memory.pss_bytes = bytes,
+            "Pss_Anon" => memory.pss_anon_bytes = bytes,
+            "Pss_File" => memory.pss_file_bytes = bytes,
+            "Private_Clean" => memory.private_clean_bytes = bytes,
+            "Private_Dirty" => memory.private_dirty_bytes = bytes,
+            _ => {}
+        }
+    }
+    memory.uss_bytes = memory
+        .private_clean_bytes
+        .saturating_add(memory.private_dirty_bytes);
+    saw_rss.then_some(memory)
+}
+
+pub(crate) fn sample_process_memory() -> Option<ProcessMemory> {
     #[cfg(target_os = "linux")]
     {
         let text = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;
-        let mut memory = ProcessMemory::default();
-        let mut saw_rss = false;
-        for line in text.lines() {
-            let Some((key, rest)) = line.split_once(':') else {
-                continue;
-            };
-            let Some(kb_str) = rest.split_whitespace().next() else {
-                continue;
-            };
-            let Ok(kb) = kb_str.parse::<u64>() else {
-                continue;
-            };
-            let bytes = kb.saturating_mul(1024);
-            match key {
-                "Rss" => {
-                    memory.rss_bytes = bytes;
-                    saw_rss = true;
-                }
-                "Pss" => memory.pss_bytes = bytes,
-                "Pss_Anon" => memory.pss_anon_bytes = bytes,
-                "Pss_File" => memory.pss_file_bytes = bytes,
-                "Private_Dirty" => memory.private_dirty_bytes = bytes,
-                _ => {}
-            }
-        }
-        saw_rss.then_some(memory)
+        parse_smaps_rollup(&text)
     }
     #[cfg(not(target_os = "linux"))]
     {

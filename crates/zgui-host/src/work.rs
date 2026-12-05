@@ -47,7 +47,7 @@ mod workers;
 use coordinator::{
     CancelOrigin, ClockTag, ImageLedger, ImagePool, PromiseSlot, PromiseSlots, SlotSpec,
 };
-pub(crate) use coordinator::{StopStage, WorkPhase};
+pub(crate) use coordinator::{ImagePoolLedgerSnapshot, StopStage, WorkPhase};
 pub(crate) use fs::DroppedEntries;
 pub(crate) use invocation::Launch;
 pub(crate) use node_capture::{CaptureTargetError, ResolvedCaptureTarget};
@@ -155,6 +155,14 @@ pub(crate) struct Work {
 }
 
 impl Work {
+    pub(crate) fn image_pool_snapshot(&self) -> ImagePoolLedgerSnapshot {
+        self.images.snapshot()
+    }
+
+    pub(crate) fn worker_reserved_heap_bytes(&self) -> u64 {
+        self.workers.reserved_heap_bytes()
+    }
+
     /// Builds the owner-thread services for a primary surface.
     pub(crate) fn new(
         session: WorkSession,

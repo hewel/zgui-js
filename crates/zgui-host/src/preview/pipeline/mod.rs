@@ -613,6 +613,11 @@ struct PhaseTotals {
     damage_px: u64,
     bytes_uploaded: u64,
     draw_calls: u64,
+    image_demand_scans: u64,
+    image_second_pass_scans: u64,
+    image_demand_nodes_scanned: u64,
+    image_decodes_kicked: u64,
+    image_probes_kicked: u64,
 }
 
 impl PhaseTotals {
@@ -642,6 +647,21 @@ impl PhaseTotals {
         self.damage_px = self.damage_px.saturating_add(p.damage_px);
         self.bytes_uploaded = self.bytes_uploaded.saturating_add(p.bytes_uploaded);
         self.draw_calls = self.draw_calls.saturating_add(u64::from(p.draw_calls));
+        self.image_demand_scans = self
+            .image_demand_scans
+            .saturating_add(u64::from(p.image_demand_scans));
+        self.image_second_pass_scans = self
+            .image_second_pass_scans
+            .saturating_add(u64::from(p.image_second_pass_scans));
+        self.image_demand_nodes_scanned = self
+            .image_demand_nodes_scanned
+            .saturating_add(u64::from(p.image_demand_nodes_scanned));
+        self.image_decodes_kicked = self
+            .image_decodes_kicked
+            .saturating_add(u64::from(p.image_decodes_kicked));
+        self.image_probes_kicked = self
+            .image_probes_kicked
+            .saturating_add(u64::from(p.image_probes_kicked));
     }
 
     fn to_json(self) -> Value {
@@ -668,6 +688,11 @@ impl PhaseTotals {
             "damagePx": self.damage_px,
             "bytesUploaded": self.bytes_uploaded,
             "drawCalls": self.draw_calls,
+            "imageDemandScans": self.image_demand_scans,
+            "imageSecondPassScans": self.image_second_pass_scans,
+            "imageDemandNodesScanned": self.image_demand_nodes_scanned,
+            "imageDecodesKicked": self.image_decodes_kicked,
+            "imageProbesKicked": self.image_probes_kicked,
         })
     }
 }
@@ -713,10 +738,21 @@ impl PreviewOverheadTotals {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FrameWorkSummary {
+    pub image_demand_scans: u64,
+    pub image_second_pass_scans: u64,
+    pub image_demand_nodes_scanned: u64,
+    pub image_decodes_kicked: u64,
+    pub image_probes_kicked: u64,
+    pub surfaces_presented: BTreeMap<String, u64>,
+}
+
 #[derive(Default)]
 struct StepTelemetryBucket {
     phases: PhaseTotals,
     preview_overhead: PreviewOverheadTotals,
+    presented_by_surface: BTreeMap<String, u64>,
     frames: Vec<Value>,
     truncated_frames: u64,
 }
@@ -725,6 +761,7 @@ struct StepTelemetryBucket {
 struct RunTelemetrySummary {
     phases: PhaseTotals,
     preview_overhead: PreviewOverheadTotals,
+    presented_by_surface: BTreeMap<String, u64>,
 }
 
 struct ObservationContext {
@@ -855,22 +892,50 @@ impl FrameObservers {
         self.frames()
     }
 
-    pub fn take_step_telemetry(&self) -> Value {
+    pub fn take_step_telemetry_with_work(&self) -> (Value, FrameWorkSummary) {
         let bucket = std::mem::take(&mut *self.0.context.step_telemetry.borrow_mut());
-        json!({
+        let work = FrameWorkSummary {
+            image_demand_scans: bucket.phases.image_demand_scans,
+            image_second_pass_scans: bucket.phases.image_second_pass_scans,
+            image_demand_nodes_scanned: bucket.phases.image_demand_nodes_scanned,
+            image_decodes_kicked: bucket.phases.image_decodes_kicked,
+            image_probes_kicked: bucket.phases.image_probes_kicked,
+            surfaces_presented: bucket.presented_by_surface,
+        };
+        let value = json!({
             "nativeFrames": bucket.phases.to_json(),
             "previewOverhead": bucket.preview_overhead.to_json(),
             "frames": bucket.frames,
             "truncatedFrames": bucket.truncated_frames,
-        })
+        });
+        (value, work)
     }
 
-    pub fn run_telemetry(&self) -> Value {
+    #[allow(dead_code)]
+    pub fn take_step_telemetry(&self) -> Value {
+        self.take_step_telemetry_with_work().0
+    }
+
+    pub fn run_telemetry_with_work(&self) -> (Value, FrameWorkSummary) {
         let run = self.0.context.run_telemetry.borrow();
-        json!({
+        let work = FrameWorkSummary {
+            image_demand_scans: run.phases.image_demand_scans,
+            image_second_pass_scans: run.phases.image_second_pass_scans,
+            image_demand_nodes_scanned: run.phases.image_demand_nodes_scanned,
+            image_decodes_kicked: run.phases.image_decodes_kicked,
+            image_probes_kicked: run.phases.image_probes_kicked,
+            surfaces_presented: run.presented_by_surface.clone(),
+        };
+        let value = json!({
             "framePhases": run.phases.to_json(),
             "previewOverhead": run.preview_overhead.to_json(),
-        })
+        });
+        (value, work)
+    }
+
+    #[allow(dead_code)]
+    pub fn run_telemetry(&self) -> Value {
+        self.run_telemetry_with_work().0
     }
 
     pub fn frames(&self) -> u64 {
@@ -937,14 +1002,29 @@ impl ObserverInner {
     ) {
         let p = observation.phases;
         let outcome = telemetry_outcome(observation.outcome);
+        let is_presented = matches!(observation.outcome, FrameOutcome::Presented(_));
         {
             let mut run = self.context.run_telemetry.borrow_mut();
             run.phases.absorb(observation.outcome, p);
             run.preview_overhead.add(overhead);
+            if is_presented {
+                let count = run
+                    .presented_by_surface
+                    .entry(surface.to_owned())
+                    .or_insert(0);
+                *count = count.saturating_add(1);
+            }
         }
         let mut step = self.context.step_telemetry.borrow_mut();
         step.phases.absorb(observation.outcome, p);
         step.preview_overhead.add(overhead);
+        if is_presented {
+            let count = step
+                .presented_by_surface
+                .entry(surface.to_owned())
+                .or_insert(0);
+            *count = count.saturating_add(1);
+        }
         if step.frames.len() < MAX_STEP_FRAME_DETAILS {
             step.frames.push(json!({
                 "actionSequence": self.context.action.get(),
@@ -972,6 +1052,11 @@ impl ObserverInner {
                     "damagePx": p.damage_px,
                     "bytesUploaded": p.bytes_uploaded,
                     "drawCalls": p.draw_calls,
+                    "imageDemandScans": p.image_demand_scans,
+                    "imageSecondPassScans": p.image_second_pass_scans,
+                    "imageDemandNodesScanned": p.image_demand_nodes_scanned,
+                    "imageDecodesKicked": p.image_decodes_kicked,
+                    "imageProbesKicked": p.image_probes_kicked,
                 },
                 "previewOverhead": overhead.to_json(),
             }));

@@ -316,6 +316,18 @@ impl Streams {
     pub(crate) fn clear(&self) {
         self.current.borrow_mut().clear();
     }
+
+    pub(crate) fn cpu_bytes(&self) -> u64 {
+        self.current
+            .borrow()
+            .values()
+            .filter_map(|stream| stream.frame.as_ref())
+            .map(|frame| match &frame.pixels {
+                Pixels::Rgba { bytes, .. } => bytes.len() as u64,
+                Pixels::Imported(_) => 0,
+            })
+            .fold(0u64, u64::saturating_add)
+    }
 }
 
 #[derive(Default)]
@@ -516,6 +528,22 @@ impl EmbedHost for Embed {
             let id = ReplacedId::new(node);
             cx.content.remove_external(id);
             cx.intrinsics.remove(id);
+        }
+    }
+
+    fn memory(&self) -> zgui::runtime::EmbedMemoryReport {
+        let mut callback_owned = 0u64;
+        let mut producer_owned = 0u64;
+        for texture in self.textures.values() {
+            let Some(slot) = &texture.slot else {
+                continue;
+            };
+            callback_owned = callback_owned.saturating_add(slot.callback_owned_bytes());
+            producer_owned = producer_owned.saturating_add(slot.producer_owned_bytes());
+        }
+        zgui::runtime::EmbedMemoryReport {
+            callback_owned,
+            producer_owned,
         }
     }
 }

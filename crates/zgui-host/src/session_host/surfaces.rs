@@ -116,6 +116,7 @@ impl SessionHost {
     /// Supply the live monitor inventory before candidate mounting or event delivery.
     pub(crate) fn set_monitor_snapshot(&mut self, monitors: &[Monitor]) {
         if self.monitors != monitors {
+            self.monitor_topology_rebuilds = self.monitor_topology_rebuilds.saturating_add(1);
             self.monitors.clear();
             self.monitors.extend_from_slice(monitors);
             self.shell_windows.note_monitors_changed();

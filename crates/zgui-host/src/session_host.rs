@@ -522,6 +522,7 @@ pub(crate) struct SessionHost {
     recovery: RecoveryPolicy,
     acceptance: Option<serde_json::Value>,
     monitors: Vec<Monitor>,
+    monitor_topology_rebuilds: u64,
     pure_fonts: Option<zgui::app::Fonts>,
     pure_session: Option<Rc<Session>>,
     pure_attempted: bool,
@@ -552,6 +553,7 @@ impl SessionHost {
             recovery,
             acceptance: None,
             monitors: Vec::new(),
+            monitor_topology_rebuilds: 0,
             pure_fonts: None,
             pure_session: None,
             pure_attempted: false,
@@ -793,6 +795,9 @@ impl SessionHost {
 
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+    pub(crate) fn monitor_topology_rebuilds(&self) -> u64 {
+        self.monitor_topology_rebuilds
     }
     pub(crate) fn acceptance(&self) -> Option<&serde_json::Value> {
         self.acceptance.as_ref()

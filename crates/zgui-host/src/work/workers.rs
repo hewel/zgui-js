@@ -200,6 +200,13 @@ impl WorkersState {
         self.entries.borrow().len()
     }
 
+    pub(super) fn reserved_heap_bytes(&self) -> u64 {
+        let budget = match &self.backend {
+            WorkersBackend::Live { budget } | WorkersBackend::Preview { budget, .. } => budget,
+        };
+        budget.reserved_bytes() as u64
+    }
+
     pub(super) fn pending_count(&self) -> usize {
         self.buffered.borrow().len()
             + self

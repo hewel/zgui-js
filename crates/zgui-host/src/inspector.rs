@@ -122,6 +122,11 @@ pub(crate) struct FrameSample {
     pub damage_px: u64,
     pub bytes_uploaded: u64,
     pub draw_calls: u32,
+    pub image_demand_scans: u32,
+    pub image_second_pass_scans: u32,
+    pub image_demand_nodes_scanned: u32,
+    pub image_decodes_kicked: u32,
+    pub image_probes_kicked: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -618,6 +623,11 @@ impl DevInspector {
             damage_px: p.damage_px,
             bytes_uploaded: p.bytes_uploaded,
             draw_calls: p.draw_calls,
+            image_demand_scans: p.image_demand_scans,
+            image_second_pass_scans: p.image_second_pass_scans,
+            image_demand_nodes_scanned: p.image_demand_nodes_scanned,
+            image_decodes_kicked: p.image_decodes_kicked,
+            image_probes_kicked: p.image_probes_kicked,
         });
     }
 
@@ -636,18 +646,19 @@ impl DevInspector {
     pub(crate) fn capture_snapshot(
         &self,
         runtime: &Runtime,
-        session: Option<&Session>,
+        sessions: &[&Session],
         include_tree: bool,
         include_profile: bool,
         surface_filter: Option<&str>,
     ) -> Value {
-        let session_locked = session.is_some_and(|s| s.shell.lock_is_retained());
-        let generation = session.map_or(0, |s| s.generation);
-        let resources: ResourceCounts = session.map_or_else(ResourceCounts::default, Session::counts);
-        let telemetry = session.and_then(Session::live_telemetry);
+        let session_locked = any_session_locked(sessions);
+        let primary = sessions.iter().copied().find(|s| !s.is_retired());
+        let generation = primary.map_or(0, |s| s.generation);
+        let resources: ResourceCounts = primary.map_or_else(ResourceCounts::default, Session::counts);
+        let telemetry = primary.and_then(Session::live_telemetry);
 
         let mut surfaces = Vec::new();
-        if let Some(session) = session {
+        for session in sessions.iter().copied().filter(|s| !s.is_retired()) {
             for (name, region) in session.mount_regions() {
                 if let Some(filter) = surface_filter
                     && filter != name
@@ -662,12 +673,14 @@ impl DevInspector {
                     &name,
                     &region,
                     window,
-                    generation,
+                    session.generation,
                     session_locked,
                     include_tree,
                 ));
             }
         }
+
+        let memory = crate::memory_ledger::MemoryLedger::capture(runtime, sessions, session_locked);
 
         let mut response = json!({
             "schemaVersion": 1,
@@ -676,6 +689,7 @@ impl DevInspector {
             "generation": generation,
             "sessionLocked": session_locked,
             "resources": resources,
+            "memory": memory,
             "telemetry": telemetry.map(|t| json!({
                 "maxEntryDurationUs": t.max_entry_duration.as_micros() as u64,
                 "jsHeapBytes": t.js_heap_bytes,
@@ -683,7 +697,7 @@ impl DevInspector {
                 "jsMemoryLimitBytes": t.js_memory_limit_bytes,
                 "jsStackLimitBytes": t.js_stack_limit_bytes,
             })),
-            "checkpoints": session.map(|s| {
+            "checkpoints": primary.map(|s| {
                 let c = s.checkpoint_telemetry();
                 json!({
                     "mode": s.checkpoint_admission_mode(),
@@ -704,6 +718,24 @@ impl DevInspector {
         }
         response
     }
+
+    /// Build a strictly read-only cross-surface memory ledger without DOM tree serialization.
+    pub(crate) fn capture_memory(&self, runtime: &Runtime, sessions: &[&Session]) -> Value {
+        let redact = any_session_locked(sessions);
+        json!({
+            "ok": true,
+            "memory": crate::memory_ledger::MemoryLedger::capture(runtime, sessions, redact),
+        })
+    }
+}
+
+fn any_session_locked(sessions: &[&Session]) -> bool {
+    sessions.iter().any(|s| {
+        s.shell.lock_is_retained()
+            || s.mount_regions()
+                .iter()
+                .any(|(_, region)| region.is_lock_surface())
+    })
 }
 
 struct DevFrameProbe {
@@ -874,6 +906,11 @@ fn frame_meta_json(frame: FrameMeta) -> Value {
                 "damagePx": completed.phases.damage_px,
                 "bytesUploaded": completed.phases.bytes_uploaded,
                 "drawCalls": completed.phases.draw_calls,
+                "imageDemandScans": completed.phases.image_demand_scans,
+                "imageSecondPassScans": completed.phases.image_second_pass_scans,
+                "imageDemandNodesScanned": completed.phases.image_demand_nodes_scanned,
+                "imageDecodesKicked": completed.phases.image_decodes_kicked,
+                "imageProbesKicked": completed.phases.image_probes_kicked,
             },
         }),
     }
@@ -1037,6 +1074,7 @@ fn snapshot_surface(
 pub(crate) enum InspectAction {
     Snapshot { include_tree: bool, include_profile: bool },
     Pick { action: String, token: Option<String> },
+    Memory,
 }
 
 /// Request queued from a dev inspector socket client to the UI thread.
@@ -1146,6 +1184,7 @@ fn handle_client(mut stream: UnixStream, tx: &mpsc::SyncSender<InspectRequest>, 
         "snapshot" => InspectAction::Snapshot { include_tree: true, include_profile: true },
         "tree" => InspectAction::Snapshot { include_tree: true, include_profile: false },
         "profile" => InspectAction::Snapshot { include_tree: false, include_profile: true },
+        "memory" => InspectAction::Memory,
         "pick" => {
             let pick_action = req
                 .get("action")
@@ -1197,7 +1236,7 @@ fn handle_client(mut stream: UnixStream, tx: &mpsc::SyncSender<InspectRequest>, 
     }
 }
 
-/// CLI client helper for `zgui-host inspect --socket <path> [--op snapshot|tree|profile|pick] [--surface <name>]`
+/// CLI client helper for `zgui-host inspect --socket <path> [--op snapshot|tree|profile|memory|pick] [--surface <name>]`
 /// and `zgui-host inspect pick --socket <path> [--off|--status|--select <node-N>]`.
 pub(crate) fn run_cli_inspect(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut socket: Option<PathBuf> = None;
@@ -1221,7 +1260,10 @@ pub(crate) fn run_cli_inspect(args: &[String]) -> Result<(), Box<dyn std::error:
             }
             "--op" => {
                 i += 1;
-                op = args.get(i).ok_or("--op requires snapshot, tree, profile, or pick")?.clone();
+                op = args
+                    .get(i)
+                    .ok_or("--op requires snapshot, tree, profile, memory, or pick")?
+                    .clone();
             }
             "--action" => {
                 i += 1;
@@ -1380,6 +1422,8 @@ mod tests {
                 relaid_out_passes: 1, held_layout_passes: 0,
                 repaint_only_served: 0, repaint_only_fallback: 1,
                 damage_px: 1000, bytes_uploaded: 256, draw_calls: 4,
+                image_demand_scans: 1, image_second_pass_scans: 0,
+                image_demand_nodes_scanned: 4, image_decodes_kicked: 0, image_probes_kicked: 0,
             });
         }
         let snap = inspector.profiler_snapshot();
@@ -1422,7 +1466,7 @@ mod tests {
         "#;
         let h = InspectorHarness::new("inspector-test", source);
         let session = h.session();
-        let snap = h.inspector.capture_snapshot(&h.runtime, Some(&session), true, true, None);
+        let snap = h.inspector.capture_snapshot(&h.runtime, &[&session], true, true, None);
         let serialized = serde_json::to_string(&snap).unwrap();
 
         assert!(serialized.contains("Public Greeting"));
@@ -1449,7 +1493,7 @@ mod tests {
         // Mutating DOM after frame marks snapshot incoherent and drops stale layout/style joins.
         let doc_root = session.primary().unwrap().region.root;
         session.primary().unwrap().region.dom.set_attribute(doc_root, AttrName::new("data-mutated"), Some("1"));
-        let incoherent = h.inspector.capture_snapshot(&h.runtime, Some(&session), true, false, None);
+        let incoherent = h.inspector.capture_snapshot(&h.runtime, &[&session], true, false, None);
         assert_eq!((incoherent["surfaces"][0]["coherent"].as_bool(), incoherent["surfaces"][0]["coherenceStatus"].as_str()),
             (Some(false), Some("historical-incoherent")));
         for node in incoherent["surfaces"][0]["nodes"].as_array().unwrap() {
@@ -1458,7 +1502,7 @@ mod tests {
 
         // Locking session excludes all surfaces.
         let _ = session.update_lock_state(zgui::platform::SessionLockState::Locked);
-        let locked = h.inspector.capture_snapshot(&h.runtime, Some(&session), true, false, None);
+        let locked = h.inspector.capture_snapshot(&h.runtime, &[&session], true, false, None);
         assert_eq!((locked["sessionLocked"].as_bool(), locked["surfaces"][0]["excluded"].as_bool(), locked["surfaces"][0]["reason"].as_str()),
             (Some(true), Some(true), Some("session-lock-surface-forbidden")));
         assert!(!serde_json::to_string(&locked).unwrap().contains("Public Greeting"));
@@ -1507,7 +1551,7 @@ mod tests {
         "#;
         let h = InspectorHarness::new("picker-test", source);
         let session = h.session();
-        let snap = h.inspector.capture_snapshot(&h.runtime, Some(&session), true, false, None);
+        let snap = h.inspector.capture_snapshot(&h.runtime, &[&session], true, false, None);
         let card = snap["surfaces"][0]["nodes"].as_array().unwrap().iter().find(|n| n["testId"] == "inspect-card").unwrap();
         assert_eq!((card["source"].as_str(), &card["classes"]), (Some("app/src/main.tsx:12:5"), &json!(["demo-card"])));
 
@@ -1527,5 +1571,262 @@ mod tests {
         let locked = h.inspector.handle_pick_command(&h.runtime, Some(&session), "enable", None, None);
         assert_eq!((locked["error"].as_str(), locked["picker"]["forbidden"].as_bool()), (Some("session-lock-surface-forbidden"), Some(true)));
         h.stop();
+    }
+
+    #[test]
+    fn memory_op_and_snapshot_report_multi_surface_dedup_and_redact_lock_surfaces() {
+        use crate::{package::Capabilities, shell::Monitor, test_package::Fixture};
+        use zgui::{
+            geom::{DevicePx, Point, Size},
+            platform::{MonitorId, MonitorInfo},
+        };
+
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[255, 0, 0, 255]).unwrap();
+        }
+        let png_len = png_bytes.len() as u64;
+
+        let source = r#"
+            export const hostApiVersion = 1;
+            export function mount(root) {
+                const img = __zgui.createElement("image");
+                __zgui.setProperty(img, "src", "shared.png");
+                __zgui.insertNode(root, img, null);
+                __zguiShell.openLayer("bar", { output: "DP-1", width: 200, height: 32 }, (layerRoot, bridge) => {
+                    const layerImg = bridge.createElement("image");
+                    bridge.setProperty(layerImg, "src", "shared.png");
+                    bridge.insertNode(layerRoot, layerImg, null);
+                    return () => bridge.clearRoot(layerRoot);
+                });
+                __zguiShell.openLock("secret-lock-dp1", "DP-1", (lockRoot, bridge) => {
+                    const txt = bridge.createTextNode("Unlock");
+                    bridge.insertNode(lockRoot, txt, null);
+                    return () => bridge.clearRoot(lockRoot);
+                });
+                return () => __zgui.clearRoot(root);
+            }
+        "#;
+        let fixture = Fixture::with_assets(source, &[("style.css", "")], &[("shared.png", &png_bytes)])
+            .with_capabilities(Capabilities {
+                shell_surfaces: true,
+                session_lock: true,
+                ..Default::default()
+            });
+
+        let inspector = DevInspector::new();
+        let pending = Rc::new(RefCell::new(Vec::new()));
+        let roots = pending.clone();
+        let mut runtime = zgui::app()
+            .with_title("memory-inspector-test")
+            .with_size(320.0, 200.0)
+            .with_renderer(Box::new(|_, target| {
+                let mut renderer = zgui_testkit_scene::CaptureRenderer::new();
+                zgui::render::Renderer::configure(&mut renderer, target);
+                Ok(Box::new(renderer))
+            }))
+            .with_probe(inspector.probe())
+            .into_handler(move || Root(roots.clone()))
+            .unwrap()
+            .into_runtime();
+
+        let mut caps = PlatformCapabilities::none();
+        caps.layer_surfaces = true;
+        caps.session_lock = true;
+        let mut mon = MonitorInfo::new(
+            Point::new(DevicePx(0.0), DevicePx(0.0)),
+            Size::new(DevicePx(1920.0), DevicePx(1080.0)),
+            1.0,
+        )
+        .with_name("DP-1");
+        mon.id = Some(MonitorId::new(1));
+        let platform = Headless::new()
+            .with_capabilities(caps)
+            .with_monitors(vec![mon]);
+        runtime.surfaces_available(&platform);
+
+        let policy = SessionPolicy::live(host_services::Executor::new(1, 16).unwrap());
+        let mut host = SessionHost::new(
+            pending,
+            SessionModule::package(fixture.package()),
+            policy,
+            RecoveryPolicy::Propagate,
+            SurfaceOpacity::Opaque,
+        );
+        let monitors = Monitor::snapshot(&platform.monitors());
+        host.set_monitor_snapshot(&monitors);
+        let retry = crate::test_package::no_retry();
+        {
+            let mut surface = RuntimeSurface::new(&mut runtime, &platform, ImageChoice::PackageOnly);
+            host.attach(&mut surface, platform.waker(), retry.clone()).unwrap();
+        }
+        assert!(
+            host.turn(&mut runtime, &platform, ImageChoice::PackageOnly, &monitors, &retry)
+                .is_ok()
+        );
+        let surface_ids: Vec<_> = runtime.windows().iter().map(|w| w.surface().id()).collect();
+        for sid in surface_ids {
+            runtime.surface_event(&platform, sid, SurfaceEvent::RedrawRequested);
+        }
+
+        let session = host.sessions().next().expect("active session").clone();
+        let mem_resp = inspector.capture_memory(&runtime, &[&session]);
+        assert_eq!(mem_resp["ok"], true);
+        let ledger = &mem_resp["memory"];
+        assert_eq!(ledger["schemaVersion"], 1);
+        let surfaces = ledger["surfaces"].as_array().unwrap();
+        assert_eq!(surfaces.len(), 2, "expected main + bar surfaces: {surfaces:?}");
+        assert!(surfaces.iter().any(|s| s["surfaceName"] == "main" && s["redacted"] == false));
+        assert!(surfaces.iter().any(|s| s["surfaceName"] == "bar" && s["redacted"] == false));
+        assert_eq!(ledger["cpu"]["packageAssetsBytes"].as_u64(), Some(png_len));
+        assert_eq!(ledger["cpu"]["encodedUniqueBytes"].as_u64(), Some(png_len));
+        assert_eq!(
+            ledger["cpu"]["encodedRawSurfaceSumBytes"].as_u64(),
+            Some(png_len * 2)
+        );
+        assert_eq!(
+            ledger["cpu"]["sharedDedupSavingsBytes"].as_u64(),
+            Some(png_len)
+        );
+        assert!(ledger["js"]["usedHeapBytes"].as_u64().unwrap_or(0) > 0);
+
+        let snap = inspector.capture_snapshot(&runtime, &[&session], false, true, None);
+        assert_eq!(snap["memory"]["schemaVersion"], 1);
+        assert_eq!(
+            snap["memory"]["cpu"]["sharedDedupSavingsBytes"].as_u64(),
+            Some(png_len)
+        );
+
+        // Verify socket server routes `"op": "memory"` cleanly to `InspectAction::Memory`.
+        let sock = std::env::temp_dir().join(format!(
+            "zgui-dev-inspect-memory-{}.sock",
+            std::process::id()
+        ));
+        let mut server = DevInspectorServer::start(sock.clone(), platform.waker()).unwrap();
+        let sock_client = sock.clone();
+        let client = thread::spawn(move || query_socket(&sock_client, "memory", None).unwrap());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut answered = false;
+        while std::time::Instant::now() < deadline {
+            if let Some(req) = server.try_recv() {
+                assert!(matches!(req.action, InspectAction::Memory));
+                req.reply(&inspector.capture_memory(&runtime, &[&session]));
+                answered = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(answered);
+        let raw_reply = client.join().unwrap();
+        let parsed_reply: Value = serde_json::from_str(&raw_reply).unwrap();
+        assert_eq!(parsed_reply["ok"], true);
+        assert_eq!(
+            parsed_reply["memory"]["cpu"]["sharedDedupSavingsBytes"].as_u64(),
+            Some(png_len)
+        );
+        server.stop();
+
+        // Locking session mounts the lock surface and redacts all surface names in memory ledger.
+        platform.request_session_lock().unwrap();
+        assert!(
+            host.turn(&mut runtime, &platform, ImageChoice::PackageOnly, &monitors, &retry)
+                .is_ok()
+        );
+        let locked_mem = inspector.capture_memory(&runtime, &[&session]);
+        let locked_snap = inspector.capture_snapshot(&runtime, &[&session], false, false, None);
+        for payload in [&locked_mem["memory"], &locked_snap["memory"]] {
+            let locked_surfaces = payload["surfaces"].as_array().unwrap();
+            assert_eq!(locked_surfaces.len(), 3, "expected main + bar + lock surface");
+            for surface in locked_surfaces {
+                assert_eq!(surface["redacted"], true);
+                assert_eq!(
+                    surface["surfaceName"].as_str(),
+                    Some(crate::memory_ledger::LOCK_SURFACE_REDACTED_NAME)
+                );
+            }
+            let encoded = serde_json::to_string(payload).unwrap();
+            assert!(
+                !encoded.contains("secret-lock-dp1") && !encoded.contains("\"bar\""),
+                "locked memory ledger leaked surface metadata: {encoded}"
+            );
+        }
+
+        inspector.clear_overlay();
+        let mut surface = RuntimeSurface::new(&mut runtime, &platform, ImageChoice::PackageOnly);
+        host.stop(&mut surface);
+        runtime.shutting_down(&platform);
+        zgui::reactive::shutdown();
+    }
+
+    #[test]
+    fn multi_session_snapshot_and_memory_aggregate_all_sessions_and_redact_when_any_locked() {
+        let source_a = r#"
+            export const hostApiVersion = 1;
+            export function mount(root) {
+                const label = __zgui.createTextNode("Session A Secret Text");
+                __zgui.insertNode(root, label, null);
+                return () => {};
+            }
+        "#;
+        let source_b = r#"
+            export const hostApiVersion = 1;
+            export function mount(root) {
+                const label = __zgui.createTextNode("Session B Text");
+                __zgui.insertNode(root, label, null);
+                return () => {};
+            }
+        "#;
+        let h1 = InspectorHarness::new("multi-a", source_a);
+        let h2 = InspectorHarness::new("multi-b", source_b);
+        let s1 = h1.session();
+        let s2 = h2.session();
+
+        // Both sessions appear in memory ledger JS breakdown when unlocked.
+        let unlocked = h1
+            .inspector
+            .capture_snapshot(&h1.runtime, &[&s1, &s2], true, false, None);
+        assert_eq!(unlocked["sessionLocked"].as_bool(), Some(false));
+        assert_eq!(unlocked["memory"]["js"]["sessions"].as_array().map(Vec::len), Some(2));
+        assert!(serde_json::to_string(&unlocked).unwrap().contains("Session A Secret Text"));
+
+        // Locking ONLY the second session must lock & redact the snapshot and memory ledger across
+        // all sessions, even when `s1` is the primary live session.
+        let _ = s2.update_lock_state(zgui::platform::SessionLockState::Locked);
+        let locked_snap = h1
+            .inspector
+            .capture_snapshot(&h1.runtime, &[&s1, &s2], true, false, None);
+        assert_eq!(locked_snap["sessionLocked"].as_bool(), Some(true));
+        assert_eq!(locked_snap["surfaces"][0]["excluded"].as_bool(), Some(true));
+        assert_eq!(
+            locked_snap["surfaces"][0]["reason"].as_str(),
+            Some("session-lock-surface-forbidden")
+        );
+        let snap_json = serde_json::to_string(&locked_snap).unwrap();
+        assert!(!snap_json.contains("Session A Secret Text"));
+        for surface in locked_snap["memory"]["surfaces"].as_array().unwrap() {
+            assert_eq!(surface["redacted"].as_bool(), Some(true));
+            assert_eq!(
+                surface["surfaceName"].as_str(),
+                Some(crate::memory_ledger::LOCK_SURFACE_REDACTED_NAME)
+            );
+        }
+
+        let locked_mem = h1.inspector.capture_memory(&h1.runtime, &[&s1, &s2]);
+        assert_eq!(locked_mem["ok"], true);
+        assert_eq!(locked_mem["memory"]["js"]["sessions"].as_array().map(Vec::len), Some(2));
+        for surface in locked_mem["memory"]["surfaces"].as_array().unwrap() {
+            assert_eq!(surface["redacted"].as_bool(), Some(true));
+            assert_eq!(
+                surface["surfaceName"].as_str(),
+                Some(crate::memory_ledger::LOCK_SURFACE_REDACTED_NAME)
+            );
+        }
+
+        h1.stop();
+        h2.stop();
     }
 }

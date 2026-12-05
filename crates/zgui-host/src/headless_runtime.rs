@@ -140,6 +140,10 @@ impl PlatformCx for HeadlessCx<'_> {
         self.platform.monitors()
     }
 
+    fn monitors_generation(&self) -> Option<u64> {
+        self.platform.monitors_generation()
+    }
+
     fn primary_monitor(&self) -> Option<MonitorInfo> {
         self.platform.primary_monitor()
     }

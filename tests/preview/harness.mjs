@@ -303,6 +303,23 @@ export async function readMetrics(out) {
   return JSON.parse(await readFile(path.join(out, "metrics.json"), "utf8"));
 }
 
+export async function readSteps(out) {
+  const raw = (await readFile(path.join(out, "steps.jsonl"), "utf8")).trim();
+  return raw ? raw.split("\n").map(JSON.parse) : [];
+}
+
+export function getStep(steps, id) {
+  const step = steps.find(entry => entry.id === id);
+  assert.ok(step, `missing preview step ${id}`);
+  return step;
+}
+
+export function stepWorkCounts(steps, id) {
+  const work = getStep(steps, id).telemetry?.workCounts;
+  assert.ok(work && typeof work === "object", `missing workCounts for step ${id}`);
+  return work;
+}
+
 export function getNode(tree, testId) {
   const node = tree.nodes.find(entry => entry.testId === testId);
   assert.ok(node, `missing ${testId}`);
