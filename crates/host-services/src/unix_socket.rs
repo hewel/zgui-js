@@ -119,7 +119,7 @@ pub struct RawSocketImage {
     /// Always true for this wire format.
     pub premultiplied: bool,
     /// Exactly four bytes per pixel, without row padding.
-    pub pixels: Arc<[u8]>,
+    pub pixels: Arc<Vec<u8>>,
 }
 
 /// A bounded Unix connection owned by one caller.
@@ -993,9 +993,9 @@ fn read_raw_image(payload: &[u8], fd: OwnedFd) -> Result<RawSocketImage, Service
         return Err(protocol("raw image exceeds its regular file size"));
     }
 
-    // Read into the shared allocation itself rather than copying a Vec into an Arc.
-    let mut pixels = Arc::<[u8]>::new_uninit_slice(header.byte_length as usize);
-    let buffer = Arc::get_mut(&mut pixels).expect("image allocation has a single owner");
+    let len = header.byte_length as usize;
+    let mut pixels = Vec::<u8>::with_capacity(len);
+    let buffer = &mut pixels.spare_capacity_mut()[..len];
     let mut offset = 0;
     while offset < buffer.len() {
         let remaining = &mut buffer[offset..];
@@ -1021,15 +1021,15 @@ fn read_raw_image(payload: &[u8], fd: OwnedFd) -> Result<RawSocketImage, Service
         offset += read as usize;
     }
     drop(file);
-    // SAFETY: pread initialized the entire slice, starting at offset zero.
-    let pixels = unsafe { pixels.assume_init() };
+    // SAFETY: The pread loop filled every byte in `0..len` without returning an error.
+    unsafe { pixels.set_len(len) };
     Ok(RawSocketImage {
         ticket: header.ticket,
         raster_key: header.raster_key,
         width: header.width,
         height: header.height,
         premultiplied: true,
-        pixels,
+        pixels: Arc::new(pixels),
     })
 }
 

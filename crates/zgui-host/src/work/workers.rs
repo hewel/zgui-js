@@ -679,7 +679,7 @@ impl Work {
         width: u32,
         height: u32,
         premultiplied: bool,
-        pixels: Arc<[u8]>,
+        pixels: Arc<Vec<u8>>,
     ) -> JsResult<Result<v8::Local<'s, v8::Object>, WorkerError>> {
         let charged_bytes = pixels.len();
         if !self

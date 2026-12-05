@@ -235,6 +235,23 @@ pub fn read_uint8_array_arc(
     Ok(bytes)
 }
 
+/// Snapshot a bounded, fixed Uint8Array into a shared vector after the caller accepts its length.
+pub fn read_uint8_array_arc_vec(
+    s: &mut S<'_, '_>,
+    v: L<'_, Uint8Array>,
+    max: usize,
+    label: &str,
+    check_len: impl FnOnce(&mut S<'_, '_>, usize) -> JsResult<()>,
+) -> JsResult<Arc<Vec<u8>>> {
+    let len = view_len(s, v.into(), max, label)?;
+    check_len(s, len)?;
+    let mut bytes = vec![0u8; len];
+    if v.copy_contents(&mut bytes) != len {
+        return Err(throw_type_error(s, &format!("could not read {label}")));
+    }
+    Ok(Arc::new(bytes))
+}
+
 /// Copy the bytes of a fixed, attached ArrayBuffer.
 pub fn read_buffer_bytes(
     s: &mut S<'_, '_>,

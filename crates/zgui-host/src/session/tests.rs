@@ -382,7 +382,7 @@ fn image_handles_enforce_budgets_copy_views_wake_once_and_report_leaks() {
     s.mount().unwrap();
     let src = s.engine.borrow_mut().as_mut().unwrap().evaluate_script("rawImg.src").unwrap();
     let Some(BlobEntry::RawRgba(img)) = s.image_blobs().lookup_entry(&src) else { panic!("missing raw blob") };
-    assert!(img.premultiplied && img.pixels.as_ref() == [10, 20, 30, 128]);
+    assert!(img.premultiplied && img.pixels.as_slice() == [10, 20, 30, 128]);
     let rep = s.retire();
     assert_eq!((rep.before.image_handles, rep.counts.image_handles), (1, 0));
 

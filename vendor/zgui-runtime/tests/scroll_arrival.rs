@@ -523,10 +523,10 @@ fn image_demand_dirty_gate_skips_idle_and_unchanged_second_pass_while_honoring_m
         let probe = Rc::new(DemandProbe::default());
         let blobs = ImageBlobs::new(11);
         let existing_uri = blobs
-            .register_raw_rgba(2, 2, Arc::from([255u8, 0, 0, 255].repeat(4)), true)
+            .register_raw_rgba(2, 2, Arc::new([255u8, 0, 0, 255].repeat(4)), true)
             .unwrap();
         let late_raw_uri = blobs
-            .register_raw_rgba(2, 2, Arc::from([0u8, 0, 255, 255].repeat(4)), true)
+            .register_raw_rgba(2, 2, Arc::new([0u8, 0, 255, 255].repeat(4)), true)
             .unwrap();
         let policy = ImagePolicy::package_assets([("late.png".to_owned(), Arc::from(RED_PNG))])
             .with_blobs(blobs);
@@ -732,7 +732,7 @@ fn image_demand_dirty_gate_skips_idle_and_unchanged_second_pass_while_honoring_m
         let probe = Rc::new(DemandProbe::default());
         let blobs = ImageBlobs::new(12);
         let uri = blobs
-            .register_raw_rgba(2, 2, Arc::from([255u8, 0, 0, 255].repeat(4)), true)
+            .register_raw_rgba(2, 2, Arc::new([255u8, 0, 0, 255].repeat(4)), true)
             .unwrap();
         let uri_build = uri.clone();
         let img_ref = NodeRef::new();
@@ -836,7 +836,7 @@ fn image_demand_dirty_gate_skips_idle_and_unchanged_second_pass_while_honoring_m
         let probe = Rc::new(DemandProbe::default());
         let blobs = ImageBlobs::new(13);
         let uri = blobs
-            .register_raw_rgba(2, 2, Arc::from([0u8, 255, 0, 255].repeat(4)), true)
+            .register_raw_rgba(2, 2, Arc::new([0u8, 255, 0, 255].repeat(4)), true)
             .unwrap();
         let uri_build = uri.clone();
         let img_ref = NodeRef::new();

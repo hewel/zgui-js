@@ -6724,6 +6724,7 @@ dependencies = [
  "zgui-a11y",
  "zgui-css",
  "zgui-dom",
+ "zgui-image",
  "zgui-layout",
  "zgui-platform-headless",
  "zgui-profile",
@@ -6740,7 +6741,6 @@ dependencies = [
 [[package]]
 name = "zgui-image"
 version = "0.1.0"
-source = "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6"
 dependencies = [
  "image",
  "thiserror 2.0.21",

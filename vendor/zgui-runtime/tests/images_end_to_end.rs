@@ -169,14 +169,14 @@ impl zgui_runtime::EmbedHost for AccountingEmbedHost {
 fn window_memory_snapshot_is_live_pre_frame_and_avoids_atlas_double_counting() {
     use std::sync::Arc;
     use zgui_runtime::{
-        App, AppError, BufferIdentity, EmbedMemoryReport, EncodedSourceKind, ImageBlobs,
-        ImagePolicy,
+        App, AppError, BufferIdentity, DecodedBufferSnapshot, EmbedMemoryReport, EncodedSourceKind,
+        ImageBlobs, ImagePolicy,
     };
 
     let red_bytes: Arc<[u8]> = Arc::from(std::fs::read(FIXTURE).expect("fixture exists"));
     let unused_bytes: Arc<[u8]> = Arc::from(vec![7u8, 8, 9, 10]);
     let blobs = ImageBlobs::new(21);
-    let raw_pixels: Arc<[u8]> = Arc::from([0u8, 255, 0, 255].repeat(4));
+    let raw_pixels: Arc<Vec<u8>> = Arc::new([0u8, 255, 0, 255].repeat(4));
     let raw_uri = blobs
         .register_raw_rgba(2, 2, Arc::clone(&raw_pixels), true)
         .unwrap();
@@ -262,7 +262,7 @@ fn window_memory_snapshot_is_live_pre_frame_and_avoids_atlas_double_counting() {
         }));
         assert!(pre.images.encoded_sources.iter().any(|s| {
             s.kind == EncodedSourceKind::BlobRawRgba
-                && s.identity == BufferIdentity::of_slice(&raw_pixels)
+                && s.identity == BufferIdentity::of_slice(raw_pixels.as_slice())
                 && s.bytes == raw_pixels.len() as u64
         }));
         assert_eq!(pre.gpu.fixed_bytes, 1_000);
@@ -308,6 +308,14 @@ fn window_memory_snapshot_is_live_pre_frame_and_avoids_atlas_double_counting() {
     assert_eq!(post.images.decoded.resident_bytes, 32);
     assert_eq!(post.images.decoded.pinned_bytes, 32);
     assert_eq!(post.images.decoded.evictable_bytes, 0);
+    assert!(post.images.in_flight_queued_buffers.is_empty());
+    assert!(
+        post.images.decoded_buffers.contains(&DecodedBufferSnapshot {
+            identity: BufferIdentity::of_slice(raw_pixels.as_slice()),
+            pinned: true,
+        }),
+        "premultiplied RawRgbaBlob shares its backing allocation in decoded_buffers"
+    );
 
     let red_src = post
         .images
@@ -363,7 +371,7 @@ fn probe_image_demand_scans_skip_idle_and_unchanged_second_pass() {
     let probe = Rc::new(PhaseLog::default());
     let blobs = ImageBlobs::new(22);
     let uri = blobs
-        .register_raw_rgba(2, 2, Arc::from([255u8, 0, 0, 255].repeat(4)), true)
+        .register_raw_rgba(2, 2, Arc::new([255u8, 0, 0, 255].repeat(4)), true)
         .unwrap();
     let other_ref = NodeRef::new();
     let other_ref_build = other_ref;

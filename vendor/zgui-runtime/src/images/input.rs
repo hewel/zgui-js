@@ -110,25 +110,24 @@ pub(super) fn decode_raw_rgba(blob: RawRgbaBlob) -> Decoded {
         pixels,
         premultiplied,
     } = blob;
-    // Decoded and the paint cache require Arc<Vec<u8>>, which cannot share an Arc<[u8]> allocation.
     let texels = if premultiplied {
-        pixels.to_vec()
+        pixels
     } else {
-        let mut texels = Vec::with_capacity(pixels.len());
+        let mut premul = Vec::with_capacity(pixels.len());
         for &[r, g, b, a] in pixels.as_chunks::<4>().0 {
             // Match zgui-image: multiply the gamma-encoded bytes directly, rounding to nearest.
             let mul = |channel| ((u16::from(channel) * u16::from(a) + 127) / 255) as u8;
-            texels.extend_from_slice(&if a == 255 {
+            premul.extend_from_slice(&if a == 255 {
                 [r, g, b, a]
             } else {
                 [mul(r), mul(g), mul(b), a]
             });
         }
-        texels
+        Arc::new(premul)
     };
     Decoded {
         size: Size::new(width, height),
-        texels: Arc::new(texels),
+        texels,
     }
 }
 

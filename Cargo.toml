@@ -22,6 +22,7 @@ exclude = [
   "vendor/zgui-render-wgpu",
   "vendor/zgui-layout",
   "vendor/zgui-dom",
+  "vendor/zgui-image",
   "vendor/zgui-input",
   "vendor/zgui-a11y",
   "vendor/zgui-style",
@@ -112,6 +113,7 @@ fontique = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee
 
 [patch."https://github.com/zortax/zgui"]
 zgui-dom = { path = "vendor/zgui-dom" }
+zgui-image = { path = "vendor/zgui-image" }
 zgui-input = { path = "vendor/zgui-input" }
 zgui-a11y = { path = "vendor/zgui-a11y" }
 zgui-runtime = { path = "vendor/zgui-runtime" }

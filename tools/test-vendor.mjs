@@ -178,6 +178,10 @@ const SUITES = [
     args: ["--test", "engine"],
   },
   {
+    crate: "zgui-image",
+    args: ["--lib"],
+  },
+  {
     crate: "zgui-input",
     args: ["--lib", "--test", "dispatch"],
   },

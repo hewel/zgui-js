@@ -345,8 +345,8 @@ fn retained_swap_placeholder_tiles_share_safely_and_free_on_completion_or_forget
     app.shut_down();
 }
 
-fn solid_rgba(width: u32, height: u32, rgba: [u8; 4]) -> Arc<[u8]> {
-    Arc::from(rgba.repeat((width * height) as usize))
+fn solid_rgba(width: u32, height: u32, rgba: [u8; 4]) -> Arc<Vec<u8>> {
+    Arc::new(rgba.repeat((width * height) as usize))
 }
 
 fn open_atlas_test_window(

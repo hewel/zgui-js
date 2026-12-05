@@ -1,7 +1,7 @@
 //! Cross-surface read-only memory ledger aggregating four strictly separated domains:
 //! - `process`: OS `/proc/self/smaps_rollup` metrics (`rss`, `pss`, `uss`, etc.)
 //! - `js`: V8 isolate heap / ArrayBuffer usage and compute-worker reserved heap
-//! - `cpu`: host/runtime CPU caches with physical-allocation dedup of shared encoded assets
+//! - `cpu`: host/runtime CPU caches with physical-allocation dedup of image buffers
 //! - `gpu`: physical GPU device allocations (with logical atlas & pooled target sub-attributions)
 //!
 //! Pure telemetry only: never allocates/mutates caches, never enforces eviction caps,
@@ -9,12 +9,13 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
+use std::collections::hash_map::Entry;
 use zgui::{
     runtime::{
         Runtime, WindowMemorySnapshot,
         budget::{
             AtlasLogicalSnapshot, BufferIdentity, BytesPartition, EncodedSourceKind,
-            EntriesPartition, GpuDeviceSnapshot,
+            EncodedSourceSnapshot, EntriesPartition, GpuDeviceSnapshot,
         },
     },
     view::DocumentId,
@@ -201,17 +202,22 @@ impl AtlasLogicalLedger {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CpuMemoryLedger {
-    /// Deduplicated encoded buffers + legacy registry + decoded images + in-flight queued decoded
-    /// texels + paint chunks + frame stream CPU buffers. Excludes pending decode estimates,
-    /// diagnostic `image_handle_pools` (which overlap `blob_*`), and entry-counted caches.
+    /// Deduplicated encoded/blob buffers + unaliased legacy registry + decoded images + in-flight
+    /// queued decoded texels + paint chunks + frame stream CPU buffers. Excludes pending decode
+    /// estimates, diagnostic `image_handle_pools` (which overlap `blob_*`), and entry-counted caches.
     pub total_tracked_bytes: u64,
     pub encoded_unique_bytes: u64,
     pub encoded_raw_surface_sum_bytes: u64,
     pub shared_dedup_savings_bytes: u64,
+    /// Logical Ready and queued texel bytes already counted under another holding.
+    pub(crate) decoded_alias_dedup_savings_bytes: u64,
     pub package_assets_bytes: u64,
     pub fixture_files_bytes: u64,
     pub blob_encoded_bytes: u64,
     pub blob_raw_rgba_bytes: u64,
+    /// Logical attribution for the process-global `zgui-bytes:` registry on unrestricted windows
+    /// (always 0 under restricted package policies). `total_tracked_bytes` deduplicates these
+    /// buffer identities against `encoded_sources` and `decoded_images`.
     pub legacy_registered_bytes: u64,
     pub decoded_images: BytesPartitionLedger,
     pub in_flight_queued_decoded_bytes: u64,
@@ -294,6 +300,9 @@ impl GpuMemoryLedger {
 pub(crate) struct SurfaceCpuMemoryLedger {
     pub encoded_visible_bytes: u64,
     pub encoded_referenced_bytes: u64,
+    /// Logical attribution for the process-global `zgui-bytes:` registry on unrestricted windows
+    /// (always 0 under restricted package policies). `total_tracked_bytes` deduplicates these
+    /// buffer identities against `encoded_sources` and `decoded_images`.
     pub legacy_registered_bytes: u64,
     pub decoded_images: BytesPartitionLedger,
     pub in_flight_queued_decoded_bytes: u64,
@@ -338,6 +347,7 @@ pub(crate) struct SessionSnapshotInput {
     pub js: SessionJsMemoryLedger,
     pub frame_streams_cpu_bytes: u64,
     pub image_handle_pools: ImagePoolLedgerSnapshot,
+    pub image_blobs: Vec<EncodedSourceSnapshot>,
 }
 
 pub(crate) struct SurfaceSnapshotInput {
@@ -411,13 +421,14 @@ impl MemoryLedger {
     pub(crate) fn from_snapshots(
         process: Option<ProcessMemory>,
         sessions: Vec<SessionSnapshotInput>,
-        surfaces: Vec<SurfaceSnapshotInput>,
+        mut surfaces: Vec<SurfaceSnapshotInput>,
         redact_lock_surfaces: bool,
     ) -> Self {
         let mut js = JsMemoryLedger::default();
         let mut cpu = CpuMemoryLedger::default();
         let mut gpu = GpuMemoryLedger::default();
 
+        let mut session_blobs = Vec::new();
         for session in sessions {
             js.used_heap_bytes = js
                 .used_heap_bytes
@@ -440,13 +451,14 @@ impl MemoryLedger {
                 .frame_streams_cpu_bytes
                 .saturating_add(session.frame_streams_cpu_bytes);
             add_image_pools(&mut cpu.image_handle_pools, session.image_handle_pools);
+            session_blobs.extend(session.image_blobs);
         }
 
         let mut seen_encoded: FxHashSet<BufferIdentity> = FxHashSet::default();
         let mut surface_ledgers = Vec::with_capacity(surfaces.len());
 
-        for input in surfaces {
-            let snap = input.snapshot;
+        for input in &mut surfaces {
+            let snap = &input.snapshot;
             let mut surface_encoded_visible = 0u64;
             let mut surface_encoded_referenced = 0u64;
 
@@ -464,25 +476,11 @@ impl MemoryLedger {
                 // physical backing allocations.
                 let is_unique = source.identity.len == 0 || seen_encoded.insert(source.identity);
                 if is_unique {
-                    cpu.encoded_unique_bytes = cpu.encoded_unique_bytes.saturating_add(source.bytes);
-                    match source.kind {
-                        EncodedSourceKind::PackageAsset => {
-                            cpu.package_assets_bytes =
-                                cpu.package_assets_bytes.saturating_add(source.bytes);
-                        }
-                        EncodedSourceKind::FixtureFile => {
-                            cpu.fixture_files_bytes =
-                                cpu.fixture_files_bytes.saturating_add(source.bytes);
-                        }
-                        EncodedSourceKind::BlobEncoded => {
-                            cpu.blob_encoded_bytes =
-                                cpu.blob_encoded_bytes.saturating_add(source.bytes);
-                        }
-                        EncodedSourceKind::BlobRawRgba => {
-                            cpu.blob_raw_rgba_bytes =
-                                cpu.blob_raw_rgba_bytes.saturating_add(source.bytes);
-                        }
-                    }
+                    add_unique_encoded_source(&mut cpu, source);
+                } else {
+                    cpu.shared_dedup_savings_bytes = cpu
+                        .shared_dedup_savings_bytes
+                        .saturating_add(source.bytes);
                 }
             }
 
@@ -498,10 +496,8 @@ impl MemoryLedger {
             cpu.legacy_registered_bytes = cpu
                 .legacy_registered_bytes
                 .max(snap.images.legacy_registered_bytes);
-            cpu.decoded_images.saturating_add_assign(decoded);
-            cpu.in_flight_queued_decoded_bytes = cpu
-                .in_flight_queued_decoded_bytes
-                .saturating_add(snap.images.in_flight_queued_decoded_bytes);
+            cpu.decoded_images.soft_limit_bytes =
+                sum_optional(cpu.decoded_images.soft_limit_bytes, decoded.soft_limit_bytes);
             cpu.in_flight_estimated_decoded_bytes = cpu
                 .in_flight_estimated_decoded_bytes
                 .saturating_add(snap.images.in_flight_estimated_decoded_bytes);
@@ -526,13 +522,13 @@ impl MemoryLedger {
             let surface_name = if redacted {
                 LOCK_SURFACE_REDACTED_NAME.to_owned()
             } else {
-                input.surface_name
+                std::mem::take(&mut input.surface_name)
             };
 
             surface_ledgers.push(SurfaceMemoryLedger {
                 surface_name,
-                surface_id: input.surface_id,
-                document_id: input.document_id,
+                surface_id: std::mem::take(&mut input.surface_id),
+                document_id: std::mem::take(&mut input.document_id),
                 session_generation: input.session_generation,
                 redacted,
                 budget_epoch: snap.budget_epoch,
@@ -560,12 +556,122 @@ impl MemoryLedger {
             });
         }
 
-        cpu.shared_dedup_savings_bytes = cpu
-            .encoded_raw_surface_sum_bytes
-            .saturating_sub(cpu.encoded_unique_bytes);
+        // Union session-owned `image_blobs` once per unique session so live handles remain
+        // physically tracked even when zero surfaces are open, without inflating surface sums.
+        for source in &session_blobs {
+            let is_unique = source.identity.len == 0 || seen_encoded.insert(source.identity);
+            if is_unique {
+                add_unique_encoded_source(&mut cpu, source);
+            }
+        }
+
+        // Deduplicate process-global legacy `zgui-bytes:` registry allocations against
+        // `encoded_sources` and across unrestricted surfaces while keeping
+        // `cpu.legacy_registered_bytes` as logical attribution.
+        let mut seen_legacy: FxHashSet<BufferIdentity> = FxHashSet::default();
+        let mut legacy_physical_bytes = 0u64;
+        let mut unattributed_legacy_bytes = 0u64;
+        for input in &surfaces {
+            let images = &input.snapshot.images;
+            let mut attr_legacy = 0u64;
+            for &id in &images.legacy_registered_buffers {
+                if id.len == 0 {
+                    continue;
+                }
+                let bytes = id.len as u64;
+                attr_legacy = attr_legacy.saturating_add(bytes);
+                if seen_legacy.insert(id) && !seen_encoded.contains(&id) {
+                    legacy_physical_bytes = legacy_physical_bytes.saturating_add(bytes);
+                }
+            }
+            unattributed_legacy_bytes = unattributed_legacy_bytes
+                .max(images.legacy_registered_bytes.saturating_sub(attr_legacy));
+        }
+        legacy_physical_bytes = legacy_physical_bytes.saturating_add(unattributed_legacy_bytes);
+
+        // Finish each category across all surfaces before excluding it from the next category.
+        let mut unique_decoded: FxHashMap<BufferIdentity, bool> = FxHashMap::default();
+        for input in &surfaces {
+            let images = &input.snapshot.images;
+            let mut attr_pinned = 0u64;
+            let mut attr_evictable = 0u64;
+            for buf in &images.decoded_buffers {
+                if buf.identity.len == 0 {
+                    continue;
+                }
+                let bytes = buf.identity.len as u64;
+                let attributed = if buf.pinned {
+                    &mut attr_pinned
+                } else {
+                    &mut attr_evictable
+                };
+                *attributed = attributed.saturating_add(bytes);
+                if !seen_encoded.contains(&buf.identity) && !seen_legacy.contains(&buf.identity) {
+                    match unique_decoded.entry(buf.identity) {
+                        Entry::Vacant(e) => {
+                            e.insert(buf.pinned);
+                            continue;
+                        }
+                        Entry::Occupied(mut e) => *e.get_mut() |= buf.pinned,
+                    }
+                }
+                cpu.decoded_alias_dedup_savings_bytes =
+                    cpu.decoded_alias_dedup_savings_bytes.saturating_add(bytes);
+            }
+
+            // Synthetic snapshots can report logical totals without buffer identities.
+            let decoded = &images.decoded;
+            cpu.decoded_images.saturating_add_assign(BytesPartitionLedger {
+                resident_bytes: decoded
+                    .resident_bytes
+                    .saturating_sub(attr_pinned.saturating_add(attr_evictable)),
+                pinned_bytes: decoded.pinned_bytes.saturating_sub(attr_pinned),
+                evictable_bytes: decoded.evictable_bytes.saturating_sub(attr_evictable),
+                soft_limit_bytes: None,
+            });
+        }
+        for (id, pinned) in &unique_decoded {
+            let bytes = id.len as u64;
+            cpu.decoded_images.resident_bytes =
+                cpu.decoded_images.resident_bytes.saturating_add(bytes);
+            let partition = if *pinned {
+                &mut cpu.decoded_images.pinned_bytes
+            } else {
+                &mut cpu.decoded_images.evictable_bytes
+            };
+            *partition = partition.saturating_add(bytes);
+        }
+
+        let mut seen_queued = FxHashSet::default();
+        for input in &surfaces {
+            let images = &input.snapshot.images;
+            let mut attr_queued = 0u64;
+            for id in &images.in_flight_queued_buffers {
+                if id.len == 0 {
+                    continue;
+                }
+                let bytes = id.len as u64;
+                attr_queued = attr_queued.saturating_add(bytes);
+                if seen_encoded.contains(id)
+                    || seen_legacy.contains(id)
+                    || unique_decoded.contains_key(id)
+                    || !seen_queued.insert(*id)
+                {
+                    cpu.decoded_alias_dedup_savings_bytes =
+                        cpu.decoded_alias_dedup_savings_bytes.saturating_add(bytes);
+                } else {
+                    cpu.in_flight_queued_decoded_bytes =
+                        cpu.in_flight_queued_decoded_bytes.saturating_add(bytes);
+                }
+            }
+            cpu.in_flight_queued_decoded_bytes = cpu
+                .in_flight_queued_decoded_bytes
+                .saturating_add(images.in_flight_queued_decoded_bytes.saturating_sub(attr_queued));
+        }
+
         cpu.total_tracked_bytes = cpu
             .encoded_unique_bytes
-            .saturating_add(cpu.legacy_registered_bytes)
+            .saturating_add(legacy_physical_bytes)
             .saturating_add(cpu.decoded_images.resident_bytes)
             .saturating_add(cpu.in_flight_queued_decoded_bytes)
             .saturating_add(cpu.paint_chunks.resident_bytes)
@@ -604,6 +710,25 @@ fn sample_session_input(session: &Session) -> SessionSnapshotInput {
         js,
         frame_streams_cpu_bytes: session.frame_streams().cpu_bytes(),
         image_handle_pools: session.work.image_pool_snapshot(),
+        image_blobs: session.image_blobs().memory_sources(),
+    }
+}
+
+fn add_unique_encoded_source(cpu: &mut CpuMemoryLedger, source: &EncodedSourceSnapshot) {
+    cpu.encoded_unique_bytes = cpu.encoded_unique_bytes.saturating_add(source.bytes);
+    match source.kind {
+        EncodedSourceKind::PackageAsset => {
+            cpu.package_assets_bytes = cpu.package_assets_bytes.saturating_add(source.bytes);
+        }
+        EncodedSourceKind::FixtureFile => {
+            cpu.fixture_files_bytes = cpu.fixture_files_bytes.saturating_add(source.bytes);
+        }
+        EncodedSourceKind::BlobEncoded => {
+            cpu.blob_encoded_bytes = cpu.blob_encoded_bytes.saturating_add(source.bytes);
+        }
+        EncodedSourceKind::BlobRawRgba => {
+            cpu.blob_raw_rgba_bytes = cpu.blob_raw_rgba_bytes.saturating_add(source.bytes);
+        }
     }
 }
 
@@ -638,7 +763,7 @@ fn add_image_pools(acc: &mut ImagePoolLedgerSnapshot, other: ImagePoolLedgerSnap
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use zgui::runtime::budget::{EncodedSourceSnapshot, ImageMemorySnapshot};
+    use zgui::runtime::budget::{DecodedBufferSnapshot, EncodedSourceSnapshot, ImageMemorySnapshot};
 
     fn make_window_snapshot(
         encoded_sources: Vec<EncodedSourceSnapshot>,
@@ -718,6 +843,211 @@ mod tests {
                 embed_producer_owned_bytes: producer_dmabuf,
                 total_device_bytes: gpu_fixed + 4_000 + 1_000 + gpu_atlases + 500 + 600,
             },
+        }
+    }
+
+    const RAW_BYTES: usize = 128 * 128 * 4;
+
+    fn image_source(kind: EncodedSourceKind, bytes: &[u8]) -> EncodedSourceSnapshot {
+        EncodedSourceSnapshot {
+            kind,
+            identity: BufferIdentity::of_slice(bytes),
+            bytes: bytes.len() as u64,
+            referenced_by_surface: true,
+        }
+    }
+
+    fn image_surface(
+        name: &str,
+        source: Option<EncodedSourceSnapshot>,
+        ready: &[(&[u8], bool)],
+        queued: &[&[u8]],
+    ) -> SurfaceSnapshotInput {
+        let mut images = ImageMemorySnapshot {
+            encoded_sources: source.into_iter().collect(),
+            ..ImageMemorySnapshot::default()
+        };
+        for &(bytes, pinned) in ready {
+            let identity = BufferIdentity::of_slice(bytes);
+            images
+                .decoded_buffers
+                .push(DecodedBufferSnapshot { identity, pinned });
+            images.decoded.resident_bytes += bytes.len() as u64;
+            if pinned {
+                images.decoded.pinned_bytes += bytes.len() as u64;
+            } else {
+                images.decoded.evictable_bytes += bytes.len() as u64;
+            }
+        }
+        for &bytes in queued {
+            images.in_flight_queued_buffers.push(BufferIdentity::of_slice(bytes));
+            images.in_flight_queued_decoded_bytes += bytes.len() as u64;
+        }
+        SurfaceSnapshotInput {
+            surface_name: name.into(),
+            surface_id: name.into(),
+            document_id: name.into(),
+            session_generation: Some(1),
+            is_lock_surface: false,
+            snapshot: WindowMemorySnapshot {
+                images,
+                ..WindowMemorySnapshot::default()
+            },
+        }
+    }
+
+    #[test]
+    fn premultiplied_blob_ready_in_two_windows_is_one_allocation() {
+        let pixels = Arc::new(vec![0x80; RAW_BYTES]);
+        let raw = image_source(EncodedSourceKind::BlobRawRgba, &pixels);
+        let ledger = MemoryLedger::from_snapshots(
+            None,
+            vec![],
+            vec![
+                image_surface("a", Some(raw), &[(&pixels, true)], &[]),
+                image_surface("b", Some(raw), &[(&pixels, true)], &[]),
+            ],
+            false,
+        );
+        assert_eq!(ledger.cpu.encoded_unique_bytes, 65_536);
+        assert_eq!(ledger.cpu.blob_raw_rgba_bytes, 65_536);
+        assert_eq!(ledger.cpu.shared_dedup_savings_bytes, 65_536);
+        assert_eq!(ledger.cpu.decoded_images.resident_bytes, 0);
+        assert_eq!(ledger.cpu.decoded_alias_dedup_savings_bytes, 131_072);
+        assert_eq!(ledger.cpu.total_tracked_bytes, 65_536);
+        for surface in &ledger.surfaces {
+            assert_eq!(surface.cpu.encoded_visible_bytes, 65_536);
+            assert_eq!(surface.cpu.decoded_images.resident_bytes, 65_536);
+        }
+    }
+
+    #[test]
+    fn identical_raw_bytes_in_distinct_allocations_are_not_deduplicated() {
+        let a = Arc::new(vec![0x80; RAW_BYTES]);
+        let b = Arc::new(vec![0x80; RAW_BYTES]);
+        let a = image_surface("a", Some(image_source(EncodedSourceKind::BlobRawRgba, &a)), &[], &[]);
+        let b = image_surface("b", Some(image_source(EncodedSourceKind::BlobRawRgba, &b)), &[], &[]);
+        let ledger = MemoryLedger::from_snapshots(None, vec![], vec![a, b], false);
+        assert_eq!(ledger.cpu.encoded_unique_bytes, 131_072);
+        assert_eq!(ledger.cpu.shared_dedup_savings_bytes, 0);
+        assert_eq!(ledger.cpu.total_tracked_bytes, 131_072);
+    }
+
+    #[test]
+    fn straight_alpha_blob_and_both_converted_buffers_are_counted() {
+        let pixels = Arc::new([255, 0, 0, 128].repeat(RAW_BYTES / 4));
+        let converted_a = Arc::new([128, 0, 0, 128].repeat(RAW_BYTES / 4));
+        let converted_b = Arc::new([128, 0, 0, 128].repeat(RAW_BYTES / 4));
+        let raw = image_source(EncodedSourceKind::BlobRawRgba, &pixels);
+        let ledger = MemoryLedger::from_snapshots(
+            None,
+            vec![],
+            vec![
+                image_surface("a", Some(raw), &[(&converted_a, true)], &[]),
+                image_surface("b", Some(raw), &[(&converted_b, false)], &[]),
+            ],
+            false,
+        );
+        assert_eq!(ledger.cpu.encoded_unique_bytes, 65_536);
+        assert_eq!(ledger.cpu.decoded_images.resident_bytes, 131_072);
+        assert_eq!(ledger.cpu.decoded_images.pinned_bytes, 65_536);
+        assert_eq!(ledger.cpu.decoded_images.evictable_bytes, 65_536);
+        assert_eq!(ledger.cpu.decoded_alias_dedup_savings_bytes, 0);
+        assert_eq!(ledger.cpu.total_tracked_bytes, 196_608);
+    }
+
+    #[test]
+    fn premultiplied_blob_aliases_level_zero_but_not_its_mip_buffers() {
+        let base = [0x80; 1024 * 4];
+        let mip1 = [0x80; 512 * 4];
+        let mip2 = [0x80; 256 * 4];
+        let raw = image_source(EncodedSourceKind::BlobRawRgba, &base);
+        let surface = image_surface(
+            "a",
+            Some(raw),
+            &[(&base, true), (&mip1, true), (&mip2, true)],
+            &[],
+        );
+        let ledger = MemoryLedger::from_snapshots(None, vec![], vec![surface], false);
+        assert_eq!(ledger.cpu.decoded_images.resident_bytes, 3_072);
+        assert_eq!(ledger.cpu.decoded_images.pinned_bytes, 3_072);
+        assert_eq!(ledger.cpu.decoded_alias_dedup_savings_bytes, 4_096);
+        assert_eq!(ledger.cpu.total_tracked_bytes, 7_168);
+        assert_eq!(ledger.surfaces[0].cpu.decoded_images.resident_bytes, 7_168);
+    }
+
+    #[test]
+    fn released_blob_ready_in_two_windows_is_pinned_if_either_window_pins_it() {
+        let pixels = Arc::new(vec![0x80; RAW_BYTES]);
+        let aggregate = |reverse| {
+            let mut surfaces = vec![
+                image_surface("pinned", None, &[(&pixels, true)], &[]),
+                image_surface("evictable", None, &[(&pixels, false)], &[]),
+            ];
+            if reverse {
+                surfaces.reverse();
+            }
+            MemoryLedger::from_snapshots(None, vec![], surfaces, false).cpu
+        };
+        let cpu = aggregate(false);
+        assert_eq!(aggregate(true), cpu);
+        assert_eq!(cpu.encoded_unique_bytes, 0);
+        assert_eq!(cpu.decoded_images.resident_bytes, 65_536);
+        assert_eq!(cpu.decoded_images.pinned_bytes, 65_536);
+        assert_eq!(cpu.decoded_images.evictable_bytes, 0);
+        assert_eq!(cpu.decoded_alias_dedup_savings_bytes, 65_536);
+        assert_eq!(cpu.total_tracked_bytes, 65_536);
+    }
+
+    #[test]
+    fn tile_loss_queued_buffers_count_only_when_not_encoded_or_ready() {
+        let raw_pixels = [0x80; 4096];
+        let ready = [0x80; 2048];
+        let queued_mip = [0x80; 1024];
+        let other_queued_mip = [0x80; 1024];
+        let raw = image_source(EncodedSourceKind::BlobRawRgba, &raw_pixels);
+        let queue = [&raw_pixels[..], &ready, &queued_mip];
+        let ledger = MemoryLedger::from_snapshots(
+            None,
+            vec![],
+            vec![
+                image_surface("tile-loss", None, &[], &queue),
+                image_surface("other-tile-loss", None, &[], &[&queued_mip, &other_queued_mip]),
+                image_surface("retained", Some(raw), &[(&ready, false)], &[]),
+            ],
+            false,
+        );
+        assert_eq!(ledger.cpu.in_flight_queued_decoded_bytes, 2_048);
+        assert_eq!(ledger.cpu.decoded_images.evictable_bytes, 2_048);
+        assert_eq!(ledger.cpu.decoded_alias_dedup_savings_bytes, 7_168);
+        assert_eq!(ledger.cpu.total_tracked_bytes, 8_192);
+        assert_eq!(ledger.surfaces[0].cpu.in_flight_queued_decoded_bytes, 7_168);
+        assert_eq!(ledger.surfaces[1].cpu.in_flight_queued_decoded_bytes, 2_048);
+    }
+
+    #[test]
+    fn encoded_png_sharing_does_not_include_decoded_buffers_or_expose_identities() {
+        let png = include_bytes!("../../../tests/preview/fixtures/red.png");
+        let source = image_source(EncodedSourceKind::BlobEncoded, png);
+        let ready = [0xff; 256];
+        let queued = [0xff; 256];
+        let normal = image_surface("bar", Some(source), &[(&ready, true)], &[]);
+        let mut lock = image_surface("secret-lock", Some(source), &[], &[&queued]);
+        lock.is_lock_surface = true;
+        let ledger = MemoryLedger::from_snapshots(None, vec![], vec![normal, lock], false);
+        assert_eq!(ledger.cpu.encoded_unique_bytes, png.len() as u64);
+        assert_eq!(ledger.cpu.shared_dedup_savings_bytes, png.len() as u64);
+        assert_eq!(ledger.cpu.decoded_alias_dedup_savings_bytes, 0);
+        assert_eq!(ledger.cpu.total_tracked_bytes, png.len() as u64 + 512);
+        let json = serde_json::to_value(ledger).expect("serializable ledger");
+        assert_eq!(json["cpu"]["decodedAliasDedupSavingsBytes"], 0);
+        assert_eq!(json["surfaces"][0]["surfaceName"], "bar");
+        assert_eq!(json["surfaces"][1]["surfaceName"], LOCK_SURFACE_REDACTED_NAME);
+        assert_eq!(json["surfaces"][1]["redacted"], true);
+        let json = json.to_string();
+        assert!(!json.contains("\"ptr\""));
+        for bytes in [&png[..], &ready, &queued] {
+            assert!(!json.contains(&BufferIdentity::of_slice(bytes).ptr.to_string()));
         }
     }
 
@@ -808,6 +1138,7 @@ Private_Dirty:     28000 kB
                         direct_live_bytes: 4_096,
                         ..ImagePoolLedgerSnapshot::default()
                     },
+                    image_blobs: vec![blob1_entry],
                 },
                 SessionSnapshotInput {
                     js: SessionJsMemoryLedger {
@@ -825,6 +1156,7 @@ Private_Dirty:     28000 kB
                         direct_live_bytes: 4_096,
                         ..ImagePoolLedgerSnapshot::default()
                     },
+                    image_blobs: vec![blob2_entry],
                 },
             ],
             vec![
@@ -1007,6 +1339,104 @@ Private_Dirty:     28000 kB
         );
         assert_eq!(ledger.cpu.legacy_registered_bytes, 12_345);
         assert_eq!(ledger.cpu.total_tracked_bytes, 12_345);
+    }
+
+    #[test]
+    fn unrestricted_window_dedups_legacy_registry_against_raw_rgba_blob_and_decoded() {
+        let shared = Arc::new(vec![0x80; RAW_BYTES]);
+        let standalone = Arc::new(vec![0x11; 1_000]);
+        let shared_id = BufferIdentity::of_slice(&shared);
+        let standalone_id = BufferIdentity::of_slice(&standalone);
+        let raw = image_source(EncodedSourceKind::BlobRawRgba, &shared);
+
+        // Both ImageBytes and BlobRawRgba share `shared`, plus an unrelated `standalone` entry.
+        let mut s1 = image_surface("unrestricted", Some(raw), &[(&shared, true)], &[]);
+        s1.snapshot.images.legacy_registered_bytes = (RAW_BYTES + 1_000) as u64;
+        s1.snapshot.images.legacy_registered_buffers = vec![shared_id, standalone_id];
+
+        let ledger = MemoryLedger::from_snapshots(None, vec![], vec![s1], false);
+        assert_eq!(ledger.cpu.blob_raw_rgba_bytes, 65_536);
+        assert_eq!(ledger.cpu.encoded_unique_bytes, 65_536);
+        assert_eq!(ledger.cpu.legacy_registered_bytes, 66_536);
+        assert_eq!(ledger.cpu.decoded_images.resident_bytes, 0);
+        assert_eq!(ledger.cpu.decoded_alias_dedup_savings_bytes, 65_536);
+        // Physical union is 65,536 (shared) + 1,000 (standalone) = 66,536, never double-counted.
+        assert_eq!(ledger.cpu.total_tracked_bytes, 66_536);
+
+        // After releasing the RawRgbaBlob while legacy ImageBytes + Ready stay alive, legacy owns
+        // the physical allocation and decoded still deduplicates against legacy.
+        let mut s2 = image_surface("unrestricted-after-release", None, &[(&shared, true)], &[]);
+        s2.snapshot.images.legacy_registered_bytes = (RAW_BYTES + 1_000) as u64;
+        s2.snapshot.images.legacy_registered_buffers = vec![shared_id, standalone_id];
+        let ledger2 = MemoryLedger::from_snapshots(None, vec![], vec![s2], false);
+        assert_eq!(ledger2.cpu.encoded_unique_bytes, 0);
+        assert_eq!(ledger2.cpu.legacy_registered_bytes, 66_536);
+        assert_eq!(ledger2.cpu.decoded_images.resident_bytes, 0);
+        assert_eq!(ledger2.cpu.decoded_alias_dedup_savings_bytes, 65_536);
+        assert_eq!(ledger2.cpu.total_tracked_bytes, 66_536);
+    }
+
+    #[test]
+    fn session_owned_blobs_stay_tracked_with_zero_one_and_two_windows_and_clear_on_release() {
+        let pixels = Arc::new(vec![0x80; RAW_BYTES]);
+        let raw = image_source(EncodedSourceKind::BlobRawRgba, &pixels);
+        let session = |blobs: Vec<EncodedSourceSnapshot>| SessionSnapshotInput {
+            js: SessionJsMemoryLedger {
+                generation: 1,
+                ..SessionJsMemoryLedger::default()
+            },
+            frame_streams_cpu_bytes: 0,
+            image_handle_pools: ImagePoolLedgerSnapshot::default(),
+            image_blobs: blobs,
+        };
+
+        // 0 windows: session-owned RawRgbaBlob is still physically tracked.
+        let zero = MemoryLedger::from_snapshots(None, vec![session(vec![raw])], vec![], false);
+        assert!(zero.surfaces.is_empty());
+        assert_eq!(zero.cpu.blob_raw_rgba_bytes, 65_536);
+        assert_eq!(zero.cpu.encoded_unique_bytes, 65_536);
+        assert_eq!(zero.cpu.encoded_raw_surface_sum_bytes, 0);
+        assert_eq!(zero.cpu.shared_dedup_savings_bytes, 0);
+        assert_eq!(zero.cpu.total_tracked_bytes, 65_536);
+
+        // 1 window: deduplicated against the session entry with 0 surface dedup savings.
+        let one = MemoryLedger::from_snapshots(
+            None,
+            vec![session(vec![raw])],
+            vec![image_surface("a", Some(raw), &[(&pixels, true)], &[])],
+            false,
+        );
+        assert_eq!(one.cpu.blob_raw_rgba_bytes, 65_536);
+        assert_eq!(one.cpu.encoded_unique_bytes, 65_536);
+        assert_eq!(one.cpu.encoded_raw_surface_sum_bytes, 65_536);
+        assert_eq!(one.cpu.shared_dedup_savings_bytes, 0);
+        assert_eq!(one.cpu.decoded_images.resident_bytes, 0);
+        assert_eq!(one.cpu.decoded_alias_dedup_savings_bytes, 65_536);
+        assert_eq!(one.cpu.total_tracked_bytes, 65_536);
+
+        // 2 windows: 1x physical allocation, 1x surface dedup savings (never inflated by session).
+        let two = MemoryLedger::from_snapshots(
+            None,
+            vec![session(vec![raw])],
+            vec![
+                image_surface("a", Some(raw), &[(&pixels, true)], &[]),
+                image_surface("b", Some(raw), &[(&pixels, true)], &[]),
+            ],
+            false,
+        );
+        assert_eq!(two.cpu.blob_raw_rgba_bytes, 65_536);
+        assert_eq!(two.cpu.encoded_unique_bytes, 65_536);
+        assert_eq!(two.cpu.encoded_raw_surface_sum_bytes, 131_072);
+        assert_eq!(two.cpu.shared_dedup_savings_bytes, 65_536);
+        assert_eq!(two.cpu.decoded_images.resident_bytes, 0);
+        assert_eq!(two.cpu.decoded_alias_dedup_savings_bytes, 131_072);
+        assert_eq!(two.cpu.total_tracked_bytes, 65_536);
+
+        // After release: 0 bytes tracked.
+        let released = MemoryLedger::from_snapshots(None, vec![session(vec![])], vec![], false);
+        assert_eq!(released.cpu.blob_raw_rgba_bytes, 0);
+        assert_eq!(released.cpu.encoded_unique_bytes, 0);
+        assert_eq!(released.cpu.total_tracked_bytes, 0);
     }
 
     #[test]

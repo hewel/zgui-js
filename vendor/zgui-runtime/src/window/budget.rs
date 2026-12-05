@@ -17,10 +17,11 @@ use crate::budget::caches::{
 use crate::budget::manager::{self, Budgeted, CacheRegistry};
 use crate::budget::report::{BudgetReport, CacheId};
 use crate::budget::{
-    AtlasLogicalSnapshot, BytesPartition, CacheLimits, EntriesPartition, GpuDeviceSnapshot,
-    SceneEpoch, WindowMemorySnapshot,
+    AtlasLogicalSnapshot, BufferIdentity, BytesPartition, CacheLimits, DecodedBufferSnapshot,
+    EntriesPartition, GpuDeviceSnapshot, ImageMemorySnapshot, SceneEpoch, WindowMemorySnapshot,
 };
 use crate::window::Window;
+use rustc_hash::FxHashSet;
 
 impl CacheRegistry for Window {
     fn for_each(&mut self, visit: &mut dyn FnMut(&mut dyn Budgeted)) {
@@ -280,6 +281,7 @@ impl Window {
         let limits = self.budgets.limits();
 
         let mut images = self.images.memory_snapshot();
+        include_content_cache_decoded(&mut images, &self.content);
         images.decoded.soft_limit_bytes = Some(limits.decoded_image_bytes);
 
         let chunk_cache = self.painter.cache();
@@ -382,4 +384,78 @@ impl Window {
             gpu,
         }
     }
+}
+
+/// Folds CPU texels still retained by `ContentCache` attachments (for example swap placeholders
+/// whose `ImageLoader` variant was retired or evicted, or direct `set_image` attachments) into
+/// `images.decoded` / `images.decoded_buffers` without double-counting shared `Arc<Vec<u8>>`s.
+fn include_content_cache_decoded(
+    images: &mut ImageMemorySnapshot,
+    content: &zgui_paint::content::ContentCache,
+) {
+    let mut loader_ids = FxHashSet::default();
+    for buf in &images.decoded_buffers {
+        if buf.identity.len > 0 {
+            loader_ids.insert(buf.identity);
+        }
+    }
+
+    let mut content_ids = FxHashSet::default();
+    content.for_each_image_texel_slice(|slice| {
+        let id = BufferIdentity::of_slice(slice);
+        if id.len == 0 || !content_ids.insert(id) {
+            return;
+        }
+        if !loader_ids.contains(&id) {
+            images.decoded_buffers.push(DecodedBufferSnapshot {
+                identity: id,
+                pinned: true,
+            });
+            let bytes = id.len as u64;
+            images.decoded.resident_bytes = images.decoded.resident_bytes.saturating_add(bytes);
+            images.decoded.pinned_bytes = images.decoded.pinned_bytes.saturating_add(bytes);
+        }
+    });
+
+    // If an orphaned loader variant is still retained as a live ContentCache attachment
+    // (such as a swap placeholder), promote it from evictable to pinned so accounting reflects
+    // that ImageLoader eviction cannot release those CPU bytes.
+    if !content_ids.is_empty() {
+        for buf in &mut images.decoded_buffers {
+            if !buf.pinned && content_ids.contains(&buf.identity) {
+                buf.pinned = true;
+                let bytes = buf.identity.len as u64;
+                images.decoded.evictable_bytes =
+                    images.decoded.evictable_bytes.saturating_sub(bytes);
+                images.decoded.pinned_bytes = images.decoded.pinned_bytes.saturating_add(bytes);
+            }
+        }
+    }
+
+    debug_assert_eq!(
+        images
+            .decoded_buffers
+            .iter()
+            .map(|b| b.identity.len as u64)
+            .sum::<u64>(),
+        images.decoded.resident_bytes,
+    );
+    debug_assert_eq!(
+        images
+            .decoded_buffers
+            .iter()
+            .filter(|b| b.pinned)
+            .map(|b| b.identity.len as u64)
+            .sum::<u64>(),
+        images.decoded.pinned_bytes,
+    );
+    debug_assert_eq!(
+        images
+            .decoded_buffers
+            .iter()
+            .filter(|b| !b.pinned)
+            .map(|b| b.identity.len as u64)
+            .sum::<u64>(),
+        images.decoded.evictable_bytes,
+    );
 }

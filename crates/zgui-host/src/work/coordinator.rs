@@ -830,7 +830,7 @@ impl Work {
         pool: ImagePool,
         width: u32,
         height: u32,
-        pixels: Arc<[u8]>,
+        pixels: Arc<Vec<u8>>,
         premultiplied: bool,
     ) -> JsResult<v8::Local<'s, v8::Object>> {
         let len = pixels.len();

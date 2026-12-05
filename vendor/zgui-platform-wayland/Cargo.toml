@@ -162,6 +162,7 @@ undocumented_unsafe_blocks = "warn"
 [patch."https://github.com/zortax/zgui"]
 zgui-testkit-scene = { path = "../zgui-testkit-scene" }
 zgui-dom = { path = "../zgui-dom" }
+zgui-image = { path = "../zgui-image" }
 zgui-platform = { path = "../zgui-platform" }
 zgui-platform-headless = { path = "../zgui-platform-headless" }
 zgui-view-dom = { path = "../zgui-view-dom" }

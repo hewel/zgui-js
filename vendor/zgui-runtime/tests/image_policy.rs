@@ -3,7 +3,10 @@ mod support;
 
 use std::{sync::Arc, time::{Duration, Instant}};
 use zgui_platform_headless::Harness;
-use zgui_runtime::{App, ImageBlobs, ImagePolicy, ImageState, Runtime};
+use zgui_runtime::{
+    App, ImageBlobs, ImagePolicy, ImageState, Runtime,
+    budget::{BufferIdentity, DecodedBufferSnapshot},
+};
 use zgui_view::{AttrName, BuildCx, DomHandle, IntoView, View};
 
 const RED: &[u8] = include_bytes!("fixtures/red2x2.png");
@@ -776,6 +779,12 @@ fn async_blob_swap_with_same_turn_release_retains_previous_image_without_blank_f
     app.settle(8);
     publish(&mut app);
 
+    let before_swap = app.app().windows()[0].memory_snapshot();
+    assert_eq!(before_swap.images.decoded.resident_bytes, 64);
+    assert_eq!(before_swap.images.decoded.pinned_bytes, 64);
+    assert_eq!(before_swap.images.decoded_buffers.len(), 1);
+    let tile_a_buffer = before_swap.images.decoded_buffers[0].identity;
+
     let tile_a = {
         let log = sprites.lock().unwrap();
         let last = log.last().expect("initial ready frame must draw");
@@ -789,6 +798,22 @@ fn async_blob_swap_with_same_turn_release_retains_previous_image_without_blank_f
     set_src(&mut app, Some(&second));
     assert!(blobs.release(&first));
     app.settle(8);
+
+    // Even though ImageLoader drained the released blob's Ready variant, ContentCache still holds
+    // and draws the <= 64 KiB swap placeholder texels; memory_snapshot must keep reporting them.
+    let during_swap = app.app().windows()[0].memory_snapshot();
+    assert_eq!(during_swap.images.ready_variants, 0);
+    assert_eq!(during_swap.images.decoded.resident_bytes, 64);
+    assert_eq!(during_swap.images.decoded.pinned_bytes, 64);
+    assert_eq!(during_swap.images.decoded.evictable_bytes, 0);
+    assert_eq!(
+        during_swap.images.decoded_buffers,
+        vec![DecodedBufferSnapshot {
+            identity: tile_a_buffer,
+            pinned: true,
+        }],
+        "retained ContentCache placeholder must remain inventoried while replacement decodes"
+    );
 
     // While the replacement is still probing/decoding, readiness must report Loading (never Ready),
     // yet every intermediate drawn frame must keep painting the previous tile with zero blank gap.
@@ -824,6 +849,15 @@ fn async_blob_swap_with_same_turn_release_retains_previous_image_without_blank_f
     assert!(active.uploaded, "{settled:?}");
     assert!(settled.failures.is_empty(), "{settled:?}");
 
+    let after_swap = app.app().windows()[0].memory_snapshot();
+    assert_eq!(after_swap.images.decoded.resident_bytes, 64);
+    assert_eq!(after_swap.images.decoded.pinned_bytes, 64);
+    assert_eq!(after_swap.images.decoded_buffers.len(), 1);
+    assert_ne!(
+        after_swap.images.decoded_buffers[0].identity, tile_a_buffer,
+        "after replacement publishes, the old placeholder buffer must be released"
+    );
+
     {
         let log = sprites.lock().unwrap();
         for (idx, frame_sprites) in log.iter().enumerate() {
@@ -837,6 +871,135 @@ fn async_blob_swap_with_same_turn_release_retains_previous_image_without_blank_f
         assert_ne!(tile_b, tile_a, "settled frame must advance to replacement tile");
     }
     app.shut_down();
+}
+
+#[test]
+fn raw_rgba_blob_swap_with_same_turn_release_tracks_placeholder_residency() {
+    let blobs = ImageBlobs::new(111);
+    // 128x128 RGBA8 == 65,536 B == RETAIN_SMALL_BYTES so ContentCache keeps Content::Decoded.
+    let raw_pixels = Arc::new([128u8, 0, 0, 128].repeat(128 * 128));
+    let raw_id = BufferIdentity::of_slice(raw_pixels.as_slice());
+    let first = blobs
+        .register_raw_rgba(128, 128, Arc::clone(&raw_pixels), true)
+        .expect("register raw RGBA blob");
+    let (mut app, sprites) = recorded_window(
+        &first,
+        CSS,
+        ImagePolicy::package_only([]).with_blobs(blobs.clone()),
+    );
+    app.settle(8);
+    publish(&mut app);
+
+    let before_swap = app.app().windows()[0].memory_snapshot();
+    assert_eq!(before_swap.images.decoded.resident_bytes, 65_536);
+    assert_eq!(before_swap.images.decoded.pinned_bytes, 65_536);
+    assert_eq!(
+        before_swap.images.decoded_buffers,
+        vec![DecodedBufferSnapshot {
+            identity: raw_id,
+            pinned: true,
+        }]
+    );
+    assert!(
+        before_swap
+            .images
+            .encoded_sources
+            .iter()
+            .any(|s| s.identity == raw_id),
+        "live RawRgbaBlob appears in encoded_sources before release"
+    );
+    sprites.lock().unwrap().clear();
+
+    // Swap src to an async PNG and release the RawRgbaBlob handle in the same turn.
+    let second = blobs.register(solid_png(4, 4, [0, 0, 255, 255])).unwrap();
+    set_src(&mut app, Some(&second));
+    assert!(blobs.release(&first));
+    app.settle(8);
+
+    // ContentCache is now the sole CPU owner of `raw_pixels` until `second` publishes.
+    let during_swap = app.app().windows()[0].memory_snapshot();
+    assert_eq!(during_swap.images.ready_variants, 0);
+    assert!(
+        during_swap
+            .images
+            .encoded_sources
+            .iter()
+            .all(|s| s.identity != raw_id),
+        "released RawRgbaBlob left ImageBlobs"
+    );
+    assert_eq!(during_swap.images.decoded.resident_bytes, 65_536);
+    assert_eq!(during_swap.images.decoded.pinned_bytes, 65_536);
+    assert_eq!(during_swap.images.decoded.evictable_bytes, 0);
+    assert_eq!(
+        during_swap.images.decoded_buffers,
+        vec![DecodedBufferSnapshot {
+            identity: raw_id,
+            pinned: true,
+        }],
+        "retained ContentCache placeholder must remain tracked in decoded_buffers"
+    );
+
+    // Publish the async replacement; ContentCache drops its Arc to `raw_pixels`.
+    publish(&mut app);
+    let after_swap = app.app().windows()[0].memory_snapshot();
+    assert_eq!(after_swap.images.decoded.resident_bytes, 64);
+    assert_eq!(after_swap.images.decoded.pinned_bytes, 64);
+    assert!(
+        after_swap
+            .images
+            .decoded_buffers
+            .iter()
+            .all(|b| b.identity != raw_id),
+        "released RawRgbaBlob placeholder must disappear after replacement attaches"
+    );
+    assert_eq!(
+        Arc::strong_count(&raw_pixels),
+        1,
+        "window must not retain any Arc clone of the replaced RawRgbaBlob"
+    );
+    app.shut_down();
+}
+
+#[test]
+fn unrestricted_window_reports_matching_legacy_and_raw_rgba_buffer_identities() {
+    let legacy = zgui_image::ImageBytes::new(vec![0x80; 4 * 4 * 4]);
+    let shared = zgui_image::bytes_for_url(&legacy.url()).expect("legacy bytes present");
+    let shared_id = BufferIdentity::of_slice(shared.as_slice());
+
+    let blobs = ImageBlobs::new(112);
+    let raw_src = blobs
+        .register_raw_rgba(4, 4, Arc::clone(&shared), true)
+        .expect("register raw RGBA blob sharing ImageBytes buffer");
+
+    // Unrestricted embedder policy (`assets: None`) sees both `zgui-bytes:` and `ImageBlobs`.
+    let (mut app, _) = recorded_window(&raw_src, CSS, ImagePolicy::default().with_blobs(blobs));
+    app.settle(8);
+    publish(&mut app);
+
+    let snap = app.app().windows()[0].memory_snapshot();
+    assert!(snap.images.legacy_registered_bytes >= 64);
+    assert!(
+        snap.images.legacy_registered_buffers.contains(&shared_id),
+        "unrestricted window must expose legacy buffer identity for physical deduplication"
+    );
+    assert!(
+        snap.images
+            .encoded_sources
+            .iter()
+            .any(|s| s.identity == shared_id),
+        "RawRgbaBlob must share the exact BufferIdentity of the legacy ImageBytes buffer"
+    );
+    assert!(
+        snap.images
+            .decoded_buffers
+            .iter()
+            .any(|b| b.identity == shared_id && b.pinned),
+        "premultiplied RawRgbaBlob decoded buffer must alias the same BufferIdentity"
+    );
+
+    app.shut_down();
+    drop(shared);
+    drop(legacy);
 }
 
 #[test]

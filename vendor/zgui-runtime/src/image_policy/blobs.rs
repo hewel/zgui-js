@@ -28,7 +28,7 @@ pub struct RawRgbaBlob {
     /// Height in pixels.
     pub height: u32,
     /// Exactly four bytes per pixel, with no row padding.
-    pub pixels: Arc<[u8]>,
+    pub pixels: Arc<Vec<u8>>,
     /// Whether alpha has already been multiplied into the encoded RGB channels.
     pub premultiplied: bool,
 }
@@ -73,6 +73,10 @@ impl ImageBlobs {
 
     /// Registers immutable, tightly packed RGBA8 in top-row-first order.
     ///
+    /// Tightly sized `Arc<Vec<u8>>` buffers (`capacity == len`) are stored zero-copy. Buffers with
+    /// spare capacity are normalized to exact length at admission so retained handles and decoded
+    /// caches cannot hold uncounted heap capacity beyond `pixels.len()`.
+    ///
     /// # Errors
     /// Returns `InvalidInput` for invalid dimensions or byte count, or an error if handle
     /// identifiers are exhausted.
@@ -80,15 +84,33 @@ impl ImageBlobs {
         &self,
         width: u32,
         height: u32,
-        pixels: Arc<[u8]>,
+        pixels: Arc<Vec<u8>>,
         premultiplied: bool,
     ) -> io::Result<String> {
-        if Self::raw_rgba_len(width, height) != Some(pixels.len()) {
+        let Some(expected) = Self::raw_rgba_len(width, height) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "RGBA8 requires dimensions from 1 to 8192 and exactly four bytes per pixel",
+            ));
+        };
+        if pixels.len() != expected {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "RGBA8 requires dimensions from 1 to 8192 and exactly four bytes per pixel",
             ));
         }
+        let pixels = if pixels.capacity() == expected {
+            pixels
+        } else {
+            match Arc::try_unwrap(pixels) {
+                Ok(mut owned) => {
+                    owned.shrink_to_fit();
+                    Arc::new(owned)
+                }
+                Err(shared) => Arc::new(shared.as_slice().to_vec()),
+            }
+        };
+        debug_assert_eq!(pixels.capacity(), expected);
         self.register_entry(BlobEntry::RawRgba(RawRgbaBlob {
             width,
             height,
@@ -170,6 +192,29 @@ impl ImageBlobs {
         &self.0.prefix
     }
 
+    /// Returns read-only backing-buffer snapshots for every live handle owned by this table.
+    pub fn memory_sources(&self) -> Vec<crate::budget::EncodedSourceSnapshot> {
+        let mut sources = Vec::new();
+        self.for_each_memory_entry(|_, entry| {
+            let (kind, bytes): (crate::budget::EncodedSourceKind, &[u8]) = match entry {
+                BlobEntry::Encoded(bytes) => {
+                    (crate::budget::EncodedSourceKind::BlobEncoded, bytes.as_ref())
+                }
+                BlobEntry::RawRgba(raw) => (
+                    crate::budget::EncodedSourceKind::BlobRawRgba,
+                    raw.pixels.as_slice(),
+                ),
+            };
+            sources.push(crate::budget::EncodedSourceSnapshot {
+                kind,
+                identity: crate::budget::BufferIdentity::of_slice(bytes),
+                bytes: bytes.len() as u64,
+                referenced_by_surface: false,
+            });
+        });
+        sources
+    }
+
     pub(crate) fn for_each_memory_entry(&self, mut visit: impl FnMut(u64, &BlobEntry)) {
         let guard = self.assets();
         for (&id, entry) in guard.iter() {
@@ -215,7 +260,7 @@ mod tests {
             (1, 1, 5),
         ] {
             let error = blobs
-                .register_raw_rgba(width, height, vec![0; len].into(), false)
+                .register_raw_rgba(width, height, Arc::new(vec![0; len]), false)
                 .expect_err("invalid RGBA8 must not register");
             assert_eq!(
                 error.kind(),
@@ -226,8 +271,52 @@ mod tests {
         assert!(blobs.is_empty());
         assert!(
             blobs
-                .register_raw_rgba(8192, 1, vec![0; 8192 * 4].into(), false)
+                .register_raw_rgba(8192, 1, Arc::new(vec![0; 8192 * 4]), false)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn raw_rgba_normalizes_oversized_capacity_and_preserves_exact_zero_copy() {
+        let blobs = ImageBlobs::new(2);
+
+        // Exact-capacity Arc<Vec<u8>> stays zero-copy (pointer identity preserved).
+        let exact = Arc::new(vec![128, 0, 0, 128]);
+        let exact_src = blobs
+            .register_raw_rgba(1, 1, Arc::clone(&exact), true)
+            .expect("exact-capacity blob registers");
+        let Some(BlobEntry::RawRgba(stored_exact)) = blobs.lookup_entry(&exact_src) else {
+            panic!("expected RawRgba entry");
+        };
+        assert!(Arc::ptr_eq(&exact, &stored_exact.pixels));
+        assert_eq!(stored_exact.pixels.capacity(), 4);
+
+        // Unshared oversized-capacity Vec is shrunk to exact length at admission.
+        let mut oversized_unshared = Vec::with_capacity(8 * 1024 * 1024);
+        oversized_unshared.extend_from_slice(&[10, 20, 30, 255]);
+        assert!(oversized_unshared.capacity() >= 8 * 1024 * 1024);
+        let unshared_src = blobs
+            .register_raw_rgba(1, 1, Arc::new(oversized_unshared), true)
+            .expect("unshared oversized-capacity blob registers");
+        let Some(BlobEntry::RawRgba(stored_unshared)) = blobs.lookup_entry(&unshared_src) else {
+            panic!("expected RawRgba entry");
+        };
+        assert_eq!(stored_unshared.pixels.as_slice(), &[10, 20, 30, 255]);
+        assert_eq!(stored_unshared.pixels.capacity(), 4);
+
+        // Shared oversized-capacity Arc<Vec<u8>> is copied into a tightly sized allocation so
+        // ImageBlobs never retains the caller's 8 MiB backing capacity.
+        let mut oversized_shared_vec = Vec::with_capacity(8 * 1024 * 1024);
+        oversized_shared_vec.extend_from_slice(&[40, 50, 60, 255]);
+        let oversized_shared = Arc::new(oversized_shared_vec);
+        let shared_src = blobs
+            .register_raw_rgba(1, 1, Arc::clone(&oversized_shared), true)
+            .expect("shared oversized-capacity blob registers");
+        let Some(BlobEntry::RawRgba(stored_shared)) = blobs.lookup_entry(&shared_src) else {
+            panic!("expected RawRgba entry");
+        };
+        assert!(!Arc::ptr_eq(&oversized_shared, &stored_shared.pixels));
+        assert_eq!(stored_shared.pixels.as_slice(), &[40, 50, 60, 255]);
+        assert_eq!(stored_shared.pixels.capacity(), 4);
     }
 }

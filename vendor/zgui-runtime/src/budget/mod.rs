@@ -49,8 +49,9 @@ pub use crate::budget::limits::CacheLimits;
 pub use crate::budget::manager::{Budgeted, Budgets, CacheRegistry, Tracked, eviction_order};
 pub use crate::budget::report::{BudgetReport, CacheId, CacheLine, CacheReport, CacheUnit};
 pub use crate::budget::snapshot::{
-    AtlasLogicalSnapshot, BufferIdentity, BytesPartition, EncodedSourceKind, EncodedSourceSnapshot,
-    EntriesPartition, GpuDeviceSnapshot, ImageMemorySnapshot, WindowMemorySnapshot,
+    AtlasLogicalSnapshot, BufferIdentity, BytesPartition, DecodedBufferSnapshot,
+    EncodedSourceKind, EncodedSourceSnapshot, EntriesPartition, GpuDeviceSnapshot,
+    ImageMemorySnapshot, WindowMemorySnapshot,
 };
 
 #[cfg(test)]

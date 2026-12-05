@@ -282,6 +282,21 @@ impl ContentCache {
         self.images.values().map(Content::held_bytes).sum()
     }
 
+    /// Visits every decoded CPU texel and mip slice currently held by replaced-node attachments.
+    ///
+    /// Shared attachments may visit the same backing slice once per attached node; callers
+    /// deduplicate by slice address and length.
+    pub fn for_each_image_texel_slice(&self, mut visit: impl FnMut(&[u8])) {
+        for content in self.images.values() {
+            if let Content::Decoded { texels, mips, .. } = content {
+                visit(texels.as_slice());
+                for level in mips {
+                    visit(level.texels.as_slice());
+                }
+            }
+        }
+    }
+
     /// How many glyph keys have a remembered rasterisation.
     ///
     /// More than the atlas holds tiles for, and legitimately so: a glyph that rasterised to no

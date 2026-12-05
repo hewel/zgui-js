@@ -1,6 +1,6 @@
 # Vendored `zgui` patches
 
-All twenty vendored crates under `vendor/` come from `zortax/zgui` revision `b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6`, keeping their original Apache-2.0 `LICENSE` and `NOTICE` files (plus file-scoped MPL-2.0 in `vendor/zgui-style/src/driver/recalc.rs` and GPL-3.0-or-later in `vendor/zgui-platform-wayland/src/driver/niri-blur-shape-v1.xml`). Each crate keeps a standalone manifest excluded from the root Cargo workspace and selected via `[patch."https://github.com/zortax/zgui"]` in `Cargo.toml`.
+All twenty-two vendored crates under `vendor/` come from `zortax/zgui` revision `b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6`, keeping their original Apache-2.0 `LICENSE` and `NOTICE` files (plus file-scoped MPL-2.0 in `vendor/zgui-style/src/driver/recalc.rs` and GPL-3.0-or-later in `vendor/zgui-platform-wayland/src/driver/niri-blur-shape-v1.xml`). Each crate keeps a standalone manifest excluded from the root Cargo workspace and selected via `[patch."https://github.com/zortax/zgui"]` in `Cargo.toml`.
 
 See [`docs/specs/architecture.md`](../docs/specs/architecture.md) for the crate ownership table. Run all registered vendored suites with `bun run test:vendor` or scope to one crate with `bun run test:vendor <crate>`. Remove a local patch only when an upgraded upstream revision implements its contract and passes its regression gate.
 
@@ -138,4 +138,16 @@ Regression gates:
 bun run test:vendor zgui-atlas zgui-dom zgui-paint zgui-view zgui-view-dom zgui-platform-headless zgui-runtime
 cargo test -q --manifest-path vendor/zgui-runtime/Cargo.toml --test evict_budget --test evict_replay --offline
 cargo check --workspace --tests --offline
+```
+
+## Zero-copy premultiplied `RawRgbaBlob` ownership and decoded buffer identities
+
+- **Zero-copy premultiplied `RawRgbaBlob` (`Arc<Vec<u8>>`).** Premultiplied `RawRgbaBlob` images previously stored `Arc<[u8]>` and had to copy pixels into a fresh `Vec<u8>` inside `decode_raw_rgba` because `zgui_image::Decoded.texels` and the paint cache require `Arc<Vec<u8>>`. `zgui-runtime` changes `RawRgbaBlob.pixels` and `ImageBlobs::register_raw_rgba` to take `Arc<Vec<u8>>` (keeping `BlobEntry::Encoded(Arc<[u8]>)`, `ImageBlobs::register`, and `ImageBlobs::lookup` unchanged), moving tightly-sized `blob.pixels` (`capacity == len`) directly into `Decoded.texels` when `premultiplied == true` with zero allocation and zero copy while normalizing oversized-capacity `Vec` allocations at admission so retained handles cannot hold uncounted spare heap capacity. `ImageBlobs::memory_sources` exposes read-only backing-buffer snapshots so session-owned handles remain accounted even with zero open windows.
+- **Physical decoded, placeholder, and legacy buffer identities on `ImageMemorySnapshot`.** `zgui-paint` exposes `ContentCache::for_each_image_texel_slice` and `zgui-image` exposes `for_each_registered_slice`. `zgui-runtime` adds `DecodedBufferSnapshot { identity, pinned }` and exposes `ImageMemorySnapshot::{decoded_buffers, in_flight_queued_buffers, legacy_registered_buffers}` keyed by `BufferIdentity::of_slice(...)` across `VariantState::Ready` variants (including mipchains), retained `ContentCache` attachments (including swap placeholders whose `ImageLoader` variant retired or evicted), `Tasks::ready`, strict-mode `Batch::arrived`, and unrestricted `zgui-bytes:` registrations, so downstream memory ledgers deduplicate physical RAM across all CPU owners without double-counting or dropping live placeholders.
+
+Regression gates:
+
+```sh
+bun run test:vendor zgui-image zgui-paint zgui-runtime zgui zgui-platform-wayland
+cargo test -q --manifest-path vendor/zgui-runtime/Cargo.toml --test image_policy --test images_end_to_end --test scroll_arrival --offline
 ```

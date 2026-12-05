@@ -11,8 +11,8 @@ pub(super) use js_runtime::v8_helpers::{read_uint8_array, set_method, set_prop};
 use js_runtime::{
     JsResult, PendingException, new_closure, register_teardown_hook, v8,
     v8_helpers::{
-        alloc_string, get_prop, read_bounded_utf8, read_uint8_array_arc, throw_range_error,
-        throw_reference_error, throw_type_error,
+        alloc_string, get_prop, read_bounded_utf8, read_uint8_array_arc, read_uint8_array_arc_vec,
+        throw_range_error, throw_reference_error, throw_type_error,
     },
 };
 use std::{
@@ -798,7 +798,14 @@ impl Work {
                     "registerImageBytes requires exactly one Uint8Array",
                 ));
             }
-            let bytes = work.direct_image_bytes(s, args.get(0), None)?;
+            let view = work.direct_image_view(s, args.get(0), None)?;
+            let bytes = read_uint8_array_arc(
+                s,
+                view,
+                MAX_DIRECT_IMAGE_BYTES as usize,
+                "image bytes",
+                |_, _| Ok(()),
+            )?;
             Ok(work
                 .lease_encoded_image(s, ImagePool::Direct, bytes)?
                 .into())
@@ -820,7 +827,14 @@ impl Work {
             })?;
             // Options can run JS getters. Read them before inspecting the view or its budget.
             let premultiplied = raw_image_premultiplied(s, args.get(3))?;
-            let pixels = work.direct_image_bytes(s, args.get(0), Some(len))?;
+            let view = work.direct_image_view(s, args.get(0), Some(len))?;
+            let pixels = read_uint8_array_arc_vec(
+                s,
+                view,
+                MAX_DIRECT_IMAGE_BYTES as usize,
+                "image bytes",
+                |_, _| Ok(()),
+            )?;
             Ok(work
                 .lease_raw_rgba_image(s, ImagePool::Direct, width, height, pixels, premultiplied)?
                 .into())
@@ -1139,12 +1153,12 @@ impl Work {
         Ok(object)
     }
 
-    fn direct_image_bytes(
+    fn direct_image_view<'s>(
         &self,
         s: &mut v8::PinScope<'_, '_>,
-        value: v8::Local<'_, v8::Value>,
+        value: v8::Local<'s, v8::Value>,
         expected_len: Option<usize>,
-    ) -> JsResult<Arc<[u8]>> {
+    ) -> JsResult<v8::Local<'s, v8::Uint8Array>> {
         let view = v8::Local::<v8::Uint8Array>::try_from(value)
             .map_err(|_| throw_type_error(s, "image bytes must be a Uint8Array"))?;
         let len = view.byte_length();
@@ -1166,13 +1180,7 @@ impl Work {
         if !self.images.can_admit(ImagePool::Direct, len) {
             return Err(throw_range_error(s, "session direct image budget exceeded"));
         }
-        read_uint8_array_arc(
-            s,
-            view,
-            MAX_DIRECT_IMAGE_BYTES as usize,
-            "image bytes",
-            |_, _| Ok(()),
-        )
+        Ok(view)
     }
 
     pub(crate) fn settle<'s>(

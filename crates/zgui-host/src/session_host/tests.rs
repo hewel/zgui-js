@@ -942,3 +942,171 @@ fn dev_banner_respects_dev_flag_session_lock_heap_ratchet_and_input_watermark() 
     let tel = sess.retire().telemetry.unwrap();
     assert!(tel.js_heap_bytes >= 84 * 1024 * 1024 && tel.js_heap_live_bytes < tel.js_heap_bytes);
 }
+
+#[test]
+fn memory_ledger_capture_tracks_session_raw_blob_across_zero_one_two_windows_and_release() {
+    let pkg = Fixture::new(
+        r#"
+        export const hostApiVersion = 1;
+        let handle;
+        const ids = [];
+        export function mount() {
+            const rgba = new Uint8Array(128 * 128 * 4);
+            for (let i = 0; i < rgba.length; i += 4) { rgba[i] = 128; rgba[i + 3] = 128; }
+            handle = __zguiServices.registerImagePixels(rgba, 128, 128, { premultiplied: true });
+            return () => { handle?.release(); };
+        }
+        export function openSurface(name) {
+            const p = {
+                layer: 'top',
+                anchor: ['top', 'left'],
+                width: 128,
+                height: 128,
+                margin: { top: 0, right: 0, bottom: 0, left: 0 },
+                exclusiveZone: 0,
+                keyboard: 'none',
+            };
+            const id = __zguiShell.openLayer(name, p, (root, bridge) => {
+                const img = bridge.createElement('image');
+                bridge.setProperty(img, 'src', handle.src);
+                bridge.setProperty(img, 'style', { width: '128px', height: '128px' });
+                bridge.insertNode(root, img, null);
+                return () => bridge.clearRoot(root);
+            });
+            ids.push(id);
+        }
+        export function releaseAndCloseAll() {
+            handle.release();
+            for (const id of ids.splice(0)) __zguiShell.closeLayer(id);
+        }
+        "#,
+        "",
+    )
+    .with_capabilities(Capabilities {
+        shell_surfaces: true,
+        ..Default::default()
+    });
+    let mut sh = PureShell::new(&pkg, false, false);
+    let invoke_open = |sh: &mut PureShell, name: &str| {
+        sh.session()
+            .engine
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .with_module(|s, module| {
+                let func = crate::session::module_function(s, module, "openSurface")?;
+                let arg = v8_helpers::alloc_string(s, name)?;
+                let recv = v8::undefined(s);
+                func.call(s, recv.into(), &[arg.into()])
+                    .ok_or(PendingException)?;
+                Ok(())
+            })
+            .unwrap();
+        sh.turn().unwrap();
+        let surf = sh.surface(name);
+        sh.host
+            .surface_event(&mut sh.runtime, &sh.cx, surf, SurfaceEvent::RedrawRequested)
+            .unwrap();
+        sh.turn().unwrap();
+    };
+    let capture = |sh: &PureShell| {
+        let sessions: Vec<Rc<Session>> = sh.host.sessions().cloned().collect();
+        let refs: Vec<&Session> = sessions.iter().map(Rc::as_ref).collect();
+        crate::memory_ledger::MemoryLedger::capture(&sh.runtime, &refs, false)
+    };
+
+    // 0 windows: live session RawRgbaBlob is still physically tracked in totalTrackedBytes.
+    let zero = capture(&sh);
+    assert!(zero.surfaces.is_empty());
+    assert_eq!(zero.cpu.blob_raw_rgba_bytes, 65_536);
+    assert_eq!(zero.cpu.encoded_unique_bytes, 65_536);
+    assert_eq!(zero.cpu.encoded_raw_surface_sum_bytes, 0);
+    assert_eq!(zero.cpu.shared_dedup_savings_bytes, 0);
+    assert_eq!(zero.cpu.total_tracked_bytes, 65_536);
+
+    // 1 window: deduplicated against the session table; decoded aliases RawRgbaBlob.
+    invoke_open(&mut sh, "raw-1");
+    let one = capture(&sh);
+    let pkg_assets = one.cpu.package_assets_bytes;
+    assert_eq!(one.surfaces.len(), 1);
+    assert_eq!(one.cpu.blob_raw_rgba_bytes, 65_536);
+    assert_eq!(one.cpu.encoded_unique_bytes, 65_536 + pkg_assets);
+    assert_eq!(one.cpu.encoded_raw_surface_sum_bytes, 65_536 + pkg_assets);
+    assert_eq!(one.cpu.shared_dedup_savings_bytes, 0);
+    assert_eq!(one.cpu.decoded_images.resident_bytes, 0);
+    assert_eq!(one.cpu.decoded_alias_dedup_savings_bytes, 65_536);
+    assert_eq!(
+        one.cpu.total_tracked_bytes,
+        65_536 + pkg_assets + one.cpu.paint_chunks.resident_bytes
+    );
+
+    // 2 windows: 1x physical allocation, 1x surface dedup savings, 2x decoded alias dedup.
+    invoke_open(&mut sh, "raw-2");
+    let two = capture(&sh);
+    assert_eq!(two.surfaces.len(), 2);
+    assert_eq!(two.cpu.blob_raw_rgba_bytes, 65_536);
+    assert_eq!(two.cpu.encoded_unique_bytes, 65_536 + pkg_assets);
+    assert_eq!(two.cpu.encoded_raw_surface_sum_bytes, 2 * (65_536 + pkg_assets));
+    assert_eq!(two.cpu.shared_dedup_savings_bytes, 65_536 + pkg_assets);
+    assert_eq!(two.cpu.decoded_images.resident_bytes, 0);
+    assert_eq!(two.cpu.decoded_alias_dedup_savings_bytes, 131_072);
+    assert_eq!(
+        two.cpu.total_tracked_bytes,
+        65_536 + pkg_assets + two.cpu.paint_chunks.resident_bytes
+    );
+
+    // After releasing handle and closing surfaces: tracked bytes return to zero.
+    sh.session().invoke("releaseAndCloseAll").unwrap();
+    sh.turn().unwrap();
+    let released = capture(&sh);
+    assert!(released.surfaces.is_empty());
+    assert_eq!(released.cpu.blob_raw_rgba_bytes, 0);
+    assert_eq!(released.cpu.encoded_unique_bytes, 0);
+    assert_eq!(released.cpu.decoded_images.resident_bytes, 0);
+    assert_eq!(released.cpu.total_tracked_bytes, 0);
+
+    sh.host.stop_shell_surfaces(&mut sh.runtime, &sh.cx);
+    assert!(sh.session().retire().failure.is_none());
+}
+
+#[test]
+fn memory_ledger_capture_dedups_unrestricted_legacy_registry_against_raw_rgba_blob() {
+    let legacy = zgui_image::ImageBytes::new(vec![0x80; 4 * 4 * 4]);
+    let shared = zgui_image::bytes_for_url(&legacy.url()).expect("legacy bytes present");
+    let blobs = zgui::runtime::ImageBlobs::new(9001);
+    let raw_src = blobs
+        .register_raw_rgba(4, 4, Arc::clone(&shared), true)
+        .expect("register raw RGBA blob sharing ImageBytes allocation");
+
+    let mut runtime = capture_app()
+        .with_image_policy(ImagePolicy::default().with_blobs(blobs))
+        .into_handler(move |cx| {
+            Box::new(
+                zgui::elements::image()
+                    .src(Some(raw_src.clone()))
+                    .into_view()
+                    .build(cx),
+            )
+        })
+        .unwrap();
+    let cx = zgui_platform_headless::Headless::new();
+    runtime.surfaces_available(&cx);
+    let surface_id = runtime.windows()[0].surface().id();
+    runtime.surface_event(&cx, surface_id, SurfaceEvent::RedrawRequested);
+
+    let ledger = crate::memory_ledger::MemoryLedger::capture(&runtime, &[], false);
+    assert_eq!(ledger.surfaces.len(), 1);
+    assert_eq!(ledger.cpu.blob_raw_rgba_bytes, 64);
+    assert_eq!(ledger.cpu.encoded_unique_bytes, 64);
+    assert!(ledger.cpu.legacy_registered_bytes >= 64);
+    assert_eq!(ledger.cpu.decoded_images.resident_bytes, 0);
+    assert_eq!(ledger.cpu.decoded_alias_dedup_savings_bytes, 64);
+    assert_eq!(
+        ledger.cpu.total_tracked_bytes,
+        ledger.cpu.legacy_registered_bytes + ledger.cpu.paint_chunks.resident_bytes,
+        "shared ImageBytes + RawRgbaBlob allocation must not be double-counted: {ledger:?}"
+    );
+
+    drop(shared);
+    drop(legacy);
+}

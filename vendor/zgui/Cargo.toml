@@ -69,6 +69,7 @@ fontique = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee
 zgui-testkit-scene = { path = "../zgui-testkit-scene" }
 zgui = { path = "../zgui" }
 zgui-dom = { path = "../zgui-dom" }
+zgui-image = { path = "../zgui-image" }
 zgui-layout = { path = "../zgui-layout" }
 zgui-atlas = { path = "../zgui-atlas" }
 zgui-paint = { path = "../zgui-paint" }

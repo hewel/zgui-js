@@ -15,7 +15,7 @@ use js_runtime::{
     RuntimeLimits, v8,
     v8_helpers::{
         alloc_bytes, alloc_string, get_prop, new_closure, parse_json_bytes, read_uint8_array,
-        read_uint8_array_arc, set_method, set_prop, throw_error, throw_range_error,
+        read_uint8_array_arc_vec, set_method, set_prop, throw_error, throw_range_error,
         throw_type_error,
     },
 };
@@ -129,7 +129,7 @@ pub enum WorkerPayload {
         width: u32,
         height: u32,
         premultiplied: bool,
-        pixels: Arc<[u8]>,
+        pixels: Arc<Vec<u8>>,
     },
 }
 
@@ -1162,7 +1162,7 @@ fn decode_worker_image<'s>(
     let premultiplied = parse_worker_image_premultiplied(s, args.get(3))?;
     let view = v8::Local::<v8::Uint8Array>::try_from(args.get(0))
         .map_err(|_| throw_type_error(s, "postImagePixels bytes must be a Uint8Array"))?;
-    let pixels = read_uint8_array_arc(
+    let pixels = read_uint8_array_arc_vec(
         s,
         view,
         MAX_WORKER_IMAGE_BYTES,
@@ -2689,7 +2689,7 @@ mod tests {
                     width: 1,
                     height: 1,
                     premultiplied,
-                    pixels: Arc::from(pixels),
+                    pixels: Arc::new(pixels.to_vec()),
                 }))
             );
         }

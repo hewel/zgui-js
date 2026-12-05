@@ -52,7 +52,7 @@ Each boundary below reflects an explicit engineering tradeoff.
 
 ## Vendored and upstream `zgui` crates
 
-Twenty-one upstream `zortax/zgui` crates live under `vendor/`, excluded from the root Cargo workspace and wired through `[patch."https://github.com/zortax/zgui"]` in `Cargo.toml`. Run their tests with `bun run test:vendor` or `bun run test:vendor <crate>`. Patch root causes and regression gates live in [`vendor/README.md`](../../vendor/README.md).
+Twenty-two upstream `zortax/zgui` crates live under `vendor/`, excluded from the root Cargo workspace and wired through `[patch."https://github.com/zortax/zgui"]` in `Cargo.toml`. Run their tests with `bun run test:vendor` or `bun run test:vendor <crate>`. Patch root causes and regression gates live in [`vendor/README.md`](../../vendor/README.md).
 
 | Crate                           | Owns                                                                                | Key files                                                                          |
 | ------------------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
@@ -61,6 +61,7 @@ Twenty-one upstream `zortax/zgui` crates live under `vendor/`, excluded from the
 | `vendor/zgui-render`            | Renderer trait, frame outcomes, and statistics                                      | `src/renderer.rs`, `src/outcome.rs`                                                |
 | `vendor/zgui-testkit-scene`     | Scene transcript helpers for paint tests                                            | `src/transcript/scene.rs`                                                          |
 | `vendor/zgui-dom`               | DOM arena, mutations, dirty bits, and effective inertness                           | `src/arena/store.rs`, `src/mutate/edit/build.rs`, `src/mutate/edit/interaction.rs` |
+| `vendor/zgui-image`             | Raster image decoding, mip chains, and legacy `zgui-bytes:` registry                | `src/lib.rs`, `src/fused.rs`                                                       |
 | `vendor/zgui-input`             | Hit testing, pointer capture, gestures, IME state, focus order, and focus traps     | `src/hit/mod.rs`, `src/focus/order.rs`, `src/focus/trap.rs`, `src/router/mod.rs`   |
 | `vendor/zgui-a11y`              | AccessKit projection, incremental diffing, relations, and inbound AT intents        | `src/world.rs`, `src/build/mod.rs`, `src/project/children.rs`                      |
 | `vendor/zgui-style`             | Stylo cascade, animations, and native CSS preflight profile                         | `src/driver/recalc.rs`, `tests/stylex_profile.rs`                                  |
@@ -78,7 +79,7 @@ Twenty-one upstream `zortax/zgui` crates live under `vendor/`, excluded from the
 | `vendor/zgui-platform-wayland`  | Wayland SCTK backend for layers, popups, locks, blur, pinch, clipboard, and DnD     | `src/surface/mod.rs`, `src/driver/gestures.rs`, `src/input/dnd.rs`                 |
 | `vendor/zgui`                   | Top-level re-export facade                                                          | `src/lib.rs`                                                                       |
 
-The remaining upstream crates live in the Cargo git checkout rather than `vendor/`: `zgui-wgpu`, `zgui-image`, `zgui-geom`, `zgui-css`, `zgui-color`, `zgui-bits`, `zgui-edit`, `zgui-anim`, `zgui-elements`, and `zgui-reactive`. Locate their exact checkout paths offline with:
+The remaining upstream crates live in the Cargo git checkout rather than `vendor/`: `zgui-wgpu`, `zgui-geom`, `zgui-css`, `zgui-color`, `zgui-bits`, `zgui-edit`, `zgui-anim`, `zgui-elements`, and `zgui-reactive`. Locate their exact checkout paths offline with:
 
 ```sh
 cargo metadata --locked --offline --format-version 1 --filter-platform x86_64-unknown-linux-gnu

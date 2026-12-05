@@ -1268,8 +1268,8 @@ impl ImageLoader {
     /// Read-only structured snapshot of policy-held encoded buffers, decoded texels, and in-flight work.
     pub(crate) fn memory_snapshot(&self) -> crate::budget::ImageMemorySnapshot {
         use crate::budget::{
-            BufferIdentity, BytesPartition, EncodedSourceKind, EncodedSourceSnapshot,
-            ImageMemorySnapshot,
+            BufferIdentity, BytesPartition, DecodedBufferSnapshot, EncodedSourceKind,
+            EncodedSourceSnapshot, ImageMemorySnapshot,
         };
 
         let policy = self.completed.policy();
@@ -1282,6 +1282,7 @@ impl ImageLoader {
         let mut in_flight_estimated_decoded_bytes = 0u64;
         let mut ready_variants = 0usize;
         let mut uploaded_variants = 0usize;
+        let mut decoded_buffers = Vec::new();
 
         for (key, entry) in &self.entries {
             if entry.nodes.is_empty() {
@@ -1310,8 +1311,19 @@ impl ImageLoader {
                         in_flight_estimated_decoded_bytes = in_flight_estimated_decoded_bytes
                             .saturating_add(estimate_pending_decoded_bytes(entry, class));
                     }
-                    VariantState::Ready(_) => {
+                    VariantState::Ready(ready) => {
                         ready_variants += 1;
+                        let pinned = !entry.nodes.is_empty() && entry.active == Some(class);
+                        decoded_buffers.push(DecodedBufferSnapshot {
+                            identity: BufferIdentity::of_slice(ready.decoded.texels.as_slice()),
+                            pinned,
+                        });
+                        for mip in &ready.mips {
+                            decoded_buffers.push(DecodedBufferSnapshot {
+                                identity: BufferIdentity::of_slice(mip.texels.as_slice()),
+                                pinned,
+                            });
+                        }
                     }
                     VariantState::Uploaded { .. } => {
                         uploaded_variants += 1;
@@ -1344,12 +1356,12 @@ impl ImageLoader {
         }
         if let Some(blobs) = &policy.blobs {
             blobs.for_each_memory_entry(|id, entry| {
-                let (kind, bytes) = match entry {
+                let (kind, bytes): (EncodedSourceKind, &[u8]) = match entry {
                     crate::image_policy::BlobEntry::Encoded(bytes) => {
                         (EncodedSourceKind::BlobEncoded, bytes.as_ref())
                     }
                     crate::image_policy::BlobEntry::RawRgba(raw) => {
-                        (EncodedSourceKind::BlobRawRgba, raw.pixels.as_ref())
+                        (EncodedSourceKind::BlobRawRgba, raw.pixels.as_slice())
                     }
                 };
                 encoded_sources.push(EncodedSourceSnapshot {
@@ -1361,25 +1373,65 @@ impl ImageLoader {
             });
         }
 
-        let legacy_registered_bytes = if self.completed.restricted() {
-            0
-        } else {
-            zgui_image::registry_bytes()
-        };
+        let mut legacy_registered_bytes = 0u64;
+        let mut legacy_registered_buffers = Vec::new();
+        if !self.completed.restricted() {
+            zgui_image::for_each_registered_slice(|slice| {
+                legacy_registered_bytes =
+                    legacy_registered_bytes.saturating_add(slice.len() as u64);
+                legacy_registered_buffers.push(BufferIdentity::of_slice(slice));
+            });
+        }
         let resident_bytes = self.held_bytes;
         let evictable_bytes = self.evictable_bytes.min(resident_bytes);
         let pinned_bytes = resident_bytes.saturating_sub(evictable_bytes);
+        let in_flight_queued_decoded_bytes = self.completed.queued_decoded_bytes();
+        let in_flight_queued_buffers = self.completed.queued_decoded_buffers();
+
+        debug_assert_eq!(
+            decoded_buffers
+                .iter()
+                .map(|b| b.identity.len as u64)
+                .sum::<u64>(),
+            resident_bytes,
+        );
+        debug_assert_eq!(
+            decoded_buffers
+                .iter()
+                .filter(|b| b.pinned)
+                .map(|b| b.identity.len as u64)
+                .sum::<u64>(),
+            pinned_bytes,
+        );
+        debug_assert_eq!(
+            decoded_buffers
+                .iter()
+                .filter(|b| !b.pinned)
+                .map(|b| b.identity.len as u64)
+                .sum::<u64>(),
+            evictable_bytes,
+        );
+        debug_assert_eq!(
+            in_flight_queued_buffers
+                .iter()
+                .map(|b| b.len as u64)
+                .sum::<u64>(),
+            in_flight_queued_decoded_bytes,
+        );
 
         ImageMemorySnapshot {
             encoded_sources,
             legacy_registered_bytes,
+            legacy_registered_buffers,
             decoded: BytesPartition {
                 resident_bytes,
                 pinned_bytes,
                 evictable_bytes,
                 soft_limit_bytes: None,
             },
-            in_flight_queued_decoded_bytes: self.completed.queued_decoded_bytes(),
+            decoded_buffers,
+            in_flight_queued_decoded_bytes,
+            in_flight_queued_buffers,
             in_flight_estimated_decoded_bytes,
             in_flight_pending_decodes,
             in_flight_pending_probes,
@@ -2072,10 +2124,10 @@ mod tests {
     fn raw_rgba_blobs_attach_synchronously_in_a_single_settle_without_blank_frames() {
         let blobs = crate::ImageBlobs::new(1);
         let first = blobs
-            .register_raw_rgba(2, 2, Arc::from([255, 0, 0, 255].repeat(4)), true)
+            .register_raw_rgba(2, 2, Arc::new([255, 0, 0, 255].repeat(4)), true)
             .unwrap();
         let second = blobs
-            .register_raw_rgba(3, 2, Arc::from([0, 0, 255, 255].repeat(6)), true)
+            .register_raw_rgba(3, 2, Arc::new([0, 0, 255, 255].repeat(6)), true)
             .unwrap();
 
         let document = Rc::new(RefCell::new(Document::new()));
@@ -2181,7 +2233,7 @@ mod tests {
         let _encoded_blob_uri = blobs
             .register(Arc::clone(&encoded_blob_bytes))
             .expect("blob registers");
-        let raw_pixels: Arc<[u8]> = Arc::from([255u8, 0, 0, 255].repeat(4));
+        let raw_pixels: Arc<Vec<u8>> = Arc::new([255u8, 0, 0, 255].repeat(4));
         let raw_blob_uri = blobs
             .register_raw_rgba(2, 2, Arc::clone(&raw_pixels), true)
             .expect("raw blob registers");
@@ -2309,6 +2361,8 @@ mod tests {
             "decoded texels queued in Tasks::ready are reported before settle"
         );
         assert_eq!(snap_queued.decoded.resident_bytes, 16);
+        assert_eq!(snap_queued.in_flight_queued_buffers.len(), 1);
+        assert_eq!(snap_queued.in_flight_queued_buffers[0].len, 16);
 
         // Stage 3: settle moves queued bytes into decoded resident bytes.
         assert!(!loader.settle(&document, &mut content));
@@ -2316,10 +2370,16 @@ mod tests {
         assert_eq!(snap_settled.in_flight_pending_decodes, 0);
         assert_eq!(snap_settled.in_flight_estimated_decoded_bytes, 0);
         assert_eq!(snap_settled.in_flight_queued_decoded_bytes, 0);
+        assert!(snap_settled.in_flight_queued_buffers.is_empty());
         assert_eq!(snap_settled.decoded.resident_bytes, 32);
         assert_eq!(snap_settled.decoded.pinned_bytes, 32);
         assert_eq!(snap_settled.ready_variants, 2);
         assert_eq!(snap_settled.uploaded_variants, 0);
+        assert_eq!(snap_settled.decoded_buffers.len(), 2);
+        assert!(snap_settled.decoded_buffers.iter().all(|b| b.pinned));
+        assert!(snap_settled.decoded_buffers.iter().any(|b| {
+            b.identity == BufferIdentity::of_slice(raw_pixels.as_slice()) && b.pinned
+        }));
 
         // Check mipchain estimate above 512 px on a pending 1024x512 job.
         let mut big = entry(1024);
@@ -2373,5 +2433,119 @@ mod tests {
         loader.replace_policy(crate::ImagePolicy::default(), &document, &mut content);
         assert_eq!(loader.demanded_entries, 0);
         assert!(loader.is_demand_idle());
+    }
+
+    #[test]
+    fn premultiplied_raw_rgba_shares_arc_allocation_and_reports_decoded_buffer_identities() {
+        use crate::budget::{BufferIdentity, DecodedBufferSnapshot};
+
+        let blobs = crate::ImageBlobs::new(31);
+        // > 512 px wide and > RETAIN_SMALL_BYTES (64 KiB) so mip levels are built and
+        // `release_uploaded` clears the loader's CPU copy.
+        let premul_pixels = Arc::new([128u8, 64, 32, 128].repeat(520 * 64));
+        let premul_uri = blobs
+            .register_raw_rgba(520, 64, Arc::clone(&premul_pixels), true)
+            .unwrap();
+
+        let straight_bytes = vec![255u8, 2, 0, 128, 23, 45, 67, 0, 12, 34, 56, 255];
+        let straight_pixels = Arc::new(straight_bytes.clone());
+        let straight_uri = blobs
+            .register_raw_rgba(3, 1, Arc::clone(&straight_pixels), false)
+            .unwrap();
+
+        let document = Rc::new(RefCell::new(Document::new()));
+        let (node_premul, node_straight) = {
+            let doc = document.borrow();
+            let (n1, n2) = doc
+                .edit(&zgui_dom::EverythingMatters, |edit| {
+                    let root = edit.create_element(zgui_interned::ElementName::new("box"));
+                    edit.insert_before(doc.document_index(), root, None);
+                    let a = edit.create_element(zgui_interned::ElementName::new("image"));
+                    let b = edit.create_element(zgui_interned::ElementName::new("image"));
+                    edit.insert_before(root, a, None);
+                    edit.insert_before(root, b, None);
+                    (a, b)
+                })
+                .unwrap();
+            (doc.store().key_of(n1), doc.store().key_of(n2))
+        };
+
+        let mut loader = ImageLoader::new(IntrinsicTable::new(), 4096);
+        loader.configure(crate::ImagePolicy::package_assets([]).with_blobs(blobs.clone()));
+        let mut content = ContentCache::new(zgui_atlas::AtlasLimits::default());
+
+        loader
+            .pending
+            .borrow_mut()
+            .push((node_premul, Some(premul_uri.clone())));
+        loader
+            .pending
+            .borrow_mut()
+            .push((node_straight, Some(straight_uri.clone())));
+        assert!(!loader.settle(&document, &mut content));
+
+        let decoded_premul = loader.decoded_texels_for_tests(&premul_uri).unwrap();
+        assert!(
+            Arc::ptr_eq(&premul_pixels, &decoded_premul),
+            "premultiplied RawRgbaBlob must share the exact Arc<Vec<u8>> allocation with zero copy"
+        );
+
+        let decoded_straight = loader.decoded_texels_for_tests(&straight_uri).unwrap();
+        assert!(
+            !Arc::ptr_eq(&straight_pixels, &decoded_straight),
+            "non-premultiplied RawRgbaBlob must allocate fresh premultiplied texels"
+        );
+        assert_eq!(
+            decoded_straight.as_slice(),
+            &[128, 1, 0, 128, 0, 0, 0, 0, 12, 34, 56, 255]
+        );
+        assert_eq!(
+            straight_pixels.as_slice(),
+            straight_bytes.as_slice(),
+            "non-premultiplied conversion must never mutate the registered blob buffer"
+        );
+
+        let premul_id = BufferIdentity::of_slice(premul_pixels.as_slice());
+        let straight_id = BufferIdentity::of_slice(decoded_straight.as_slice());
+
+        let snap = loader.memory_snapshot();
+        assert!(snap.decoded_buffers.contains(&DecodedBufferSnapshot {
+            identity: premul_id,
+            pinned: true,
+        }));
+        assert!(snap.decoded_buffers.contains(&DecodedBufferSnapshot {
+            identity: straight_id,
+            pinned: true,
+        }));
+        assert!(
+            snap.decoded_buffers.len() > 2,
+            "520x64 image must also report generated mip buffer identities"
+        );
+
+        // Detaching node_straight makes its small decoded buffer unpinned (evictable).
+        loader.retain(|node| node == node_premul, &mut content);
+        let snap_orphaned = loader.memory_snapshot();
+        assert!(snap_orphaned.decoded_buffers.contains(&DecodedBufferSnapshot {
+            identity: premul_id,
+            pinned: true,
+        }));
+        assert!(snap_orphaned.decoded_buffers.contains(&DecodedBufferSnapshot {
+            identity: straight_id,
+            pinned: false,
+        }));
+
+        // Releasing uploaded tiles (> 64 KiB) drops premul_uri's base and mip decoded buffers
+        // while keeping the <= 64 KiB straight_uri buffer.
+        let freed = loader.release_uploaded(|_| true);
+        assert!(freed > RETAIN_SMALL_BYTES);
+        let snap_after_release = loader.memory_snapshot();
+        assert!(!snap_after_release.decoded_buffers.iter().any(|b| b.identity == premul_id));
+        assert_eq!(
+            snap_after_release.decoded_buffers,
+            vec![DecodedBufferSnapshot {
+                identity: straight_id,
+                pinned: false,
+            }]
+        );
     }
 }

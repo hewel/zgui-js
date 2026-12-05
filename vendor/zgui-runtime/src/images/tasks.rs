@@ -87,6 +87,31 @@ impl Tasks {
         ready.saturating_add(strict)
     }
 
+    pub(super) fn queued_decoded_buffers(&self) -> Vec<crate::budget::BufferIdentity> {
+        let mut buffers = Vec::new();
+        let mut push_arrival = |arrival: &Arrival| {
+            if let Arrival::Variant(_, _, Ok(decoded)) = arrival {
+                buffers.push(crate::budget::BufferIdentity::of_slice(
+                    decoded.decoded.texels.as_slice(),
+                ));
+                for mip in &decoded.mips {
+                    buffers.push(crate::budget::BufferIdentity::of_slice(
+                        mip.texels.as_slice(),
+                    ));
+                }
+            }
+        };
+        for (_, _, arrival) in self.ready.borrow().iter() {
+            push_arrival(arrival);
+        }
+        if let Some(batch) = self.strict.borrow().as_ref() {
+            for (_, _, arrival) in batch.arrived.values() {
+                push_arrival(arrival);
+            }
+        }
+        buffers
+    }
+
     pub(super) fn svg_fonts(&self) -> Option<Arc<crate::image_policy::SvgFonts>> {
         self.policy.svg_fonts.clone()
     }
@@ -281,7 +306,7 @@ mod tests {
             (expected, true),
         ] {
             let src = blobs
-                .register_raw_rgba(3, 1, Arc::from(pixels), premultiplied)
+                .register_raw_rgba(3, 1, Arc::new(pixels.to_vec()), premultiplied)
                 .unwrap();
             let key = SourceKey::of(&src);
             assert!(blobs.lookup(&src).is_none(), "raw pixels are not encoded bytes");
@@ -344,5 +369,96 @@ mod tests {
             assert_eq!((decoded.decoded.size.width, decoded.decoded.size.height), (2, 2));
             assert_eq!(&decoded.decoded.texels[..4], &[255, 0, 0, 255]);
         }
+    }
+
+    #[test]
+    fn queued_decoded_buffers_tracks_strict_arrived_and_ready_queues() {
+        use crate::budget::BufferIdentity;
+
+        let tasks = Tasks::new(crate::ImagePolicy::package_only([]));
+        let (release_first, wait_first) = mpsc::channel();
+        let (second_done_tx, second_done_rx) = mpsc::channel();
+        let (first_id_tx, first_id_rx) = mpsc::channel();
+
+        tasks.start(SourceKey::of("first.png"), 1, move |_| {
+            wait_first.recv().unwrap();
+            let base = Arc::new(vec![10u8; 16]);
+            let base_id = BufferIdentity::of_slice(base.as_slice());
+            first_id_tx.send(base_id).unwrap();
+            Arrival::Variant(
+                64,
+                1,
+                Ok(DecodedVariant {
+                    decoded: zgui_image::Decoded {
+                        size: Size::new(2, 2),
+                        texels: base,
+                    },
+                    mips: Vec::new(),
+                }),
+            )
+        });
+        tasks.start(SourceKey::of("second.png"), 2, move |_| {
+            let base = Arc::new(vec![20u8; 16]);
+            let mip = Arc::new(vec![30u8; 4]);
+            let ids = (
+                BufferIdentity::of_slice(base.as_slice()),
+                BufferIdentity::of_slice(mip.as_slice()),
+            );
+            second_done_tx.send(ids).unwrap();
+            Arrival::Variant(
+                64,
+                2,
+                Ok(DecodedVariant {
+                    decoded: zgui_image::Decoded {
+                        size: Size::new(2, 2),
+                        texels: base,
+                    },
+                    mips: vec![zgui_image::Decoded {
+                        size: Size::new(1, 1),
+                        texels: mip,
+                    }],
+                }),
+            )
+        });
+
+        let (second_base_id, second_mip_id) = second_done_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        // Wait until second.png's result is visible in strict `batch.arrived`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while tasks.queued_decoded_bytes() == 0 {
+            assert!(!tasks.poll());
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(!tasks.has_ready(), "strict batch must hold partial arrival out of Tasks::ready");
+        let in_strict = tasks.queued_decoded_buffers();
+        assert_eq!(in_strict, vec![second_base_id, second_mip_id]);
+        assert_eq!(
+            in_strict.iter().map(|b| b.len as u64).sum::<u64>(),
+            tasks.queued_decoded_bytes()
+        );
+
+        // Release first.png and publish the completed batch into `Tasks::ready`.
+        release_first.send(()).unwrap();
+        let first_base_id = first_id_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !tasks.poll() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(tasks.has_ready());
+        let in_ready = tasks.queued_decoded_buffers();
+        assert_eq!(in_ready, vec![first_base_id, second_base_id, second_mip_id]);
+        assert_eq!(
+            in_ready.iter().map(|b| b.len as u64).sum::<u64>(),
+            tasks.queued_decoded_bytes()
+        );
+
+        let _ = tasks.take();
+        assert!(tasks.queued_decoded_buffers().is_empty());
+        assert_eq!(tasks.queued_decoded_bytes(), 0);
     }
 }

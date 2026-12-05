@@ -49,6 +49,15 @@ pub struct EncodedSourceSnapshot {
     pub referenced_by_surface: bool,
 }
 
+/// Allocation identity and pinning status of one decoded CPU texel or mip buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecodedBufferSnapshot {
+    /// Allocation identity `(ptr, len)` of the backing pixel slice (`texels.as_slice()`).
+    pub identity: BufferIdentity,
+    /// `true` when the owning variant belongs to a live source's active class and cannot be evicted.
+    pub pinned: bool,
+}
+
 /// Pinned vs. evictable breakdown for a byte-accounted cache.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BytesPartition {
@@ -78,15 +87,30 @@ pub struct EntriesPartition {
 /// Structured CPU image memory snapshot for one window.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImageMemorySnapshot {
-    /// Policy-held in-memory backing buffers (`Arc<[u8]>`) visible to this surface,
+    /// Policy-held in-memory backing buffers (`Arc<[u8]>` or `Arc<Vec<u8>>`) visible to this surface,
     /// carrying allocation identity `(ptr, len)` for exact cross-surface physical-RAM dedup.
     pub encoded_sources: Vec<EncodedSourceSnapshot>,
     /// Legacy `zgui-bytes:` registry bytes (always 0 under restricted package policies).
     pub legacy_registered_bytes: u64,
-    /// Decoded CPU texel and mipchain bytes held by the loader (`VariantState::Ready`).
+    /// Allocation identities of live legacy `zgui-bytes:` registry buffers visible to this
+    /// unrestricted window (empty under restricted package policies). Never serialized.
+    pub legacy_registered_buffers: Vec<BufferIdentity>,
+    /// Decoded CPU texel and mipchain bytes held by the loader (`VariantState::Ready`) and any
+    /// retained `ContentCache` image attachments not already present in the loader.
     pub decoded: BytesPartition,
+    /// Decoded CPU texel and mipchain buffer identities for every `VariantState::Ready` variant
+    /// and retained `ContentCache` image attachment.
+    ///
+    /// The sum of `identity.len` matches `decoded.resident_bytes`; pinned/evictable subsets match
+    /// `decoded.pinned_bytes` / `decoded.evictable_bytes`. Never serialized to external telemetry.
+    pub decoded_buffers: Vec<DecodedBufferSnapshot>,
     /// Exact CPU texel+mip bytes already decoded and queued in `Tasks::ready` / `Batch::arrived`.
     pub in_flight_queued_decoded_bytes: u64,
+    /// Allocation identities of decoded CPU texel and mipchain buffers queued in
+    /// `Tasks::ready` and strict-mode `Batch::arrived`.
+    ///
+    /// The sum of `len` matches `in_flight_queued_decoded_bytes`. Never serialized to external telemetry.
+    pub in_flight_queued_buffers: Vec<BufferIdentity>,
     /// Aspect-aware RGBA8 (+ mip factor above 512 px) estimate for `VariantState::Pending` jobs.
     pub in_flight_estimated_decoded_bytes: u64,
     /// Number of variant decode tasks currently in `VariantState::Pending`.
