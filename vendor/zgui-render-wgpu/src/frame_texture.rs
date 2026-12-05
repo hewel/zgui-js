@@ -23,10 +23,53 @@ pub struct FrameTexture {
     _imported: Option<ImportedFrame>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameBacking {
+    SoftwareRgba8,
+    ImportedRgba8,
+    ImportedNv12WithRgbTarget,
+}
+
+fn backing_bytes(width: u32, height: u32, backing: FrameBacking) -> (u64, u64) {
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    let rgba_bytes = pixels.saturating_mul(4);
+    match backing {
+        FrameBacking::SoftwareRgba8 => (rgba_bytes, 0),
+        FrameBacking::ImportedRgba8 => (0, rgba_bytes),
+        // Two-plane NV12 4:2:0 uses 1.5 bpp in the producer's DMA-BUF plus our renderer-allocated
+        // 4 bpp Rgba8Unorm conversion target (`zgui.nv12.rgb`).
+        FrameBacking::ImportedNv12WithRgbTarget => (rgba_bytes, pixels.saturating_mul(3) / 2),
+    }
+}
+
 impl FrameTexture {
     /// The texture's current pixel extent.
     pub fn size(&self) -> Size<u32, Device> {
         Size::new(self.texture.width(), self.texture.height())
+    }
+
+    /// Approximate renderer-owned GPU bytes for this frame texture (`zgui.software-frame` or
+    /// the `zgui.nv12.rgb` conversion target; `0` for direct single-plane RGBA8/BGRA8 DMA-BUFs).
+    pub fn callback_owned_bytes(&self) -> u64 {
+        backing_bytes(self.texture.width(), self.texture.height(), self.backing()).0
+    }
+
+    /// Approximate external producer-owned GPU bytes backing an imported DMA-BUF (`0` for
+    /// software frames, `w * h * 4` for single-plane RGBA8/BGRA8, `w * h * 3 / 2` for NV12).
+    pub fn producer_owned_bytes(&self) -> u64 {
+        backing_bytes(self.texture.width(), self.texture.height(), self.backing()).1
+    }
+
+    fn backing(&self) -> FrameBacking {
+        #[cfg(all(target_os = "linux", vulkan_hal))]
+        if let Some(imported) = &self._imported {
+            return if imported.is_converted_nv12() {
+                FrameBacking::ImportedNv12WithRgbTarget
+            } else {
+                FrameBacking::ImportedRgba8
+            };
+        }
+        FrameBacking::SoftwareRgba8
     }
 }
 
@@ -128,4 +171,23 @@ fn upload(gpu: &Gpu, texture: &wgpu::Texture, size: Size<u32, Device>, bytes: &[
         },
         extent(size),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FrameBacking, backing_bytes};
+
+    #[test]
+    fn frame_backing_bytes_splits_software_rgba_dmabuf_and_nv12_conversion_target() {
+        let (w, h) = (1920, 1080);
+        let rgba = 1920u64 * 1080 * 4;
+        let nv12 = 1920u64 * 1080 * 3 / 2;
+
+        assert_eq!(backing_bytes(w, h, FrameBacking::SoftwareRgba8), (rgba, 0));
+        assert_eq!(backing_bytes(w, h, FrameBacking::ImportedRgba8), (0, rgba));
+        assert_eq!(
+            backing_bytes(w, h, FrameBacking::ImportedNv12WithRgbTarget),
+            (rgba, nv12)
+        );
+    }
 }

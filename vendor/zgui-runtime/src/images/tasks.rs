@@ -64,6 +64,29 @@ impl Tasks {
 
     pub(super) fn restricted(&self) -> bool { self.policy.assets.is_some() }
 
+    pub(super) fn policy(&self) -> &crate::ImagePolicy { &self.policy }
+
+    pub(super) fn queued_decoded_bytes(&self) -> u64 {
+        let arrival_bytes = |arrival: &Arrival| match arrival {
+            Arrival::Variant(_, _, Ok(decoded)) => decoded.held_bytes(),
+            _ => 0,
+        };
+        let ready: u64 = self
+            .ready
+            .borrow()
+            .iter()
+            .map(|(_, _, arrival)| arrival_bytes(arrival))
+            .sum();
+        let strict: u64 = self.strict.borrow().as_ref().map_or(0, |batch| {
+            batch
+                .arrived
+                .values()
+                .map(|(_, _, arrival)| arrival_bytes(arrival))
+                .sum()
+        });
+        ready.saturating_add(strict)
+    }
+
     pub(super) fn svg_fonts(&self) -> Option<Arc<crate::image_policy::SvgFonts>> {
         self.policy.svg_fonts.clone()
     }

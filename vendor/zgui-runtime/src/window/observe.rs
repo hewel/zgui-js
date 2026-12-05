@@ -256,9 +256,14 @@ impl Window {
         // the flag a handler raised here buys a second frame that damages nothing.
         self.document.borrow().changes_serviced();
         if !self.owes_further_work() {
+            let spatial_writes = self.scene.spatial.writes();
             self.apply_imperative_updates();
             if self.owes_further_work() {
                 self.lay_out();
+            } else if self.scene.spatial.writes() != spatial_writes {
+                // Fast-path imperative updates skip `lay_out()`, so publish updated placements now
+                // so pass-2 `observe_image_demand()` and post-frame readers see the new matrices.
+                self.publish_placements();
             }
             return;
         }
@@ -291,6 +296,7 @@ impl Window {
             .union(Dirty::REBUILD_BOX)
             .union(Dirty::CHILDREN)
             .union(Dirty::RELAYOUT)
+            .union(Dirty::REFRAGMENT)
             .union(Dirty::RESHAPE)
             .union(Dirty::REBREAK);
         // A scroll a view asked for after the last layout pass is carried out by the next one.

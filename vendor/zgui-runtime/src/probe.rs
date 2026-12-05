@@ -81,6 +81,16 @@ pub struct FramePhaseTimings {
     pub bytes_uploaded: u64,
     /// Draw calls issued when presented (0 otherwise).
     pub draw_calls: u32,
+    /// Total `ImageLoader::observe_demand` passes executed this frame (0, 1, or 2).
+    pub image_demand_scans: u32,
+    /// Post-scroll / post-observation second-pass `observe_demand` executions this frame (0 or 1).
+    pub image_second_pass_scans: u32,
+    /// Total live `<image>` nodes (`by_node.len()`) visited across demand scans this frame.
+    pub image_demand_nodes_scanned: u32,
+    /// Pixel decode tasks kicked this frame (`ensure_variant` + `redecode_missing`, excluding probes).
+    pub image_decodes_kicked: u32,
+    /// Header probe tasks kicked this frame (`set_source -> kick_probe`).
+    pub image_probes_kicked: u32,
 }
 
 /// Read-only evidence about one completed native frame.

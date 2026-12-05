@@ -14,6 +14,7 @@
 //! | [`manager`] | [`Budgeted`], the registry, and the order eviction takes |
 //! | [`limits`] | the levels the entry-counted caches are held to, and where the numbers come from |
 //! | [`caches`] | the five adapters a window registers |
+//! | [`snapshot`] | read-only structured memory snapshot types for [`Window::memory_snapshot`](crate::Window::memory_snapshot) |
 //!
 //! # Why membership is not optional
 //!
@@ -41,11 +42,16 @@ pub mod epoch;
 pub mod limits;
 pub mod manager;
 pub mod report;
+pub mod snapshot;
 
 pub use crate::budget::epoch::SceneEpoch;
 pub use crate::budget::limits::CacheLimits;
 pub use crate::budget::manager::{Budgeted, Budgets, CacheRegistry, Tracked, eviction_order};
 pub use crate::budget::report::{BudgetReport, CacheId, CacheLine, CacheReport, CacheUnit};
+pub use crate::budget::snapshot::{
+    AtlasLogicalSnapshot, BufferIdentity, BytesPartition, EncodedSourceKind, EncodedSourceSnapshot,
+    EntriesPartition, GpuDeviceSnapshot, ImageMemorySnapshot, WindowMemorySnapshot,
+};
 
 #[cfg(test)]
 mod tests;

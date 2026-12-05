@@ -67,6 +67,10 @@ impl PlatformCx for WaylandCx<'_> {
         self.state.live.monitors.borrow().clone()
     }
 
+    fn monitors_generation(&self) -> Option<u64> {
+        Some(self.state.live.monitors_generation.get())
+    }
+
     fn primary_monitor(&self) -> Option<MonitorInfo> {
         // A compositor names no primary output, and inventing one — the first advertised, the
         // largest — would be a different answer on every desktop and on every reconnect.

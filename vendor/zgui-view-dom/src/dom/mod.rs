@@ -71,7 +71,7 @@ pub struct DocumentDom {
     /// Who is watching which of a node's measurements.
     observations: Rc<RefCell<Observations>>,
     /// How many batches of changes have been made to the document.
-    revision: Cell<u64>,
+    revision: Rc<Cell<u64>>,
     /// The element names whose content comes from outside the document.
     ///
     /// An element created under one of these names is born with the replaced flag, which is what
@@ -127,7 +127,7 @@ impl DocumentDom {
             roots,
             handlers: Rc::new(RefCell::new(Handlers::new())),
             observations: Rc::new(RefCell::new(Observations::new())),
-            revision: Cell::new(0),
+            revision: Rc::new(Cell::new(0)),
             replaced_tags: RefCell::new(vec![
                 ElementName::new("image"),
                 ElementName::new("surface"),
@@ -389,6 +389,12 @@ impl DocumentDom {
     /// The document, weakly, for the same reason.
     pub(crate) fn document_weak(&self) -> std::rc::Weak<RefCell<Document>> {
         Rc::downgrade(&self.document)
+    }
+
+    /// The revision counter, weakly, so observation deregistration bumps it without keeping the
+    /// backend alive.
+    pub(crate) fn revision_weak(&self) -> std::rc::Weak<Cell<u64>> {
+        Rc::downgrade(&self.revision)
     }
 
     /// The observers, for the methods that add and remove them.

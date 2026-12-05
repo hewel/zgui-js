@@ -17,7 +17,7 @@ use zgui_platform::Surface;
 use zgui_platform_headless::Harness;
 use zgui_render::{
     ExternalTexture, FrameOutcome, MemoryReport, RenderCapabilities, RenderTarget, Renderer,
-    TextureHandle,
+    TargetPoolReport, TextureHandle,
 };
 use zgui_runtime::{App, AppError, MAINTENANCE_DELAY, Runtime};
 use zgui_scene::Scene;
@@ -196,8 +196,10 @@ pub struct DrawnFrame {
 /// for every drawn frame.
 pub struct FrameRecorder {
     inner: zgui_testkit_scene::CaptureRenderer,
-    frames: Arc<Mutex<Vec<DrawnFrame>>>,
+    frames: Option<Arc<Mutex<Vec<DrawnFrame>>>>,
     color_sprites: Option<Arc<Mutex<Vec<Vec<zgui_scene::SpriteTile>>>>>,
+    memory: Option<MemoryReport>,
+    pool: Option<TargetPoolReport>,
 }
 
 impl FrameRecorder {
@@ -207,8 +209,24 @@ impl FrameRecorder {
         inner.configure(target);
         Self {
             inner,
-            frames,
+            frames: Some(frames),
             color_sprites: None,
+            memory: None,
+            pool: None,
+        }
+    }
+
+    /// Builds a renderer configured for `target` that reports fixed GPU memory and target-pool
+    /// snapshots for memory-accounting tests.
+    pub fn accounting(target: RenderTarget, memory: MemoryReport, pool: TargetPoolReport) -> Self {
+        let mut inner = zgui_testkit_scene::CaptureRenderer::new();
+        inner.configure(target);
+        Self {
+            inner,
+            frames: None,
+            color_sprites: None,
+            memory: Some(memory),
+            pool: Some(pool),
         }
     }
 
@@ -242,11 +260,16 @@ impl Renderer for FrameRecorder {
     }
 
     fn draw(&mut self, scene: &Scene, damage: &DamageSet) -> FrameOutcome {
-        let outcome = self.inner.draw(scene, damage);
-        self.frames.lock().expect("frame log lock").push(DrawnFrame {
-            viewport_height: scene.viewport().height,
-            quad_count: scene.primitives.quads.len(),
-        });
+        let mut outcome = self.inner.draw(scene, damage);
+        if let (Some(memory), FrameOutcome::Presented(stats)) = (self.memory, &mut outcome) {
+            stats.memory = memory;
+        }
+        if let Some(frames) = &self.frames {
+            frames.lock().expect("frame log lock").push(DrawnFrame {
+                viewport_height: scene.viewport().height,
+                quad_count: scene.primitives.quads.len(),
+            });
+        }
         if let Some(color_sprites) = &self.color_sprites {
             color_sprites.lock().expect("color sprite log lock").push(
                 scene
@@ -269,7 +292,11 @@ impl Renderer for FrameRecorder {
     }
 
     fn memory(&self) -> MemoryReport {
-        self.inner.memory()
+        self.memory.unwrap_or_else(|| self.inner.memory())
+    }
+
+    fn target_pool(&self) -> TargetPoolReport {
+        self.pool.unwrap_or_else(|| self.inner.target_pool())
     }
 }
 

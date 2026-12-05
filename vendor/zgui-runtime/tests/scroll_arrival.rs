@@ -317,3 +317,608 @@ fn a_row_scrolled_into_a_port_is_in_the_frame_that_brought_it_in() {
          {mounted:?} were already in it when it opened"
     );
 }
+
+const RED_PNG: &[u8] = include_bytes!("fixtures/red2x2.png");
+
+#[derive(Clone)]
+struct RecordedImage {
+    source: String,
+    state: zgui_runtime::ImageState,
+    visible: bool,
+    uploaded: bool,
+}
+
+#[derive(Default)]
+struct DemandProbe {
+    frames: RefCell<Vec<(zgui_runtime::FramePhaseTimings, Vec<RecordedImage>)>>,
+}
+
+impl zgui_runtime::FrameProbe for DemandProbe {
+    fn frame_ended(&self, window: &zgui_runtime::Window) {
+        let Some(completed) = window.completed_frame() else {
+            return;
+        };
+        let resources = window
+            .image_resources()
+            .resources
+            .into_iter()
+            .map(|r| RecordedImage {
+                source: r.source,
+                state: r.state,
+                visible: r.visible,
+                uploaded: r.uploaded,
+            })
+            .collect();
+        self.frames.borrow_mut().push((completed.phases, resources));
+    }
+}
+
+fn recorder_factory(
+    log: &Log,
+) -> Box<dyn FnMut(&Arc<dyn Surface>, RenderTarget) -> Result<Box<dyn Renderer>, AppError>> {
+    let factory = Rc::clone(log);
+    Box::new(move |_surface: &Arc<dyn Surface>, target: RenderTarget| {
+        let mut renderer = Recorder {
+            log: Rc::clone(&factory),
+            target: None,
+            atlas: zgui_atlas::MemorySink::default(),
+        };
+        renderer.configure(target);
+        Ok(Box::new(renderer))
+    })
+}
+
+fn drain_image_barrier(harness: &mut zgui_platform_headless::Harness<Runtime>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let ready = harness.app_mut().windows_mut()[0].poll_image_barrier();
+        harness.settle(8);
+        let all_settled = harness.app().windows()[0]
+            .image_resources()
+            .resources
+            .iter()
+            .all(|r| {
+                r.attached_variant.is_some()
+                    && (!r.visible || r.state == zgui_runtime::ImageState::Ready)
+            });
+        if ready && all_settled {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "strict image barrier did not settle: {:?}",
+            harness.app().windows()[0].image_resources().resources
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn app_builder(title: &str, css: &'static str, probe: &Rc<DemandProbe>, log: &Log) -> App {
+    App::new()
+        .with_title(title)
+        .with_size(400.0, 300.0)
+        .with_stylesheet(css)
+        .with_probe(Rc::clone(probe) as Rc<dyn zgui_runtime::FrameProbe>)
+        .with_renderer(recorder_factory(log))
+        .with_text_engine(Box::new(|| {
+            Box::new(zgui_layout::Paragraphs::new(
+                zgui_testkit_scene::MonoShaper::new(),
+            ))
+        }))
+        .with_glyph_raster(Box::new(|| Arc::new(zgui_testkit_scene::MonoRaster::new())))
+}
+
+#[test]
+fn image_demand_dirty_gate_skips_idle_and_unchanged_second_pass_while_honoring_mid_frame_updates() {
+    use std::cell::Cell;
+    use zgui_interned::{AttrName, ClassName, ElementName};
+    use zgui_runtime::{ImageBlobs, ImagePolicy, ImageState};
+    use zgui_view::{Dom, IntoView, NodeRef, View};
+    use zgui_vocab::TransformOverride;
+
+    // 1. Image-free document steady frame has 0 demand scans and 0 second-pass scans.
+    {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let probe = Rc::new(DemandProbe::default());
+        let box_ref = NodeRef::new();
+        let box_ref_build = box_ref;
+        let handler = app_builder(
+            "idle",
+            "root { display: block; width: 400px; height: 300px } .b { width: 20px; height: 20px } .alt { width: 40px; height: 20px }",
+            &probe,
+            &log,
+        )
+            .into_handler(move |cx: &mut BuildCx<'_>| {
+                Box::new(
+                    zgui_elements::column()
+                        .class("root")
+                        .child(zgui_elements::column().class("b").node_ref(box_ref_build))
+                        .into_view()
+                        .build(cx),
+                )
+            })
+            .expect("runtime installs");
+        let mut harness = zgui_platform_headless::Harness::new(handler);
+        harness.settle(8);
+        probe.frames.borrow_mut().clear();
+
+        let box_id = box_ref.get_untracked().expect("box mounted");
+        let window = &harness.app().windows()[0];
+        window
+            .dom()
+            .toggle_class(box_id, ClassName::new("alt"), true);
+        window.surface().request_redraw();
+        harness.settle(8);
+
+        let seen = probe.frames.borrow();
+        assert!(!seen.is_empty(), "expected a frame after mutating box");
+        for (phases, _) in seen.iter() {
+            assert_eq!(phases.image_demand_scans, 0);
+            assert_eq!(phases.image_second_pass_scans, 0);
+            assert_eq!(phases.image_demand_nodes_scanned, 0);
+            assert_eq!(phases.image_decodes_kicked, 0);
+            assert_eq!(phases.image_probes_kicked, 0);
+        }
+    }
+
+    // 2. Static <image> with unrelated box update runs 1 demand scan and skips the second pass.
+    {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let probe = Rc::new(DemandProbe::default());
+        let other_ref = NodeRef::new();
+        let other_ref_build = other_ref;
+        let policy = ImagePolicy::package_only([("red.png".to_owned(), Arc::from(RED_PNG))]);
+        let handler = app_builder(
+            "static-image",
+            "root { display: block; width: 400px; height: 300px } .pic { width: 20px; height: 20px } .other { width: 10px; height: 10px } .alt { width: 30px }",
+            &probe,
+            &log,
+        )
+        .with_image_policy(policy)
+            .into_handler(move |cx: &mut BuildCx<'_>| {
+                Box::new(
+                    zgui_elements::column()
+                        .class("root")
+                        .child(zgui_elements::image().class("pic").src(Some("red.png".to_owned())))
+                        .child(zgui_elements::column().class("other").node_ref(other_ref_build))
+                        .into_view()
+                        .build(cx),
+                )
+            })
+            .expect("runtime installs");
+        let mut harness = zgui_platform_headless::Harness::new(handler);
+        harness.settle(8);
+        drain_image_barrier(&mut harness);
+
+        let (total_probes, total_decodes) = probe.frames.borrow().iter().fold((0u32, 0u32), |(p, d), (ph, _)| {
+            (p + ph.image_probes_kicked, d + ph.image_decodes_kicked)
+        });
+        assert_eq!(total_probes, 1, "initial load kicks exactly one probe");
+        assert_eq!(total_decodes, 1, "initial load kicks exactly one decode");
+
+        probe.frames.borrow_mut().clear();
+        let other_id = other_ref.get_untracked().expect("other box mounted");
+        let window = &harness.app().windows()[0];
+        window
+            .dom()
+            .toggle_class(other_id, ClassName::new("alt"), true);
+        window.surface().request_redraw();
+        harness.settle(8);
+
+        let seen = probe.frames.borrow();
+        assert!(!seen.is_empty());
+        for (phases, _) in seen.iter() {
+            assert_eq!(phases.image_demand_scans, 1);
+            assert_eq!(phases.image_second_pass_scans, 0);
+            assert_eq!(phases.image_demand_nodes_scanned, 1);
+            assert_eq!(phases.image_decodes_kicked, 0);
+            assert_eq!(phases.image_probes_kicked, 0);
+        }
+    }
+
+    // 3. Mid-frame scroll listener mounting new <image> rows triggers the second pass and
+    //    attaches/kicks in the same frame with zero blank frames.
+    {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let probe = Rc::new(DemandProbe::default());
+        let blobs = ImageBlobs::new(11);
+        let existing_uri = blobs
+            .register_raw_rgba(2, 2, Arc::from([255u8, 0, 0, 255].repeat(4)), true)
+            .unwrap();
+        let late_raw_uri = blobs
+            .register_raw_rgba(2, 2, Arc::from([0u8, 0, 255, 255].repeat(4)), true)
+            .unwrap();
+        let policy = ImagePolicy::package_assets([("late.png".to_owned(), Arc::from(RED_PNG))])
+            .with_blobs(blobs);
+        let existing_build = existing_uri.clone();
+        let late_raw_build = late_raw_uri.clone();
+        let existing_ref = NodeRef::new();
+        let existing_ref_build = existing_ref;
+        let mounted_late = Rc::new(Cell::new(false));
+        let mounted_late_cb = Rc::clone(&mounted_late);
+        let css: &'static str = Box::leak(
+            format!(
+                "{}\n.pic {{ display: block; width: 20px; height: 20px }}\n",
+                sheet()
+            )
+            .into_boxed_str(),
+        );
+        let handler = app_builder("scroll-mount", css, &probe, &log)
+            .with_image_policy(policy)
+            .into_handler(move |cx: &mut BuildCx<'_>| {
+                let dom = cx.dom().clone();
+                let mounted_late_cb = Rc::clone(&mounted_late_cb);
+                let late_raw_build = late_raw_build.clone();
+                let mut port = zgui_elements::column().class("port").on(
+                    zgui_view::events::SCROLL,
+                    move |ev: &mut zgui_view::EventCx<'_, _>| {
+                        if mounted_late_cb.replace(true) {
+                            return;
+                        }
+                        let anchor = existing_ref_build.get_untracked();
+                        let raw_img = dom.create_element(ElementName::new("image"));
+                        dom.set_classes(raw_img, &[ClassName::new("pic")]);
+                        dom.set_attribute(raw_img, AttrName::new("src"), Some(&late_raw_build));
+                        dom.insert(ev.target, raw_img, anchor);
+
+                        let png_img = dom.create_element(ElementName::new("image"));
+                        dom.set_classes(png_img, &[ClassName::new("pic")]);
+                        dom.set_attribute(png_img, AttrName::new("src"), Some("late.png"));
+                        dom.insert(ev.target, png_img, anchor);
+                    },
+                );
+                port = port.child(
+                    zgui_elements::image()
+                        .class("pic")
+                        .src(Some(existing_build.clone()))
+                        .node_ref(existing_ref_build),
+                );
+                for row in 0..ROWS {
+                    port = port.child(zgui_elements::column().class("row").class(
+                        Box::leak(format!("r{row}").into_boxed_str()) as &'static str,
+                    ));
+                }
+                Box::new(
+                    zgui_elements::column()
+                        .class("root")
+                        .child(port)
+                        .into_view()
+                        .build(cx),
+                )
+            })
+            .expect("runtime installs");
+        let mut harness = zgui_platform_headless::Harness::new(handler);
+        harness.settle(8);
+        probe.frames.borrow_mut().clear();
+
+        wheel(&mut harness, 1.0);
+        for _ in 0..6 {
+            harness.advance(FRAME);
+            harness.pump();
+            if mounted_late.get() {
+                break;
+            }
+        }
+
+        assert!(mounted_late.get(), "scroll listener should have fired");
+        let seen = probe.frames.borrow();
+        let (phases, resources) = seen
+            .iter()
+            .find(|(ph, _)| ph.image_second_pass_scans == 1)
+            .expect("mid-frame mount must execute second-pass observe_demand");
+        assert_eq!(phases.image_demand_scans, 2);
+        assert_eq!(phases.image_second_pass_scans, 1);
+        assert_eq!(
+            phases.image_demand_nodes_scanned, 4,
+            "1 live node in pass 1 + 3 live nodes in pass 2"
+        );
+        assert_eq!(phases.image_probes_kicked, 1, "late.png probe kicked same frame");
+        assert_eq!(
+            phases.image_decodes_kicked, 1,
+            "late.png decode kicked same frame"
+        );
+        let raw_entry = resources
+            .iter()
+            .find(|r| r.source == late_raw_uri)
+            .expect("late RawRgba image tracked in same frame");
+        assert_eq!(
+            raw_entry.state,
+            ImageState::Ready,
+            "late RawRgba attaches and uploads in the same frame with zero blank frames"
+        );
+        assert!(raw_entry.uploaded);
+    }
+
+    // 4a. Mid-frame opacity change (0 -> 1) triggers pass #2 AND preserves layout-driven decode
+    //     while opacity: 0 (no blank-frame pop on fade-in).
+    {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let probe = Rc::new(DemandProbe::default());
+        let img_ref = NodeRef::new();
+        let img_ref_build = img_ref;
+        let revealed = Rc::new(Cell::new(false));
+        let revealed_cb = Rc::clone(&revealed);
+        let policy = ImagePolicy::package_only([("hidden.png".to_owned(), Arc::from(RED_PNG))]);
+        let css: &'static str = Box::leak(
+            format!(
+                "{}\n.hidden-pic {{ display: block; width: 20px; height: 20px; opacity: 0 }}\n",
+                sheet()
+            )
+            .into_boxed_str(),
+        );
+        let handler = app_builder("scroll-opacity", css, &probe, &log)
+            .with_image_policy(policy)
+            .into_handler(move |cx: &mut BuildCx<'_>| {
+                let dom = cx.dom().clone();
+                let revealed_cb = Rc::clone(&revealed_cb);
+                let mut port = zgui_elements::column().class("port").on(
+                    zgui_view::events::SCROLL,
+                    move |_ev: &mut zgui_view::EventCx<'_, _>| {
+                        if revealed_cb.replace(true) {
+                            return;
+                        }
+                        let img_id = img_ref_build.get_untracked().expect("image mounted");
+                        dom.set_style_property(img_id, "opacity", Some("1"));
+                    },
+                );
+                port = port.child(
+                    zgui_elements::image()
+                        .class("hidden-pic")
+                        .src(Some("hidden.png".to_owned()))
+                        .node_ref(img_ref_build),
+                );
+                for row in 0..ROWS {
+                    port = port.child(zgui_elements::column().class("row").class(
+                        Box::leak(format!("r{row}").into_boxed_str()) as &'static str,
+                    ));
+                }
+                Box::new(
+                    zgui_elements::column()
+                        .class("root")
+                        .child(port)
+                        .into_view()
+                        .build(cx),
+                )
+            })
+            .expect("runtime installs");
+        let mut harness = zgui_platform_headless::Harness::new(handler);
+        harness.settle(8);
+        drain_image_barrier(&mut harness);
+
+        // Before reveal: opacity: 0 marks `visible == false`, yet layout demand still probed
+        // intrinsic size and pre-decoded the pixels (so fade-in never flashes blank).
+        let before_res = &harness.app().windows()[0].image_resources().resources[0];
+        assert!(!before_res.visible);
+        assert_eq!(before_res.requested_variant, Some(2));
+        assert!(before_res.attached_variant.is_some());
+        assert!(
+            harness.app().windows()[0]
+                .memory_snapshot()
+                .images
+                .decoded
+                .resident_bytes
+                > 0
+        );
+
+        probe.frames.borrow_mut().clear();
+        wheel(&mut harness, 1.0);
+        for _ in 0..6 {
+            harness.advance(FRAME);
+            harness.pump();
+            if revealed.get() {
+                break;
+            }
+        }
+
+        assert!(revealed.get());
+        let seen = probe.frames.borrow();
+        let (phases, resources) = seen
+            .iter()
+            .find(|(ph, _)| ph.image_second_pass_scans == 1)
+            .expect("mid-frame opacity change must trigger second-pass observe_demand");
+        assert_eq!(phases.image_demand_scans, 2);
+        assert!(
+            resources
+                .iter()
+                .any(|r| r.source == "hidden.png" && r.visible && r.uploaded && r.state == ImageState::Ready),
+            "second-pass scan updates visibility to true and uploads pre-decoded pixels in the same frame"
+        );
+    }
+
+    // 4b. Mid-frame imperative set_transform_override (fast path) publishes placements and
+    //     updates `visible` in pass #2 via scene.spatial.writes() without an extra layout pass.
+    {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let probe = Rc::new(DemandProbe::default());
+        let blobs = ImageBlobs::new(12);
+        let uri = blobs
+            .register_raw_rgba(2, 2, Arc::from([255u8, 0, 0, 255].repeat(4)), true)
+            .unwrap();
+        let uri_build = uri.clone();
+        let img_ref = NodeRef::new();
+        let img_ref_build = img_ref;
+        let transformed = Rc::new(Cell::new(false));
+        let transformed_cb = Rc::clone(&transformed);
+        let policy = ImagePolicy::package_assets([]).with_blobs(blobs);
+        let css: &'static str = Box::leak(
+            format!(
+                "{}\n.pic {{ display: block; width: 20px; height: 20px }}\n",
+                sheet()
+            )
+            .into_boxed_str(),
+        );
+        let handler = app_builder("scroll-transform-fast", css, &probe, &log)
+            .with_image_policy(policy)
+            .into_handler(move |cx: &mut BuildCx<'_>| {
+                let dom = cx.dom().clone();
+                let transformed_cb = Rc::clone(&transformed_cb);
+                let mut port = zgui_elements::column().class("port").on(
+                    zgui_view::events::SCROLL,
+                    move |_ev: &mut zgui_view::EventCx<'_, _>| {
+                        if transformed_cb.replace(true) {
+                            return;
+                        }
+                        let img_id = img_ref_build.get_untracked().expect("image mounted");
+                        dom.set_transform_override(img_id, TransformOverride::new(0.0, 0.0, 1.0));
+                    },
+                );
+                port = port.child(
+                    zgui_elements::image()
+                        .class("pic")
+                        .src(Some(uri_build.clone()))
+                        .node_ref(img_ref_build),
+                );
+                for row in 0..ROWS {
+                    port = port.child(zgui_elements::column().class("row").class(
+                        Box::leak(format!("r{row}").into_boxed_str()) as &'static str,
+                    ));
+                }
+                Box::new(
+                    zgui_elements::column()
+                        .class("root")
+                        .child(port)
+                        .into_view()
+                        .build(cx),
+                )
+            })
+            .expect("runtime installs");
+        let mut harness = zgui_platform_headless::Harness::new(handler);
+        harness.settle(8);
+        // Establish the node's spatial slot + unbounded travel while translated outside the
+        // 400x120 scrollport so subsequent transform overrides take the relayout-free fast path.
+        let img_id = img_ref.get_untracked().expect("image mounted");
+        {
+            let window = &harness.app().windows()[0];
+            window
+                .dom()
+                .set_transform_override(img_id, TransformOverride::new(500.0, 0.0, 1.0));
+            window.surface().request_redraw();
+        }
+        harness.settle(8);
+        let before_res = &harness.app().windows()[0].image_resources().resources[0];
+        assert!(
+            !before_res.visible,
+            "image translated past the right edge of the scrollport must start invisible"
+        );
+        probe.frames.borrow_mut().clear();
+
+        wheel(&mut harness, 1.0);
+        for _ in 0..6 {
+            harness.advance(FRAME);
+            harness.pump();
+            if transformed.get() {
+                break;
+            }
+        }
+
+        assert!(transformed.get());
+        let seen = probe.frames.borrow();
+        let (phases, resources) = seen
+            .iter()
+            .find(|(ph, _)| ph.image_second_pass_scans == 1)
+            .expect("imperative transform override must trigger second-pass observe_demand");
+        assert_eq!(phases.image_demand_scans, 2);
+        assert_eq!(
+            phases.relaid_out_passes + phases.held_layout_passes,
+            1,
+            "fast-path transform override skips a second layout pass and trips the spatial.writes() gate"
+        );
+        assert!(
+            resources.iter().any(|r| r.source == uri && r.visible),
+            "fast-path transform override must publish placements so pass #2 updates r.visible to true"
+        );
+    }
+
+    // 4c. Mid-frame first imperative set_transform_override (slow path without prior SpatialId /
+    //     unbounded travel) marks Dirty::REFRAGMENT, triggers pass #2 layout, and updates `visible`.
+    {
+        let log: Log = Rc::new(RefCell::new(Vec::new()));
+        let probe = Rc::new(DemandProbe::default());
+        let blobs = ImageBlobs::new(13);
+        let uri = blobs
+            .register_raw_rgba(2, 2, Arc::from([0u8, 255, 0, 255].repeat(4)), true)
+            .unwrap();
+        let uri_build = uri.clone();
+        let img_ref = NodeRef::new();
+        let img_ref_build = img_ref;
+        let transformed = Rc::new(Cell::new(false));
+        let transformed_cb = Rc::clone(&transformed);
+        let policy = ImagePolicy::package_assets([]).with_blobs(blobs);
+        let css: &'static str = Box::leak(
+            format!(
+                "{}\n.pic {{ display: block; width: 20px; height: 20px }}\n",
+                sheet()
+            )
+            .into_boxed_str(),
+        );
+        let handler = app_builder("scroll-transform-slow", css, &probe, &log)
+            .with_image_policy(policy)
+            .into_handler(move |cx: &mut BuildCx<'_>| {
+                let dom = cx.dom().clone();
+                let transformed_cb = Rc::clone(&transformed_cb);
+                let mut port = zgui_elements::column().class("port").on(
+                    zgui_view::events::SCROLL,
+                    move |_ev: &mut zgui_view::EventCx<'_, _>| {
+                        if transformed_cb.replace(true) {
+                            return;
+                        }
+                        let img_id = img_ref_build.get_untracked().expect("image mounted");
+                        dom.set_transform_override(img_id, TransformOverride::new(500.0, 0.0, 1.0));
+                    },
+                );
+                port = port.child(
+                    zgui_elements::image()
+                        .class("pic")
+                        .src(Some(uri_build.clone()))
+                        .node_ref(img_ref_build),
+                );
+                for row in 0..ROWS {
+                    port = port.child(zgui_elements::column().class("row").class(
+                        Box::leak(format!("r{row}").into_boxed_str()) as &'static str,
+                    ));
+                }
+                Box::new(
+                    zgui_elements::column()
+                        .class("root")
+                        .child(port)
+                        .into_view()
+                        .build(cx),
+                )
+            })
+            .expect("runtime installs");
+        let mut harness = zgui_platform_headless::Harness::new(handler);
+        harness.settle(8);
+        let before_res = &harness.app().windows()[0].image_resources().resources[0];
+        assert!(
+            before_res.visible,
+            "image inside scrollport must start visible before first transform override"
+        );
+        probe.frames.borrow_mut().clear();
+
+        wheel(&mut harness, 1.0);
+        for _ in 0..6 {
+            harness.advance(FRAME);
+            harness.pump();
+            if transformed.get() {
+                break;
+            }
+        }
+
+        assert!(transformed.get());
+        let seen = probe.frames.borrow();
+        let (phases, resources) = seen
+            .iter()
+            .find(|(ph, _)| ph.image_second_pass_scans == 1)
+            .expect("slow-path transform override must trigger pass #2 layout and observe_demand");
+        assert_eq!(phases.image_demand_scans, 2);
+        assert_eq!(
+            phases.relaid_out_passes + phases.held_layout_passes,
+            2,
+            "first transform override without SpatialId must re-enter lay_out() via Dirty::REFRAGMENT"
+        );
+        assert!(
+            resources.iter().any(|r| r.source == uri && !r.visible),
+            "slow-path transform override must update r.visible to false in pass #2"
+        );
+    }
+}

@@ -456,7 +456,11 @@ impl Renderer for WgpuRenderer {
         let own = MemoryReport {
             fixed: 0,
             targets: self.composed.bytes() + self.groups.bytes(),
-            scratch: self.marks_scratch.bytes(),
+            scratch: self.marks_scratch.bytes()
+                + self
+                    .shift_scratch
+                    .as_ref()
+                    .map_or(0, crate::frame::shift::ShiftScratch::bytes),
             atlases: self.atlas.bytes(),
             buffers: self.buffers.bytes() + self.atlas.staging_bytes(),
         };

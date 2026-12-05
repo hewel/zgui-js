@@ -308,6 +308,9 @@ impl WaylandState {
         let changed = *self.live.monitors.borrow() != monitors;
         if changed {
             *self.live.monitors.borrow_mut() = monitors;
+            self.live
+                .monitors_generation
+                .set(self.live.monitors_generation.get().wrapping_add(1));
         }
         if changed && self.announce_outputs {
             zgui_platform::Waker::wake(

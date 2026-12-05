@@ -220,6 +220,14 @@ pub trait Dom {
     fn batch_writes(&self, body: &mut dyn FnMut()) {
         body();
     }
+
+    /// Monotonic revision bumped on every DOM or transform-override mutation.
+    ///
+    /// Used by `ui-bridge` to count `docs_mutated` across a passive `batch_writes` turn
+    /// without allocating or touching `zgui-dom`'s `BatchGuard` poisoning state.
+    fn revision(&self) -> u64 {
+        0
+    }
 }
 
 #[cfg(test)]

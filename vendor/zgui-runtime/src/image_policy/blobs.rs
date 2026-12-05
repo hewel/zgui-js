@@ -166,8 +166,19 @@ impl ImageBlobs {
         self.0.revocations.load(Ordering::Acquire)
     }
 
-    fn id(&self, src: &str) -> Option<u64> {
-        let id = src.strip_prefix(&self.0.prefix)?;
+    pub(crate) fn prefix(&self) -> &str {
+        &self.0.prefix
+    }
+
+    pub(crate) fn for_each_memory_entry(&self, mut visit: impl FnMut(u64, &BlobEntry)) {
+        let guard = self.assets();
+        for (&id, entry) in guard.iter() {
+            visit(id, entry);
+        }
+    }
+
+    pub(crate) fn id(&self, src: &str) -> Option<u64> {
+        let id = src.strip_prefix(self.prefix())?;
         if id.starts_with('0') || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return None;
         }

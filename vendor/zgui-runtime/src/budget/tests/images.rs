@@ -126,3 +126,38 @@ fn forget_drops_everything_but_keeps_the_names() {
         "an orphan is not even worth re-decoding: it is gone entirely"
     );
 }
+
+#[test]
+fn memory_snapshot_partitions_pinned_evictable_and_release_uploaded_variants() {
+    let mut loader = ImageLoader::new(IntrinsicTable::new(), 4096);
+    let large_bytes = 512 * 512 * 4;
+    loader.insert_ready_for_tests(
+        "large.png",
+        &[node(1)],
+        zgui_image::Decoded {
+            size: Size::new(512, 512),
+            texels: Arc::new(vec![0; large_bytes as usize]),
+        },
+    );
+    loader.insert_ready_for_tests("small_orphan.png", &[], decoded());
+
+    let before = loader.memory_snapshot();
+    assert_eq!(before.live_sources, 1);
+    assert_eq!(before.orphaned_sources, 1);
+    assert_eq!(before.ready_variants, 2);
+    assert_eq!(before.uploaded_variants, 0);
+    assert_eq!(before.decoded.resident_bytes, large_bytes + BYTES);
+    assert_eq!(before.decoded.pinned_bytes, large_bytes);
+    assert_eq!(before.decoded.evictable_bytes, BYTES);
+
+    // Releasing uploaded texels drops the >64 KiB variant while retaining the <=64 KiB one.
+    let freed = loader.release_uploaded(|_| true);
+    assert_eq!(freed, large_bytes);
+
+    let after = loader.memory_snapshot();
+    assert_eq!(after.ready_variants, 1);
+    assert_eq!(after.uploaded_variants, 1);
+    assert_eq!(after.decoded.resident_bytes, BYTES);
+    assert_eq!(after.decoded.pinned_bytes, 0);
+    assert_eq!(after.decoded.evictable_bytes, BYTES);
+}

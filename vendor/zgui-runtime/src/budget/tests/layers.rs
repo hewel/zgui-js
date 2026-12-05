@@ -76,3 +76,82 @@ fn the_layer_budget_evicts_unheld_layers_oldest_first() {
     assert!(!content.atlas().contains(keys[2]));
     assert_eq!(content.layer_bytes(), one);
 }
+
+#[test]
+fn standalone_mipmapped_vector_layer_preserves_level0_atlas_partition() {
+    use std::sync::Arc;
+    use zgui_dom::host::ReplacedId;
+    use zgui_geom::Size;
+    use zgui_paint::walk::ReplacedContent as _;
+
+    let mut content = ContentCache::new(AtlasLimits::default());
+    // 1200x100 exceeds SHARED_SIDE (1024), so VectorLayerCache generates mipmaps and uploads via
+    // `insert_standalone`. `layer_bytes()` includes mip levels (~1.33x level 0), while
+    // `Atlas::resident_bytes()` and `AtlasReport::referenced_bytes` count level 0 only.
+    let wide = BezPath::from_svg("M0 0 L1200 0 L1200 100 L0 100 Z").expect("wide rect");
+    let drawing = Drawing::fitted(outlines(&[wide], Affine::IDENTITY), Affine::IDENTITY);
+    let layer_key = layer(&mut content, 1, &drawing);
+    content.tile_owner().retain(layer_key);
+
+    let level0_layer = 1200 * 100 * 4u64;
+    assert_eq!(content.layer_level0_bytes(), level0_layer);
+    assert_eq!(content.layer_level0_held_bytes(), level0_layer);
+    assert_eq!(
+        content.resident_bytes(),
+        level0_layer,
+        "Atlas::resident_bytes counts level 0 only for standalone textures"
+    );
+    assert!(
+        content.layer_bytes() > content.resident_bytes(),
+        "mip-inclusive layer_bytes() exceeds level-0 Atlas::resident_bytes()"
+    );
+
+    // Also upload and reference a small image tile (2x2 RGBA8 = 16 bytes) in the same atlas.
+    let doc = zgui_dom::Document::new();
+    let img_node = doc
+        .edit(&zgui_dom::EverythingMatters, |e| {
+            e.create_element(zgui_interned::ElementName::new("image"))
+        })
+        .expect("image node");
+    let img_id = ReplacedId::new(doc.store().key_of(img_node));
+    let img_bytes = 2 * 2 * 4u64;
+    content
+        .set_image_shared(img_id, 42, Size::new(2, 2), Arc::new(vec![255u8; 16]))
+        .expect("image attaches");
+    let layout = zgui_layout::tree::store::LayoutStore::new(doc.store().document());
+    let paragraphs = zgui_layout::Paragraphs::new(zgui_testkit_scene::MonoShaper::new());
+    let raster = zgui_testkit_scene::MonoRaster::new();
+    let mut named = Vec::new();
+    {
+        let frame = content.frame(&layout, &paragraphs, &raster);
+        assert!(frame.source(img_id).is_some(), "image resolves into atlas");
+        frame.take_named(&mut named);
+    }
+    assert_eq!(named.len(), 1);
+    content.tile_owner().retain(named[0]);
+
+    let atlas_report = content.report();
+    assert!(
+        content.layer_held_bytes() > atlas_report.referenced_bytes,
+        "mip-inclusive layer_held_bytes() exceeds level-0 AtlasReport::referenced_bytes"
+    );
+    let total_logical = content.resident_bytes();
+    let shared_page_bytes = total_logical - level0_layer;
+    assert!(shared_page_bytes >= img_bytes);
+    let layer_l0 = content.layer_level0_bytes();
+    let glyph_and_image_resident = total_logical.saturating_sub(layer_l0);
+    let glyph_and_image_pinned = atlas_report
+        .referenced_bytes
+        .saturating_sub(content.layer_level0_held_bytes())
+        .min(glyph_and_image_resident);
+
+    assert_eq!(glyph_and_image_resident, shared_page_bytes);
+    assert_eq!(glyph_and_image_pinned, img_bytes);
+    assert_eq!(glyph_and_image_resident + layer_l0, total_logical);
+
+    let mut tracked = Tracked::default();
+    let glyph_budget = crate::budget::caches::GlyphAtlasBudget::new(&mut content, &mut tracked);
+    let report = glyph_budget.report();
+    assert_eq!(report.resident, shared_page_bytes);
+    assert_eq!(report.pinned, img_bytes);
+}

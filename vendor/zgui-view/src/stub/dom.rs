@@ -31,6 +31,14 @@ struct Tree {
     observations: BTreeMap<u64, (NodeId, Observed, ObservationSink)>,
     /// The next observation number to mint.
     next_observation: u64,
+    /// Monotonic mutation revision.
+    revision: u64,
+}
+
+impl Tree {
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
 }
 
 /// A [`Dom`] over an in-memory tree.
@@ -284,6 +292,7 @@ impl StubDom {
         tree.next += 1;
         let id = NodeId::new(self.document, bits).expect("the stub never runs out of handles");
         tree.nodes.insert(id, node);
+        tree.bump_revision();
         id
     }
 
@@ -328,9 +337,11 @@ impl Dom for StubDom {
 
     fn set_text(&self, node: NodeId, data: &str) {
         self.check(node);
-        if let Some(record) = self.tree.borrow_mut().nodes.get_mut(&node) {
+        let mut tree = self.tree.borrow_mut();
+        if let Some(record) = tree.nodes.get_mut(&node) {
             record.text.clear();
             record.text.push_str(data);
+            tree.bump_revision();
         }
     }
 
@@ -367,11 +378,14 @@ impl Dom for StubDom {
         if let Some(record) = tree.nodes.get_mut(&child) {
             record.parent = Some(parent);
         }
+        tree.bump_revision();
     }
 
     fn detach(&self, node: NodeId) {
         self.check(node);
-        Self::unlink(&mut self.tree.borrow_mut(), node);
+        let mut tree = self.tree.borrow_mut();
+        Self::unlink(&mut tree, node);
+        tree.bump_revision();
     }
 
     fn parent(&self, node: NodeId) -> Option<NodeId> {
@@ -380,7 +394,8 @@ impl Dom for StubDom {
 
     fn set_attribute(&self, el: NodeId, name: AttrName, value: Option<&str>) {
         self.check(el);
-        if let Some(record) = self.tree.borrow_mut().nodes.get_mut(&el) {
+        let mut tree = self.tree.borrow_mut();
+        if let Some(record) = tree.nodes.get_mut(&el) {
             match value {
                 Some(value) => {
                     record.attributes.insert(name, value.to_owned());
@@ -389,19 +404,23 @@ impl Dom for StubDom {
                     record.attributes.remove(&name);
                 }
             }
+            tree.bump_revision();
         }
     }
 
     fn set_classes(&self, el: NodeId, classes: &[ClassName]) {
         self.check(el);
-        if let Some(record) = self.tree.borrow_mut().nodes.get_mut(&el) {
+        let mut tree = self.tree.borrow_mut();
+        if let Some(record) = tree.nodes.get_mut(&el) {
             record.classes = classes.to_vec();
+            tree.bump_revision();
         }
     }
 
     fn toggle_class(&self, el: NodeId, class: ClassName, on: bool) {
         self.check(el);
-        if let Some(record) = self.tree.borrow_mut().nodes.get_mut(&el) {
+        let mut tree = self.tree.borrow_mut();
+        if let Some(record) = tree.nodes.get_mut(&el) {
             let present = record.classes.iter().position(|name| *name == class);
             match (present, on) {
                 (None, true) => record.classes.push(class),
@@ -410,19 +429,23 @@ impl Dom for StubDom {
                 }
                 _ => {}
             }
+            tree.bump_revision();
         }
     }
 
     fn set_style_text(&self, el: NodeId, css: Option<&str>) {
         self.check(el);
-        if let Some(record) = self.tree.borrow_mut().nodes.get_mut(&el) {
+        let mut tree = self.tree.borrow_mut();
+        if let Some(record) = tree.nodes.get_mut(&el) {
             record.style_text = css.map(str::to_owned);
+            tree.bump_revision();
         }
     }
 
     fn set_style_property(&self, el: NodeId, property: &str, value: Option<&str>) {
         self.check(el);
-        if let Some(record) = self.tree.borrow_mut().nodes.get_mut(&el) {
+        let mut tree = self.tree.borrow_mut();
+        if let Some(record) = tree.nodes.get_mut(&el) {
             match value {
                 Some(value) => {
                     record
@@ -433,12 +456,14 @@ impl Dom for StubDom {
                     record.style_properties.remove(property);
                 }
             }
+            tree.bump_revision();
         }
     }
 
     fn set_custom_property(&self, el: NodeId, property: CustomPropertyName, value: Option<&str>) {
         self.check(el);
-        if let Some(record) = self.tree.borrow_mut().nodes.get_mut(&el) {
+        let mut tree = self.tree.borrow_mut();
+        if let Some(record) = tree.nodes.get_mut(&el) {
             match value {
                 Some(value) => {
                     record.custom_properties.insert(property, value.to_owned());
@@ -447,6 +472,7 @@ impl Dom for StubDom {
                     record.custom_properties.remove(&property);
                 }
             }
+            tree.bump_revision();
         }
     }
 
@@ -456,37 +482,45 @@ impl Dom for StubDom {
             UiState::AUTHOR_SETTABLE.contains(state),
             "{state:?} is computed by the framework and cannot be asserted by a view"
         );
-        if let Some(record) = self.tree.borrow_mut().nodes.get_mut(&el) {
+        let mut tree = self.tree.borrow_mut();
+        if let Some(record) = tree.nodes.get_mut(&el) {
             record.ui_state = record.ui_state.apply(state, on);
+            tree.bump_revision();
         }
     }
 
     fn set_custom_state(&self, el: NodeId, name: zgui_interned::Ident, on: bool) {
         self.check(el);
-        if let Some(record) = self.tree.borrow_mut().nodes.get_mut(&el) {
+        let mut tree = self.tree.borrow_mut();
+        if let Some(record) = tree.nodes.get_mut(&el) {
             if on {
                 record.custom_states.insert(name);
             } else {
                 record.custom_states.remove(&name);
             }
+            tree.bump_revision();
         }
     }
 
     fn set_property(&self, el: NodeId, property: PropKey, value: PropValue) {
         self.check(el);
-        if let Some(record) = self.tree.borrow_mut().nodes.get_mut(&el) {
+        let mut tree = self.tree.borrow_mut();
+        if let Some(record) = tree.nodes.get_mut(&el) {
             if value.is_unset() {
                 record.properties.remove(&property);
             } else {
                 record.properties.insert(property, value);
             }
+            tree.bump_revision();
         }
     }
 
     fn set_semantics(&self, el: NodeId, semantics: Option<&Semantics>) {
         self.check(el);
-        if let Some(record) = self.tree.borrow_mut().nodes.get_mut(&el) {
+        let mut tree = self.tree.borrow_mut();
+        if let Some(record) = tree.nodes.get_mut(&el) {
             record.semantics = semantics.cloned();
+            tree.bump_revision();
         }
     }
 
@@ -508,16 +542,19 @@ impl Dom for StubDom {
                 options,
                 handler,
             });
+            tree.bump_revision();
         }
         id
     }
 
     fn remove_listener(&self, el: NodeId, listener: ListenerId) {
         self.check(el);
-        if let Some(record) = self.tree.borrow_mut().nodes.get_mut(&el) {
+        let mut tree = self.tree.borrow_mut();
+        if let Some(record) = tree.nodes.get_mut(&el) {
             record
                 .listeners
                 .retain(|registered| registered.id != listener);
+            tree.bump_revision();
         }
     }
 
@@ -564,6 +601,7 @@ impl Dom for StubDom {
             let key = tree.next_observation;
             tree.next_observation += 1;
             tree.observations.insert(key, (node, what, sink));
+            tree.bump_revision();
             key
         };
         // The handle holds the tree weakly: a view outliving its backend must deregister into
@@ -571,8 +609,81 @@ impl Dom for StubDom {
         let tree = Rc::downgrade(&self.tree);
         ObservationHandle::new(move || {
             if let Some(tree) = tree.upgrade() {
-                tree.borrow_mut().observations.remove(&key);
+                let mut tree = tree.borrow_mut();
+                if tree.observations.remove(&key).is_some() {
+                    tree.bump_revision();
+                }
             }
         })
+    }
+
+    fn revision(&self) -> u64 {
+        self.tree.borrow().revision
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zgui_interned::{AttrName, ClassName, ElementName};
+
+    use super::StubDom;
+    use crate::dom::{Dom, Observed, OverlayLayer};
+    use crate::id::DocumentId;
+
+    #[test]
+    fn revision_starts_at_zero_ignores_reads_and_increments_on_mutations() {
+        let dom = StubDom::new(DocumentId::FIRST);
+        assert_eq!(dom.revision(), 0);
+
+        let el = dom.create_element(ElementName::new("box"));
+        let r1 = dom.revision();
+        assert!(r1 > 0);
+
+        let text = dom.create_text("hello");
+        let r2 = dom.revision();
+        assert!(r2 > r1);
+
+        // Pure reads must not bump revision.
+        assert!(dom.text_is(text, "hello"));
+        assert_eq!(dom.parent(text), None);
+        assert_eq!(dom.text_content(text), "hello");
+        assert!(dom.is_live(el));
+        assert_eq!(dom.revision(), r2);
+
+        dom.insert(el, text, None);
+        let r3 = dom.revision();
+        assert!(r3 > r2);
+
+        dom.set_attribute(el, AttrName::new("id"), Some("main"));
+        let r4 = dom.revision();
+        assert!(r4 > r3);
+
+        dom.toggle_class(el, ClassName::new("active"), true);
+        let r5 = dom.revision();
+        assert!(r5 > r4);
+
+        // First root/overlay_root lookup creates nodes (bumps); repeated lookup is a read.
+        let _root = dom.root(el);
+        let r6 = dom.revision();
+        assert!(r6 > r5);
+        let _root_again = dom.root(el);
+        assert_eq!(dom.revision(), r6);
+
+        let _overlay = dom.overlay_root(el, OverlayLayer::Popover);
+        let r7 = dom.revision();
+        assert!(r7 > r6);
+        let _overlay_again = dom.overlay_root(el, OverlayLayer::Popover);
+        assert_eq!(dom.revision(), r7);
+
+        let obs = dom.observe(el, Observed::BorderBox, std::rc::Rc::new(|_| {}));
+        let r8 = dom.revision();
+        assert!(r8 > r7);
+
+        drop(obs);
+        let r9 = dom.revision();
+        assert!(r9 > r8, "dropping ObservationHandle must bump revision");
+
+        dom.detach(text);
+        assert!(dom.revision() > r9);
     }
 }

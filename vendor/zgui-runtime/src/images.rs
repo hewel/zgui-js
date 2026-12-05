@@ -412,6 +412,10 @@ pub(crate) struct ImageLoader {
     next_handle: u64,
     /// How many background tasks have ever been kicked; a step that moved it owes a frame.
     kicked: u64,
+    /// How many header probe tasks have ever been kicked (`set_source -> kick_probe`).
+    probes_kicked: u64,
+    /// How many pixel decode tasks have ever been kicked (`ensure_variant` + `redecode_missing`).
+    decodes_kicked: u64,
     /// A monotonic tick, moved by every settle and retain, for stamping when an entry orphaned.
     clock: u64,
     /// Decoded bytes held across all sources, recounted whenever a state changes.
@@ -445,6 +449,8 @@ impl ImageLoader {
             limits: zgui_image::Limits { max_dimension },
             next_handle: 0,
             kicked: 0,
+            probes_kicked: 0,
+            decodes_kicked: 0,
             clock: 0,
             held_bytes: 0,
             evictable_bytes: 0,
@@ -509,6 +515,28 @@ impl ImageLoader {
     /// Whether anything is waiting for a settle: `src` writes, or finished background work.
     pub(crate) fn has_arrivals(&self) -> bool {
         !self.pending.borrow().is_empty() || self.completed.has_ready()
+    }
+
+    /// Whether `observe_demand` has zero live nodes and zero stale `demanded` entries to clear.
+    pub(crate) fn is_demand_idle(&self) -> bool {
+        self.by_node.is_empty()
+            && (self.entries.is_empty()
+                || self.entries.values().all(|entry| entry.demanded.is_none()))
+    }
+
+    /// Number of live `<image>` nodes currently tracked by this loader.
+    pub(crate) fn live_node_count(&self) -> usize {
+        self.by_node.len()
+    }
+
+    /// Cumulative count of header probe tasks kicked by this loader.
+    pub(crate) fn probes_kicked(&self) -> u64 {
+        self.probes_kicked
+    }
+
+    /// Cumulative count of pixel decode tasks kicked by this loader.
+    pub(crate) fn decodes_kicked(&self) -> u64 {
+        self.decodes_kicked
     }
 
     /// Applies everything that arrived since the last frame: `src` writes, finished probes and
@@ -661,6 +689,7 @@ impl ImageLoader {
                 self.limits,
                 &mut self.next_handle,
                 &mut self.kicked,
+                &mut self.decodes_kicked,
             );
         }
         !self.completed.strict() && self.kicked != kicked_before
@@ -809,6 +838,7 @@ impl ImageLoader {
                 };
             }
             self.kicked += 1;
+            self.probes_kicked += 1;
             self.next_generation += 1;
             let scalable = self.completed.looks_scalable(&key);
             kick_probe(
@@ -969,6 +999,7 @@ impl ImageLoader {
                 limits,
                 next_handle,
                 kicked,
+                decodes_kicked,
                 intrinsics,
                 ..
             } = self;
@@ -976,7 +1007,15 @@ impl ImageLoader {
                 if entry.nodes.is_empty() {
                     continue;
                 }
-                ensure_variant(entry, key, completed, *limits, next_handle, kicked);
+                ensure_variant(
+                    entry,
+                    key,
+                    completed,
+                    *limits,
+                    next_handle,
+                    kicked,
+                    decodes_kicked,
+                );
                 let Some(best) = entry.best_attachable(limits.max_dimension) else {
                     continue;
                 };
@@ -1106,6 +1145,7 @@ impl ImageLoader {
             completed,
             limits,
             kicked,
+            decodes_kicked,
             revision,
             ..
         } = self;
@@ -1127,6 +1167,7 @@ impl ImageLoader {
                 variant.uploaded = false;
                 entry.attach_owed = true;
                 *kicked += 1;
+                *decodes_kicked += 1;
                 *revision += 1;
                 kick_decode(
                     key.clone(),
@@ -1203,6 +1244,131 @@ impl ImageLoader {
     /// How many decoded bytes are held with nothing pinning them.
     pub(crate) fn evictable_bytes(&self) -> u64 {
         self.evictable_bytes
+    }
+
+    /// Read-only structured snapshot of policy-held encoded buffers, decoded texels, and in-flight work.
+    pub(crate) fn memory_snapshot(&self) -> crate::budget::ImageMemorySnapshot {
+        use crate::budget::{
+            BufferIdentity, BytesPartition, EncodedSourceKind, EncodedSourceSnapshot,
+            ImageMemorySnapshot,
+        };
+
+        let policy = self.completed.policy();
+        let mut live_paths: FxHashSet<&str> = FxHashSet::default();
+        let mut live_blob_ids: FxHashSet<u64> = FxHashSet::default();
+        let mut live_sources = 0usize;
+        let mut orphaned_sources = 0usize;
+        let mut in_flight_pending_probes = 0usize;
+        let mut in_flight_pending_decodes = 0usize;
+        let mut in_flight_estimated_decoded_bytes = 0u64;
+        let mut ready_variants = 0usize;
+        let mut uploaded_variants = 0usize;
+
+        for (key, entry) in &self.entries {
+            if entry.nodes.is_empty() {
+                orphaned_sources += 1;
+            } else {
+                live_sources += 1;
+                match key {
+                    SourceKey::Path(name) | SourceKey::File(name) => {
+                        live_paths.insert(name.as_str());
+                    }
+                    SourceKey::Blob(uri) => {
+                        if let Some(id) = policy.blobs.as_ref().and_then(|blobs| blobs.id(uri)) {
+                            live_blob_ids.insert(id);
+                        }
+                    }
+                    SourceKey::Bytes(_) => {}
+                }
+            }
+            if matches!(entry.probe, Probe::Pending) {
+                in_flight_pending_probes += 1;
+            }
+            for (&class, variant) in &entry.variants {
+                match &variant.state {
+                    VariantState::Pending => {
+                        in_flight_pending_decodes += 1;
+                        in_flight_estimated_decoded_bytes = in_flight_estimated_decoded_bytes
+                            .saturating_add(estimate_pending_decoded_bytes(entry, class));
+                    }
+                    VariantState::Ready(_) => {
+                        ready_variants += 1;
+                    }
+                    VariantState::Uploaded { .. } => {
+                        uploaded_variants += 1;
+                    }
+                    VariantState::Failed => {}
+                }
+            }
+        }
+
+        let mut encoded_sources = Vec::new();
+        if let Some(assets) = &policy.assets {
+            for (name, bytes) in assets.iter() {
+                encoded_sources.push(EncodedSourceSnapshot {
+                    kind: EncodedSourceKind::PackageAsset,
+                    identity: BufferIdentity::of_slice(bytes),
+                    bytes: bytes.len() as u64,
+                    referenced_by_surface: live_paths.contains(name.as_str()),
+                });
+            }
+        }
+        if let crate::image_policy::files::FileAccess::Fixture(files) = &policy.files {
+            for (uri, bytes) in files.iter() {
+                encoded_sources.push(EncodedSourceSnapshot {
+                    kind: EncodedSourceKind::FixtureFile,
+                    identity: BufferIdentity::of_slice(bytes),
+                    bytes: bytes.len() as u64,
+                    referenced_by_surface: live_paths.contains(uri.as_str()),
+                });
+            }
+        }
+        if let Some(blobs) = &policy.blobs {
+            blobs.for_each_memory_entry(|id, entry| {
+                let (kind, bytes) = match entry {
+                    crate::image_policy::BlobEntry::Encoded(bytes) => {
+                        (EncodedSourceKind::BlobEncoded, bytes.as_ref())
+                    }
+                    crate::image_policy::BlobEntry::RawRgba(raw) => {
+                        (EncodedSourceKind::BlobRawRgba, raw.pixels.as_ref())
+                    }
+                };
+                encoded_sources.push(EncodedSourceSnapshot {
+                    kind,
+                    identity: BufferIdentity::of_slice(bytes),
+                    bytes: bytes.len() as u64,
+                    referenced_by_surface: live_blob_ids.contains(&id),
+                });
+            });
+        }
+
+        let legacy_registered_bytes = if self.completed.restricted() {
+            0
+        } else {
+            zgui_image::registry_bytes()
+        };
+        let resident_bytes = self.held_bytes;
+        let evictable_bytes = self.evictable_bytes.min(resident_bytes);
+        let pinned_bytes = resident_bytes.saturating_sub(evictable_bytes);
+
+        ImageMemorySnapshot {
+            encoded_sources,
+            legacy_registered_bytes,
+            decoded: BytesPartition {
+                resident_bytes,
+                pinned_bytes,
+                evictable_bytes,
+                soft_limit_bytes: None,
+            },
+            in_flight_queued_decoded_bytes: self.completed.queued_decoded_bytes(),
+            in_flight_estimated_decoded_bytes,
+            in_flight_pending_decodes,
+            in_flight_pending_probes,
+            live_sources,
+            orphaned_sources,
+            ready_variants,
+            uploaded_variants,
+        }
     }
 
     /// Drops decoded texels until `want` bytes have been freed.
@@ -1444,12 +1610,14 @@ fn ensure_variant(
     limits: zgui_image::Limits,
     next_handle: &mut u64,
     kicked: &mut u64,
+    decodes_kicked: &mut u64,
 ) {
     let Some(target) = wanted_kick(entry, limits.max_dimension) else {
         return;
     };
     *next_handle += 1;
     *kicked += 1;
+    *decodes_kicked += 1;
     entry.variants.insert(
         target,
         Variant {
@@ -1466,6 +1634,35 @@ fn ensure_variant(
         Rc::clone(completed),
         limits,
     );
+}
+
+/// Estimates CPU RGBA8 (+ mipchain above 512 px) bytes for an in-flight `VariantState::Pending` job.
+fn estimate_pending_decoded_bytes(entry: &Entry, class: Class) -> u64 {
+    let (long_edge, short_edge) = match entry.intrinsic {
+        Some(native) if native.width > 0 && native.height > 0 => {
+            let native_long = native.width.max(native.height);
+            let native_short = native.width.min(native.height);
+            let long_edge = if entry.scalable {
+                class.max(1)
+            } else {
+                class.min(native_long).max(1)
+            };
+            let short_edge = ((u64::from(native_short) * u64::from(long_edge))
+                .div_ceil(u64::from(native_long)))
+            .max(1);
+            (u64::from(long_edge), short_edge)
+        }
+        _ => {
+            let side = u64::from(class.max(1));
+            (side, side)
+        }
+    };
+    let base = long_edge.saturating_mul(short_edge).saturating_mul(4);
+    if long_edge > 512 {
+        base.saturating_add(base / 3)
+    } else {
+        base
+    }
 }
 
 
@@ -1907,5 +2104,196 @@ mod tests {
         assert_eq!(second_entry.active, Some(3));
         assert!(!second_entry.attach_owed);
         assert_eq!(content.image_bytes(), 24);
+    }
+
+    #[test]
+    fn demand_idle_clears_orphaned_demanded_entries_before_skipping() {
+        let mut loader = ImageLoader::new(IntrinsicTable::new(), 4096);
+        assert!(loader.is_demand_idle());
+
+        let node = zgui_dom::NodeKey::new(
+            9,
+            zgui_arena::Generation::FIRST,
+            zgui_arena::DomainId::FIRST,
+        );
+        loader.insert_ready_for_tests(
+            "shown.png",
+            &[node],
+            zgui_image::Decoded {
+                size: Size::new(4, 4),
+                texels: Arc::new(vec![0; 64]),
+            },
+        );
+        assert!(!loader.is_demand_idle());
+        assert_eq!(loader.live_node_count(), 1);
+
+        // Detach the node while leaving an orphaned entry whose `demanded` is still `Some`.
+        let mut content = ContentCache::new(zgui_atlas::AtlasLimits::default());
+        loader.retain(|_| false, &mut content);
+        assert_eq!(loader.live_node_count(), 0);
+        assert!(
+            !loader.is_demand_idle(),
+            "an orphaned entry with stale `demanded` still needs one observe_demand pass to clear"
+        );
+
+        let layout = LayoutStore::new(zgui_arena::DocumentId::FIRST);
+        let rev_before = loader.revision();
+        assert!(!loader.observe_demand(&layout, 1.0, None));
+        assert!(loader.revision() > rev_before);
+        assert!(loader.is_demand_idle());
+    }
+
+    #[test]
+    fn memory_snapshot_tracks_sources_in_flight_progression_and_release_uploaded() {
+        use crate::budget::{BufferIdentity, EncodedSourceKind};
+
+        let png: Arc<[u8]> = Arc::from(include_bytes!("../tests/fixtures/red2x2.png").as_slice());
+        let unused_png: Arc<[u8]> = Arc::from(vec![1u8, 2, 3, 4, 5]);
+        let fixture_bytes: Arc<[u8]> = Arc::from(vec![9u8, 8, 7]);
+        let blobs = crate::ImageBlobs::new(7);
+        let encoded_blob_bytes: Arc<[u8]> = Arc::from(vec![4u8, 5, 6, 7]);
+        let _encoded_blob_uri = blobs
+            .register(Arc::clone(&encoded_blob_bytes))
+            .expect("blob registers");
+        let raw_pixels: Arc<[u8]> = Arc::from([255u8, 0, 0, 255].repeat(4));
+        let raw_blob_uri = blobs
+            .register_raw_rgba(2, 2, Arc::clone(&raw_pixels), true)
+            .expect("raw blob registers");
+
+        let document = Rc::new(RefCell::new(Document::new()));
+        let (node_asset, node_raw) = {
+            let doc = document.borrow();
+            let (n1, n2) = doc
+                .edit(&zgui_dom::EverythingMatters, |edit| {
+                    let root = edit.create_element(zgui_interned::ElementName::new("box"));
+                    edit.insert_before(doc.document_index(), root, None);
+                    let a = edit.create_element(zgui_interned::ElementName::new("image"));
+                    let b = edit.create_element(zgui_interned::ElementName::new("image"));
+                    edit.insert_before(root, a, None);
+                    edit.insert_before(root, b, None);
+                    (a, b)
+                })
+                .unwrap();
+            (doc.store().key_of(n1), doc.store().key_of(n2))
+        };
+
+        let mut loader = ImageLoader::new(IntrinsicTable::new(), 4096);
+        loader.configure(
+            crate::ImagePolicy::package_only([
+                ("red.png".to_owned(), Arc::clone(&png)),
+                ("unused.png".to_owned(), Arc::clone(&unused_png)),
+            ])
+            .with_fixture_files(
+                &["/fixtures".to_owned()],
+                [("file:///fixtures/f.png".to_owned(), Arc::clone(&fixture_bytes))],
+            )
+            .with_blobs(blobs.clone()),
+        );
+        let mut content = ContentCache::new(zgui_atlas::AtlasLimits::default());
+
+        // Stage 0: hold the header probe on red.png; attach raw_blob synchronously.
+        let release_probe = loader.hold_next_for_tests();
+        loader
+            .pending
+            .borrow_mut()
+            .push((node_asset, Some("red.png".to_owned())));
+        loader
+            .pending
+            .borrow_mut()
+            .push((node_raw, Some(raw_blob_uri.clone())));
+        assert!(!loader.settle(&document, &mut content));
+        assert_eq!(loader.probes_kicked(), 1);
+        assert_eq!(loader.decodes_kicked(), 0);
+
+        let snap = loader.memory_snapshot();
+        assert_eq!(snap.legacy_registered_bytes, 0);
+        assert_eq!(snap.in_flight_pending_probes, 1);
+        assert_eq!(snap.in_flight_pending_decodes, 0);
+        assert_eq!(snap.live_sources, 2);
+        assert_eq!(snap.orphaned_sources, 0);
+        assert_eq!(snap.ready_variants, 1, "raw RGBA blob attached synchronously");
+        assert_eq!(snap.decoded.resident_bytes, 16);
+        assert_eq!(snap.decoded.pinned_bytes, 16);
+        assert_eq!(snap.decoded.evictable_bytes, 0);
+
+        // Verify exact BufferIdentity & referenced_by_surface for all 4 source kinds.
+        let find = |kind: EncodedSourceKind, buf: &[u8]| {
+            snap.encoded_sources
+                .iter()
+                .find(|s| s.kind == kind && s.identity == BufferIdentity::of_slice(buf))
+                .copied()
+                .expect("expected encoded source in snapshot")
+        };
+        let s_red = find(EncodedSourceKind::PackageAsset, &png);
+        assert_eq!(s_red.bytes, png.len() as u64);
+        assert!(s_red.referenced_by_surface);
+        let s_unused = find(EncodedSourceKind::PackageAsset, &unused_png);
+        assert!(!s_unused.referenced_by_surface);
+        let s_fixture = find(EncodedSourceKind::FixtureFile, &fixture_bytes);
+        assert!(!s_fixture.referenced_by_surface);
+        let s_enc_blob = find(EncodedSourceKind::BlobEncoded, &encoded_blob_bytes);
+        assert!(!s_enc_blob.referenced_by_surface);
+        let s_raw_blob = find(EncodedSourceKind::BlobRawRgba, &raw_pixels);
+        assert!(s_raw_blob.referenced_by_surface);
+
+        // Release probe and settle it so intrinsic (2x2) is known.
+        release_probe.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !loader.poll_barrier() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(!loader.settle(&document, &mut content));
+        assert_eq!(loader.memory_snapshot().in_flight_pending_probes, 0);
+
+        // Stage 1: kick decode while held behind `hold_next_for_tests()`.
+        let release_decode = loader.hold_next_for_tests();
+        let red_key = SourceKey::of("red.png");
+        loader.entries.get_mut(&red_key).unwrap().demanded = Some(64);
+        assert!(!loader.settle(&document, &mut content));
+        assert_eq!(loader.probes_kicked(), 1);
+        assert_eq!(loader.decodes_kicked(), 1);
+
+        let snap_pending = loader.memory_snapshot();
+        assert_eq!(snap_pending.in_flight_pending_decodes, 1);
+        assert_eq!(
+            snap_pending.in_flight_estimated_decoded_bytes, 16,
+            "2x2 intrinsic caps class 64 at 2x2 RGBA8 (16 bytes)"
+        );
+        assert_eq!(snap_pending.in_flight_queued_decoded_bytes, 0);
+        assert_eq!(snap_pending.decoded.resident_bytes, 16);
+
+        // Stage 2: release decode and publish to `Tasks::ready`, BEFORE `settle()`.
+        release_decode.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !loader.poll_barrier() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let snap_queued = loader.memory_snapshot();
+        assert_eq!(
+            snap_queued.in_flight_queued_decoded_bytes, 16,
+            "decoded texels queued in Tasks::ready are reported before settle"
+        );
+        assert_eq!(snap_queued.decoded.resident_bytes, 16);
+
+        // Stage 3: settle moves queued bytes into decoded resident bytes.
+        assert!(!loader.settle(&document, &mut content));
+        let snap_settled = loader.memory_snapshot();
+        assert_eq!(snap_settled.in_flight_pending_decodes, 0);
+        assert_eq!(snap_settled.in_flight_estimated_decoded_bytes, 0);
+        assert_eq!(snap_settled.in_flight_queued_decoded_bytes, 0);
+        assert_eq!(snap_settled.decoded.resident_bytes, 32);
+        assert_eq!(snap_settled.decoded.pinned_bytes, 32);
+        assert_eq!(snap_settled.ready_variants, 2);
+        assert_eq!(snap_settled.uploaded_variants, 0);
+
+        // Check mipchain estimate above 512 px on a pending 1024x512 job.
+        let mut big = entry(1024);
+        big.intrinsic = Some(Size::new(1024, 512));
+        assert_eq!(
+            estimate_pending_decoded_bytes(&big, 1024),
+            1024 * 512 * 4 + (1024 * 512 * 4) / 3
+        );
     }
 }

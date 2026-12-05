@@ -103,7 +103,11 @@ pub use crate::app::{
 };
 pub use crate::app_timers::AppTimers;
 pub use crate::binding::{HostBinding, NoBinding};
-pub use crate::budget::{BudgetReport, Budgeted, CacheId, CacheReport};
+pub use crate::budget::{
+    AtlasLogicalSnapshot, BudgetReport, Budgeted, BufferIdentity, BytesPartition, CacheId,
+    CacheReport, EncodedSourceKind, EncodedSourceSnapshot, EntriesPartition, GpuDeviceSnapshot,
+    ImageMemorySnapshot, WindowMemorySnapshot,
+};
 pub use crate::clipboard::{Clipboards, try_use_clipboard, use_clipboard};
 pub use crate::commands::{
     CloseCallbacks, CloseResponse, WindowCommands, WindowSpec, WindowStatus, WindowToken,

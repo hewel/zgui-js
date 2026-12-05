@@ -143,6 +143,11 @@ impl ImportedFrame {
     pub fn size(&self) -> Size<u32, Device> {
         self.0.size
     }
+
+    /// True when the imported two-plane NV12 DMA-BUF was converted into a renderer-owned RGB target.
+    pub(crate) fn is_converted_nv12(&self) -> bool {
+        self.0.converted.is_some()
+    }
 }
 
 struct Imported {

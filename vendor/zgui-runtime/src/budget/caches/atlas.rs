@@ -53,12 +53,12 @@ impl Budgeted for GlyphAtlasBudget<'_> {
             resident: self
                 .content
                 .resident_bytes()
-                .saturating_sub(self.content.layer_bytes()),
+                .saturating_sub(self.content.layer_level0_bytes()),
             // The tiles a live record holds. A replayed range draws from these and looks none of
             // them up, so this — not the frame's lookups — is what says they are still on screen.
             pinned: atlas
                 .referenced_bytes
-                .saturating_sub(self.content.layer_held_bytes()),
+                .saturating_sub(self.content.layer_level0_held_bytes()),
             last_used: self.tracked.last_used(),
             // A rasteriser over a face already loaded, plus an upload.
             rebuild_cost: rebuild::RECOMPUTED,

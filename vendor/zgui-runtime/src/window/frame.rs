@@ -254,7 +254,24 @@ impl Window {
         }
     }
 
-    fn observe_image_demand(&mut self) -> bool {
+    fn observe_image_demand(&mut self, is_second_pass: bool) -> bool {
+        if self.images.is_demand_idle() {
+            return false;
+        }
+        if self.probe.is_some() {
+            self.probed_phases.image_demand_scans =
+                self.probed_phases.image_demand_scans.saturating_add(1);
+            if is_second_pass {
+                self.probed_phases.image_second_pass_scans = self
+                    .probed_phases
+                    .image_second_pass_scans
+                    .saturating_add(1);
+            }
+            self.probed_phases.image_demand_nodes_scanned = self
+                .probed_phases
+                .image_demand_nodes_scanned
+                .saturating_add(self.images.live_node_count() as u32);
+        }
         if !self.images.restricted_sources() {
             return self
                 .images
@@ -419,10 +436,14 @@ impl Window {
         self.layout_passes = 0;
         self.scrolled_this_frame.clear();
         self.imperative_space_moved = false;
-        if self.probe.is_some() {
+        self.moved_spaces.clear();
+        let (image_probes_before, image_decodes_before) = if self.probe.is_some() {
             self.probed_layout_revision = None;
             self.probed_phases = crate::probe::FramePhaseTimings::default();
-        }
+            (self.images.probes_kicked(), self.images.decodes_kicked())
+        } else {
+            (0, 0)
+        };
 
         // The starvation probe. The retry deadline this frame was woken at is the one attempt the
         // latch allows, so the frame runs unlatched — its present is the probe — and the next
@@ -570,9 +591,13 @@ impl Window {
         // first moment the loader can know how many device pixels each image actually needs, and
         // the decode it kicks is sized by the answer.
         mark("f.image_demand");
-        if self.observe_image_demand() {
+        if self.observe_image_demand(false) {
             self.request_frame();
         }
+        let layout_passes_before = self.layout_passes;
+        let had_layout_root = self.layout.borrow().root().is_some();
+        let spatial_writes_before = self.scene.spatial.writes();
+        let images_revision_before = self.images.revision();
         // After layout, because a surface that has just opened has only now got the boxes that
         // make the controls inside it reachable at all.
         mark("f.enter");
@@ -591,10 +616,18 @@ impl Window {
         // decode for a fresh source is kicked this frame rather than next. The marks the settle
         // files are consumed next frame; the pictures are drawn from this one.
         mark("f.images_late");
-        if self.images.has_arrivals() && self.images.settle(&self.document, &mut self.content) {
+        let late_settled = self.images.has_arrivals();
+        if late_settled && self.images.settle(&self.document, &mut self.content) {
             self.request_frame();
         }
-        if self.observe_image_demand() {
+        // Re-scan demand only when scroll/observation delivery actually changed image state,
+        // laid out again, toggled the layout root, or updated imperative spatial transforms.
+        let late_demand_dirty = late_settled
+            || self.images.revision() != images_revision_before
+            || self.layout_passes != layout_passes_before
+            || self.layout.borrow().root().is_some() != had_layout_root
+            || self.scene.spatial.writes() != spatial_writes_before;
+        if late_demand_dirty && self.observe_image_demand(true) {
             self.request_frame();
         }
         mark("f.popup_auto_height");
@@ -825,6 +858,14 @@ impl Window {
             phases.layout_us = layout_us;
             phases.paint_us = paint_us;
             phases.total_us = total_us;
+            phases.image_probes_kicked = self
+                .images
+                .probes_kicked()
+                .saturating_sub(image_probes_before) as u32;
+            phases.image_decodes_kicked = self
+                .images
+                .decodes_kicked()
+                .saturating_sub(image_decodes_before) as u32;
             if let FrameOutcome::Presented(stats) = outcome {
                 phases.damage_px = stats.damage_px;
                 phases.bytes_uploaded = stats.bytes_uploaded;
@@ -1877,41 +1918,55 @@ impl Window {
             }
         }
         layout.reclaim_paragraphs();
+        drop(scroll);
+        drop(document);
+        drop(layout);
         // The fragments name their matrices by an index into the table that was just filled, so
         // the two go to the view layer together: a box's place on the screen is only answerable
         // from both, and a view asking between frames must not be answered from one of them and
         // the other frame's other half.
-        //
+        self.publish_placements();
+        if self.probe.is_some() {
+            self.probed_layout_revision = probed_revision;
+        }
+    }
+
+    /// Publishes `self.scene.spatial` to the host placement table and records any moved spaces
+    /// for end-of-frame accessibility updates.
+    ///
+    /// Appends into `self.moved_spaces` rather than clearing it so multi-pass frames (a layout
+    /// pass followed by a relayout-free imperative transform update or a second layout pass)
+    /// report every space that moved during the frame.
+    pub(super) fn publish_placements(&mut self) {
         // Which coordinate systems *moved* is asked for only when something outside this process
         // is holding a rectangle measured through one. Everything inside reads a matrix when it
         // wants one; only what has already been sent can be left describing where a box used to be,
         // and until a frame has sent one there is nothing to correct. This is the same test the
         // accessibility tree itself is built behind, for the same reason.
-        self.moved_spaces.clear();
+        //
         // And only when the tree was written to at all: a document that is not animating,
         // not scrolling something sticky and not being restructured re-establishes every
         // coordinate system it had with the matrix it had, and nothing can have moved.
         let watching = self.a11y.held() > 0
             && (self.scene.spatial.written_since_recycle() || self.imperative_space_moved);
+        let mut newly_moved = Vec::new();
         self.host.publish_placements(
             &self.scene.spatial,
-            watching.then_some(&mut self.moved_spaces),
+            watching.then_some(&mut newly_moved),
         );
         // A content space that moved only because its container scrolled moves nothing the
         // accessibility tree states: every node inside a container is measured relative to it,
         // and the container's own node was marked by the scroll.
-        if !self.moved_spaces.is_empty() {
-            let mut moved = self.moved_spaces.clone();
+        if !newly_moved.is_empty() {
+            let mut moved = newly_moved.clone();
             moved.sort_unstable();
             let spatial = &self.scene.spatial;
-            self.moved_spaces.retain(|&id| {
+            newly_moved.retain(|&id| {
                 spatial
                     .outside_content(id)
                     .is_none_or(|outside| moved.binary_search(&outside).is_ok())
             });
-        }
-        if self.probe.is_some() {
-            self.probed_layout_revision = probed_revision;
+            self.moved_spaces.extend(newly_moved);
         }
     }
 

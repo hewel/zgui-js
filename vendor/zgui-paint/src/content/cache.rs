@@ -160,14 +160,31 @@ impl ContentCache {
         self.vector_layers.bytes()
     }
 
+    /// How many base (level-0) bytes the CPU vector layers hold in the atlas, matching
+    /// [`ContentCache::resident_bytes`].
+    pub fn layer_level0_bytes(&self) -> u64 {
+        self.vector_layers.level0_bytes()
+    }
+
     /// How many of those bytes this frame drew.
     pub fn layer_pinned_bytes(&self) -> u64 {
         self.vector_layers.pinned_bytes(&self.atlas)
     }
 
+    /// How many base (level-0) layer bytes this frame drew.
+    pub fn layer_level0_pinned_bytes(&self) -> u64 {
+        self.vector_layers.level0_pinned_bytes(&self.atlas)
+    }
+
     /// How many of those bytes a paint record holds.
     pub fn layer_held_bytes(&self) -> u64 {
         self.vector_layers.held_bytes(&self.atlas)
+    }
+
+    /// How many base (level-0) layer bytes a paint record holds, matching
+    /// `AtlasReport::referenced_bytes`.
+    pub fn layer_level0_held_bytes(&self) -> u64 {
+        self.vector_layers.level0_held_bytes(&self.atlas)
     }
 
     /// How many CPU vector layers are held.

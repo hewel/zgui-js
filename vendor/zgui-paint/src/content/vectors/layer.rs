@@ -162,6 +162,9 @@ struct Entry {
     path_bounds: kurbo::Rect,
     /// The tile's bytes, its levels of detail included.
     bytes: u64,
+    /// The tile's base (level-0) bytes, matching `Atlas::resident_bytes()` and
+    /// `AtlasReport::referenced_bytes`.
+    level0_bytes: u64,
     /// The frame it was last drawn in.
     used: u32,
     /// The uniform scale of its linear map.
@@ -252,6 +255,8 @@ pub(crate) struct VectorLayerCache {
     next_handle: u64,
     /// The bytes of every entry's tile.
     bytes: u64,
+    /// The base (level-0) bytes of every entry's tile.
+    level0_bytes: u64,
     /// What this frame has spent.
     spent: Spent,
     /// Tiles of scales no drawing uses any more, removed when the frame ends.
@@ -374,6 +379,7 @@ impl Default for VectorLayerCache {
             raster_ready: false,
             next_handle: LAYER_NAMESPACE,
             bytes: 0,
+            level0_bytes: 0,
             spent: Spent::default(),
             superseded: Vec::new(),
             painter: Zeno::default(),
@@ -454,6 +460,11 @@ impl VectorLayerCache {
         self.bytes + self.tiles.bytes()
     }
 
+    /// The base (level-0) bytes of every layer tile, matching `Atlas::resident_bytes()`.
+    pub(crate) fn level0_bytes(&self) -> u64 {
+        self.level0_bytes + self.tiles.bytes()
+    }
+
     /// The bytes of the layer tiles this frame drew.
     ///
     /// A tile a record holds and this frame did not draw can still go, with the record.
@@ -462,6 +473,16 @@ impl VectorLayerCache {
             .values()
             .filter(|entry| entry.used == self.frame || atlas.used_this_frame(entry.key))
             .map(|entry| entry.bytes)
+            .sum::<u64>()
+            + self.pinned_tile_bytes(atlas)
+    }
+
+    /// The base (level-0) bytes of the layer tiles this frame drew.
+    pub(crate) fn level0_pinned_bytes(&self, atlas: &Atlas) -> u64 {
+        self.entries
+            .values()
+            .filter(|entry| entry.used == self.frame || atlas.used_this_frame(entry.key))
+            .map(|entry| entry.level0_bytes)
             .sum::<u64>()
             + self.pinned_tile_bytes(atlas)
     }
@@ -483,6 +504,21 @@ impl VectorLayerCache {
             .filter(|entry| atlas.refs(entry.key).is_some_and(|refs| refs > 0))
             .map(|entry| entry.bytes)
             .sum()
+    }
+
+    /// The base (level-0) bytes of the layer tiles a record holds, matching
+    /// `AtlasReport::referenced_bytes`.
+    pub(crate) fn level0_held_bytes(&self, atlas: &Atlas) -> u64 {
+        self.entries
+            .values()
+            .filter(|entry| atlas.refs(entry.key).is_some_and(|refs| refs > 0))
+            .map(|entry| entry.level0_bytes)
+            .sum::<u64>()
+            + self
+                .tile_entries()
+                .filter(|(key, _)| atlas.refs(*key).is_some_and(|refs| refs > 0))
+                .map(|(_, bytes)| bytes)
+                .sum::<u64>()
     }
 
     /// Every layer tile and its bytes.
@@ -528,6 +564,7 @@ impl VectorLayerCache {
                     if atlas.remove_if_unreferenced(entry.key) {
                         freed += entry.bytes;
                         self.bytes = self.bytes.saturating_sub(entry.bytes);
+                        self.level0_bytes = self.level0_bytes.saturating_sub(entry.level0_bytes);
                         self.entries.remove(&key);
                         counter::bump(Counter::VectorLayersEvicted);
                     }
@@ -554,14 +591,17 @@ impl VectorLayerCache {
             return;
         }
         let mut freed = 0;
+        let mut freed_level0 = 0;
         self.entries.retain(|_, entry| {
             let gone = removed.contains(&entry.key);
             if gone {
                 freed += entry.bytes;
+                freed_level0 += entry.level0_bytes;
             }
             !gone
         });
         self.bytes = self.bytes.saturating_sub(freed);
+        self.level0_bytes = self.level0_bytes.saturating_sub(freed_level0);
     }
 
     /// Forgets everything after the atlas itself is cleared.
@@ -571,6 +611,7 @@ impl VectorLayerCache {
         self.costs.clear();
         self.superseded.clear();
         self.bytes = 0;
+        self.level0_bytes = 0;
         self.next_handle = LAYER_NAMESPACE;
         self.tiles = tiles::TileCache::default();
     }
@@ -697,8 +738,10 @@ impl VectorLayerCache {
                 }
                 None => {
                     let gone = entry.bytes;
+                    let gone_level0 = entry.level0_bytes;
                     self.entries.remove(&geometry.key);
                     self.bytes = self.bytes.saturating_sub(gone);
+                    self.level0_bytes = self.level0_bytes.saturating_sub(gone_level0);
                 }
             }
         }
@@ -826,6 +869,7 @@ impl VectorLayerCache {
             &mut texels,
         );
         let size = Size::new(geometry.width as i32, geometry.height as i32);
+        let level0_bytes = texels.len() as u64;
         let standalone = geometry.width > SHARED_SIDE || geometry.height > SHARED_SIDE;
         let levels = if standalone {
             mips(texels, geometry.width, geometry.height)
@@ -872,11 +916,13 @@ impl VectorLayerCache {
                 shapes: Arc::clone(&request.drawing.shapes),
                 path_bounds: geometry.path_bounds,
                 bytes,
+                level0_bytes,
                 used: frame,
                 scale: geometry.scale,
             },
         );
         self.bytes += bytes;
+        self.level0_bytes += level0_bytes;
         self.supersede(&geometry.key);
         Some((tile, key))
     }

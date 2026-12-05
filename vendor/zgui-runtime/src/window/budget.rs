@@ -16,7 +16,10 @@ use crate::budget::caches::{
 };
 use crate::budget::manager::{self, Budgeted, CacheRegistry};
 use crate::budget::report::{BudgetReport, CacheId};
-use crate::budget::{CacheLimits, SceneEpoch};
+use crate::budget::{
+    AtlasLogicalSnapshot, BytesPartition, CacheLimits, EntriesPartition, GpuDeviceSnapshot,
+    SceneEpoch, WindowMemorySnapshot,
+};
 use crate::window::Window;
 
 impl CacheRegistry for Window {
@@ -266,5 +269,117 @@ impl Window {
     /// Texture bytes retained by embedded surfaces, separated by allocation ownership.
     pub fn embed_memory_report(&self) -> crate::embed::EmbedMemoryReport {
         self.embed.memory()
+    }
+
+    /// Structured, read-only live memory snapshot across CPU caches, logical atlas attribution,
+    /// and physical GPU device allocations.
+    ///
+    /// Reads live window state directly rather than [`Window::last_budget_report`], so it is safe
+    /// and accurate even before the first frame's budget pass has run.
+    pub fn memory_snapshot(&self) -> WindowMemorySnapshot {
+        let limits = self.budgets.limits();
+
+        let mut images = self.images.memory_snapshot();
+        images.decoded.soft_limit_bytes = Some(limits.decoded_image_bytes);
+
+        let chunk_cache = self.painter.cache();
+        let chunk_resident = chunk_cache.bytes() as u64;
+        let chunk_pinned = (chunk_cache.selected_bytes() as u64).min(chunk_resident);
+        let paint_chunks = BytesPartition {
+            resident_bytes: chunk_resident,
+            pinned_bytes: chunk_pinned,
+            evictable_bytes: chunk_resident.saturating_sub(chunk_pinned),
+            soft_limit_bytes: Some(limits.paint_chunk_bytes),
+        };
+
+        let shaped_resident = self.text.shaped_held().paragraphs as u64;
+        let shaped_pinned =
+            (self.layout.borrow().active_paragraph_count() as u64).min(shaped_resident);
+        let shaped_paragraphs = EntriesPartition {
+            resident_entries: shaped_resident,
+            pinned_entries: shaped_pinned,
+            evictable_entries: shaped_resident.saturating_sub(shaped_pinned),
+            limit_entries: Some(limits.shaped_paragraphs as u64),
+        };
+
+        let vector_resident = self.vectors.len() as u64;
+        let placed_vector_drawings = EntriesPartition {
+            resident_entries: vector_resident,
+            pinned_entries: 0,
+            evictable_entries: vector_resident,
+            limit_entries: Some(limits.placed_drawings as u64),
+        };
+
+        let atlas_report = self.content.report();
+        // `Atlas::resident_bytes()` and `AtlasReport::referenced_bytes` count level-0 texels only;
+        // subtract level-0 vector-layer bytes so standalone mipmapped layers (> 1024px) never
+        // under-report glyph/image residency or violate `glyph_and_image + vector_layers == total`.
+        let total_logical_bytes = self.content.resident_bytes();
+        let layer_bytes = self.content.layer_level0_bytes();
+        let layer_pinned = self.content.layer_level0_pinned_bytes().min(layer_bytes);
+        let layer_held = self.content.layer_level0_held_bytes();
+        let size = self.surface.size();
+        let layer_soft_limit = crate::budget::caches::layers::layer_limit(
+            size.width.0.max(0.0) as u32,
+            size.height.0.max(0.0) as u32,
+        );
+        let glyph_and_image_resident = total_logical_bytes.saturating_sub(layer_bytes);
+        let glyph_and_image_pinned = atlas_report
+            .referenced_bytes
+            .saturating_sub(layer_held)
+            .min(glyph_and_image_resident);
+        let atlas_logical = AtlasLogicalSnapshot {
+            glyph_and_image: BytesPartition {
+                resident_bytes: glyph_and_image_resident,
+                pinned_bytes: glyph_and_image_pinned,
+                evictable_bytes: glyph_and_image_resident.saturating_sub(glyph_and_image_pinned),
+                soft_limit_bytes: self.content.atlas().limits().soft_bytes,
+            },
+            vector_layers: BytesPartition {
+                resident_bytes: layer_bytes,
+                pinned_bytes: layer_pinned,
+                evictable_bytes: layer_bytes.saturating_sub(layer_pinned),
+                soft_limit_bytes: Some(layer_soft_limit),
+            },
+            vector_layers_held_bytes: layer_held,
+            total_logical_bytes,
+            pending_upload_bytes: atlas_report.pending_bytes,
+            textures: atlas_report.textures,
+            tiles: atlas_report.tiles,
+            referenced_tiles: atlas_report.referenced_tiles,
+            glyphs_held_entries: self.content.glyphs_held(),
+        };
+
+        let memory = self.renderer.memory();
+        let pool = self.renderer.target_pool();
+        let pooled_pinned = pool.lent.min(pool.resident);
+        let embed = self.embed.memory();
+        let gpu = GpuDeviceSnapshot {
+            fixed_bytes: memory.fixed,
+            targets_bytes: memory.targets,
+            scratch_bytes: memory.scratch,
+            atlases_bytes: memory.atlases,
+            buffers_bytes: memory.buffers,
+            pooled_targets: BytesPartition {
+                resident_bytes: pool.resident,
+                pinned_bytes: pooled_pinned,
+                evictable_bytes: pool.resident.saturating_sub(pooled_pinned),
+                soft_limit_bytes: None,
+            },
+            pooled_target_leases: pool.leases,
+            embed_callback_owned_bytes: embed.callback_owned,
+            embed_producer_owned_bytes: embed.producer_owned,
+            total_device_bytes: memory.total().saturating_add(embed.callback_owned),
+        };
+
+        WindowMemorySnapshot {
+            budget_epoch: self.budgets.epoch().get(),
+            images,
+            paint_chunks,
+            shaped_paragraphs,
+            placed_vector_drawings,
+            atlas_logical,
+            gpu,
+        }
     }
 }

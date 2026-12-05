@@ -47,6 +47,8 @@ const SUITES = [
       "--test",
       "scroll_hit",
       "--test",
+      "scroll_arrival",
+      "--test",
       "style_revisions",
       "--test",
       "image_policy",

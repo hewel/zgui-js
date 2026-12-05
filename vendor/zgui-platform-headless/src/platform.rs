@@ -204,6 +204,8 @@ pub struct Headless {
     waker: Arc<RecordingWaker>,
     /// The surfaces and monitor inventory, together so a locked output is never published bare.
     desktop: Mutex<Desktop>,
+    /// Monotonic generation bumped whenever the monitor inventory changes.
+    monitors_generation: AtomicU64,
     /// The next surface number, never reused.
     next_surface: AtomicU64,
     /// The desktop's light or dark preference, when one has been declared.
@@ -242,6 +244,7 @@ impl Headless {
             blur_shapes_supported: Arc::default(),
             waker,
             desktop: Mutex::new(Desktop::default()),
+            monitors_generation: AtomicU64::new(0),
             next_surface: AtomicU64::new(1),
             color_scheme: Mutex::new(None),
             scroll: Mutex::new(ScrollSettings::desktop()),
@@ -282,6 +285,7 @@ impl Headless {
                 .sync_outputs(&monitors, || self.next_surface_id());
         }
         desktop.monitors = monitors;
+        self.monitors_generation.fetch_add(1, Ordering::Release);
         drop(desktop);
         self
     }
@@ -298,7 +302,11 @@ impl Headless {
                 .session_lock
                 .sync_outputs(&monitors, || self.next_surface_id());
         }
+        let changed = desktop.monitors != monitors;
         desktop.monitors = monitors;
+        if changed {
+            self.monitors_generation.fetch_add(1, Ordering::Release);
+        }
         drop(desktop);
         self.waker.wake(WakeReason::MonitorsChanged);
     }
@@ -608,6 +616,10 @@ impl PlatformCx for Headless {
         self.desktop().monitors.clone()
     }
 
+    fn monitors_generation(&self) -> Option<u64> {
+        Some(self.monitors_generation.load(Ordering::Acquire))
+    }
+
     fn primary_monitor(&self) -> Option<MonitorInfo> {
         self.desktop().monitors.first().cloned()
     }
@@ -896,5 +908,43 @@ mod tests {
             platform.drain_wakes()[..],
             [WakeReason::SessionLockFinished]
         ));
+    }
+
+    #[test]
+    fn monitors_generation_advances_only_when_inventory_changes() {
+        use zgui_geom::{DevicePx, Point};
+        use zgui_platform::MonitorInfo;
+
+        let primary = MonitorInfo::new(
+            Point::new(DevicePx(0.0), DevicePx(0.0)),
+            Size::new(DevicePx(1920.0), DevicePx(1080.0)),
+            1.0,
+        )
+        .with_name("HDMI-1");
+        let secondary = MonitorInfo::new(
+            Point::new(DevicePx(1920.0), DevicePx(0.0)),
+            Size::new(DevicePx(2560.0), DevicePx(1440.0)),
+            2.0,
+        )
+        .with_name("DP-1");
+
+        let fresh = Headless::new();
+        assert_eq!(fresh.monitors_generation(), Some(0));
+
+        let platform = fresh.with_monitors(vec![primary.clone()]);
+        assert_eq!(platform.monitors_generation(), Some(1));
+
+        // Identical inventory keeps the generation stable.
+        platform.set_monitors(vec![primary.clone()]);
+        assert_eq!(platform.monitors_generation(), Some(1));
+
+        platform.set_monitors(vec![primary.clone(), secondary.clone()]);
+        assert_eq!(platform.monitors_generation(), Some(2));
+
+        platform.set_monitors(vec![primary, secondary]);
+        assert_eq!(platform.monitors_generation(), Some(2));
+
+        platform.set_monitors(Vec::new());
+        assert_eq!(platform.monitors_generation(), Some(3));
     }
 }

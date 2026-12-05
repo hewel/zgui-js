@@ -226,6 +226,7 @@ impl Dom for DocumentDom {
         // document in order to run would be the bug this avoids.
         let observations = self.observations_shared();
         let document = self.document_weak();
+        let revision = self.revision_weak();
         ObservationHandle::new(move || {
             let Some(mask) = observations.borrow_mut().remove(node, what, registration) else {
                 return;
@@ -239,6 +240,9 @@ impl Dom for DocumentDom {
             else {
                 return;
             };
+            if let Some(revision) = revision.upgrade() {
+                revision.set(revision.get().wrapping_add(1));
+            }
             // The filter is not consulted: recording what is watched takes no snapshot and marks
             // nothing, because what a view observes is not something any selector can see.
             let _ = document.edit(&zgui_dom::EverythingMatters, |edit| {
@@ -253,6 +257,10 @@ impl Dom for DocumentDom {
 
     fn batch_writes(&self, body: &mut dyn FnMut()) {
         Self::batch_writes(self, body);
+    }
+
+    fn revision(&self) -> u64 {
+        Self::revision(self)
     }
 }
 
@@ -323,6 +331,25 @@ mod tests {
 
         let (stale, row) = stale_row();
         assert!(!stale.text_is(row, ""), "a node that is gone holds nothing");
+    }
+
+    #[test]
+    fn dropping_an_observation_handle_bumps_document_revision() {
+        let document = Rc::new(RefCell::new(Document::new()));
+        let dom = DocumentDom::new(Rc::clone(&document));
+        let row = dom.create_element(ElementName::new("row"));
+        dom.insert(dom.root(row), row, None);
+
+        let before = dom.revision();
+        let handle = dom.observe(row, zgui_view::Observed::BorderBox, Rc::new(|_| {}));
+        let after_register = dom.revision();
+        assert!(after_register > before);
+
+        drop(handle);
+        assert!(
+            dom.revision() > after_register,
+            "deregistering an observation mutates document state and must bump revision"
+        );
     }
 
     #[test]

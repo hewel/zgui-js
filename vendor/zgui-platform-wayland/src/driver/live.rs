@@ -40,6 +40,8 @@ pub struct Live {
     next: Cell<u64>,
     /// What is known about the outputs.
     pub(crate) monitors: RefCell<Vec<MonitorInfo>>,
+    /// Monotonic generation bumped whenever `monitors` changes.
+    pub(crate) monitors_generation: Cell<u64>,
     /// The identifier the desktop groups this application's windows under.
     ///
     /// Taken from whichever window states one first, because a request to activate names the
@@ -69,6 +71,7 @@ impl Live {
             exiting: Cell::new(false),
             next: Cell::new(1),
             monitors: RefCell::new(Vec::new()),
+            monitors_generation: Cell::new(0),
             app_id: RefCell::new(None),
             appearance: Arc::default(),
             capabilities,

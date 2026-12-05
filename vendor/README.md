@@ -112,3 +112,16 @@ bun run test:vendor zgui-dom zgui-style zgui-layout zgui-paint zgui-scroll zgui-
 bun test --isolate tests/preview/overlays-and-focus.test.mjs
 bun test --isolate tests/preview/editing-selection-and-virtualization.test.mjs
 ```
+
+## Work counters, image demand gating, and live memory snapshots
+
+- **Trait-level DOM mutation revision (`Dom::revision`).** `zgui-view` adds defaulted `Dom::revision(&self) -> u64` implemented by `DocumentDom` (`zgui-view-dom`, including `ObservationHandle` drop deregistration) and `StubDom` so bridge turns can count mutated documents across passive `batch_writes` without touching `BatchGuard` poisoning state.
+- **Monotonic monitor generation (`PlatformCx::monitors_generation`).** `zgui-platform` adds defaulted `PlatformCx::monitors_generation(&self) -> Option<u64>`, implemented by `WaylandCx` (`zgui-platform-wayland`, bumped in `WaylandState::outputs_changed` before the announcement gate) and `Headless` (`zgui-platform-headless`, Release/Acquire around the `desktop` mutex) so hosts can skip redundant monitor topology rebuilds.
+- **Sound second-pass `observe_image_demand` gate and image phase counters.** `zgui-runtime` skips `observe_image_demand` when `ImageLoader::is_demand_idle()` holds (zero live `<image>` nodes and zero orphaned entries with stale `demanded`), includes `Dirty::REFRAGMENT` in `owes_further_work()`, publishes placements after relayout-free imperative transform overrides, and gates the post-scroll/observation second pass on late arrivals, `ImageLoader::revision`, `layout_passes`, layout root presence, or `scene.spatial.writes()` so steady frames do not double-scan while mid-frame virtual-list mounts, visibility/opacity edits, and imperative transform overrides (both fast and slow paths) settle with accurate visibility in the same frame. `FramePhaseTimings` adds `image_demand_scans`, `image_second_pass_scans`, `image_demand_nodes_scanned`, `image_decodes_kicked`, and `image_probes_kicked`.
+- **Render-target scratch parity, level-0 vector-layer atlas accounting, and live `Window::memory_snapshot`.** `zgui-render-wgpu` includes `shift_scratch.bytes()` in `WgpuRenderer::memory().scratch` (restoring `memory.total() >= target_pool().resident`) and adds `FrameTexture::{callback_owned_bytes, producer_owned_bytes}` (distinguishing software frames, direct RGBA8/BGRA8 DMA-BUFs, and two-plane NV12 DMA-BUFs with renderer-owned `zgui.nv12.rgb` conversion targets). `zgui-paint` exposes `ContentCache::{layer_level0_bytes, layer_level0_pinned_bytes, layer_level0_held_bytes}` matching `Atlas`'s level-0 accounting so standalone mipmapped vector layers never under-report glyph/image residency. `zgui-runtime` adds read-only `Window::memory_snapshot(&self) -> WindowMemorySnapshot` exposing live CPU cache partitions, `BufferIdentity`-tagged policy-held image sources, in-flight queued/estimated decode bytes, logical atlas sub-attribution, and physical GPU allocations without double-counting atlases or pooled targets.
+
+Regression gates:
+
+```sh
+bun run test:vendor zgui-view zgui-view-dom zgui-platform zgui-platform-headless zgui-platform-wayland zgui-paint zgui-render-wgpu zgui-runtime
+```

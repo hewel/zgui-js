@@ -57,6 +57,15 @@ pub trait PlatformCx {
     /// Every output the platform knows about.
     fn monitors(&self) -> Vec<MonitorInfo>;
 
+    /// Monotonic generation counter for the output list returned by [`PlatformCx::monitors`].
+    ///
+    /// Advances whenever [`PlatformCx::monitors`] may return a different list. Backends that
+    /// do not track a generation return `None` (default), instructing callers to fall back to
+    /// snapshot comparison.
+    fn monitors_generation(&self) -> Option<u64> {
+        None
+    }
+
     /// The output the desktop considers primary, when it names one.
     fn primary_monitor(&self) -> Option<MonitorInfo>;
 
