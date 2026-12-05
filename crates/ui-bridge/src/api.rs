@@ -191,6 +191,7 @@ macro_rules! api_methods {
                 let mut owner = None;
                 let panicked = js::callback_boundary(s, |s| {
                     let bridge = api_methods!(@owner_or_return s, args, owner $($mode)?);
+                    api_methods!(@record_call bridge $($mode)?);
                     let result = run(bridge, s, args).and_then(|value| value.to_value(s));
                     if let Ok(value) = result { rv.set(value); }
                     drop(owner.take());
@@ -212,6 +213,14 @@ macro_rules! api_methods {
         $owner = lookup_owner($s, $args.data());
         $owner.as_deref()
     }};
+    (@record_call $bridge:ident) => {
+        $bridge.record_bridge_call();
+    };
+    (@record_call $bridge:ident optional) => {
+        if let Some(bridge) = $bridge {
+            bridge.record_bridge_call();
+        }
+    };
 }
 
 api_methods! {
@@ -561,6 +570,7 @@ api_methods! {
         let weak = b.self_weak.clone();
         let update = closure(s, move |s, a| {
             let bridge = crate::owner(&weak, s)?;
+            bridge.record_bridge_call();
             bridge.require_creation(s)?;
             let options = object(s, a.get(0))?;
             let options = dismiss_options(s, &bridge, options)?;
@@ -721,6 +731,7 @@ fn cancellation<'s>(
     let weak = b.self_weak.clone();
     closure(s, move |_, _| {
         if let Some(bridge) = weak.upgrade() {
+            bridge.record_bridge_call();
             cancel(&bridge, id);
         }
         Ok(())
@@ -751,6 +762,7 @@ fn subscribe<'s>(
     let weak = b.self_weak.clone();
     let unsubscribe = closure(s, move |_, _| {
         if let Some(bridge) = weak.upgrade() {
+            bridge.record_bridge_call();
             subscribers(&bridge).borrow_mut().remove(&id);
         }
         Ok(())

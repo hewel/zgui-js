@@ -298,6 +298,7 @@ pub(super) fn create<'js>(bridge: &UiBridge, ctx: &mut S<'js, '_>) -> JsResult<O
     let update_owner = bridge.self_weak.clone();
     let update = closure(ctx, move |ctx, args| {
         let bridge = owner(&update_owner, ctx)?;
+        bridge.record_bridge_call();
         bridge.require_turn(ctx)?;
         bridge.canvas_scenes.borrow().require_scene(ctx, token)?;
         // Getters may dispose the scene; update resolves the token again at commit.
@@ -313,6 +314,7 @@ pub(super) fn create<'js>(bridge: &UiBridge, ctx: &mut S<'js, '_>) -> JsResult<O
         if let Some(bridge) = dispose_owner.upgrade()
             && bridge.canvas_scenes.borrow().scenes.contains_key(&token)
         {
+            bridge.record_bridge_call();
             bridge.require_turn(ctx)?;
             bridge.canvas_scenes.borrow_mut().dispose(token);
         }

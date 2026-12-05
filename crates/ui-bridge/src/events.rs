@@ -908,8 +908,15 @@ fn event_control(s: &mut S<'_, '_>, args: Args<'_>, action: Action) {
             .ok()
             .map(|id| id.value());
         let result = key.and_then(|key| {
-            let table = s.get_slot::<DispatchTable>()?.borrow();
-            Some(table.entries.get(&key)?.apply(action))
+            let (owner, outcome) = {
+                let table = s.get_slot::<DispatchTable>()?.borrow();
+                let entry = table.entries.get(&key)?;
+                (entry.owner.upgrade(), entry.apply(action))
+            };
+            if let Some(owner) = owner {
+                owner.record_bridge_call();
+            }
+            Some(outcome)
         });
         match result {
             Some(Ok(())) => {}

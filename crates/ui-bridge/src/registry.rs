@@ -280,6 +280,8 @@ pub struct NodeRegistry {
     turn_active: bool,
     disposed: bool,
     metadata_revision: u64,
+    nodes_created: u64,
+    nodes_removed: u64,
     portals: BTreeMap<u64, PortalRecord>,
     portal_parking: Option<NodeId>,
     large_children: Option<Box<LargeChildrenWatch>>,
@@ -314,6 +316,8 @@ impl NodeRegistry {
             turn_active: false,
             disposed: false,
             metadata_revision: 0,
+            nodes_created: 0,
+            nodes_removed: 0,
             portals: BTreeMap::new(),
             portal_parking: None,
             large_children: None,
@@ -1073,6 +1077,20 @@ impl NodeRegistry {
         self.records.len().saturating_sub(1)
     }
 
+    /// Cumulative count of JS-created nodes registered in this registry.
+    #[must_use]
+    pub const fn nodes_created(&self) -> u64 {
+        self.nodes_created
+    }
+
+    /// Cumulative count of nodes reclaimed at turn finalization or unpublished discard.
+    ///
+    /// Session-teardown [`Self::dispose`] preserves the final count instead of inflating it.
+    #[must_use]
+    pub const fn nodes_removed(&self) -> u64 {
+        self.nodes_removed
+    }
+
     fn handle(&self, token: u64) -> Handle {
         Handle { token, ..self.root }
     }
@@ -1131,6 +1149,7 @@ impl NodeRegistry {
     fn register(&mut self, native: NodeId, kind: Kind) -> Handle {
         let token = self.next_token;
         self.next_token += 1;
+        self.nodes_created = self.nodes_created.saturating_add(1);
         self.records.insert(token, Record::new(native, kind));
         self.native_tokens.insert(native, token);
         self.handle(token)
@@ -1244,6 +1263,9 @@ impl NodeRegistry {
         // The output doubles as a work queue, avoiding recursion on deep trees.
         while index < invalidated.len() {
             let record = self.records.remove(&invalidated[index].token).unwrap();
+            // Count only reclaimed nodes here (not in `remove_tracking_attachments` or `dispose`)
+            // so same-turn reinsertions count 0 and session teardown preserves final totals.
+            self.nodes_removed = self.nodes_removed.saturating_add(1);
             if let Some(watch) = &mut self.large_children {
                 let token = invalidated[index].token;
                 if record.child_count >= LARGE_CHILD_COUNT {
@@ -1262,5 +1284,67 @@ impl NodeRegistry {
             }
             index += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::rc::Rc;
+    use zgui::view::{Dom, stub::StubDom};
+
+    #[test]
+    fn node_counters_track_reclamation_not_same_turn_reinsertion_or_dispose() {
+        let dom = Rc::new(StubDom::new(DocumentId::new(1).expect("doc id")));
+        let root = dom.create_element(ElementName::new("box"));
+        let mut registry = NodeRegistry::new(DomHandle::from_rc(dom), root, 1, 1, 32);
+
+        // Create a 3-node subtree, detach it, and re-insert it in the same turn.
+        registry.begin_turn();
+        let parent = registry.create_element("box").unwrap();
+        let child = registry.create_element("box").unwrap();
+        let leaf = registry.create_text("leaf").unwrap();
+        registry.insert(child, leaf, None).unwrap();
+        registry.insert(parent, child, None).unwrap();
+        registry.insert(registry.root(), parent, None).unwrap();
+        registry.remove(registry.root(), parent).unwrap();
+        registry.insert(registry.root(), parent, None).unwrap();
+        let invalidated = registry.finish_turn();
+        assert!(invalidated.is_empty());
+        assert_eq!(registry.nodes_created(), 3);
+        assert_eq!(registry.nodes_removed(), 0);
+        assert_eq!(registry.live_count(), 3);
+
+        // Detach the 3-node subtree and finalize the turn so all 3 nodes are reclaimed.
+        registry.begin_turn();
+        registry.remove(registry.root(), parent).unwrap();
+        let invalidated = registry.finish_turn();
+        assert_eq!(invalidated.len(), 3);
+        assert_eq!(registry.nodes_created(), 3);
+        assert_eq!(registry.nodes_removed(), 3);
+        assert_eq!(registry.live_count(), 0);
+
+        // Unpublished discards count 1:1, while session-teardown dispose preserves final totals.
+        registry.begin_turn();
+        let unpublished = registry.create_element("box").unwrap();
+        let discarded = registry.discard_unpublished(unpublished);
+        assert_eq!(discarded.len(), 1);
+        assert_eq!(registry.nodes_created(), 4);
+        assert_eq!(registry.nodes_removed(), 4);
+
+        let survivor = registry.create_element("box").unwrap();
+        let survivor_text = registry.create_text("keep").unwrap();
+        registry.insert(survivor, survivor_text, None).unwrap();
+        registry.insert(registry.root(), survivor, None).unwrap();
+        registry.finish_turn();
+        assert_eq!(registry.nodes_created(), 6);
+        assert_eq!(registry.nodes_removed(), 4);
+        assert_eq!(registry.live_count(), 2);
+
+        registry.dispose();
+        registry.dispose();
+        assert_eq!(registry.nodes_created(), 6);
+        assert_eq!(registry.nodes_removed(), 4);
+        assert_eq!(registry.live_count(), 0);
     }
 }

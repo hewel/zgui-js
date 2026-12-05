@@ -632,6 +632,53 @@ fn synchronous_action_methods_apply_once_and_reject_wrong_kinds_or_expiry() {
 }
 
 #[test]
+fn event_control_callbacks_increment_bridge_calls() {
+    let h = SyncFixture::synchronous(8, 100);
+    h.script(r#"
+        const child = __zgui.createElement('control');
+        __zgui.insertNode(root, child, null);
+        __zgui.setProperty(root, 'onPointerDown', e => {
+            e.preventDefault();
+            e.stopPropagation();
+            e.stopImmediatePropagation();
+            e.activateNow();
+            e.capturePointer();
+            e.releasePointer();
+        });
+        'armed'
+    "#);
+    let before = h.bridge.work_counts().bridge_calls;
+    let child = h.backend.children(h.mount)[0];
+    let regs = registrations(&h.backend, h.mount);
+    let payload = Payload::Pointer(PointerEvent::mouse(Point::new(CssPx(1.0), CssPx(2.0))));
+    let control = EventControl::new();
+    let mut sink = ActionRecorder {
+        synth: Rc::new(RefCell::new(Vec::new())),
+        capture: Rc::new(RefCell::new(Vec::new())),
+    };
+    let mut cx = EventCx::new(
+        EventKind::PointerDown,
+        child,
+        h.mount,
+        Phase::Bubble,
+        Modifiers::NONE,
+        Timestamp::ORIGIN,
+        &payload,
+        &control,
+        &mut sink,
+    );
+    h.backend
+        .handler(regs.iter().find(|r| r.kind == EventKind::PointerDown).unwrap().id)
+        .unwrap()(&mut cx);
+    assert!(h.runner.last_error.borrow().is_none());
+    assert_eq!(
+        h.bridge.work_counts().bridge_calls - before,
+        6,
+        "all six native event control callbacks must increment bridge_calls"
+    );
+}
+
+#[test]
 fn thrown_handler_applies_prethrow_flags_disposes_bridge_and_revokes_cancellation() {
     let h = SyncFixture::synchronous(6, 100);
     h.script(

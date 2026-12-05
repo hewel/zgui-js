@@ -110,6 +110,39 @@ pub enum DispatchOutcome {
     Retired,
 }
 
+/// Monotonic cumulative counts of bridge and DOM work across turns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkCounts {
+    pub bridge_calls: u64,
+    pub nodes_created: u64,
+    pub nodes_removed: u64,
+    pub bridges_entered: u64,
+    pub docs_mutated: u64,
+}
+
+impl WorkCounts {
+    /// Returns the per-field saturating delta from an earlier snapshot `base`.
+    #[must_use]
+    pub const fn saturating_sub(self, base: Self) -> Self {
+        Self {
+            bridge_calls: self.bridge_calls.saturating_sub(base.bridge_calls),
+            nodes_created: self.nodes_created.saturating_sub(base.nodes_created),
+            nodes_removed: self.nodes_removed.saturating_sub(base.nodes_removed),
+            bridges_entered: self.bridges_entered.saturating_sub(base.bridges_entered),
+            docs_mutated: self.docs_mutated.saturating_sub(base.docs_mutated),
+        }
+    }
+
+    /// Accumulates `other` into `self` using saturating addition.
+    pub fn saturating_add_assign(&mut self, other: Self) {
+        self.bridge_calls = self.bridge_calls.saturating_add(other.bridge_calls);
+        self.nodes_created = self.nodes_created.saturating_add(other.nodes_created);
+        self.nodes_removed = self.nodes_removed.saturating_add(other.nodes_removed);
+        self.bridges_entered = self.bridges_entered.saturating_add(other.bridges_entered);
+        self.docs_mutated = self.docs_mutated.saturating_add(other.docs_mutated);
+    }
+}
+
 struct DeferredEvent {
     id: u64,
     snapshot: events::EventSnapshot,
@@ -405,6 +438,9 @@ pub struct BridgeGroup {
     user_gesture_depth: Cell<u32>,
     grant_stack: RefCell<Vec<GrantStackEntry>>,
     large_children_warnings: Cell<bool>,
+    bridges_entered: Cell<u64>,
+    docs_mutated: Cell<u64>,
+    retired_work: Cell<WorkCounts>,
 }
 
 impl fmt::Debug for BridgeGroup {
@@ -459,6 +495,20 @@ impl BridgeGroup {
         take_grant_from_stack(&self.grant_stack.borrow())
     }
 
+    /// Returns monotonic cumulative work counts across all current and removed member bridges.
+    #[must_use]
+    pub fn work_counts(&self) -> WorkCounts {
+        let mut total = self.retired_work.get();
+        total.bridges_entered = total
+            .bridges_entered
+            .saturating_add(self.bridges_entered.get());
+        total.docs_mutated = total.docs_mutated.saturating_add(self.docs_mutated.get());
+        for bridge in self.bridges.borrow().iter() {
+            total.saturating_add_assign(bridge.local_work_counts());
+        }
+        total
+    }
+
     /// Joins a live standalone bridge to this group's turns.
     ///
     /// # Panics
@@ -509,6 +559,11 @@ impl BridgeGroup {
             .iter()
             .position(|member| std::ptr::eq(member.as_ref(), bridge))
         {
+            // Fold removed bridge counts once so `work_counts()` stays monotonic when
+            // dynamic shell surfaces close mid-step.
+            let mut retired = self.retired_work.get();
+            retired.saturating_add_assign(bridge.local_work_counts());
+            self.retired_work.set(retired);
             *bridge.group.borrow_mut() = Weak::new();
             bridge
                 .registry
@@ -573,6 +628,11 @@ impl BridgeGroup {
                 live_bridges += 1;
             }
         }
+        self.bridges_entered.set(
+            self.bridges_entered
+                .get()
+                .saturating_add(live_bridges as u64),
+        );
         if self.doms_dirty.get() || live_bridges != self.cached_live_bridges.get() {
             let mut doms = self.cached_doms.borrow_mut();
             doms.clear();
@@ -585,7 +645,7 @@ impl BridgeGroup {
             self.cached_live_bridges.set(live_bridges);
             self.doms_dirty.set(false);
         }
-        let result = {
+        let (result, mutated) = {
             let doms = self.cached_doms.borrow();
             batch_doms(&doms, || {
                 let result = action();
@@ -603,6 +663,8 @@ impl BridgeGroup {
                 result
             })
         };
+        self.docs_mutated
+            .set(self.docs_mutated.get().saturating_add(mutated));
         if self.doms_dirty.get() {
             self.cached_doms.borrow_mut().clear();
             self.cached_live_bridges.set(0);
@@ -611,11 +673,16 @@ impl BridgeGroup {
     }
 }
 
-fn batch_doms<R>(doms: &[zgui::view::DomHandle], body: impl FnOnce() -> R) -> R {
+fn batch_doms<R>(doms: &[zgui::view::DomHandle], body: impl FnOnce() -> R) -> (R, u64) {
     if let Some((first, rest)) = doms.split_first() {
-        first.batch_writes(|| batch_doms(rest, body))
+        let before = first.revision();
+        let (result, mutated) = first.batch_writes(|| batch_doms(rest, body));
+        (
+            result,
+            mutated.saturating_add(u64::from(first.revision() != before)),
+        )
     } else {
-        body()
+        (body(), 0)
     }
 }
 
@@ -714,6 +781,9 @@ pub struct UiBridge {
     grant_stack: RefCell<Vec<GrantStackEntry>>,
     stopping: Cell<bool>,
     disposed: Cell<bool>,
+    bridge_calls: Cell<u64>,
+    bridges_entered: Cell<u64>,
+    docs_mutated: Cell<u64>,
 }
 
 impl UiBridge {
@@ -806,6 +876,9 @@ impl UiBridge {
                 grant_stack: RefCell::new(Vec::new()),
                 stopping: Cell::new(false),
                 disposed: Cell::new(false),
+                bridge_calls: Cell::new(0),
+                bridges_entered: Cell::new(0),
+                docs_mutated: Cell::new(0),
             }
         })
     }
@@ -939,7 +1012,10 @@ impl UiBridge {
             registry.begin_turn();
             registry.dom_handle()
         };
-        dom.batch_writes(|| {
+        self.bridges_entered
+            .set(self.bridges_entered.get().saturating_add(1));
+        let before = dom.revision();
+        let result = dom.batch_writes(|| {
             let result = action();
             drop(guard);
             if result.is_err()
@@ -952,7 +1028,12 @@ impl UiBridge {
                 self.finish_turn();
             }
             result
-        })
+        });
+        if dom.revision() != before {
+            self.docs_mutated
+                .set(self.docs_mutated.get().saturating_add(1));
+        }
+        result
     }
 
     fn finish_turn(&self) {
@@ -997,6 +1078,28 @@ impl UiBridge {
                 dnd.remove_owner(token);
             }
         }
+    }
+
+    pub(crate) fn record_bridge_call(&self) {
+        self.bridge_calls
+            .set(self.bridge_calls.get().saturating_add(1));
+    }
+
+    fn local_work_counts(&self) -> WorkCounts {
+        let registry = self.registry.borrow();
+        WorkCounts {
+            bridge_calls: self.bridge_calls.get(),
+            nodes_created: registry.nodes_created(),
+            nodes_removed: registry.nodes_removed(),
+            bridges_entered: self.bridges_entered.get(),
+            docs_mutated: self.docs_mutated.get(),
+        }
+    }
+
+    /// Returns monotonic cumulative work counts recorded on this bridge.
+    #[must_use]
+    pub fn work_counts(&self) -> WorkCounts {
+        self.local_work_counts()
     }
 
     pub fn live_count(&self) -> usize {
@@ -2978,5 +3081,363 @@ mod group_tests {
         let row_native = dom.children(root)[0];
         assert_eq!(dom.classes(row_native), vec!["item-row"]);
         bridge.dispose();
+    }
+
+    fn stub_bridge(doc_id: u16, session: u64) -> Rc<UiBridge> {
+        let dom = Rc::new(zgui::view::stub::StubDom::new(
+            zgui::view::DocumentId::new(doc_id).expect("doc id"),
+        ));
+        let root = zgui::view::Dom::create_element(dom.as_ref(), ElementName::new("box"));
+        UiBridge::new(
+            NodeRegistry::new(
+                DomHandle::from_rc(dom as Rc<dyn zgui::view::Dom>),
+                root,
+                session,
+                1,
+                64,
+            ),
+            HostHandle::from_rc(Rc::new(StubHost::default())),
+            HostPort::queued(),
+        )
+    }
+
+    #[test]
+    fn work_counts_group_turn_tracks_mutated_docs_and_read_only_turns() {
+        let mut engine = JsRuntime::new(RuntimeLimits::default()).expect("js runtime");
+        let left = stub_bridge(1, 1);
+        let right = stub_bridge(2, 1);
+        let group = Rc::new(BridgeGroup::new());
+        group.add(&left);
+        group.add(&right);
+        engine
+            .with_context(|ctx| {
+                let global = ctx.get_current_context().global(ctx);
+                put!(ctx, global, "left", left.api(ctx)?)?;
+                put!(ctx, global, "leftRoot", left.root(ctx)?)?;
+                put!(ctx, global, "right", right.api(ctx)?)?;
+                put!(ctx, global, "rightRoot", right.root(ctx)?)
+            })
+            .expect("install regions");
+
+        // Read-only turn across 2 bridges records bridges_entered and bridge_calls, 0 docs_mutated.
+        group
+            .run(engine.turn(), |js| {
+                js.evaluate_script(
+                    r#"
+                    if (left.getCapsLock() !== false) throw Error('caps');
+                    if (right.getFirstChild(rightRoot) !== undefined) throw Error('child');
+                    'ok'
+                    "#,
+                )
+            })
+            .expect("read-only turn");
+        let after_read = group.work_counts();
+        assert_eq!(
+            after_read,
+            WorkCounts {
+                bridge_calls: 2,
+                nodes_created: 0,
+                nodes_removed: 0,
+                bridges_entered: 2,
+                docs_mutated: 0,
+            }
+        );
+        assert_eq!(left.work_counts().bridge_calls, 1);
+        assert_eq!(right.work_counts().bridge_calls, 1);
+
+        // Mutating only left while reading right records bridges_entered == 2, docs_mutated == 1.
+        group
+            .run(engine.turn(), |js| {
+                js.evaluate_script(
+                    r#"
+                    const box = left.createElement('box');
+                    const label = left.createTextNode('hi');
+                    left.insertNode(box, label, null);
+                    left.insertNode(leftRoot, box, null);
+                    left.setProperty(box, 'class', 'card');
+                    if (right.getTextContent(rightRoot) !== '') throw Error('right text');
+                    globalThis.__leftBox = box;
+                    'ok'
+                    "#,
+                )
+            })
+            .expect("single-surface mutating turn");
+        let after_mutate = group.work_counts();
+        assert_eq!(
+            after_mutate.saturating_sub(after_read),
+            WorkCounts {
+                bridge_calls: 6,
+                nodes_created: 2,
+                nodes_removed: 0,
+                bridges_entered: 2,
+                docs_mutated: 1,
+            }
+        );
+
+        // Deferred class flush happens in finish_turn inside batch_doms and must bump docs_mutated.
+        group
+            .run(engine.turn(), |js| {
+                js.evaluate_script("left.setProperty(__leftBox, 'class', 'card active'); 'ok'")
+            })
+            .expect("deferred class flush turn");
+        let after_class = group.work_counts();
+        assert_eq!(
+            after_class.saturating_sub(after_mutate),
+            WorkCounts {
+                bridge_calls: 1,
+                nodes_created: 0,
+                nodes_removed: 0,
+                bridges_entered: 2,
+                docs_mutated: 1,
+            }
+        );
+
+        // Removing the 2-node subtree reclaims both nodes on turn finalization.
+        group
+            .run(engine.turn(), |js| {
+                js.evaluate_script("left.removeNode(leftRoot, __leftBox); 'ok'")
+            })
+            .expect("subtree removal turn");
+        let after_remove = group.work_counts();
+        assert_eq!(
+            after_remove.saturating_sub(after_class),
+            WorkCounts {
+                bridge_calls: 1,
+                nodes_created: 0,
+                nodes_removed: 2,
+                bridges_entered: 2,
+                docs_mutated: 1,
+            }
+        );
+
+        group.dispose();
+        assert_eq!(group.work_counts(), after_remove);
+    }
+
+    #[test]
+    fn work_counts_same_turn_reinsertion_subtree_removal_and_non_macro_closures() {
+        let mut engine = JsRuntime::new(RuntimeLimits::default()).expect("js runtime");
+        let bridge = stub_bridge(10, 1);
+        engine
+            .with_context(|ctx| {
+                let global = ctx.get_current_context().global(ctx);
+                bridge.install(ctx)?;
+                put!(ctx, global, "root", bridge.root(ctx)?)
+            })
+            .expect("install bridge");
+
+        // Standalone read-only turn: bridges_entered == 1, docs_mutated == 0.
+        bridge
+            .run_turn(engine.turn(), |_, js| {
+                js.evaluate_script("__zgui.getReducedMotion(); 'ok'")
+            })
+            .expect("read-only turn");
+        let after_read = bridge.work_counts();
+        assert_eq!(
+            after_read,
+            WorkCounts {
+                bridge_calls: 1,
+                nodes_created: 0,
+                nodes_removed: 0,
+                bridges_entered: 1,
+                docs_mutated: 0,
+            }
+        );
+
+        // Same-turn detach + re-insert of a 3-node subtree must record nodes_removed == 0.
+        bridge
+            .run_turn(engine.turn(), |_, js| {
+                js.evaluate_script(
+                    r#"
+                    const parent = __zgui.createElement('box');
+                    const child = __zgui.createElement('box');
+                    const leaf = __zgui.createTextNode('leaf');
+                    __zgui.insertNode(child, leaf, null);
+                    __zgui.insertNode(parent, child, null);
+                    __zgui.insertNode(root, parent, null);
+                    __zgui.removeNode(root, parent);
+                    __zgui.insertNode(root, parent, null);
+                    globalThis.__subtree = parent;
+                    'ok'
+                    "#,
+                )
+            })
+            .expect("reinsert turn");
+        let after_reinsert = bridge.work_counts();
+        assert_eq!(
+            after_reinsert.saturating_sub(after_read),
+            WorkCounts {
+                bridge_calls: 8,
+                nodes_created: 3,
+                nodes_removed: 0,
+                bridges_entered: 1,
+                docs_mutated: 1,
+            }
+        );
+
+        // Detaching the 3-node subtree and finishing the turn reclaims all 3 nodes.
+        bridge
+            .run_turn(engine.turn(), |_, js| {
+                js.evaluate_script("__zgui.removeNode(root, __subtree); 'ok'")
+            })
+            .expect("remove subtree turn");
+        let after_remove = bridge.work_counts();
+        assert_eq!(
+            after_remove.saturating_sub(after_reinsert),
+            WorkCounts {
+                bridge_calls: 1,
+                nodes_created: 0,
+                nodes_removed: 3,
+                bridges_entered: 1,
+                docs_mutated: 1,
+            }
+        );
+        assert_eq!(after_remove.nodes_created, after_remove.nodes_removed);
+
+        // Non-macro closures (subscribe, cancellation, dismiss update, canvas update/dispose)
+        // and optional removeStylesheet all record bridge_calls accurately.
+        bridge
+            .run_turn(engine.turn(), |_, js| {
+                js.evaluate_script(
+                    r#"
+                    const unsub = __zgui.subscribeCapsLock(() => {});
+                    unsub();
+                    const releaseLock = __zgui.lockScroll(root);
+                    releaseLock();
+                    const dismiss = __zgui.registerDismissLayer(root, () => {}, {
+                        layer: 'popover',
+                        dismissOnOutsidePress: true,
+                        dismissOnEscape: true,
+                        leaving: false,
+                    });
+                    dismiss.update({
+                        layer: 'modal',
+                        dismissOnOutsidePress: false,
+                        dismissOnEscape: true,
+                        leaving: false,
+                    });
+                    dismiss.dispose();
+                    const scene = __zgui.createCanvasScene();
+                    scene.update(null, new Float32Array([1, 0, 0, 1, 0, 0]));
+                    scene.dispose();
+                    scene.dispose();
+                    __zgui.removeStylesheet('missing');
+                    'ok'
+                    "#,
+                )
+            })
+            .expect("non-macro closure turn");
+        let after_closures = bridge.work_counts();
+        assert_eq!(
+            after_closures.saturating_sub(after_remove),
+            WorkCounts {
+                bridge_calls: 11,
+                nodes_created: 0,
+                nodes_removed: 0,
+                bridges_entered: 1,
+                docs_mutated: 1,
+            }
+        );
+
+        bridge.dispose();
+        assert_eq!(bridge.work_counts(), after_closures);
+    }
+
+    #[test]
+    fn work_counts_group_remove_folds_retired_bridge_once_and_dispose_preserves_counts() {
+        let mut engine = JsRuntime::new(RuntimeLimits::default()).expect("js runtime");
+        let a = stub_bridge(20, 1);
+        let b = stub_bridge(21, 1);
+        let group = Rc::new(BridgeGroup::new());
+        group.add(&a);
+        group.add(&b);
+        engine
+            .with_context(|ctx| {
+                let global = ctx.get_current_context().global(ctx);
+                put!(ctx, global, "a", a.api(ctx)?)?;
+                put!(ctx, global, "rootA", a.root(ctx)?)?;
+                put!(ctx, global, "b", b.api(ctx)?)?;
+                put!(ctx, global, "rootB", b.root(ctx)?)
+            })
+            .expect("install regions");
+
+        group
+            .run(engine.turn(), |js| {
+                js.evaluate_script(
+                    r#"
+                    const aBox = a.createElement('box');
+                    const aText = a.createTextNode('keep');
+                    a.insertNode(aBox, aText, null);
+                    a.insertNode(rootA, aBox, null);
+                    globalThis.__aBox = aBox;
+
+                    const b1 = b.createElement('box');
+                    const b2 = b.createElement('box');
+                    const b3 = b.createElement('box');
+                    b.insertNode(rootB, b1, null);
+                    b.insertNode(rootB, b2, null);
+                    b.insertNode(rootB, b3, null);
+                    b.removeNode(rootB, b3);
+                    'ok'
+                    "#,
+                )
+            })
+            .expect("populate both surfaces");
+
+        let before_remove = group.work_counts();
+        assert_eq!(
+            before_remove,
+            WorkCounts {
+                bridge_calls: 11,
+                nodes_created: 5,
+                nodes_removed: 1,
+                bridges_entered: 2,
+                docs_mutated: 2,
+            }
+        );
+
+        // Removing b folds its counts into retired_work once; a second remove must not double-count.
+        group.remove(&b);
+        assert_eq!(group.work_counts(), before_remove);
+        group.remove(&b);
+        assert_eq!(group.work_counts(), before_remove);
+
+        // Disposing the removed bridge must not inflate nodes_removed on either b or group.
+        b.dispose();
+        assert_eq!(b.work_counts().nodes_created, 3);
+        assert_eq!(b.work_counts().nodes_removed, 1);
+        assert_eq!(group.work_counts(), before_remove);
+
+        // A follow-up turn enters only the remaining member while keeping retired totals intact.
+        group
+            .run(engine.turn(), |js| {
+                js.evaluate_script("a.setProperty(__aBox, 'class', 'active'); 'ok'")
+            })
+            .expect("follow-up turn on remaining surface");
+        let after_followup = group.work_counts();
+        assert_eq!(
+            after_followup.saturating_sub(before_remove),
+            WorkCounts {
+                bridge_calls: 1,
+                nodes_created: 0,
+                nodes_removed: 0,
+                bridges_entered: 1,
+                docs_mutated: 1,
+            }
+        );
+        assert_eq!(
+            after_followup,
+            WorkCounts {
+                bridge_calls: 12,
+                nodes_created: 5,
+                nodes_removed: 1,
+                bridges_entered: 3,
+                docs_mutated: 3,
+            }
+        );
+
+        group.dispose();
+        assert_eq!(a.work_counts().nodes_removed, 0);
+        assert_eq!(group.work_counts(), after_followup);
     }
 }
