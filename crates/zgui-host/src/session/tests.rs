@@ -1379,6 +1379,7 @@ fn idle_foreground_callback_finishes_its_bridge_turn_and_wakes_for_microtasks() 
     session.mount().unwrap();
     assert_eq!(native.text(), "mounted");
     native.wakes.try_iter().for_each(drop);
+    let mounted = session.bridges.work_counts();
 
     session
         .engine
@@ -1391,9 +1392,19 @@ fn idle_foreground_callback_finishes_its_bridge_turn_and_wakes_for_microtasks() 
     assert_eq!(native.text(), "finalized");
     assert!(session.has_deliverable_work());
     assert!(native.wakes.try_recv().is_ok(), "queued microtask must wake the owner");
+    let finalized = session.bridges.work_counts();
+    let foreground = finalized.saturating_sub(mounted);
+    assert_eq!((foreground.bridges_entered, foreground.docs_mutated), (1, 1));
 
     assert!(session.checkpoint().unwrap());
     assert_eq!(native.text(), "drained");
+    assert!(!session.has_deliverable_work());
+    let settled = session.bridges.work_counts();
+    let microtask = settled.saturating_sub(finalized);
+    assert_eq!((microtask.bridges_entered, microtask.docs_mutated), (1, 1));
+
+    assert!(!session.checkpoint().unwrap(), "expected an idle platform-task pump");
+    assert_eq!(session.bridges.work_counts(), settled);
 }
 
 #[test]

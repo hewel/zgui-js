@@ -330,6 +330,8 @@ test(
       assert.ok(w1k.bridgeCalls <= 30, JSON.stringify(w1k));
       assert.ok(w1k.docsMutated >= 1, JSON.stringify(w1k));
       assert.equal(w10k.docsMutated, w1k.docsMutated, JSON.stringify({ w1k, w10k }));
+      assert.ok(w1k.bridgesEntered >= 1 && w1k.bridgesEntered <= 3, JSON.stringify(w1k));
+      assert.equal(w10k.bridgesEntered, w1k.bridgesEntered, JSON.stringify({ w1k, w10k }));
 
       // Run-level invariance: 10x total N must not scale mount work.
       assert.equal(
@@ -423,6 +425,7 @@ test(
       assert.equal(w.nodesCreated, 0, JSON.stringify(w));
       assert.equal(w.nodesRemoved, 0, JSON.stringify(w));
       assert.equal(w.docsMutated, 1, JSON.stringify(w));
+      assert.ok(w.bridgesEntered >= 1 && w.bridgesEntered <= 2, JSON.stringify(w));
 
       // Verify dynamically added image still decodes and paints blue without blank-frame regression.
       const wAdd = stepWorkCounts(steps, "add-dynamic-img");
@@ -569,7 +572,34 @@ test(
         ],
       });
 
-      const [steps, metrics] = await Promise.all([readSteps(out), readMetrics(out)]);
+      const [steps, metrics, frameBar1, frameBar2, treeBar1, treeBar2, pngBar1, pngBar2] =
+        await Promise.all([
+          readSteps(out),
+          readMetrics(out),
+          readFrame(out, "surfaces/bar-dp-1/bar-1-init"),
+          readFrame(out, "surfaces/bar-dp-2/bar-2-init"),
+          readTree(out, "surfaces/bar-dp-1/bar-1-init"),
+          readTree(out, "surfaces/bar-dp-2/bar-2-init"),
+          readPng(path.join(out, "captures/surfaces/bar-dp-1/bar-1-init.png")),
+          readPng(path.join(out, "captures/surfaces/bar-dp-2/bar-2-init.png")),
+        ]);
+
+      assert.equal(frameBar1.readiness.requiredAssetsReady, true);
+      assert.equal(frameBar2.readiness.requiredAssetsReady, true);
+      for (const [tree, png, testId] of [
+        [treeBar1, pngBar1, "icon-dp-1"],
+        [treeBar2, pngBar2, "icon-dp-2"],
+      ]) {
+        const iconBounds = getNode(tree, testId).boundsDevice;
+        assert.deepEqual(
+          pixelAt(
+            png,
+            Math.round(iconBounds.x + iconBounds.width / 2),
+            Math.round(iconBounds.y + iconBounds.height / 2),
+          ),
+          [255, 0, 0, 255],
+        );
+      }
 
       assert.equal(stepWorkCounts(steps, "set-monitors").monitorTopologyRebuilds, 1);
 
@@ -582,12 +612,14 @@ test(
       );
       assert.equal(wClick.docsMutated, 1, JSON.stringify(wClick));
       assert.equal(wClick.monitorTopologyRebuilds, 0, JSON.stringify(wClick));
+      assert.ok(wClick.bridgesEntered >= 1 && wClick.bridgesEntered <= 2, JSON.stringify(wClick));
 
       const wCtrl = stepWorkCounts(steps, "control-bar-1");
       assert.ok((wCtrl.surfacesPresented["bar-dp-1"] ?? 0) >= 1, JSON.stringify(wCtrl));
       assert.equal(wCtrl.surfacesPresented["bar-dp-2"] ?? 0, 0, JSON.stringify(wCtrl));
       assert.equal(wCtrl.docsMutated, 1, JSON.stringify(wCtrl));
       assert.equal(wCtrl.monitorTopologyRebuilds, 0, JSON.stringify(wCtrl));
+      assert.ok(wCtrl.bridgesEntered >= 1 && wCtrl.bridgesEntered <= 2, JSON.stringify(wCtrl));
 
       // Cross-surface MemoryLedger checks: both surfaces present, GPU tracked, shared encoded asset deduped.
       const ledger = metrics.memoryLedger;
@@ -595,6 +627,18 @@ test(
       assert.equal(ledger.schemaVersion, 1);
       assert.ok(ledger.surfaces.length >= 2, JSON.stringify(ledger.surfaces));
       assert.ok(ledger.gpu.totalDeviceBytes > 0, JSON.stringify(ledger.gpu));
+      assert.ok(ledger.gpu.totalDeviceBytes < 6_000_000, JSON.stringify(ledger.gpu));
+      assert.ok(
+        ledger.gpu.atlasesBytes > 0 && ledger.gpu.atlasesBytes <= 1_048_576,
+        JSON.stringify(ledger.gpu),
+      );
+      for (const s of ledger.surfaces) {
+        assert.ok(s.gpu.atlasesBytes > 0 && s.gpu.atlasesBytes <= 524_288, JSON.stringify(s));
+      }
+      assert.ok(
+        ledger.gpu.atlasLogical.textures >= 2 && ledger.gpu.atlasLogical.textures <= 4,
+        JSON.stringify(ledger.gpu.atlasLogical),
+      );
       assert.equal(
         ledger.gpu.totalDeviceBytes,
         ledger.surfaces.reduce((sum, s) => sum + s.gpu.totalDeviceBytes, 0),

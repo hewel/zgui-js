@@ -33,6 +33,7 @@ use std::{
     sync::Arc,
 };
 use zgui::platform::BackgroundBlurMode;
+use zgui::view::{DomHandle, WriteBatchGuard};
 
 /// An opaque handle to a node in a specific session, generation and document.
 #[derive(Debug)]
@@ -349,18 +350,40 @@ impl HostPort {
     }
 }
 
-struct TurnActiveGuard<'a>(&'a UiBridge);
-
-impl<'a> TurnActiveGuard<'a> {
-    fn enter(bridge: &'a UiBridge) -> Self {
-        assert!(!bridge.active.replace(true), "nested bridge entry");
-        Self(bridge)
-    }
+struct StandaloneTurnGuard<'a> {
+    bridge: &'a UiBridge,
+    completed: bool,
 }
 
-impl Drop for TurnActiveGuard<'_> {
+impl Drop for StandaloneTurnGuard<'_> {
     fn drop(&mut self) {
-        self.0.active.set(false);
+        if !self.completed {
+            self.bridge.entered.set(false);
+            let mut mutated = false;
+            if let Some((dom, batch, before)) = self.bridge.standalone_dom.borrow_mut().take() {
+                drop(batch);
+                mutated = dom.revision() != before;
+            }
+            let before_dispose = (!mutated && !self.bridge.disposed.get())
+                .then(|| {
+                    self.bridge.registry.try_borrow().ok().map(|registry| {
+                        let dom = registry.dom_handle();
+                        let before = dom.revision();
+                        (dom, before)
+                    })
+                })
+                .flatten();
+            js::catch_cleanup(|| self.bridge.dispose());
+            if let Some((dom, before)) = before_dispose {
+                mutated = dom.revision() != before;
+            }
+            if mutated {
+                self.bridge
+                    .docs_mutated
+                    .set(self.bridge.docs_mutated.get().saturating_add(1));
+            }
+        }
+        self.bridge.turn_open.set(false);
     }
 }
 
@@ -424,6 +447,22 @@ fn take_grant_from_stack(
     ))
 }
 
+type DomWriteBatch = (DomHandle, WriteBatchGuard, u64);
+
+#[derive(Default)]
+struct ActiveTurn {
+    entered_bridges: Vec<Rc<UiBridge>>,
+    entered_doms: Vec<DomWriteBatch>,
+}
+
+impl ActiveTurn {
+    fn clear_bridges(&mut self) {
+        for bridge in self.entered_bridges.drain(..) {
+            bridge.entered.set(false);
+        }
+    }
+}
+
 /// The structural-turn boundary shared by every mount region in one JS engine.
 ///
 /// The group owns its member bridges. Dispose and drop it before destroying the
@@ -431,10 +470,8 @@ fn take_grant_from_stack(
 #[derive(Default)]
 pub struct BridgeGroup {
     bridges: RefCell<Vec<Rc<UiBridge>>>,
-    cached_doms: RefCell<Vec<zgui::view::DomHandle>>,
-    cached_live_bridges: Cell<usize>,
-    doms_dirty: Cell<bool>,
-    active: Cell<bool>,
+    turn: RefCell<ActiveTurn>,
+    active: Rc<Cell<bool>>,
     user_gesture_depth: Cell<u32>,
     grant_stack: RefCell<Vec<GrantStackEntry>>,
     large_children_warnings: Cell<bool>,
@@ -530,7 +567,7 @@ impl BridgeGroup {
     fn add_inner(self: &Rc<Self>, bridge: &Rc<UiBridge>, lock_surface: bool) {
         let mut bridges = self.bridges.borrow_mut();
         assert!(
-            !bridge.active.get() && !bridge.disposed.get(),
+            !bridge.is_turn_active() && !bridge.entered.get() && !bridge.disposed.get(),
             "bridge must be live and idle"
         );
         assert!(
@@ -545,7 +582,7 @@ impl BridgeGroup {
         }
         bridges.push(bridge.clone());
         *bridge.group.borrow_mut() = Rc::downgrade(self);
-        self.doms_dirty.set(true);
+        *bridge.group_active.borrow_mut() = Some(Rc::clone(&self.active));
     }
 
     /// Removes a member without disposing it. Only call between turns.
@@ -565,21 +602,21 @@ impl BridgeGroup {
             retired.saturating_add_assign(bridge.local_work_counts());
             self.retired_work.set(retired);
             *bridge.group.borrow_mut() = Weak::new();
+            *bridge.group_active.borrow_mut() = None;
             bridge
                 .registry
                 .borrow_mut()
                 .disable_large_children_warnings();
             bridges.remove(index);
-            self.doms_dirty.set(true);
         }
     }
 
-    /// Enters one JS turn with every member region active, even when the group is empty.
+    /// Opens a JS turn for every member, entering each registry on its first mutation.
     ///
     /// # Errors
     ///
     /// Propagates `action`'s error after disposing every member bridge. Successful
-    /// turns finalize pending detachments in all member regions.
+    /// turns finalize pending detachments in the regions entered during the turn.
     ///
     /// # Panics
     ///
@@ -602,87 +639,119 @@ impl BridgeGroup {
     /// Revokes all current regions and releases their persistent JavaScript roots.
     pub fn dispose(&self) {
         self.grant_stack.borrow_mut().clear();
-        self.doms_dirty.set(true);
-        if let Ok(mut doms) = self.cached_doms.try_borrow_mut() {
-            doms.clear();
-            self.cached_live_bridges.set(0);
-        }
         for bridge in &*self.bridges.borrow() {
             bridge.dispose();
+        }
+    }
+
+    fn record_entered_bridge(&self, bridge: &UiBridge, dom: DomHandle) {
+        self.bridges_entered
+            .set(self.bridges_entered.get().saturating_add(1));
+        let needs_batch = {
+            let mut turn = self.turn.borrow_mut();
+            turn.entered_bridges.push(
+                bridge
+                    .self_weak
+                    .upgrade()
+                    .expect("the group owns the entered bridge"),
+            );
+            !turn
+                .entered_doms
+                .iter()
+                .any(|(seen, _, _)| seen.ptr_eq(&dom))
+        };
+        if needs_batch {
+            let guard = dom.open_write_batch();
+            let before = dom.revision();
+            self.turn
+                .borrow_mut()
+                .entered_doms
+                .push((dom, guard, before));
         }
     }
 
     fn execute_turn<T, E>(&self, action: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
         let bridges = self.bridges.borrow();
         assert!(!self.active.replace(true), "nested bridge group entry");
-        let mut guard = GroupActiveGuard {
-            active: &self.active,
-            entered: &[],
+        let mut guard = GroupTurnGuard {
+            group: self,
+            entered: ActiveTurn::default(),
+            completed: false,
         };
-        let mut live_bridges = 0usize;
-        for (index, bridge) in bridges.iter().enumerate() {
-            assert!(!bridge.active.replace(true), "nested bridge entry");
-            guard.entered = &bridges[..=index];
-            if !bridge.disposed.get() {
-                bridge.registry.borrow_mut().begin_turn();
-                live_bridges += 1;
-            }
-        }
-        self.bridges_entered.set(
-            self.bridges_entered
-                .get()
-                .saturating_add(live_bridges as u64),
-        );
-        if self.doms_dirty.get() || live_bridges != self.cached_live_bridges.get() {
-            let mut doms = self.cached_doms.borrow_mut();
-            doms.clear();
-            for bridge in bridges.iter().filter(|bridge| !bridge.disposed.get()) {
-                let dom = bridge.registry.borrow().dom_handle();
-                if !doms.iter().any(|seen| seen.ptr_eq(&dom)) {
-                    doms.push(dom);
+        let result = action();
+        guard.entered.entered_bridges = std::mem::take(&mut self.turn.borrow_mut().entered_bridges);
+
+        // A callback can fault or overflow its queue without ever touching the registry.
+        let faulted = result.is_err()
+            || bridges
+                .iter()
+                .any(|b| b.overflowed.get() || b.panicked.get());
+        if !faulted {
+            for bridge in &guard.entered.entered_bridges {
+                if !bridge.disposed.get() {
+                    bridge.finish_turn();
                 }
             }
-            self.cached_live_bridges.set(live_bridges);
-            self.doms_dirty.set(false);
         }
-        let (result, mutated) = {
-            let doms = self.cached_doms.borrow();
-            batch_doms(&doms, || {
-                let result = action();
-                if result.is_err()
-                    || bridges
-                        .iter()
-                        .any(|bridge| bridge.overflowed.get() || bridge.panicked.get())
-                {
-                    self.dispose();
-                } else {
-                    for bridge in bridges.iter().filter(|bridge| !bridge.disposed.get()) {
-                        bridge.finish_turn();
-                    }
-                }
-                result
-            })
+        guard.entered.clear_bridges();
+
+        guard.entered.entered_doms = std::mem::take(&mut self.turn.borrow_mut().entered_doms);
+        let mutated = if faulted {
+            let mut mutated_doms = Vec::new();
+            // Close entered batches before retiring so disposal panics cannot poison entered docs.
+            close_entered_doms(&mut guard.entered.entered_doms, &mut mutated_doms);
+            self.grant_stack.borrow_mut().clear();
+            dispose_and_account_bridges(&bridges, &mut mutated_doms);
+            mutated_doms.len() as u64
+        } else {
+            let mut count = 0u64;
+            while let Some((dom, batch, before)) = guard.entered.entered_doms.pop() {
+                drop(batch);
+                count += u64::from(dom.revision() != before);
+            }
+            count
         };
         self.docs_mutated
             .set(self.docs_mutated.get().saturating_add(mutated));
-        if self.doms_dirty.get() {
-            self.cached_doms.borrow_mut().clear();
-            self.cached_live_bridges.set(0);
-        }
+        // Keep the scratch capacity for the next turn without borrowing across callbacks.
+        *self.turn.borrow_mut() = std::mem::take(&mut guard.entered);
+        guard.completed = true;
         result
     }
 }
 
-fn batch_doms<R>(doms: &[zgui::view::DomHandle], body: impl FnOnce() -> R) -> (R, u64) {
-    if let Some((first, rest)) = doms.split_first() {
-        let before = first.revision();
-        let (result, mutated) = first.batch_writes(|| batch_doms(rest, body));
-        (
-            result,
-            mutated.saturating_add(u64::from(first.revision() != before)),
-        )
-    } else {
-        (body(), 0)
+fn close_entered_doms(entered_doms: &mut Vec<DomWriteBatch>, mutated_doms: &mut Vec<DomHandle>) {
+    while let Some((dom, batch, before)) = entered_doms.pop() {
+        drop(batch);
+        if dom.revision() != before && !mutated_doms.iter().any(|seen| seen.ptr_eq(&dom)) {
+            mutated_doms.push(dom);
+        }
+    }
+}
+
+fn dispose_and_account_bridges(bridges: &[Rc<UiBridge>], mutated_doms: &mut Vec<DomHandle>) {
+    let mut before_dispose: Vec<(DomHandle, u64)> = Vec::new();
+    for bridge in bridges {
+        if bridge.disposed.get() {
+            continue;
+        }
+        if let Ok(registry) = bridge.registry.try_borrow() {
+            let dom = registry.dom_handle();
+            if !mutated_doms.iter().any(|seen| seen.ptr_eq(&dom))
+                && !before_dispose.iter().any(|(seen, _)| seen.ptr_eq(&dom))
+            {
+                let before = dom.revision();
+                before_dispose.push((dom, before));
+            }
+        }
+    }
+    for bridge in bridges {
+        js::catch_cleanup(|| bridge.dispose());
+    }
+    for (dom, before) in before_dispose {
+        if dom.revision() != before && !mutated_doms.iter().any(|seen| seen.ptr_eq(&dom)) {
+            mutated_doms.push(dom);
+        }
     }
 }
 
@@ -692,17 +761,33 @@ impl Drop for BridgeGroup {
     }
 }
 
-struct GroupActiveGuard<'a> {
-    active: &'a Cell<bool>,
-    entered: &'a [Rc<UiBridge>],
+struct GroupTurnGuard<'a> {
+    group: &'a BridgeGroup,
+    entered: ActiveTurn,
+    completed: bool,
 }
 
-impl Drop for GroupActiveGuard<'_> {
+impl Drop for GroupTurnGuard<'_> {
     fn drop(&mut self) {
-        for bridge in self.entered {
-            bridge.active.set(false);
+        if !self.completed {
+            let mut turn = std::mem::take(&mut *self.group.turn.borrow_mut());
+            self.entered.clear_bridges();
+            turn.clear_bridges();
+            let mut mutated_doms = Vec::new();
+            // Close before retiring: cleanup edits must not poison an untouched document.
+            close_entered_doms(&mut self.entered.entered_doms, &mut mutated_doms);
+            close_entered_doms(&mut turn.entered_doms, &mut mutated_doms);
+            self.group.grant_stack.borrow_mut().clear();
+            let bridges = self.group.bridges.borrow();
+            dispose_and_account_bridges(&bridges, &mut mutated_doms);
+            self.group.docs_mutated.set(
+                self.group
+                    .docs_mutated
+                    .get()
+                    .saturating_add(mutated_doms.len() as u64),
+            );
         }
-        self.active.set(false);
+        self.group.active.set(false);
     }
 }
 
@@ -776,7 +861,10 @@ pub struct UiBridge {
     overflowed: Cell<bool>,
     panicked: Cell<bool>,
     group: RefCell<Weak<BridgeGroup>>,
-    active: Cell<bool>,
+    turn_open: Cell<bool>,
+    group_active: RefCell<Option<Rc<Cell<bool>>>>,
+    entered: Cell<bool>,
+    standalone_dom: RefCell<Option<DomWriteBatch>>,
     user_gesture_depth: Cell<u32>,
     grant_stack: RefCell<Vec<GrantStackEntry>>,
     stopping: Cell<bool>,
@@ -871,7 +959,10 @@ impl UiBridge {
                 overflowed: Cell::new(false),
                 panicked: Cell::new(false),
                 group: RefCell::new(Weak::new()),
-                active: Cell::new(false),
+                turn_open: Cell::new(false),
+                group_active: RefCell::new(None),
+                entered: Cell::new(false),
+                standalone_dom: RefCell::new(None),
                 user_gesture_depth: Cell::new(0),
                 grant_stack: RefCell::new(Vec::new()),
                 stopping: Cell::new(false),
@@ -1006,33 +1097,38 @@ impl UiBridge {
         if let Some(group) = group {
             return group.execute_turn(action);
         }
-        let guard = TurnActiveGuard::enter(self);
-        let dom = {
-            let mut registry = self.registry.borrow_mut();
-            registry.begin_turn();
-            registry.dom_handle()
+        assert!(!self.turn_open.replace(true), "nested bridge entry");
+        let mut guard = StandaloneTurnGuard {
+            bridge: self,
+            completed: false,
         };
-        self.bridges_entered
-            .set(self.bridges_entered.get().saturating_add(1));
-        let before = dom.revision();
-        let result = dom.batch_writes(|| {
-            let result = action();
-            drop(guard);
-            if result.is_err()
-                || self.disposed.get()
-                || self.overflowed.get()
-                || self.panicked.get()
-            {
-                self.dispose();
-            } else {
-                self.finish_turn();
+        let result = action();
+        let faulted = result.is_err() || self.overflowed.get() || self.panicked.get();
+        if !faulted && self.entered.get() && !self.disposed.get() {
+            self.finish_turn();
+        }
+        self.entered.set(false);
+        let mut mutated = false;
+        if let Some((dom, batch, before)) = self.standalone_dom.borrow_mut().take() {
+            drop(batch);
+            mutated = dom.revision() != before;
+        }
+        if faulted {
+            let before_dispose = (!mutated && !self.disposed.get()).then(|| {
+                let dom = self.registry.borrow().dom_handle();
+                let before = dom.revision();
+                (dom, before)
+            });
+            js::catch_cleanup(|| self.dispose());
+            if let Some((dom, before)) = before_dispose {
+                mutated = dom.revision() != before;
             }
-            result
-        });
-        if dom.revision() != before {
+        }
+        if mutated {
             self.docs_mutated
                 .set(self.docs_mutated.get().saturating_add(1));
         }
+        guard.completed = true;
         result
     }
 
@@ -1260,7 +1356,7 @@ impl UiBridge {
 
     fn can_dispatch_synchronously(&self) -> bool {
         self.port.dispatch.is_some()
-            && !self.active.get()
+            && !self.is_turn_active()
             && !self.disposed.get()
             && !self.overflowed.get()
             && self.pending.borrow().is_empty()
@@ -1350,7 +1446,7 @@ impl UiBridge {
         value: zgui::view::ObservedValue,
         scale: f32,
     ) -> JsResult<()> {
-        self.require_turn(ctx)?;
+        self.require_turn_active(ctx)?;
         self.bind_isolate(ctx)?;
         let prepared = self.geometry.borrow_mut().prepare(ctx, id, value, scale)?;
         let Some((callback, measurement)) = prepared else {
@@ -1420,7 +1516,7 @@ impl UiBridge {
         grant: Option<zgui::view::GestureGrant>,
         apply: Option<&mut dyn FnMut(events::DispatchControl)>,
     ) -> JsResult<()> {
-        self.require_turn(ctx)?;
+        self.require_turn_active(ctx)?;
         self.bind_isolate(ctx)?;
         let (callback, dismiss) = {
             let events = self.events.borrow();
@@ -1531,17 +1627,19 @@ impl UiBridge {
             .map(|(name, _)| name)
             .collect();
         for name in stylesheets {
-            self.host.remove_stylesheet(&name);
+            js::catch_cleanup(|| self.host.remove_stylesheet(&name));
         }
         self.clear_v8_handles();
-        self.scroll_locks.borrow_mut().clear();
+        js::catch_cleanup(|| self.scroll_locks.borrow_mut().clear());
         self.pending.borrow_mut().clear();
         let traps = self.focus_traps.borrow_mut().take_all();
         for trap in traps {
-            drop(trap);
+            js::catch_cleanup(|| drop(trap));
         }
         if !self.disposed.replace(true) {
-            self.registry.borrow_mut().dispose();
+            js::catch_cleanup(|| {
+                self.registry.borrow_mut().dispose();
+            });
         }
         self.canvas_scenes.borrow_mut().clear();
         self.grant_stack.borrow_mut().clear();
@@ -1659,17 +1757,55 @@ impl UiBridge {
         self.caps_lock_subscribers.borrow().len()
     }
 
-    fn require_turn(&self, ctx: &mut S<'_, '_>) -> JsResult<()> {
+    fn is_turn_active(&self) -> bool {
+        self.turn_open.get() || self.group_active.borrow().as_ref().is_some_and(|a| a.get())
+    }
+
+    pub(crate) fn require_turn_active(&self, ctx: &mut S<'_, '_>) -> JsResult<()> {
         if self.disposed.get() {
             return Err(throw_reference_error(ctx, "native session is disposed"));
         }
-        if !self.active.get() {
+        if !self.is_turn_active() {
             return Err(throw_type_error(
                 ctx,
                 "native mutation outside a structural turn",
             ));
         }
         Ok(())
+    }
+
+    pub(crate) fn require_turn(&self, ctx: &mut S<'_, '_>) -> JsResult<()> {
+        if !self.disposed.get() && self.entered.get() {
+            return Ok(());
+        }
+        self.require_turn_active(ctx)?;
+        self.enter_active_turn();
+        Ok(())
+    }
+
+    pub(crate) fn enter_if_turn_active(&self) {
+        if !self.disposed.get() && !self.entered.get() && self.is_turn_active() {
+            self.enter_active_turn();
+        }
+    }
+
+    fn enter_active_turn(&self) {
+        let dom = {
+            let mut registry = self.registry.borrow_mut();
+            registry.begin_turn();
+            registry.dom_handle()
+        };
+        self.entered.set(true);
+        let group = self.group.borrow().upgrade();
+        if let Some(group) = group {
+            group.record_entered_bridge(self, dom);
+        } else {
+            self.bridges_entered
+                .set(self.bridges_entered.get().saturating_add(1));
+            let guard = dom.open_write_batch();
+            let before = dom.revision();
+            *self.standalone_dom.borrow_mut() = Some((dom, guard, before));
+        }
     }
 
     fn require_creation(&self, ctx: &mut S<'_, '_>) -> JsResult<()> {
@@ -1911,7 +2047,7 @@ impl UiBridge {
         attach: Function<'js>,
         api: Object<'js>,
     ) -> JsResult<Function<'js>> {
-        self.require_turn(ctx)?;
+        self.require_turn_active(ctx)?;
         let root = self.root(ctx)?;
         let dispose = js::call(ctx, attach, &[root.into(), api.into()])?;
         Function::try_from(dispose)
@@ -1922,7 +2058,7 @@ impl UiBridge {
         &self,
         ctx: &mut S<'js, '_>,
         handle: Handle,
-        dom: &zgui::view::DomHandle,
+        dom: &DomHandle,
         native: zgui::view::NodeId,
         props: Option<Object<'js>>,
     ) -> JsResult<Object<'js>> {
@@ -1942,7 +2078,7 @@ impl UiBridge {
         &self,
         ctx: &mut S<'js, '_>,
         handle: Handle,
-        dom: &zgui::view::DomHandle,
+        dom: &DomHandle,
         native: zgui::view::NodeId,
         props: Object<'js>,
     ) -> JsResult<()> {
@@ -2211,7 +2347,7 @@ impl UiBridge {
         ctx: &mut S<'js, '_>,
         template: &CompiledTemplate,
         created: &[(Handle, zgui::view::NodeId)],
-        dom: &zgui::view::DomHandle,
+        dom: &DomHandle,
     ) -> JsResult<Value<'js>> {
         let mut pending_values: Vec<(zgui::view::NodeId, String)> = Vec::new();
         if !template.props.is_empty() {
@@ -2482,20 +2618,31 @@ mod group_tests {
     use js_runtime::{JsRuntime, RuntimeLimits};
     use zgui::{
         geom::{DevicePx, Size},
-        view::{DomHandle, ElementName, HostHandle, ObservedValue, stub::StubHost},
+        view::{ElementName, HostHandle, NodeId, ObservedValue, stub::StubHost},
     };
     use zgui_dom::Document;
     use zgui_view_dom::DocumentDom;
 
-    fn test_bridge(session: u64) -> (Rc<UiBridge>, zgui::view::NodeId) {
+    fn test_bridge(session: u64) -> (Rc<UiBridge>, NodeId) {
         let backend = Rc::new(DocumentDom::new(Rc::new(RefCell::new(Document::new()))));
         let root = backend.root_node();
-        let bridge = UiBridge::new(
-            NodeRegistry::new(DomHandle::from_rc(backend), root, session, 1, 64),
+        (
+            document_bridge(&backend, root, session, HostPort::queued()),
+            root,
+        )
+    }
+
+    fn document_bridge(
+        backend: &Rc<DocumentDom>,
+        root: NodeId,
+        session: u64,
+        port: HostPort,
+    ) -> Rc<UiBridge> {
+        UiBridge::new(
+            NodeRegistry::new(DomHandle::from_rc(backend.clone()), root, session, 1, 64),
             HostHandle::new(StubHost::default()),
-            HostPort::queued(),
-        );
-        (bridge, root)
+            port,
+        )
     }
 
     #[test]
@@ -2967,7 +3114,11 @@ mod group_tests {
 
         // Read-only turn must request zero redraws on both surfaces.
         group
-            .run(engine.turn(), |js| js.evaluate_script("'ok'"))
+            .run(engine.turn(), |js| {
+                assert!(!doc_a.borrow().is_editing());
+                assert!(!doc_b.borrow().is_editing());
+                js.evaluate_script("'ok'")
+            })
             .expect("read-only turn");
         assert!(
             !doc_a.borrow().redraw_requested(),
@@ -2991,6 +3142,7 @@ mod group_tests {
                     "#,
                 );
                 saw_mid_turn_redraw.set(doc_a.borrow().redraw_requested());
+                assert!(!doc_b.borrow().is_editing());
                 res
             })
             .expect("mutating turn");
@@ -3083,6 +3235,522 @@ mod group_tests {
         bridge.dispose();
     }
 
+    #[test]
+    fn shared_document_batches_both_regions_and_finalizes_their_changes() {
+        let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
+        let document = Rc::new(RefCell::new(Document::new()));
+        let backend = Rc::new(DocumentDom::new(document.clone()));
+        let dom = DomHandle::from_rc(backend.clone());
+        let group = Rc::new(BridgeGroup::new());
+        let mut region = |session, api, root_key| {
+            let root = dom.create_element(ElementName::new("box"));
+            dom.insert(backend.root_node(), root, None);
+            let bridge = document_bridge(&backend, root, session, HostPort::queued());
+            group.add(&bridge);
+            engine
+                .with_context(|s| {
+                    let global = s.get_current_context().global(s);
+                    put!(s, global, api, bridge.api(s)?)?;
+                    put!(s, global, root_key, bridge.root(s)?)
+                })
+                .unwrap();
+            root
+        };
+        let left = region(1, "left", "leftRoot");
+        let right = region(2, "right", "rightRoot");
+        document.borrow().take_redraw_request();
+
+        // Reclaim the left region's listener before flushing the right region's class,
+        // with neither operation publishing an early redraw.
+        struct CheckFinalization {
+            document: Rc<RefCell<Document>>,
+            backend: Weak<DocumentDom>,
+        }
+        impl zgui_dom::StyleFilter for CheckFinalization {
+            fn names_class(&self, _: zgui::view::ClassName) -> bool {
+                assert!(!self.document.borrow().redraw_requested());
+                assert_eq!(self.backend.upgrade().unwrap().handler_count(), 0);
+                true
+            }
+        }
+        backend.set_style_filter(Rc::new(CheckFinalization {
+            document: document.clone(),
+            backend: Rc::downgrade(&backend),
+        }));
+
+        let readback = group
+            .run(engine.turn(), |js| {
+                let readback = js.evaluate_script(
+                    r#"
+                    const keep = left.createTextNode('left');
+                    left.insertNode(leftRoot, keep, null);
+                    left.removeNode(leftRoot, keep);
+                    left.insertNode(leftRoot, keep, null);
+                    const removed = left.createElement('box');
+                    left.insertNode(leftRoot, removed, null);
+                    left.setProperty(removed, 'onClick', () => {});
+                    left.removeNode(leftRoot, removed);
+                    right.insertNode(rightRoot, right.createTextNode('right'), null);
+                    right.setProperty(rightRoot, 'class', 'settled');
+                    if (left.getFirstChild(leftRoot) !== keep) throw Error('reinsert lost identity');
+                    left.getTextContent(leftRoot) + ':' + right.getTextContent(rightRoot)
+                    "#,
+                )?;
+                assert_eq!(group.turn.borrow().entered_doms.len(), 1);
+                assert!(document.borrow().is_editing());
+                assert!(!document.borrow().redraw_requested());
+                assert!(backend.classes(right).is_empty());
+                assert_eq!(backend.handler_count(), 1);
+                Ok::<_, js_runtime::Diagnostic>(readback)
+            })
+            .unwrap();
+        assert_eq!(readback, "left:right");
+        assert_eq!(backend.text_content(left), "left");
+        assert_eq!(backend.classes(right), vec!["settled"]);
+        assert!(!document.borrow().is_editing());
+        assert!(document.borrow().take_redraw_request());
+        let work = group.work_counts();
+        assert_eq!(
+            (work.bridges_entered, work.docs_mutated, work.nodes_removed),
+            (2, 1, 1),
+        );
+        let retained = engine
+            .evaluate_script(
+                r#"
+            try { left.getTextContent(removed); throw Error('detach was not reclaimed'); }
+            catch (e) { if (!(e instanceof TypeError) || !e.message.includes('stale')) throw e; }
+            left.getTextContent(keep)
+        "#,
+            )
+            .unwrap();
+        assert_eq!(retained, "left");
+    }
+
+    fn install_test_root(engine: &mut JsRuntime, bridge: &Rc<UiBridge>) {
+        engine
+            .with_context(|s| {
+                bridge.install(s)?;
+                let global = s.get_current_context().global(s);
+                put!(s, global, "root", bridge.root(s)?)
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn transform_and_lease_cleanup_count_as_mutations_in_their_own_turns() {
+        let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
+        let document = Rc::new(RefCell::new(Document::new()));
+        let backend = Rc::new(DocumentDom::new(document.clone()));
+        let bridge = document_bridge(&backend, backend.root_node(), 1, HostPort::queued());
+        install_test_root(&mut engine, &bridge);
+        let setup = r#"
+            globalThis.cancel = __zgui.observeGeometry(root, 'borderSize', () => {}, () => {});
+            globalThis.dismiss = __zgui.registerDismissLayer(root, () => {}, {
+                layer: 'popover', dismissOnOutsidePress: false, dismissOnEscape: true, leaving: false,
+            });
+            'ready'
+        "#;
+        bridge
+            .run_turn(engine.turn(), |_, js| js.evaluate_script(setup))
+            .unwrap();
+        for source in [
+            "__zgui.setTransformOverride(root, { x: 2, y: 3, scale: 1 }); 'ok'",
+            "cancel(); 'ok'",
+            "dismiss.dispose(); 'ok'",
+        ] {
+            let before = bridge.work_counts();
+            bridge
+                .run_turn(engine.turn(), |_, js| {
+                    let result = js.evaluate_script(source)?;
+                    assert!(document.borrow().is_editing(), "{source}");
+                    Ok::<_, js_runtime::Diagnostic>(result)
+                })
+                .unwrap();
+            let work = bridge.work_counts().saturating_sub(before);
+            assert_eq!(
+                (work.bridges_entered, work.docs_mutated),
+                (1, 1),
+                "{source}"
+            );
+        }
+        assert_eq!(backend.observation_count(), 0);
+        assert_eq!(backend.handler_count(), 0);
+
+        bridge
+            .run_turn(engine.turn(), |_, js| js.evaluate_script(setup))
+            .unwrap();
+        assert_eq!(backend.observation_count(), 1);
+        assert_eq!(backend.handler_count(), 2);
+        let before = bridge.work_counts();
+        engine.evaluate_script(r#"
+            cancel();
+            dismiss.dispose();
+            try { __zgui.setTransformOverride(root, null); throw Error('accepted outside a turn'); }
+            catch (e) { if (!(e instanceof TypeError) || !e.message.includes('outside a structural turn')) throw e; }
+            'ok'
+        "#).unwrap();
+        assert_eq!(backend.observation_count(), 0);
+        assert_eq!(backend.handler_count(), 0);
+        let outside = bridge.work_counts().saturating_sub(before);
+        assert_eq!((outside.bridges_entered, outside.docs_mutated), (0, 0));
+    }
+
+    #[test]
+    fn native_measurement_during_sibling_mutation_queues_without_entering_the_peer() {
+        let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
+        let group = Rc::new(BridgeGroup::new());
+        let left_dom = Rc::new(DocumentDom::new(Rc::new(RefCell::new(Document::new()))));
+        let left = document_bridge(&left_dom, left_dom.root_node(), 1, HostPort::queued());
+        let peer_dom = Rc::new(DocumentDom::new(Rc::new(RefCell::new(Document::new()))));
+        let peer_root = peer_dom.root_node();
+        let port = HostPort::synchronous(Rc::downgrade(&group), |_, step| {
+            step.run_turn((), |_, _| Ok::<_, ()>(())).unwrap();
+            DispatchOutcome::Executed
+        });
+        let peer = document_bridge(&peer_dom, peer_root, 2, port);
+        group.add(&left);
+        group.add(&peer);
+        install_test_root(&mut engine, &left);
+        engine
+            .with_context(|s| {
+                let global = s.get_current_context().global(s);
+                put!(s, global, "peer", peer.api(s)?)?;
+                put!(s, global, "peerRoot", peer.root(s)?)
+            })
+            .unwrap();
+        group
+            .run(engine.turn(), |js| {
+                js.evaluate_script(
+                    r#"
+            globalThis.width = 0;
+            peer.observeGeometry(peerRoot, 'borderSize', size => { width = size.width; });
+            'ready'
+        "#,
+                )
+            })
+            .unwrap();
+        left_dom.set_attribute_hook(Rc::new(move |_, name, _| {
+            if name.as_str() == "data-zgui-source" {
+                peer_dom.deliver(
+                    peer_root,
+                    ObservedValue::BorderSize(Size::new(DevicePx(20.0), DevicePx(10.0))),
+                );
+            }
+        }));
+
+        let before = group.work_counts();
+        let width = group
+            .run(engine.turn(), |js| {
+                js.evaluate_script(
+                    r#"
+                    const image = __zgui.createElement('image');
+                    __zgui.insertNode(root, image, null);
+                    __zgui.setProperty(image, 'data-zgui-source', 'notify');
+                    'ok'
+                    "#,
+                )?;
+                assert_eq!(peer.has_queued_notifications(), Ok(true));
+                js.evaluate_script("String(width)")
+            })
+            .unwrap();
+        assert_eq!(width, "0");
+        let mutated = group.work_counts();
+        assert_eq!(mutated.saturating_sub(before).bridges_entered, 1);
+
+        assert!(
+            peer.flush_notification(engine.turn(), |js, callback| {
+                js.with_context(|s| callback.call(s))
+            })
+            .unwrap()
+        );
+        assert_eq!(engine.evaluate_script("String(width)").unwrap(), "20");
+        assert_eq!(
+            group.work_counts(),
+            mutated,
+            "geometry callback only changed JS state"
+        );
+    }
+
+    #[test]
+    fn untouched_member_faults_retire_the_whole_group() {
+        for overflow in [false, true] {
+            let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
+            let document = Rc::new(RefCell::new(Document::new()));
+            let backend = Rc::new(DocumentDom::new(document.clone()));
+            let faulting = document_bridge(&backend, backend.root_node(), 1, HostPort::queued());
+            let peer_doc = Rc::new(RefCell::new(Document::new()));
+            let peer_dom = Rc::new(DocumentDom::new(peer_doc.clone()));
+            let peer = document_bridge(&peer_dom, peer_dom.root_node(), 2, HostPort::queued());
+            let group = Rc::new(BridgeGroup::new());
+            group.add(&faulting);
+            group.add(&peer);
+            install_test_root(&mut engine, &faulting);
+            group
+                .run(engine.turn(), |js| {
+                    if overflow {
+                        let sample =
+                            ObservedValue::BorderSize(Size::new(DevicePx(1.0), DevicePx(1.0)));
+                        for _ in 0..=MAX_QUEUED_NOTIFICATIONS {
+                            faulting.dispatch_geometry(1, sample, 1.0);
+                        }
+                        assert_eq!(faulting.has_queued_notifications(), Err(QueueOverflow));
+                    } else {
+                        // Force a panic in the read-only native callback, not in the outer turn.
+                        let _borrow = document.borrow_mut();
+                        let error = js
+                            .evaluate_script("__zgui.getTextContent(root)")
+                            .unwrap_err();
+                        assert_eq!(error.kind, js_runtime::DiagnosticKind::Interrupted);
+                    }
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            assert!(faulting.is_disposed() && peer.is_disposed());
+            let work = group.work_counts();
+            assert_eq!((work.bridges_entered, work.docs_mutated), (0, 0));
+            for doc in [&document, &peer_doc] {
+                assert!(!doc.borrow().is_poisoned());
+                assert!(!doc.borrow().is_editing());
+            }
+        }
+    }
+
+    #[test]
+    fn unwinding_a_turn_closes_its_batches_and_only_poisons_touched_documents() {
+        for grouped in [false, true] {
+            let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
+            let document = Rc::new(RefCell::new(Document::new()));
+            let backend = Rc::new(DocumentDom::new(document.clone()));
+            let bridge = document_bridge(&backend, backend.root_node(), 1, HostPort::queued());
+            let peer_doc = Rc::new(RefCell::new(Document::new()));
+            let peer_dom = Rc::new(DocumentDom::new(peer_doc.clone()));
+            let peer = document_bridge(&peer_dom, peer_dom.root_node(), 2, HostPort::queued());
+            let group = Rc::new(BridgeGroup::new());
+            if grouped {
+                group.add(&bridge);
+                group.add(&peer);
+            }
+            install_test_root(&mut engine, &bridge);
+            let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                bridge.run_turn(
+                    engine.turn(),
+                    |_, js| -> Result<(), js_runtime::Diagnostic> {
+                        // Create a linked node, an unlinked node, a portal (creating portal
+                        // parking), an inline font style, and a canvas scene so unwind cleanup
+                        // exercises every poisoned-document disposal path.
+                        js.evaluate_script(
+                            r#"
+                            {
+                                const mounted = __zgui.createElement('box');
+                                __zgui.setProperty(mounted, 'style', 'font-family: sans-serif');
+                                __zgui.insertNode(root, mounted, null);
+                                __zgui.createElement('box');
+                                __zgui.createPortal('modal');
+                                __zgui.createCanvasScene();
+                            }
+                            'ok'
+                            "#,
+                        )
+                        .expect("script mutates bridge before unwind");
+                        if grouped {
+                            js.with_context(|s| peer.require_turn(s))?;
+                            assert!(peer_doc.borrow().is_editing());
+                        }
+                        panic!("turn unwound");
+                    },
+                )
+            }));
+            assert!(unwind.is_err());
+            assert!(bridge.is_disposed());
+            assert_eq!(peer.is_disposed(), grouped);
+            assert_eq!(
+                bridge.live_count(),
+                0,
+                "unlinked nodes must still be revoked when unwinding poisons the document"
+            );
+            assert_eq!(bridge.canvas_scene_count(), 0);
+            assert!(bridge.properties.borrow().inline_font_style_count() == 0);
+            assert!(bridge.templates.borrow().is_empty());
+            assert!(bridge.grant_stack.borrow().is_empty());
+            assert!(!bridge.is_turn_active() && !bridge.entered.get());
+            assert!(!peer.is_turn_active() && !peer.entered.get());
+            assert!(document.borrow().is_poisoned());
+            assert!(!peer_doc.borrow().is_poisoned());
+            assert!(!document.borrow().is_editing() && !peer_doc.borrow().is_editing());
+            let work = if grouped {
+                group.work_counts()
+            } else {
+                bridge.work_counts()
+            };
+            assert_eq!(
+                (work.bridges_entered, work.docs_mutated),
+                if grouped { (2, 1) } else { (1, 1) },
+                "post-mutation unwind must finalize bridges_entered and docs_mutated"
+            );
+        }
+    }
+
+    #[test]
+    fn fault_disposal_and_unwind_account_populated_peers_consistently() {
+        // 1. Read-only faulted turn with a populated untouched peer: peer is NOT charged as a
+        //    JS bridge entry, yet its teardown DOM mutation IS counted in docs_mutated.
+        {
+            let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
+            let document = Rc::new(RefCell::new(Document::new()));
+            let backend = Rc::new(DocumentDom::new(document.clone()));
+            let faulting = document_bridge(&backend, backend.root_node(), 1, HostPort::queued());
+            let peer_doc = Rc::new(RefCell::new(Document::new()));
+            let peer_dom = Rc::new(DocumentDom::new(peer_doc.clone()));
+            let peer = document_bridge(&peer_dom, peer_dom.root_node(), 2, HostPort::queued());
+            let group = Rc::new(BridgeGroup::new());
+            group.add(&faulting);
+            group.add(&peer);
+            engine
+                .with_context(|ctx| {
+                    let global = ctx.get_current_context().global(ctx);
+                    put!(ctx, global, "faulting", faulting.api(ctx)?)?;
+                    put!(ctx, global, "faultRoot", faulting.root(ctx)?)?;
+                    put!(ctx, global, "peer", peer.api(ctx)?)?;
+                    put!(ctx, global, "peerRoot", peer.root(ctx)?)
+                })
+                .unwrap();
+
+            // Populate peer in an initial successful turn.
+            group
+                .run(engine.turn(), |js| {
+                    js.evaluate_script(
+                        "const el = peer.createElement('box'); peer.insertNode(peerRoot, el, null); 'ok'",
+                    )
+                })
+                .unwrap();
+            let before_fault = group.work_counts();
+            assert_eq!(peer.live_count(), 1);
+
+            // Fault during a read-only turn without touching either bridge for mutation.
+            let err = group.run(engine.turn(), |js| -> Result<(), &'static str> {
+                assert_eq!(
+                    js.evaluate_script("faulting.getTextContent(faultRoot)")
+                        .unwrap(),
+                    ""
+                );
+                Err("read-only fault")
+            });
+            assert_eq!(err, Err("read-only fault"));
+            assert!(faulting.is_disposed() && peer.is_disposed());
+            assert_eq!(peer.live_count(), 0);
+            assert!(!document.borrow().is_poisoned() && !peer_doc.borrow().is_poisoned());
+            let fault_delta = group.work_counts().saturating_sub(before_fault);
+            assert_eq!(
+                (fault_delta.bridges_entered, fault_delta.docs_mutated),
+                (0, 1),
+                "populated untouched peer teardown mutates 1 doc without charging bridges_entered"
+            );
+        }
+
+        // 2. Entered-but-unmutated bridge + populated untouched peer fault: batches close BEFORE
+        //    disposal so neither document is poisoned, and only the entered bridge increments
+        //    bridges_entered.
+        {
+            let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
+            let document = Rc::new(RefCell::new(Document::new()));
+            let backend = Rc::new(DocumentDom::new(document.clone()));
+            let entered = document_bridge(&backend, backend.root_node(), 1, HostPort::queued());
+            let peer_doc = Rc::new(RefCell::new(Document::new()));
+            let peer_dom = Rc::new(DocumentDom::new(peer_doc.clone()));
+            let peer = document_bridge(&peer_dom, peer_dom.root_node(), 2, HostPort::queued());
+            let group = Rc::new(BridgeGroup::new());
+            group.add(&entered);
+            group.add(&peer);
+            engine
+                .with_context(|ctx| {
+                    let global = ctx.get_current_context().global(ctx);
+                    put!(ctx, global, "peer", peer.api(ctx)?)?;
+                    put!(ctx, global, "peerRoot", peer.root(ctx)?)
+                })
+                .unwrap();
+
+            group
+                .run(engine.turn(), |js| {
+                    js.evaluate_script(
+                        "const el = peer.createElement('box'); peer.insertNode(peerRoot, el, null); 'ok'",
+                    )
+                })
+                .unwrap();
+            let before_fault = group.work_counts();
+
+            let err = group.run(engine.turn(), |js| -> Result<(), &'static str> {
+                js.with_context(|s| entered.require_turn(s)).unwrap();
+                assert!(document.borrow().is_editing());
+                Err("fault after entry without edits")
+            });
+            assert_eq!(err, Err("fault after entry without edits"));
+            assert!(!document.borrow().is_poisoned() && !peer_doc.borrow().is_poisoned());
+            assert!(!document.borrow().is_editing() && !peer_doc.borrow().is_editing());
+            let fault_delta = group.work_counts().saturating_sub(before_fault);
+            assert_eq!(
+                (fault_delta.bridges_entered, fault_delta.docs_mutated),
+                (1, 1),
+                "entered empty bridge + populated untouched peer fault: 1 entry, 1 mutated doc"
+            );
+        }
+
+        // 3. Post-mutation Rust panic unwind with a populated untouched peer:
+        //    entered bridge poisons its own doc, peer is NOT poisoned and cleans up cleanly,
+        //    and WorkCounts records 1 bridge entry and 2 mutated docs (1 mutated + 1 torn down).
+        {
+            let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
+            let document = Rc::new(RefCell::new(Document::new()));
+            let backend = Rc::new(DocumentDom::new(document.clone()));
+            let bridge = document_bridge(&backend, backend.root_node(), 1, HostPort::queued());
+            let peer_doc = Rc::new(RefCell::new(Document::new()));
+            let peer_dom = Rc::new(DocumentDom::new(peer_doc.clone()));
+            let peer = document_bridge(&peer_dom, peer_dom.root_node(), 2, HostPort::queued());
+            let group = Rc::new(BridgeGroup::new());
+            group.add(&bridge);
+            group.add(&peer);
+            engine
+                .with_context(|ctx| {
+                    let global = ctx.get_current_context().global(ctx);
+                    put!(ctx, global, "bridge", bridge.api(ctx)?)?;
+                    put!(ctx, global, "bridgeRoot", bridge.root(ctx)?)?;
+                    put!(ctx, global, "peer", peer.api(ctx)?)?;
+                    put!(ctx, global, "peerRoot", peer.root(ctx)?)
+                })
+                .unwrap();
+
+            group
+                .run(engine.turn(), |js| {
+                    js.evaluate_script(
+                        "const el = peer.createElement('box'); peer.insertNode(peerRoot, el, null); 'ok'",
+                    )
+                })
+                .unwrap();
+            let before_unwind = group.work_counts();
+
+            let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                group.run(engine.turn(), |js| -> Result<(), js_runtime::Diagnostic> {
+                    js.evaluate_script(
+                        "{ const node = bridge.createElement('box'); bridge.insertNode(bridgeRoot, node, null); bridge.createElement('box'); } 'ok'",
+                    )
+                    .expect("script mutates bridge before unwind");
+                    panic!("panic after mutation");
+                })
+            }));
+            assert!(unwind.is_err());
+            assert!(bridge.is_disposed() && peer.is_disposed());
+            assert_eq!(bridge.live_count(), 0);
+            assert_eq!(peer.live_count(), 0);
+            assert!(document.borrow().is_poisoned());
+            assert!(!peer_doc.borrow().is_poisoned());
+            let unwind_delta = group.work_counts().saturating_sub(before_unwind);
+            assert_eq!(
+                (unwind_delta.bridges_entered, unwind_delta.docs_mutated),
+                (1, 2),
+                "post-mutation unwind with populated untouched peer: 1 entry, 2 mutated docs"
+            );
+        }
+    }
+
     fn stub_bridge(doc_id: u16, session: u64) -> Rc<UiBridge> {
         let dom = Rc::new(zgui::view::stub::StubDom::new(
             zgui::view::DocumentId::new(doc_id).expect("doc id"),
@@ -3119,7 +3787,7 @@ mod group_tests {
             })
             .expect("install regions");
 
-        // Read-only turn across 2 bridges records bridges_entered and bridge_calls, 0 docs_mutated.
+        // Read-only queries count as calls, not registry entries.
         group
             .run(engine.turn(), |js| {
                 js.evaluate_script(
@@ -3138,14 +3806,14 @@ mod group_tests {
                 bridge_calls: 2,
                 nodes_created: 0,
                 nodes_removed: 0,
-                bridges_entered: 2,
+                bridges_entered: 0,
                 docs_mutated: 0,
             }
         );
         assert_eq!(left.work_counts().bridge_calls, 1);
         assert_eq!(right.work_counts().bridge_calls, 1);
 
-        // Mutating only left while reading right records bridges_entered == 2, docs_mutated == 1.
+        // Reading right does not enter it when only left mutates.
         group
             .run(engine.turn(), |js| {
                 js.evaluate_script(
@@ -3169,12 +3837,12 @@ mod group_tests {
                 bridge_calls: 6,
                 nodes_created: 2,
                 nodes_removed: 0,
-                bridges_entered: 2,
+                bridges_entered: 1,
                 docs_mutated: 1,
             }
         );
 
-        // Deferred class flush happens in finish_turn inside batch_doms and must bump docs_mutated.
+        // The deferred class flush still counts as a document mutation.
         group
             .run(engine.turn(), |js| {
                 js.evaluate_script("left.setProperty(__leftBox, 'class', 'card active'); 'ok'")
@@ -3187,7 +3855,7 @@ mod group_tests {
                 bridge_calls: 1,
                 nodes_created: 0,
                 nodes_removed: 0,
-                bridges_entered: 2,
+                bridges_entered: 1,
                 docs_mutated: 1,
             }
         );
@@ -3205,7 +3873,7 @@ mod group_tests {
                 bridge_calls: 1,
                 nodes_created: 0,
                 nodes_removed: 2,
-                bridges_entered: 2,
+                bridges_entered: 1,
                 docs_mutated: 1,
             }
         );
@@ -3226,7 +3894,7 @@ mod group_tests {
             })
             .expect("install bridge");
 
-        // Standalone read-only turn: bridges_entered == 1, docs_mutated == 0.
+        // Standalone read-only turns likewise do not enter the registry.
         bridge
             .run_turn(engine.turn(), |_, js| {
                 js.evaluate_script("__zgui.getReducedMotion(); 'ok'")
@@ -3239,7 +3907,7 @@ mod group_tests {
                 bridge_calls: 1,
                 nodes_created: 0,
                 nodes_removed: 0,
-                bridges_entered: 1,
+                bridges_entered: 0,
                 docs_mutated: 0,
             }
         );

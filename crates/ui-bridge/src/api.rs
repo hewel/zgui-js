@@ -577,6 +577,7 @@ api_methods! {
             bridge.dismissals.borrow_mut().update(s, id, options)
         })?;
         let dispose = cancellation(b, s, id, |b, id| {
+            b.enter_if_turn_active();
             let callback = b.dismissals.borrow_mut().take(id);
             if let Some(callback) = callback { b.events.borrow_mut().remove_callback(callback); }
         })?;
@@ -662,6 +663,7 @@ api_methods! {
             Some(zgui::vocab::TransformOverride::new(x, y, scale).ok_or_else(|| throw_range_error(s,
                 "transform override x, y must be finite f32 numbers and scale must be a finite positive f32 number"))?)
         };
+        b.require_turn(s)?;
         let (dom, native) = {
             let registry = b.registry.borrow();
             (registry.dom_handle(), registry.native(handle).map_err(|e| host_error(s, e))?)
@@ -951,6 +953,7 @@ fn transform_component<'s>(s: &mut S<'s, '_>, obj: Object<'s>, key: &str) -> JsR
 }
 
 fn cancel_geometry(b: &UiBridge, id: u64) {
+    b.enter_if_turn_active();
     if let Some(owner) = b.geometry.borrow_mut().cancel(id) {
         b.registry.borrow_mut().remove_attachment_watch(owner);
     }

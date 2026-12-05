@@ -939,6 +939,7 @@ fn event_control(s: &mut S<'_, '_>, args: Args<'_>, action: Action) {
             table.entries.get(&key)?.owner.upgrade()
         });
         if let Some(owner) = owner {
+            // Event controls do not enter the registry; the turn checks every member for faults.
             owner.panicked.set(true);
             js::catch_cleanup(|| drop(owner));
         }

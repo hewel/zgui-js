@@ -1024,51 +1024,64 @@ impl NodeRegistry {
         if self.disposed {
             return Vec::new();
         }
-        let root_native = self.records[&0].native;
-        let mut cleanup = None;
-        for (&token, record) in &self.records {
-            let native = self.placement_native(token);
-            if token == 0 || !self.dom.is_live(native) {
-                continue;
+        self.disposed = true;
+        self.turn_active = false;
+        self.disable_large_children_warnings();
+
+        let records = std::mem::take(&mut self.records);
+        self.native_tokens.clear();
+        let portals = std::mem::take(&mut self.portals);
+        self.pending.clear();
+        let portal_parking = self.portal_parking.take();
+        let handles: Vec<Handle> = records.keys().map(|&token| self.handle(token)).collect();
+
+        // Native DOM cleanup is best-effort: a poisoned document (after a touched turn unwind)
+        // or a conflicting external borrow can panic in `create_element`/`insert`. Registry
+        // ownership above is already unconditionally revoked and cleared.
+        let dom = self.dom.clone();
+        crate::js::catch_cleanup(|| {
+            let Some(root_record) = records.get(&0) else {
+                return;
+            };
+            let root_native = root_record.native;
+            let mut unlinked = Vec::new();
+            for (&token, record) in &records {
+                let native = portals
+                    .get(&token)
+                    .map_or(record.native, |portal| portal.marker);
+                if token == 0 || !dom.is_live(native) {
+                    continue;
+                }
+                if record.parent == Some(0) {
+                    dom.detach(native);
+                } else if record.parent.is_none() {
+                    unlinked.push(native);
+                }
             }
-            if record.parent == Some(0) {
-                self.dom.detach(native);
-            } else if record.parent.is_none() && self.dom.is_live(root_native) {
+            for &token in portals.keys() {
+                if let Some(record) = records.get(&token) {
+                    dom.detach(record.native);
+                }
+            }
+            if !unlinked.is_empty() && dom.is_live(root_native) {
                 // detach(never_linked) does not schedule collection. The box must
                 // itself be attached before removal, even for a fully orphaned tree.
-                let cleanup = *cleanup.get_or_insert_with(|| {
-                    let node = self.dom.create_element(ElementName::new("box"));
-                    self.dom.insert(root_native, node, None);
-                    node
-                });
-                self.dom.insert(cleanup, native, None);
+                let cleanup = dom.create_element(ElementName::new("box"));
+                dom.insert(root_native, cleanup, None);
+                for native in unlinked {
+                    dom.insert(cleanup, native, None);
+                }
+                dom.detach(cleanup);
             }
-        }
-        for &token in self.portals.keys() {
-            self.dom.detach(self.records[&token].native);
-        }
-        if let Some(parking) = self.portal_parking.take()
-            && self.dom.is_live(parking)
-            && self.dom.is_live(root_native)
-        {
-            self.dom.insert(root_native, parking, None);
-            self.dom.detach(parking);
-        }
-        if let Some(cleanup) = cleanup {
-            self.dom.detach(cleanup);
-        }
-        let handles = self
-            .records
-            .keys()
-            .map(|&token| self.handle(token))
-            .collect();
-        self.records.clear();
-        self.native_tokens.clear();
-        self.portals.clear();
-        self.pending.clear();
-        self.disable_large_children_warnings();
-        self.turn_active = false;
-        self.disposed = true;
+            if let Some(parking) = portal_parking
+                && dom.is_live(parking)
+                && dom.is_live(root_native)
+            {
+                dom.insert(root_native, parking, None);
+                dom.detach(parking);
+            }
+        });
+
         handles
     }
 
