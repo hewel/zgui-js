@@ -16,7 +16,8 @@ mod scroll;
 
 use js::{Array, Function, Global, L, Object, S, ToValue, Value, put};
 use js_runtime::v8_helpers::{
-    alloc_string, get_prop, throw_range_error, throw_reference_error, throw_type_error,
+    alloc_bytes, alloc_string, get_prop, throw_range_error, throw_reference_error,
+    throw_type_error,
 };
 use js_runtime::{
     Brand, JsResult, PendingException, new_branded, read_brand, read_brand_with, try_read_brand,
@@ -822,6 +823,38 @@ enum ExposedNode {
 
 type Subscribers = RefCell<BTreeMap<u64, Global<v8::Function>>>;
 
+// Cap incrementally queued retired wrappers so bridges that never drain stay O(1) in memory;
+// exceeding the cap clears the queue and bumps `reset_epoch` for a full JS cache reset.
+const MAX_RETIRED_WRAPPERS: usize = 256;
+// `[retire_epoch, reset_epoch, disposed, topology_epoch]` shared with the SDK via Uint32Array.
+const RETIREMENT_SLOT_COUNT: usize = 4;
+
+struct RetirementTracker {
+    store: v8::SharedRef<v8::BackingStore>,
+    view: Global<v8::Uint32Array>,
+    retired: Vec<Global<v8::Object>>,
+    retire_epoch: u32,
+    reset_epoch: u32,
+    disposed: bool,
+    topology_epoch: u32,
+}
+
+impl RetirementTracker {
+    fn write_slot(&self, index: usize, value: u32) {
+        let offset = index * 4;
+        for (byte_offset, byte) in value.to_ne_bytes().into_iter().enumerate() {
+            self.store[offset + byte_offset].set(byte);
+        }
+    }
+
+    fn write_all(&self) {
+        self.write_slot(0, self.retire_epoch);
+        self.write_slot(1, self.reset_epoch);
+        self.write_slot(2, u32::from(self.disposed));
+        self.write_slot(3, self.topology_epoch);
+    }
+}
+
 /// Owner of one native mount region. V8 roots are released at disposal or isolate teardown.
 pub struct UiBridge {
     self_weak: Weak<Self>,
@@ -830,6 +863,7 @@ pub struct UiBridge {
     host: zgui::view::HostHandle,
     port: HostPort,
     wrappers: RefCell<FxHashMap<u64, Global<v8::Object>>>,
+    retirement_tracking: RefCell<Option<RetirementTracker>>,
     properties: RefCell<properties::Properties>,
     templates: RefCell<Vec<Rc<CompiledTemplate>>>,
     options: BridgeOptions,
@@ -928,6 +962,7 @@ impl UiBridge {
                 host,
                 port,
                 wrappers: RefCell::default(),
+                retirement_tracking: RefCell::new(None),
                 properties: RefCell::new(properties::Properties::default()),
                 templates: RefCell::new(Vec::new()),
                 options,
@@ -1163,17 +1198,99 @@ impl UiBridge {
                 drop(trap);
             }
             let mut wrappers = self.wrappers.borrow_mut();
+            let mut tracking = self.retirement_tracking.borrow_mut();
             let mut properties = self.properties.borrow_mut();
             let mut events = self.events.borrow_mut();
             let mut dnd = self.dnd.borrow_mut();
+            let mut added_retired = false;
+            let mut overflowed = false;
             for handle in invalid {
                 let token = handle.token();
-                wrappers.remove(&token);
+                if let Some(wrapper) = wrappers.remove(&token)
+                    && let Some(tracker) = tracking.as_mut()
+                {
+                    if !overflowed && tracker.retired.len() < MAX_RETIRED_WRAPPERS {
+                        tracker.retired.push(wrapper);
+                        added_retired = true;
+                    } else {
+                        overflowed = true;
+                    }
+                }
                 properties.remove(token);
                 events.remove(token);
                 dnd.remove_owner(token);
             }
+            if let Some(tracker) = tracking.as_mut() {
+                if overflowed {
+                    tracker.retired.clear();
+                    tracker.reset_epoch = tracker.reset_epoch.wrapping_add(1);
+                    tracker.write_all();
+                } else if added_retired {
+                    tracker.retire_epoch = tracker.retire_epoch.wrapping_add(1);
+                    tracker.write_slot(0, tracker.retire_epoch);
+                }
+            }
         }
+    }
+
+    pub(crate) fn record_topology_mutation(&self) {
+        if let Some(tracker) = self.retirement_tracking.borrow_mut().as_mut() {
+            tracker.topology_epoch = tracker.topology_epoch.wrapping_add(1);
+            tracker.write_slot(3, tracker.topology_epoch);
+        }
+    }
+
+    pub(crate) fn enable_node_retirement_tracking<'js>(
+        &self,
+        s: &mut S<'js, '_>,
+    ) -> JsResult<L<'js, v8::Uint32Array>> {
+        if self.disposed.get() {
+            return Err(host_error(s, BridgeError::Disposed));
+        }
+        if let Some(tracker) = self.retirement_tracking.borrow().as_ref() {
+            return Ok(L::new(s, &tracker.view));
+        }
+        let bytes = alloc_bytes(s, &[0u8; RETIREMENT_SLOT_COUNT * 4])?;
+        let buffer = bytes.buffer(s).ok_or(PendingException)?;
+        let store = buffer.get_backing_store();
+        let view = v8::Uint32Array::new(s, buffer, 0, RETIREMENT_SLOT_COUNT)
+            .ok_or(PendingException)?;
+        let tracker = RetirementTracker {
+            store,
+            view: Global::new(s, view),
+            retired: Vec::new(),
+            retire_epoch: 0,
+            reset_epoch: 0,
+            disposed: false,
+            topology_epoch: 0,
+        };
+        tracker.write_all();
+        *self.retirement_tracking.borrow_mut() = Some(tracker);
+        Ok(view)
+    }
+
+    pub(crate) fn take_retired_nodes<'js>(&self, s: &mut S<'js, '_>) -> JsResult<Array<'js>> {
+        if self.disposed.get() {
+            return Err(host_error(s, BridgeError::Disposed));
+        }
+        let retired = self
+            .retirement_tracking
+            .borrow_mut()
+            .as_mut()
+            .map(|tracker| std::mem::take(&mut tracker.retired))
+            .unwrap_or_default();
+        let array = v8::Array::new(s, retired.len() as i32);
+        for (index, wrapper) in retired.into_iter().enumerate() {
+            let local = L::new(s, &wrapper);
+            if array.set_index(s, index as u32, local.into()).is_none() {
+                if let Some(tracker) = self.retirement_tracking.borrow_mut().as_mut() {
+                    tracker.reset_epoch = tracker.reset_epoch.wrapping_add(1);
+                    tracker.write_slot(1, tracker.reset_epoch);
+                }
+                return Err(PendingException);
+            }
+        }
+        Ok(array)
     }
 
     pub(crate) fn record_bridge_call(&self) {
@@ -1604,6 +1721,12 @@ impl UiBridge {
 
     fn clear_v8_handles(&self) {
         // No native calls until every V8 root owned by this bridge has been released.
+        if let Some(mut tracker) = self.retirement_tracking.borrow_mut().take() {
+            tracker.disposed = true;
+            tracker.reset_epoch = tracker.reset_epoch.wrapping_add(1);
+            tracker.retired.clear();
+            tracker.write_all();
+        }
         self.wrappers.borrow_mut().clear();
         self.event_invoker.borrow_mut().take();
         self.events.borrow_mut().clear_v8_handles();

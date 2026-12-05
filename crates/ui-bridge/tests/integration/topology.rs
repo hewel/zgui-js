@@ -513,3 +513,187 @@ fn template_getter_termination_retires_the_turn_without_a_style_diagnostic() {
         "recovered"
     );
 }
+
+#[test]
+fn node_retirement_tracking_reports_subtrees_rescues_overflows_and_disposal() {
+    let mut fx = super::common::BridgeFixture::new(96, 512);
+    fx.script(
+        r#"
+        globalThis.epoch = __zgui.enableNodeRetirementTracking();
+        if (__zgui.enableNodeRetirementTracking() !== epoch) {
+            throw Error('enableNodeRetirementTracking must return the same Uint32Array view');
+        }
+        if (!(epoch instanceof Uint32Array) || epoch.length !== 4) {
+            throw Error('unexpected retirement tracking view shape');
+        }
+        globalThis.live = __zgui.createElement('box');
+        globalThis.rescued = __zgui.createElement('box');
+        const tpl = __zgui.compileTemplate({
+            n: [{ t: 0, p: -1 }, { t: 1, p: 0 }, { t: 4, p: 1 }],
+            e: [0, 2],
+        });
+        [globalThis.doomed, globalThis.doomedLeaf] = __zgui.instantiateTemplate(tpl);
+        __zgui.insertNode(root, live, null);
+        __zgui.insertNode(root, rescued, null);
+        __zgui.insertNode(root, doomed, null);
+
+        // Same-turn detach and reattach rescues `rescued` without retiring anything.
+        __zgui.removeNode(root, rescued);
+        if (__zgui.getParentNode(rescued) !== undefined) throw Error('detached parent mismatch');
+        __zgui.insertNode(root, rescued, null);
+        'turn-1'
+    "#,
+    );
+
+    // Turn 2: same-turn rescue must not bump retire or reset epochs; now detach `doomed`.
+    fx.script(
+        r#"
+        if (epoch[0] !== 0 || epoch[1] !== 0 || epoch[2] !== 0) {
+            throw Error('unexpected epoch after same-turn rescue: ' + Array.from(epoch).join(','));
+        }
+        if (__zgui.takeRetiredNodes().length !== 0) {
+            throw Error('expected empty retired queue after same-turn rescue');
+        }
+        if (__zgui.getParentNode(rescued) !== root) throw Error('rescued node lost parent');
+
+        // Materialize the unexposed intermediate wrapper so all 3 subtree nodes are tracked.
+        globalThis.doomedMid = __zgui.getParentNode(doomedLeaf);
+        if (!doomedMid || __zgui.getParentNode(doomedMid) !== doomed) {
+            throw Error('unexpected template subtree parent chain');
+        }
+        __zgui.removeNode(root, doomed);
+        // Same-turn queries remain live until finish_turn.
+        if (__zgui.getParentNode(doomed) !== undefined) throw Error('same-turn detached root mismatch');
+        if (__zgui.getParentNode(doomedLeaf) !== doomedMid) {
+            throw Error('same-turn detached descendant mismatch');
+        }
+        if (epoch[0] !== 0) throw Error('retire epoch bumped before turn end');
+        'turn-2'
+    "#,
+    );
+    // Live wrappers: root + live + rescued = 3 (doomed, doomedMid, doomedLeaf retired at finish_turn).
+    assert_eq!(fx.bridge.wrapper_count(), 3);
+
+    // Turn 3: retire epoch bumped and takeRetiredNodes reports the entire retired subtree.
+    fx.script(
+        r#"
+        if (epoch[0] !== 1 || epoch[1] !== 0 || epoch[2] !== 0) {
+            throw Error('expected retire epoch 1, got ' + Array.from(epoch).join(','));
+        }
+        const retired = new Set(__zgui.takeRetiredNodes());
+        if (retired.size !== 3 || !retired.has(doomed) || !retired.has(doomedMid) || !retired.has(doomedLeaf)) {
+            throw Error('retired set missing subtree wrappers');
+        }
+        if (retired.has(live) || retired.has(rescued)) {
+            throw Error('retired set must not include live nodes');
+        }
+        if (__zgui.takeRetiredNodes().length !== 0) {
+            throw Error('takeRetiredNodes must drain the queue');
+        }
+        for (const stale of [doomed, doomedMid, doomedLeaf]) {
+            let threw = false;
+            try { __zgui.getParentNode(stale); }
+            catch (e) { threw = e instanceof TypeError && String(e.message).includes('stale'); }
+            if (!threw) throw Error('expected StaleHandle after turn end');
+        }
+        if (__zgui.getParentNode(live) !== root) throw Error('live node unexpectedly affected');
+
+        // Overflow (> 256 retired wrappers in one turn) clears queue and bumps reset epoch.
+        for (let i = 0; i < 260; i++) {
+            const box = __zgui.createElement('box');
+            __zgui.insertNode(root, box, null);
+            __zgui.removeNode(root, box);
+        }
+        'turn-3'
+    "#,
+    );
+
+    // Turn 4: reset epoch bumped and retired queue stayed bounded (empty after overflow reset).
+    fx.script(
+        r#"
+        if (epoch[1] !== 1 || epoch[2] !== 0) {
+            throw Error('expected reset epoch 1 on overflow, got ' + Array.from(epoch).join(','));
+        }
+        if (__zgui.takeRetiredNodes().length !== 0) {
+            throw Error('overflow must clear queued retired wrappers');
+        }
+        'turn-4'
+    "#,
+    );
+
+    fx.bridge.dispose();
+    assert_eq!(
+        fx.engine
+            .evaluate_script("epoch[2] === 1 && epoch[1] === 2 ? 'disposed' : Array.from(epoch).join(',')")
+            .unwrap(),
+        "disposed"
+    );
+}
+
+#[test]
+fn topology_epoch_tracks_reentrant_geometry_attachment_and_post_commit_throws() {
+    let mut fx = super::common::BridgeFixture::new(97, 32);
+    fx.script(
+        r#"
+        const epoch = __zgui.enableNodeRetirementTracking();
+        const parentA = __zgui.createElement('box');
+        const parentB = __zgui.createElement('box');
+        const child = __zgui.createElement('box');
+        __zgui.insertNode(root, parentA, null);
+        __zgui.insertNode(root, parentB, null);
+
+        let mode = 'reparent';
+        const stop = __zgui.observeGeometry(child, 'borderBox', () => {}, attached => {
+            if (mode === 'reparent' && attached) {
+                mode = 'throw-remove';
+                __zgui.insertNode(parentB, child, null);
+            } else if (mode === 'throw-remove' && !attached) {
+                mode = 'throw-clear';
+                throw new Error('remove attachment boom');
+            } else if (mode === 'throw-clear' && !attached) {
+                mode = 'done';
+                throw new Error('clear attachment boom');
+            }
+        });
+
+        // 1. Re-entrant reparenting during insertNode bumps topology_epoch twice (outer + inner).
+        const topoBeforeInsert = epoch[3];
+        __zgui.insertNode(parentA, child, null);
+        if (epoch[3] !== ((topoBeforeInsert + 2) >>> 0)) {
+            throw Error('expected topology epoch +2 on re-entrant insertNode, got ' + (epoch[3] - topoBeforeInsert));
+        }
+        if (__zgui.getParentNode(child) !== parentB) {
+            throw Error('re-entrant reparenting did not commit parentB');
+        }
+
+        // 2. Post-commit throw during removeNode still advances topology_epoch and detaches child.
+        const topoBeforeRemove = epoch[3];
+        let caughtRemove = false;
+        try { __zgui.removeNode(parentB, child); }
+        catch (e) { caughtRemove = String(e.message).includes('remove attachment boom'); }
+        if (!caughtRemove) throw Error('expected post-commit remove throw');
+        if (epoch[3] !== ((topoBeforeRemove + 1) >>> 0)) {
+            throw Error('expected topology epoch +1 on post-commit remove throw');
+        }
+        if (__zgui.getParentNode(child) !== undefined) {
+            throw Error('child was not detached before throw');
+        }
+
+        // 3. Reattach directly to root and verify post-commit clearRoot throw advances topology_epoch.
+        __zgui.insertNode(root, child, null);
+        const topoBeforeClear = epoch[3];
+        let caughtClear = false;
+        try { __zgui.clearRoot(root); }
+        catch (e) { caughtClear = String(e.message).includes('clear attachment boom'); }
+        if (!caughtClear) throw Error('expected post-commit clearRoot throw');
+        if (epoch[3] !== ((topoBeforeClear + 1) >>> 0)) {
+            throw Error('expected topology epoch +1 on post-commit clearRoot throw');
+        }
+        if (__zgui.getParentNode(child) !== undefined) {
+            throw Error('child was not cleared before throw');
+        }
+        stop();
+        'ok'
+    "#,
+    );
+}

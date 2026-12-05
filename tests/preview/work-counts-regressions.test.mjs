@@ -239,6 +239,58 @@ export function mount() {
 }
 `;
 
+const RAW_RGBA_SHELL_SOURCE = `
+import { For, LayerSurface, onCleanup, renderShell, useMonitors } from "@hewel/zgui";
+import { registerImagePixels } from "@hewel/zgui-services";
+
+export const hostApiVersion = 1;
+
+export function mount() {
+  return renderShell(() => {
+    const monitors = useMonitors();
+    const rgba = new Uint8Array(128 * 128 * 4);
+    for (let i = 0; i < rgba.length; i += 4) {
+      rgba[i] = 128;
+      rgba[i + 3] = 128;
+    }
+    const handle = registerImagePixels(rgba, 128, 128, { premultiplied: true });
+    onCleanup(() => handle.release());
+    return (
+      <For each={monitors()} keyed={m => m.id}>
+        {monitor => (
+          <LayerSurface
+            name={"raw-" + monitor().id}
+            output={monitor().id}
+            layer="top"
+            anchor={["top", "left"]}
+            width={128}
+            height={128}
+          >
+            <image src={handle.src} style={{ width: "128px", height: "128px" }} />
+          </LayerSurface>
+        )}
+      </For>
+    );
+  });
+}
+`;
+
+async function writeShellProfile(directory, surface = {}) {
+  const baseProfile = JSON.parse(await readFile(functionalProfile, "utf8"));
+  const profile = path.join(directory, "shell-profile.json");
+  const manifest = path.resolve(path.dirname(functionalProfile), baseProfile.fonts.manifest);
+  await writeJson(profile, {
+    ...baseProfile,
+    pureShell: true,
+    surface: { ...baseProfile.surface, ...surface },
+    fonts: {
+      ...baseProfile.fonts,
+      manifest: path.relative(directory, manifest),
+    },
+  });
+  return profile;
+}
+
 test(
   "VirtualList 1k vs 10k scroll-by-1-row scales work with window delta, not total N",
   async () => {
@@ -327,7 +379,7 @@ test(
       assert.equal(w1k.nodesRemoved, w1k.nodesCreated, JSON.stringify(w1k));
       assert.equal(w10k.nodesRemoved, w1k.nodesRemoved, JSON.stringify({ w1k, w10k }));
       assert.equal(w10k.bridgeCalls, w1k.bridgeCalls, JSON.stringify({ w1k, w10k }));
-      assert.ok(w1k.bridgeCalls <= 30, JSON.stringify(w1k));
+      assert.ok(w1k.bridgeCalls <= 12, JSON.stringify(w1k));
       assert.ok(w1k.docsMutated >= 1, JSON.stringify(w1k));
       assert.equal(w10k.docsMutated, w1k.docsMutated, JSON.stringify({ w1k, w10k }));
       assert.ok(w1k.bridgesEntered >= 1 && w1k.bridgesEntered <= 3, JSON.stringify(w1k));
@@ -472,17 +524,7 @@ test(
     const temp = await createTempWorkspace("preview-work-shell-");
     try {
       const redPng = await readFile(RED_PNG_PATH);
-      const baseProfile = JSON.parse(await readFile(functionalProfile, "utf8"));
-      const shellProfile = path.join(temp.dir, "shell-profile.json");
-      const manifest = path.resolve(path.dirname(functionalProfile), baseProfile.fonts.manifest);
-      await writeJson(shellProfile, {
-        ...baseProfile,
-        pureShell: true,
-        fonts: {
-          ...baseProfile.fonts,
-          manifest: path.relative(path.dirname(shellProfile), manifest),
-        },
-      });
+      const shellProfile = await writeShellProfile(temp.dir);
 
       const controlFixture = path.join(temp.dir, "control-fixture.json");
       await writeJson(controlFixture, {
@@ -656,6 +698,7 @@ test(
         JSON.stringify(ledger.cpu),
       );
       assert.ok(ledger.cpu.sharedDedupSavingsBytes > 0, JSON.stringify(ledger.cpu));
+      assert.equal(ledger.cpu.decodedAliasDedupSavingsBytes, 0, JSON.stringify(ledger.cpu));
       assert.equal(
         ledger.cpu.totalTrackedBytes,
         ledger.cpu.encodedUniqueBytes +
@@ -666,6 +709,349 @@ test(
           ledger.cpu.frameStreamsCpuBytes,
         JSON.stringify(ledger.cpu),
       );
+    } finally {
+      await temp.cleanup();
+    }
+  },
+  { timeout: 60000 },
+);
+
+test(
+  "two shell surfaces paint one premultiplied raw image allocation",
+  async () => {
+    const temp = await createTempWorkspace("preview-work-raw-rgba-");
+    try {
+      const profile = await writeShellProfile(temp.dir, { opaque: false, background: "#00000000" });
+      const bundle = await buildFixtureApp(
+        path.join(temp.dir, "app-raw-rgba"),
+        "raw-rgba",
+        RAW_RGBA_SHELL_SOURCE,
+        { rawSource: true, capabilities: { shellSurfaces: true } },
+      );
+      const outputs = ["dp-1", "dp-2"];
+      const surfaces = outputs.map(id => `raw-${id}`);
+      const { out } = await runScenario({
+        projectDir: temp.dir,
+        bundle,
+        name: "dual-surface-raw-rgba",
+        profile,
+        requiredCapabilities: ["pixels", "capture.transparent", "surface.multiple"],
+        steps: [
+          {
+            id: "set-monitors",
+            op: "monitors.set",
+            monitors: outputs.map((id, index) => ({
+              id,
+              name: id.toUpperCase(),
+              x: index * 160,
+              y: 0,
+              width: 160,
+              height: 160,
+              scale: 1,
+              refreshRateMilliHz: 60000,
+            })),
+          },
+          ...surfaces.map(surface => ({ id: surface, op: "capture", surface, captureId: surface })),
+        ],
+      });
+
+      for (const surface of surfaces) {
+        const capture = `surfaces/${surface}/${surface}`;
+        const [frame, png] = await Promise.all([
+          readFrame(out, capture),
+          readPng(path.join(out, `captures/${capture}.png`)),
+        ]);
+        assert.equal(frame.readiness.requiredAssetsReady, true, surface);
+        // Capture PNGs store straight alpha. Darker red here would mean a second premultiplication.
+        assert.deepEqual(pixelAt(png, 64, 64), [255, 0, 0, 128], surface);
+      }
+
+      const metrics = await readMetrics(out);
+      assert.equal(metrics.availability.memoryLedger, true);
+      const ledger = metrics.memoryLedger;
+      assert.equal(ledger.schemaVersion, 1);
+      assert.deepEqual(ledger.surfaces.map(s => s.surfaceName).sort(), surfaces);
+      assert.equal(ledger.cpu.blobRawRgbaBytes, 65_536);
+      assert.equal(ledger.cpu.encodedUniqueBytes, 65_536);
+      assert.equal(ledger.cpu.sharedDedupSavingsBytes, 65_536);
+      assert.equal(ledger.cpu.decodedImages.residentBytes, 0);
+      assert.equal(ledger.cpu.decodedAliasDedupSavingsBytes, 131_072);
+      for (const s of ledger.surfaces) {
+        assert.equal(s.cpu.decodedImages.residentBytes, 65_536, s.surfaceName);
+      }
+      assert.equal(
+        ledger.cpu.totalTrackedBytes,
+        ledger.cpu.encodedUniqueBytes +
+          ledger.cpu.legacyRegisteredBytes +
+          ledger.cpu.decodedImages.residentBytes +
+          ledger.cpu.inFlightQueuedDecodedBytes +
+          ledger.cpu.paintChunks.residentBytes +
+          ledger.cpu.frameStreamsCpuBytes,
+        JSON.stringify(ledger.cpu),
+      );
+    } finally {
+      await temp.cleanup();
+    }
+  },
+  { timeout: 60000 },
+);
+
+const RENDERER_LIFECYCLE_SOURCE = `
+import { For, createSignal, renderApp } from "@hewel/zgui";
+import type { NativeNode } from "@hewel/zgui";
+import { createElement, insert, insertNode } from "@hewel/zgui/renderer";
+
+export const hostApiVersion = 1;
+
+const STAGES: readonly (readonly string[])[] = [
+  ["a", "b", "c", "d"],
+  ["d", "b", "c", "a"],
+  ["b", "a"],
+  ["e", "b", "f"],
+  [],
+  ["a", "b"],
+];
+
+interface NativeBridgeSubset {
+  getParentNode(node: NativeNode): NativeNode | null | undefined;
+  observeGeometry(
+    node: NativeNode,
+    kind: "borderBox",
+    callback: (value: unknown) => void,
+    onAttachment?: (attached: boolean) => void,
+  ): () => void;
+}
+
+export function mount(root: NativeNode) {
+  return renderApp(() => {
+    const [stage, setStage] = createSignal(0);
+    const [status, setStatus] = createSignal("idle");
+    let arena: NativeNode | undefined;
+    let parentA: NativeNode | undefined;
+    let parentB: NativeNode | undefined;
+    let rescued: NativeNode | undefined;
+    let doomed: NativeNode | undefined;
+    let doomedChild: NativeNode | undefined;
+
+    const runPhase1 = () => {
+      const bridge = (globalThis as unknown as { __zgui: NativeBridgeSubset }).__zgui;
+      if (!arena) throw new Error("missing arena");
+      parentA = createElement("box");
+      parentB = createElement("box");
+      insertNode(arena, parentA, null);
+      insertNode(arena, parentB, null);
+
+      const child = createElement("box");
+      let mode: "reparent" | "throw-remove" | "done" = "reparent";
+      const stop = bridge.observeGeometry(
+        child,
+        "borderBox",
+        () => {},
+        attached => {
+          if (mode === "reparent" && attached) {
+            mode = "throw-remove";
+            insertNode(parentB!, child, null);
+          } else if (mode === "throw-remove" && !attached) {
+            mode = "done";
+            throw new Error("post-commit remove boom");
+          }
+        },
+      );
+
+      // 1. Re-entrant reparenting during insertNode must not be clobbered by outer return.
+      insertNode(parentA, child, null);
+      if (bridge.getParentNode(child) !== parentB) {
+        throw new Error("re-entrant reparenting did not commit parentB");
+      }
+      // If outer insertNode clobbered knownParents with parentA, cleanChildren would wrongly remove child.
+      insert(parentA, createElement("box"), undefined, [child]);
+      if (bridge.getParentNode(child) !== parentB) {
+        throw new Error("outer insertNode clobbered knownParents with parentA");
+      }
+
+      // 2. Caught post-commit throw from removeNode must not keep stale parentB cached.
+      let caughtRemove = false;
+      try {
+        insert(parentB, createElement("box"), undefined, [child]);
+      } catch (error) {
+        caughtRemove = String(error).includes("post-commit remove boom");
+      }
+      if (!caughtRemove) throw new Error("expected caught post-commit remove throw");
+      stop();
+      if (bridge.getParentNode(child) !== undefined) {
+        throw new Error("child must already be detached after post-commit throw");
+      }
+      // If knownParents retained parentB, cleanChildren would call removeNode(parentB, child) and throw.
+      insert(parentB, createElement("box"), undefined, [child]);
+
+      // 3. Same-turn detach and reattach rescues node across the turn boundary.
+      rescued = createElement("box");
+      insertNode(parentA, rescued, null);
+      insert(parentA, createElement("box"), undefined, [rescued]);
+      insert(parentA, createElement("box"), undefined, [rescued]);
+      insertNode(parentB, rescued, null);
+
+      // 4. Detached subtree left detached at turn end must retire and fail post-turn lookups.
+      doomed = createElement("box");
+      doomedChild = createElement("text");
+      insertNode(doomed, doomedChild, null);
+      insertNode(parentA, doomed, null);
+      insert(parentA, createElement("box"), undefined, [doomed]);
+
+      setStatus("phase1-ok");
+    };
+
+    const runPhase2 = () => {
+      const bridge = (globalThis as unknown as { __zgui: NativeBridgeSubset }).__zgui;
+      if (!parentA || !parentB || !rescued || !doomed || !doomedChild) {
+        throw new Error("phase 1 did not run");
+      }
+      // Same-turn rescued node remains live on the next turn.
+      insert(parentB, [rescued], null, [rescued]);
+      if (bridge.getParentNode(rescued) !== parentB) {
+        throw new Error("rescued node lost parent across turn");
+      }
+
+      // Post-turn cleanChildren on retired root AND retired descendant must throw StaleHandle.
+      for (const [label, targetParent, staleNode] of [
+        ["doomed-root", parentA, doomed],
+        ["doomed-child", doomed, doomedChild],
+      ] as const) {
+        let threwStale = false;
+        try {
+          insert(targetParent, createElement("box"), undefined, [staleNode]);
+        } catch (error) {
+          threwStale = error instanceof TypeError && String(error.message).includes("stale");
+        }
+        if (!threwStale) {
+          throw new Error("expected StaleHandle on post-turn " + label);
+        }
+      }
+      setStatus("phase2-ok");
+    };
+
+    return (
+      <column style={{ width: "420px", height: "320px", gap: "6px" }}>
+        <row style={{ height: "32px", gap: "8px" }}>
+          <control
+            testId="step-for"
+            style={{ width: "90px", height: "28px" }}
+            onClick={() => setStage(s => (s + 1) % STAGES.length)}
+          >
+            <label>Next</label>
+          </control>
+          <control testId="run-phase-1" style={{ width: "90px", height: "28px" }} onClick={runPhase1}>
+            <label>Phase 1</label>
+          </control>
+          <control testId="run-phase-2" style={{ width: "90px", height: "28px" }} onClick={runPhase2}>
+            <label>Phase 2</label>
+          </control>
+          <label testId="status">{status()}</label>
+        </row>
+        <column testId="for-list">
+          <For each={STAGES[stage()]!}>{id => <row testId={"item-" + id}><text>{id}</text></row>}</For>
+          <text testId="tail">tail</text>
+        </column>
+        <box
+          testId="arena"
+          ref={el => {
+            arena = el;
+          }}
+        />
+      </column>
+    );
+  }, root);
+}
+`;
+
+test(
+  "renderer knownParents preserves native For order, re-entrant geometry callbacks, post-commit throws, and post-turn StaleHandle on real ui-bridge",
+  async () => {
+    const temp = await createTempWorkspace("preview-renderer-lifecycle-");
+    try {
+      const bundle = await buildFixtureApp(
+        path.join(temp.dir, "app-renderer-lifecycle"),
+        "renderer-lifecycle",
+        RENDERER_LIFECYCLE_SOURCE,
+        { rawSource: true },
+      );
+      const expectedStages = [
+        ["a", "b", "c", "d"],
+        ["d", "b", "c", "a"],
+        ["b", "a"],
+        ["e", "b", "f"],
+        [],
+        ["a", "b"],
+      ];
+      const steps = [{ id: "cap-stage-0", op: "capture", captureId: "stage-0" }];
+      for (let i = 1; i < expectedStages.length; i++) {
+        steps.push(
+          {
+            id: `click-stage-${i}`,
+            op: "pointer.click",
+            target: { surface: "main", testId: "step-for" },
+            button: "primary",
+          },
+          { id: `cap-stage-${i}`, op: "capture", captureId: `stage-${i}` },
+        );
+      }
+      steps.push(
+        {
+          id: "click-phase-1",
+          op: "pointer.click",
+          target: { surface: "main", testId: "run-phase-1" },
+          button: "primary",
+        },
+        {
+          id: "assert-phase-1",
+          op: "assert",
+          target: { surface: "main", testId: "status" },
+          check: { property: "text", equals: "phase1-ok" },
+        },
+        {
+          id: "click-phase-2",
+          op: "pointer.click",
+          target: { surface: "main", testId: "run-phase-2" },
+          button: "primary",
+        },
+        {
+          id: "assert-phase-2",
+          op: "assert",
+          target: { surface: "main", testId: "status" },
+          check: { property: "text", equals: "phase2-ok" },
+        },
+      );
+
+      const { out } = await runScenario({
+        projectDir: temp.dir,
+        bundle,
+        name: "renderer-lifecycle",
+        profile: functionalProfile,
+        width: 420,
+        height: 320,
+        scale: 1,
+        requiredCapabilities: ["pixels", "virtual-time"],
+        steps,
+      });
+
+      for (let i = 0; i < expectedStages.length; i++) {
+        const tree = await readTree(out, `stage-${i}`);
+        const list = getNode(tree, "for-list");
+        const children = tree.nodes.filter(
+          child =>
+            child.parent === list.token && child.testId !== undefined && child.testId !== null,
+        );
+        assert.deepEqual(
+          children.map(child => child.testId),
+          [...expectedStages[i].map(id => `item-${id}`), "tail"],
+          `stage ${i} native <For> child order`,
+        );
+        assert.deepEqual(
+          children.map(child => child.text),
+          [...expectedStages[i], "tail"],
+          `stage ${i} native <For> text order`,
+        );
+      }
     } finally {
       await temp.cleanup();
     }

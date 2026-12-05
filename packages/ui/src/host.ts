@@ -83,6 +83,8 @@ export interface UniversalRendererBridge {
   readonly setEventInvoker?: (
     invoker: ((callback: (event: unknown) => unknown, event: unknown) => unknown) | null,
   ) => void;
+  readonly enableNodeRetirementTracking?: () => Uint32Array;
+  readonly takeRetiredNodes?: () => readonly NativeNode[];
   readonly createTextNode: (text: string) => NativeNode;
   readonly replaceText: (node: NativeNode, text: string) => void;
   readonly isTextNode: (node: NativeNode) => boolean;

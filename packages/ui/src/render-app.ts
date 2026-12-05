@@ -17,6 +17,8 @@ export function renderApp(code: () => NativeChild, root: NativeNode): () => void
       insert(root, code());
     },
     () => bridge.clearRoot(root),
+    "root",
+    bridge,
   );
 }
 

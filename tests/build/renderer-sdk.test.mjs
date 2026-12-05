@@ -2,6 +2,18 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createHost, moduleFor } from "./native-fixture.mjs";
 import { scoreCommandMatch } from "../../packages/ui/dist/components/index.js";
+import { sameDocument } from "../../packages/ui/dist/host.js";
+import { createSignal, flush, renderApp } from "../../packages/ui/dist/index.js";
+import {
+  createElement,
+  createElementWithText,
+  createTextNode,
+  insert,
+  insertNode,
+  instantiateTemplate,
+  render,
+  renderRegion,
+} from "../../packages/ui/dist/renderer/index.js";
 
 const textOf = n =>
   n.tag === "#text" ? (n.props.get("text") ?? "") : n.children.map(textOf).join("");
@@ -340,4 +352,629 @@ test("compiled template lazy internal nodes register node->bridge ownership on f
     true,
     "event invoker must bind bridge for lazily-exposed internal template targets",
   );
+});
+
+function instrumentBridge(bridge) {
+  const counts = { getParentNode: 0, insertNode: 0, removeNode: 0, clearRoot: 0 };
+  const fail = { insertNode: false, removeNode: false, clearRoot: false };
+  const hooks = { afterInsert: null, afterRemove: null, afterClear: null };
+  const origGetParent = bridge.getParentNode;
+  const origInsert = bridge.insertNode;
+  const origRemove = bridge.removeNode;
+  const origClear = bridge.clearRoot;
+  bridge.getParentNode = node => {
+    counts.getParentNode += 1;
+    return origGetParent(node);
+  };
+  bridge.insertNode = (parent, node, anchor) => {
+    counts.insertNode += 1;
+    if (fail.insertNode === "before" || fail.insertNode === true) throw new Error("insert boom");
+    const result = origInsert(parent, node, anchor);
+    hooks.afterInsert?.(parent, node, anchor);
+    if (fail.insertNode === "after") throw new Error("insert post-commit boom");
+    return result;
+  };
+  bridge.removeNode = (parent, node) => {
+    counts.removeNode += 1;
+    if (fail.removeNode === "before" || fail.removeNode === true) throw new Error("remove boom");
+    const result = origRemove(parent, node);
+    hooks.afterRemove?.(parent, node);
+    if (fail.removeNode === "after") throw new Error("remove post-commit boom");
+    return result;
+  };
+  bridge.clearRoot = root => {
+    counts.clearRoot += 1;
+    if (fail.clearRoot === "before" || fail.clearRoot === true) throw new Error("clear boom");
+    const result = origClear(root);
+    hooks.afterClear?.(root);
+    if (fail.clearRoot === "after") throw new Error("clear post-commit boom");
+    return result;
+  };
+  return { counts, fail, hooks };
+}
+
+function wireTemplateFastPath(h) {
+  const templates = [];
+  const tags = [
+    "box",
+    "row",
+    "column",
+    "stack",
+    "text",
+    "label",
+    "scroll",
+    "control",
+    "field",
+    "editor",
+    "image",
+    "vector",
+  ];
+  h.host.setEventInvoker = () => {};
+  h.host.createElementWithText = (tagId, staticProps, text) => {
+    const node = h.host.createElement(tags[tagId]);
+    if (staticProps) {
+      for (const [key, value] of Object.entries(staticProps)) {
+        if (key !== "children") h.host.setProperty(node, key, value);
+      }
+    }
+    const textNode = h.host.createTextNode(text);
+    h.host.insertNode(node, textNode, null);
+    return node;
+  };
+  h.host.compileTemplate = spec => templates.push(spec) - 1;
+  h.host.instantiateTemplate = id => {
+    const spec = templates[id];
+    const nodes = spec.n.map(item => {
+      const node =
+        item.t === -1 ? h.host.createTextNode(item.x ?? "") : h.host.createElement(tags[item.t]);
+      if (item.a) {
+        for (let i = 0; i < item.a.length; i += 2) {
+          h.host.setProperty(node, item.a[i], item.a[i + 1]);
+        }
+      }
+      return node;
+    });
+    for (let i = 0; i < spec.n.length; i++) {
+      if (spec.n[i].p >= 0) h.host.insertNode(nodes[spec.n[i].p], nodes[i], null);
+    }
+    return spec.e.length === 1 ? nodes[spec.e[0]] : spec.e.map(i => nodes[i]);
+  };
+  return templates;
+}
+
+test("knownParent cache eliminates getParentNode calls across For reconciliation, reparenting, createElementWithText, and templates", async t => {
+  const mod = await moduleFor(
+    t,
+    `
+    import { For, createSignal, renderApp } from "@hewel/zgui";
+    import type { NativeNode } from "@hewel/zgui";
+    export const mount = (root: NativeNode) => {
+      const [items, setItems] = createSignal(["a", "b", "c", "d"]);
+      const dispose = renderApp(
+        () => (
+          <column testId="list">
+            <For each={items()}>{id => <row testId={id}><text>{id}</text></row>}</For>
+            <text testId="tail">tail</text>
+          </column>
+        ),
+        root,
+      );
+      return { dispose, setItems };
+    };
+  `,
+  );
+
+  for (const fastPath of [false, true]) {
+    const h = createHost();
+    if (fastPath) wireTemplateFastPath(h);
+    const { counts } = instrumentBridge(h.host);
+    globalThis.__zgui = h.host;
+    let mounted;
+    try {
+      mounted = mod.mount(h.makeNode("root"));
+      assert.equal(counts.getParentNode, 0, `fastPath=${fastPath}: initial mount`);
+      const assertList = expected => {
+        const list = h.byTestId("list");
+        const visible = list.children.filter(n => n.tag !== "#text");
+        assert.deepEqual(
+          visible.map(n => n.props.get("testId")),
+          [...expected, "tail"],
+          `fastPath=${fastPath}: visible ids for [${expected.join(",")}]`,
+        );
+        assert.deepEqual(
+          visible.map(textOf),
+          [...expected, "tail"],
+          `fastPath=${fastPath}: visible text for [${expected.join(",")}]`,
+        );
+        assert.equal(
+          textOf(list),
+          `${expected.join("")}tail`,
+          `fastPath=${fastPath}: full list text for [${expected.join(",")}]`,
+        );
+      };
+      assertList(["a", "b", "c", "d"]);
+
+      // Reorder, partial shrink, prepend/append, clear to empty, and repopulate.
+      for (const next of [["d", "b", "c", "a"], ["b", "a"], ["e", "b", "f"], [], ["a", "b"]]) {
+        mounted.setItems(next);
+        h.flush();
+        assertList(next);
+        assert.equal(
+          counts.getParentNode,
+          0,
+          `fastPath=${fastPath}: <For> reconciliation after [${next.join(",")}]`,
+        );
+      }
+    } finally {
+      mounted?.dispose();
+      delete globalThis.__zgui;
+    }
+  }
+
+  // Direct reparenting, removal, createElementWithText, and exposed-root / exposed-child templates.
+  for (const fastPath of [false, true]) {
+    const h = createHost();
+    if (fastPath) wireTemplateFastPath(h);
+    const { counts } = instrumentBridge(h.host);
+    globalThis.__zgui = h.host;
+    try {
+      const parentA = createElement("column");
+      const parentB = createElement("column");
+      const freshEl = createElement("box");
+      const freshText = createTextNode("fresh");
+      const textHost = createElementWithText("text", { testId: "txt" }, "hello");
+
+      // Newly created nodes are cached as detached (null), so cleanChildren sees isParent === false.
+      const removesBefore = counts.removeNode;
+      insert(parentA, createElement("box"), undefined, [freshEl, freshText, textHost]);
+      assert.equal(counts.getParentNode, 0);
+      assert.equal(counts.removeNode, removesBefore);
+
+      // Attach to parentA, verify live, reparent to parentB, then detach via cleanChildren -> removeNode.
+      insertNode(parentA, textHost, null);
+      const insertsBeforeLiveA = counts.insertNode;
+      insert(parentA, [textHost], null, [textHost]);
+      assert.equal(counts.insertNode, insertsBeforeLiveA);
+
+      insertNode(parentB, textHost, null);
+      const removesBeforeOldParent = counts.removeNode;
+      insert(parentA, createElement("box"), undefined, [textHost]);
+      assert.equal(
+        counts.removeNode,
+        removesBeforeOldParent,
+        "reparented node no longer reports parentA",
+      );
+      const insertsBeforeLiveB = counts.insertNode;
+      insert(parentB, [textHost], null, [textHost]);
+      assert.equal(counts.insertNode, insertsBeforeLiveB);
+
+      const removesBeforeDetach = counts.removeNode;
+      insert(parentB, createElement("box"), undefined, [textHost]);
+      assert.equal(
+        counts.removeNode,
+        removesBeforeDetach + 1,
+        "cleanChildren detaches via removeNode",
+      );
+      const removesAfterDetach = counts.removeNode;
+      insert(parentB, createElement("box"), undefined, [textHost]);
+      assert.equal(counts.removeNode, removesAfterDetach, "removed node reports detached");
+
+      // Single exposed root (p === -1) and multi-exposed parent+child (p >= 0 in spec.e).
+      const singleRoot = instantiateTemplate({
+        n: [{ t: 0, p: -1 }],
+        e: [0],
+      });
+      const removesBeforeSingleRoot = counts.removeNode;
+      insert(parentA, createElement("box"), undefined, [singleRoot]);
+      assert.equal(counts.removeNode, removesBeforeSingleRoot);
+
+      const [tplRoot, tplChild] = instantiateTemplate({
+        n: [
+          { t: 0, p: -1 },
+          { t: 4, p: 0 },
+        ],
+        e: [0, 1],
+      });
+      const removesBeforeTplRoot = counts.removeNode;
+      insert(parentA, createElement("box"), undefined, [tplRoot]);
+      assert.equal(counts.removeNode, removesBeforeTplRoot);
+      const insertsBeforeTplChild = counts.insertNode;
+      insert(tplRoot, [tplChild], null, [tplChild]);
+      assert.equal(counts.insertNode, insertsBeforeTplChild);
+
+      assert.equal(
+        counts.getParentNode,
+        0,
+        `fastPath=${fastPath}: zero bridge.getParentNode calls expected`,
+      );
+    } finally {
+      delete globalThis.__zgui;
+    }
+  }
+});
+
+test("knownParent misses once and memoizes for exposed template nodes under unexposed parents", () => {
+  const h = createHost();
+  wireTemplateFastPath(h);
+  const { counts } = instrumentBridge(h.host);
+  globalThis.__zgui = h.host;
+  try {
+    // Multi-exposed template where node 2's parent (node 1) is NOT in spec.e.
+    const [rootEl, leafEl] = instantiateTemplate({
+      n: [
+        { t: 0, p: -1 },
+        { t: 1, p: 0 },
+        { t: 4, p: 1 },
+      ],
+      e: [0, 2],
+    });
+    const unexposedRow = rootEl.children[0];
+    assert.ok(unexposedRow && unexposedRow.tag === "row");
+
+    // Exposed root (p === -1) is primed null -> zero bridge queries.
+    const removesBeforeRoot = counts.removeNode;
+    insert(unexposedRow, createElement("box"), undefined, [rootEl]);
+    assert.equal(counts.getParentNode, 0);
+    assert.equal(counts.removeNode, removesBeforeRoot);
+
+    // Leaf under unexposed parent misses once, queries bridge, and memoizes.
+    const insertsBefore = counts.insertNode;
+    insert(unexposedRow, [leafEl], null, [leafEl]);
+    assert.equal(counts.getParentNode, 1);
+    assert.equal(counts.insertNode, insertsBefore);
+
+    insert(unexposedRow, [leafEl], null, [leafEl]);
+    assert.equal(counts.getParentNode, 1, "subsequent lookup hits memoized parent");
+
+    // Single-exposed template where the sole exposed node has an unexposed parent.
+    const soloLeaf = instantiateTemplate({
+      n: [
+        { t: 0, p: -1 },
+        { t: 4, p: 0 },
+      ],
+      e: [1],
+    });
+    const soloParent = h.host.getParentNode(soloLeaf);
+    assert.ok(soloParent && soloParent.tag === "box");
+    counts.getParentNode = 0;
+
+    insert(soloParent, [soloLeaf], null, [soloLeaf]);
+    assert.equal(counts.getParentNode, 1);
+    insert(soloParent, [soloLeaf], null, [soloLeaf]);
+    assert.equal(counts.getParentNode, 1, "single-exposed unexposed-parent lookup memoizes");
+  } finally {
+    delete globalThis.__zgui;
+  }
+});
+
+test("clearRoot via renderApp and renderRegion invalidates cached parents", () => {
+  // 1. renderApp
+  {
+    const h = createHost();
+    const { counts } = instrumentBridge(h.host);
+    globalThis.__zgui = h.host;
+    try {
+      const root = h.makeNode("root");
+      let childA;
+      let childB;
+      let grandchild;
+      const dispose = renderApp(() => {
+        childA = createElement("box");
+        childB = createElement("box");
+        grandchild = createElement("text");
+        insertNode(childA, grandchild, null);
+        return [childA, childB];
+      }, root);
+      insert(root, [childA, childB], null, [childA, childB]);
+      insert(childA, [grandchild], null, [grandchild]);
+      assert.equal(counts.getParentNode, 0);
+
+      dispose();
+      assert.equal(counts.clearRoot, 1);
+      const removesBefore = counts.removeNode;
+      insert(root, createElement("box"), undefined, [childA, childB]);
+      assert.equal(
+        counts.getParentNode,
+        2,
+        "renderApp clearRoot must invalidate cached parents for all prior children",
+      );
+      assert.equal(
+        counts.removeNode,
+        removesBefore,
+        "cleared children must not falsely report root",
+      );
+      insert(childA, [grandchild], null, [grandchild]);
+      assert.equal(counts.getParentNode, 3, "renderApp clearRoot must invalidate nested children");
+    } finally {
+      delete globalThis.__zgui;
+    }
+  }
+
+  // 2. renderRegion (distinct bridge not bound to globalThis.__zgui)
+  {
+    const h = createHost();
+    const { counts } = instrumentBridge(h.host);
+    const root = h.makeNode("root");
+    let childA;
+    let childB;
+    let grandchild;
+    const dispose = renderRegion(
+      () => {
+        childA = createElement("box");
+        childB = createElement("box");
+        grandchild = createElement("text");
+        insertNode(childA, grandchild, null);
+        return [childA, childB];
+      },
+      root,
+      h.host,
+    );
+    insert(root, [childA, childB], null, [childA, childB]);
+    insert(childA, [grandchild], null, [grandchild]);
+    assert.equal(counts.getParentNode, 0);
+
+    dispose();
+    assert.equal(counts.clearRoot, 1);
+    const removesBefore = counts.removeNode;
+    insert(root, h.makeNode("box"), undefined, [childA, childB]);
+    assert.equal(
+      counts.getParentNode,
+      2,
+      "renderRegion clearRoot must invalidate cached parents for all prior children",
+    );
+    assert.equal(
+      counts.removeNode,
+      removesBefore,
+      "cleared region children must not falsely report root",
+    );
+    insert(childA, [grandchild], null, [grandchild]);
+    assert.equal(counts.getParentNode, 3, "renderRegion clearRoot must invalidate nested children");
+  }
+});
+
+test("throwing and re-entrant insertNode, removeNode, and clearRoot never retain stale cached parents", () => {
+  const h = createHost();
+  const { counts, fail, hooks } = instrumentBridge(h.host);
+  globalThis.__zgui = h.host;
+  try {
+    const root = h.makeNode("root");
+    let parentA;
+    let parentB;
+    let parentC;
+    let child;
+    const dispose = renderApp(() => {
+      parentA = createElement("box");
+      parentB = createElement("box");
+      parentC = createElement("box");
+      child = createElement("text");
+      insertNode(parentA, child, null);
+      return [parentA, parentB, parentC];
+    }, root);
+
+    // 1. Pre-commit throw invalidates child so the next lookup verifies native truth (parentA).
+    fail.insertNode = "before";
+    assert.throws(() => insertNode(parentB, child, null), /insert boom/);
+    fail.insertNode = false;
+    const getsBeforePre = counts.getParentNode;
+    const insertsBeforePre = counts.insertNode;
+    insert(parentA, [child], null, [child]);
+    assert.equal(counts.getParentNode, getsBeforePre + 1, "pre-commit throw invalidates child");
+    assert.equal(counts.insertNode, insertsBeforePre, "child is still under parentA");
+
+    // 2. Post-commit throw (mirroring native sync_geometry_attachment) must NOT keep stale parentA.
+    fail.insertNode = "after";
+    assert.throws(() => insertNode(parentB, child, null), /insert post-commit boom/);
+    fail.insertNode = false;
+    const getsBeforePostInsert = counts.getParentNode;
+    const insertsBeforePostInsert = counts.insertNode;
+    insert(parentB, [child], null, [child]);
+    assert.equal(
+      counts.getParentNode,
+      getsBeforePostInsert + 1,
+      "post-commit insert throw queries committed parent",
+    );
+    assert.equal(counts.insertNode, insertsBeforePostInsert, "child now reports committed parentB");
+
+    // 3. Re-entrant reparenting during insertNode must NOT be clobbered when outer returns.
+    let nestedRan = false;
+    hooks.afterInsert = (_parent, moved) => {
+      if (!nestedRan && moved === child) {
+        nestedRan = true;
+        insertNode(parentC, child, null);
+      }
+    };
+    insertNode(parentA, child, null);
+    hooks.afterInsert = null;
+    assert.equal(nestedRan, true);
+    const getsBeforeNested = counts.getParentNode;
+    const insertsBeforeNested = counts.insertNode;
+    insert(parentC, [child], null, [child]);
+    assert.equal(counts.getParentNode, getsBeforeNested, "nested insertNode cached parentC");
+    assert.equal(
+      counts.insertNode,
+      insertsBeforeNested,
+      "outer insertNode did not clobber parentC",
+    );
+
+    // 4. Post-commit throw during removeNode must NOT keep stale parentC.
+    fail.removeNode = "after";
+    assert.throws(
+      () => insert(parentC, createElement("box"), undefined, [child]),
+      /remove post-commit boom/,
+    );
+    fail.removeNode = false;
+    const getsBeforePostRemove = counts.getParentNode;
+    const removesBeforePostRemove = counts.removeNode;
+    insert(parentC, createElement("box"), undefined, [child]);
+    assert.equal(
+      counts.getParentNode,
+      getsBeforePostRemove + 1,
+      "post-commit remove throw queries committed detached state",
+    );
+    assert.equal(
+      counts.removeNode,
+      removesBeforePostRemove,
+      "detached child must not trigger a second removeNode",
+    );
+
+    // 5. Re-entrant reattach during removeNode must NOT be overwritten with null when outer returns.
+    insertNode(parentA, child, null);
+    let rescued = false;
+    hooks.afterRemove = (_parent, removed) => {
+      if (!rescued && removed === child) {
+        rescued = true;
+        insertNode(parentB, child, null);
+      }
+    };
+    insert(parentA, createElement("box"), undefined, [child]);
+    hooks.afterRemove = null;
+    assert.equal(rescued, true);
+    const getsBeforeRescue = counts.getParentNode;
+    const insertsBeforeRescue = counts.insertNode;
+    insert(parentB, [child], null, [child]);
+    assert.equal(counts.getParentNode, getsBeforeRescue, "re-entrant rescue cached parentB");
+    assert.equal(counts.insertNode, insertsBeforeRescue, "outer removeNode did not clobber rescue");
+
+    // 6. Post-commit throw during clearRoot still invalidates pre-clear parents.
+    fail.clearRoot = "after";
+    assert.throws(() => dispose(), /clear post-commit boom/);
+    fail.clearRoot = false;
+    const getsBeforePostClear = counts.getParentNode;
+    const removesBeforePostClear = counts.removeNode;
+    insert(root, createElement("box"), undefined, [parentA, parentB]);
+    assert.equal(
+      counts.getParentNode,
+      getsBeforePostClear + 2,
+      "post-commit clearRoot throw invalidates pre-clear cached parents",
+    );
+    assert.equal(counts.removeNode, removesBeforePostClear);
+  } finally {
+    delete globalThis.__zgui;
+  }
+});
+
+test("knownParent obeys native retirement epoch, reset overflow, topology mismatch, and disposal", () => {
+  const h = createHost();
+  const epoch = new Uint32Array(4);
+  let retiredQueue = [];
+  const retiredSet = new WeakSet();
+  let disposed = false;
+  const origInsert = h.host.insertNode;
+  const origRemove = h.host.removeNode;
+  const origGetParent = h.host.getParentNode;
+  h.host.insertNode = (parent, node, anchor) => {
+    const r = origInsert(parent, node, anchor);
+    epoch[3] = (epoch[3] + 1) >>> 0;
+    return r;
+  };
+  h.host.removeNode = (parent, node) => {
+    const r = origRemove(parent, node);
+    epoch[3] = (epoch[3] + 1) >>> 0;
+    return r;
+  };
+  h.host.getParentNode = node => {
+    if (disposed) throw new ReferenceError("bridge has been disposed");
+    if (retiredSet.has(node)) throw new TypeError("native node handle is stale");
+    return origGetParent(node);
+  };
+  h.host.enableNodeRetirementTracking = () => epoch;
+  h.host.takeRetiredNodes = () => {
+    const out = retiredQueue;
+    retiredQueue = [];
+    return out;
+  };
+  const { counts } = instrumentBridge(h.host);
+
+  globalThis.__zgui = h.host;
+  try {
+    const parent = createElement("column");
+    const live = createElement("box");
+    const doomed = createElement("box");
+    const doomedChild = createElement("text");
+    insertNode(parent, live, null);
+    insertNode(parent, doomed, null);
+    insertNode(doomed, doomedChild, null);
+
+    // Same-turn detach hits cache and stays live until turn end.
+    insert(parent, createElement("box"), undefined, [doomed]);
+    assert.equal(counts.getParentNode, 0);
+    insert(parent, createElement("box"), undefined, [doomed]);
+    assert.equal(counts.getParentNode, 0, "same-turn detached lookup stays cached");
+
+    // End of turn retires doomed + doomedChild; live remains cached.
+    retiredSet.add(doomed);
+    retiredSet.add(doomedChild);
+    retiredQueue = [doomed, doomedChild];
+    epoch[0] = (epoch[0] + 1) >>> 0;
+
+    insert(parent, [live], null, [live]);
+    assert.equal(
+      counts.getParentNode,
+      0,
+      "unrelated live node stays cached after incremental retire",
+    );
+    assert.throws(
+      () => insert(parent, createElement("box"), undefined, [doomed]),
+      /native node handle is stale/,
+    );
+    assert.throws(
+      () => insert(doomed, createElement("box"), undefined, [doomedChild]),
+      /native node handle is stale/,
+    );
+
+    // Out-of-band raw bridge mutation bumps topology epoch and drops stale cached parent.
+    const otherParent = createElement("column");
+    origInsert(otherParent, live, null);
+    epoch[3] = (epoch[3] + 1) >>> 0;
+    const getsBeforeRaw = counts.getParentNode;
+    insert(otherParent, [live], null, [live]);
+    assert.equal(counts.getParentNode, getsBeforeRaw + 1, "topology mismatch invalidates cache");
+
+    // Disposed slot forces bridge validation even for cached live nodes.
+    disposed = true;
+    epoch[2] = 1;
+    assert.throws(() => insert(otherParent, [live], null, [live]), /bridge has been disposed/);
+  } finally {
+    delete globalThis.__zgui;
+  }
+});
+
+test("render() mode knownParent cache hits keep root registered in nodeBridges for sameDocument", () => {
+  const h = createHost();
+  const { counts } = instrumentBridge(h.host);
+  globalThis.__zgui = h.host;
+  const root = h.makeNode("root");
+  assert.equal(sameDocument(root, root), false, "unmounted root starts unregistered");
+  let childA;
+  let childB;
+  let marker;
+  let setItems;
+  const dispose = render(() => {
+    childA = createElement("text");
+    childB = createElement("text");
+    marker = createElement("box");
+    let items;
+    [items, setItems] = createSignal([childA, childB]);
+    return [() => items(), marker];
+  }, root);
+  try {
+    assert.equal(sameDocument(root, childA), true);
+    assert.equal(sameDocument(root, marker), true);
+
+    // Reconcile and clear through cached getParentNode hits with zero bridge queries.
+    setItems([childB, childA]);
+    flush();
+    setItems([childB]);
+    flush();
+    setItems([]);
+    flush();
+
+    assert.equal(counts.getParentNode, 0);
+    assert.equal(sameDocument(root, childA), true);
+    assert.equal(sameDocument(root, childB), true);
+    assert.equal(sameDocument(root, marker), true);
+  } finally {
+    dispose();
+    delete globalThis.__zgui;
+  }
 });

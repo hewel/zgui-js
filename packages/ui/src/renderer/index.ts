@@ -176,8 +176,158 @@ const PROP_IDS: Record<string, number | undefined> = Object.assign(Object.create
   onChange: 51,
 });
 
+interface ParentCacheState {
+  parents: WeakMap<NativeNode, NativeNode | null>;
+  mutationSeq: number;
+  // Shared 4-slot Uint32Array written by native UiBridge:
+  // [0]=retireEpoch, [1]=resetEpoch, [2]=disposed, [3]=topologyEpoch.
+  epochView: Uint32Array | null | undefined;
+  retireEpoch: number;
+  resetEpoch: number;
+  expectedTopology: number;
+}
+
 const wiredEventInvokers = new WeakSet<UiBridge>();
 const compiledTemplates = new WeakMap<UiBridge, WeakMap<object, number>>();
+const knownParents = new WeakMap<UiBridge, ParentCacheState>();
+
+function getOrCreateParentCache(bridge: UiBridge): ParentCacheState {
+  let state = knownParents.get(bridge);
+  if (state === undefined) {
+    state = {
+      parents: new WeakMap(),
+      mutationSeq: 0,
+      epochView: undefined,
+      retireEpoch: 0,
+      resetEpoch: 0,
+      expectedTopology: 0,
+    };
+    knownParents.set(bridge, state);
+  }
+  return state;
+}
+
+function ensureParentCache(bridge: UiBridge): ParentCacheState | undefined {
+  const state = getOrCreateParentCache(bridge);
+  if (state.epochView === undefined) {
+    if (
+      bridge.enableNodeRetirementTracking !== undefined &&
+      bridge.takeRetiredNodes !== undefined
+    ) {
+      try {
+        const view = bridge.enableNodeRetirementTracking();
+        state.epochView = view;
+        state.retireEpoch = view[0]!;
+        state.resetEpoch = view[1]!;
+        state.expectedTopology = view[3]!;
+      } catch {
+        // Fail closed: skip caching if native retirement tracking could not arm.
+        return undefined;
+      }
+    } else {
+      state.epochView = null;
+    }
+  }
+  return state;
+}
+
+function syncParentCache(
+  bridge: UiBridge,
+  state: ParentCacheState,
+  drainRetired: boolean,
+): boolean {
+  const view = state.epochView;
+  if (view === null || view === undefined) return true;
+  if (view[2] !== 0) {
+    // Disposed bridges must always reach native validation and throw Disposed.
+    state.parents = new WeakMap();
+    return false;
+  }
+  const resetEpoch = view[1]!;
+  const topologyEpoch = view[3]!;
+  if (resetEpoch !== state.resetEpoch || topologyEpoch !== state.expectedTopology) {
+    // Bulk retirement overflow or out-of-band native tree mutation: drop all cached parents.
+    state.parents = new WeakMap();
+    state.resetEpoch = resetEpoch;
+    state.retireEpoch = view[0]!;
+    state.expectedTopology = topologyEpoch;
+    return true;
+  }
+  if (drainRetired) {
+    const retireEpoch = view[0]!;
+    if (retireEpoch !== state.retireEpoch) {
+      const retired = bridge.takeRetiredNodes!();
+      state.retireEpoch = view[0]!;
+      if (view[1]! !== state.resetEpoch || view[3]! !== state.expectedTopology) {
+        state.parents = new WeakMap();
+        state.resetEpoch = view[1]!;
+        state.expectedTopology = view[3]!;
+      } else {
+        for (let i = 0; i < retired.length; i++) {
+          state.parents.delete(retired[i]!);
+        }
+      }
+    }
+  }
+  return true;
+}
+
+function rememberParent(bridge: UiBridge, node: NativeNode, parent: NativeNode | null): void {
+  const state = ensureParentCache(bridge);
+  if (state !== undefined && syncParentCache(bridge, state, false)) {
+    state.parents.set(node, parent);
+  }
+}
+
+function beginParentMutation(
+  bridge: UiBridge,
+  node: NativeNode,
+): { seq: number; nativeTopology: number | undefined } {
+  const state = getOrCreateParentCache(bridge);
+  const seq = ++state.mutationSeq;
+  // Invalidate before calling into the bridge: native commits before sync_geometry_attachment
+  // callbacks run, so a caught post-commit throw or re-entrant mutation must never observe stale state.
+  state.parents.delete(node);
+  const view = state.epochView;
+  return {
+    seq,
+    nativeTopology: view !== null && view !== undefined ? view[3] : undefined,
+  };
+}
+
+function finishParentMutation(
+  bridge: UiBridge,
+  token: { seq: number; nativeTopology: number | undefined },
+  node: NativeNode,
+  parent: NativeNode | null,
+): void {
+  const state = ensureParentCache(bridge);
+  if (state === undefined || state.mutationSeq !== token.seq) {
+    return;
+  }
+  if (token.nativeTopology !== undefined) {
+    const view = state.epochView;
+    const expected = (token.nativeTopology + 1) >>> 0;
+    if (view === null || view === undefined || view[3] !== expected) {
+      return;
+    }
+    // Account for this committed native mutation before syncing other epoch slots.
+    if (state.expectedTopology === token.nativeTopology) {
+      state.expectedTopology = expected;
+    }
+  }
+  if (syncParentCache(bridge, state, false)) {
+    state.parents.set(node, parent);
+  }
+}
+
+function invalidateAllParents(bridge: UiBridge): void {
+  const state = knownParents.get(bridge);
+  if (state !== undefined) {
+    state.mutationSeq += 1;
+    state.parents = new WeakMap();
+  }
+}
 
 function rememberEventNodes(bridge: UiBridge, event: unknown): void {
   if (event !== null && typeof event === "object") {
@@ -255,13 +405,16 @@ const renderer = createNativeRenderer({
       bridge.createElementWithProps !== undefined &&
       ensureEventInvoker(bridge)
     ) {
-      return rememberBridge(bridge.createElementWithProps(tagId, staticProps), bridge);
+      const node = rememberBridge(bridge.createElementWithProps(tagId, staticProps), bridge);
+      rememberParent(bridge, node, null);
+      return node;
     }
     const raw =
       tagId !== undefined && bridge.createElementId !== undefined
         ? bridge.createElementId(tagId)
         : bridge.createElement(tag);
     const node = rememberBridge(raw, bridge);
+    rememberParent(bridge, node, null);
     if (staticProps) {
       for (const key of Object.keys(staticProps)) {
         if (key !== "children") setNativePropertyOn(bridge, node, key, staticProps[key]);
@@ -271,25 +424,55 @@ const renderer = createNativeRenderer({
   },
   createTextNode: (text: string | number) => {
     const bridge = bridgeFor();
-    return rememberBridge(
+    const node = rememberBridge(
       bridge.createTextNode(typeof text === "number" ? `${text}` : text),
       bridge,
     );
+    rememberParent(bridge, node, null);
+    return node;
   },
   replaceText: (node, text: string | number) =>
     bridgeFor(node).replaceText(node, typeof text === "number" ? `${text}` : text),
   isTextNode: node => bridgeFor(node).isTextNode(node),
   insertNode: (parent, node, anchor) => {
-    bridgeFor(parent).insertNode(parent, node, anchor);
+    const bridge = bridgeFor(parent);
+    const token = beginParentMutation(bridge, node);
+    bridge.insertNode(parent, node, anchor);
+    rememberBridge(parent, bridge);
+    finishParentMutation(bridge, token, node, parent);
     invalidateTreeOrder();
   },
   removeNode: (parent, node) => {
-    bridgeFor(parent).removeNode(parent, node);
+    const bridge = bridgeFor(parent);
+    const token = beginParentMutation(bridge, node);
+    bridge.removeNode(parent, node);
+    finishParentMutation(bridge, token, node, null);
     invalidateTreeOrder();
   },
   getParentNode: node => {
     const bridge = bridgeFor(node);
+    const existing = knownParents.get(bridge);
+    if (existing !== undefined && syncParentCache(bridge, existing, true)) {
+      const cached = existing.parents.get(node);
+      if (cached !== undefined) {
+        return cached ? rememberBridge(cached, bridge) : undefined;
+      }
+    }
+    const seq = existing?.mutationSeq ?? 0;
+    const nativeTopology =
+      existing !== undefined && existing.epochView !== null && existing.epochView !== undefined
+        ? existing.epochView[3]
+        : undefined;
     const parent = bridge.getParentNode(node);
+    const state = ensureParentCache(bridge);
+    if (
+      state !== undefined &&
+      state.mutationSeq === seq &&
+      (nativeTopology === undefined || state.epochView?.[3] === nativeTopology) &&
+      syncParentCache(bridge, state, false)
+    ) {
+      state.parents.set(node, parent ?? null);
+    }
     return parent ? rememberBridge(parent, bridge) : parent;
   },
   getFirstChild: node => {
@@ -335,6 +518,7 @@ export function createElementWithText(
       bridge.createElementWithText(tagId, staticProps ?? null, str),
       bridge,
     );
+    rememberParent(bridge, node, null);
     invalidateTreeOrder();
     return node;
   }
@@ -343,13 +527,17 @@ export function createElementWithText(
       ? bridge.createElementId(tagId)
       : bridge.createElement(tag);
   const node = rememberBridge(raw, bridge);
+  rememberParent(bridge, node, null);
   if (staticProps) {
     for (const key of Object.keys(staticProps)) {
       if (key !== "children") setNativePropertyOn(bridge, node, key, staticProps[key]);
     }
   }
   const textNode = rememberBridge(bridge.createTextNode(str), bridge);
+  rememberParent(bridge, textNode, null);
+  const token = beginParentMutation(bridge, textNode);
   bridge.insertNode(node, textNode, null);
+  finishParentMutation(bridge, token, textNode, node);
   invalidateTreeOrder();
   return node;
 }
@@ -370,11 +558,29 @@ export function instantiateTemplate(spec: StaticTemplateSpec): NativeNode | Nati
     }
     const result = bridge.instantiateTemplate(templateId);
     if (Array.isArray(result)) {
+      const exposedByIndex = new Map<number, NativeNode>();
       for (let i = 0; i < result.length; i++) {
-        rememberBridge(result[i]!, bridge);
+        const exposedNode = rememberBridge(result[i]!, bridge);
+        exposedByIndex.set(spec.e[i]!, exposedNode);
+      }
+      for (let i = 0; i < result.length; i++) {
+        const nodeIdx = spec.e[i]!;
+        const parentIdx = spec.n[nodeIdx]!.p;
+        if (parentIdx === -1) {
+          rememberParent(bridge, result[i]!, null);
+        } else {
+          const parentNode = exposedByIndex.get(parentIdx);
+          if (parentNode !== undefined) {
+            rememberParent(bridge, result[i]!, parentNode);
+          }
+        }
       }
     } else {
       rememberBridge(result, bridge);
+      const nodeIdx = spec.e[0];
+      if (nodeIdx !== undefined && spec.n[nodeIdx]!.p === -1) {
+        rememberParent(bridge, result, null);
+      }
     }
     invalidateTreeOrder();
     return result;
@@ -397,8 +603,12 @@ export function instantiateTemplate(spec: StaticTemplateSpec): NativeNode | Nati
         }
       }
     }
+    rememberParent(bridge, node, null);
     if (item.p >= 0) {
-      bridge.insertNode(created[item.p]!, node, null);
+      const parent = created[item.p]!;
+      const token = beginParentMutation(bridge, node);
+      bridge.insertNode(parent, node, null);
+      finishParentMutation(bridge, token, node, parent);
     }
     created[i] = node;
   }
@@ -596,6 +806,7 @@ export function renderRegion(
       }),
     () => bridge.clearRoot(root),
     "region",
+    bridge,
   );
 }
 
@@ -603,6 +814,7 @@ export function mountOwned(
   mount: () => void,
   clear?: () => void,
   scope: "root" | "region" = "root",
+  clearedBridge?: UiBridge,
 ): () => void {
   let disposeRoot: (() => void) | undefined;
   let disposed = false;
@@ -621,7 +833,12 @@ export function mountOwned(
       resetErrorHalt();
     }
     try {
-      clear?.();
+      if (clear !== undefined) {
+        // Invalidate before bridge.clearRoot so re-entrant geometry callbacks observe committed
+        // native state and a caught post-commit throw never retains pre-clear parents.
+        if (clearedBridge !== undefined) invalidateAllParents(clearedBridge);
+        clear();
+      }
     } catch (error) {
       errors.push(error);
     }

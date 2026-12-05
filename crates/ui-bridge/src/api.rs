@@ -371,6 +371,7 @@ api_methods! {
         let anchor = js::optional(s, a.get(2), node)?;
         b.require_creation(s)?;
         let changed = b.registry.borrow_mut().insert_tracking_attachments(parent, child, anchor).map_err(|e| host_error(s, e))?;
+        b.record_topology_mutation();
         if changed { b.sync_geometry_attachment(s)?; }
         Ok(())
     }
@@ -379,6 +380,7 @@ api_methods! {
         let child = node(s, a.get(1))?;
         b.require_turn(s)?;
         let changed = b.registry.borrow_mut().remove_tracking_attachments(parent, child).map_err(|e| host_error(s, e))?;
+        b.record_topology_mutation();
         if changed { b.sync_geometry_attachment(s)?; }
         Ok(())
     }
@@ -681,6 +683,7 @@ api_methods! {
             attachment_changed |= registry.remove_tracking_attachments(root, child).map_err(|e| host_error(s, e))?;
         }
         drop(registry);
+        b.record_topology_mutation();
         if attachment_changed { b.sync_geometry_attachment(s)?; }
         Ok(())
     }
@@ -721,6 +724,12 @@ api_methods! {
     }
     "getNextSibling" => fn get_next_sibling(b, s, a) -> Value<'s> {
         query_node(b, s, a.get(0), NodeRegistry::next_sibling)
+    }
+    "enableNodeRetirementTracking" => fn enable_node_retirement_tracking(b, s, _a) -> L<'s, v8::Uint32Array> {
+        b.enable_node_retirement_tracking(s)
+    }
+    "takeRetiredNodes" => fn take_retired_nodes(b, s, _a) -> L<'s, v8::Array> {
+        b.take_retired_nodes(s)
     }
 }
 
