@@ -7,6 +7,14 @@ packages version in lockstep using [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-06
+
+> Note: `0.2.2` was skipped prior to npm publication (`v0.2.3` includes all changes since `0.2.1`).
+
+### Fixed
+
+- Wait for initial headless frame and virtual-clock warmup before starting the measurement window in the `headless_multi_raf_callbacks_pace_to_refresh_without_busy_spin` CLI regression test under software Lavapipe.
+
 ## [0.2.2] - 2026-12-06
 
 ### Fixed
@@ -306,7 +314,8 @@ All 6 public packages publish in lockstep at `0.1.0`:
   Rust/vendor verification, `ldd`/glibc audit, isolated clean-runner installation verification,
   idempotent fail-closed SRI publishing, and npm Trusted Publishing (OIDC `--provenance`).
 
-[Unreleased]: https://github.com/hewel/zgui-js/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/hewel/zgui-js/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/hewel/zgui-js/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/hewel/zgui-js/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/hewel/zgui-js/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/hewel/zgui-js/compare/v0.1.8...v0.2.0
