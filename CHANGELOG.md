@@ -7,6 +7,13 @@ packages version in lockstep using [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-06
+
+### Fixed
+
+- Fix multi-`requestAnimationFrame` busy-spin regression (`dt = 0` `E_JOB_BUDGET` in preview and 100% CPU spin in `--headless` when two or more self-rearming rAF callbacks overlap on the same target): raise `Session::checkpoint_work`'s `MICROTASK_PHASE` budget to match the slice's macro-step budget so sibling callbacks and their microtasks settle in-frame, switch `Session::wake_owner()` to `WakeReason::AppWork`, and split `CheckpointOutcome { worked, needs_frame }` so empty V8 checkpoints no longer broadcast spurious redraws.
+- Gate `Window::run_frame_callbacks` in `vendor/zgui-runtime` with a dedicated `raf_cadence: AnimationCadence` (preserving 1/4-interval vsync jitter tolerance on Wayland `PresentPacing::Platform` and exact refresh cadence on `PresentPacing::Display`), preventing early out-of-band redraws from consuming the next refresh's rAF batch while parking cleanly when callbacks stop, cancel, or occlude.
+
 ## [0.2.1] - 2026-12-06
 
 > Note: `0.2.0` was skipped prior to npm publication (`v0.2.1` includes all changes since `0.1.8`).
@@ -299,7 +306,8 @@ All 6 public packages publish in lockstep at `0.1.0`:
   Rust/vendor verification, `ldd`/glibc audit, isolated clean-runner installation verification,
   idempotent fail-closed SRI publishing, and npm Trusted Publishing (OIDC `--provenance`).
 
-[Unreleased]: https://github.com/hewel/zgui-js/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/hewel/zgui-js/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/hewel/zgui-js/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/hewel/zgui-js/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/hewel/zgui-js/compare/v0.1.8...v0.2.0
 [0.1.8]: https://github.com/hewel/zgui-js/compare/v0.1.7...v0.1.8
