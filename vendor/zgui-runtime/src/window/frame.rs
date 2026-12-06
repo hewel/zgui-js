@@ -290,11 +290,6 @@ impl Window {
                 .image_demand_nodes_scanned
                 .saturating_add(self.images.live_node_count() as u32);
         }
-        if !self.images.restricted_sources() {
-            return self
-                .images
-                .observe_demand(&self.layout.borrow(), self.scale, None);
-        }
         let layout = self.layout.borrow();
         let placements = self.host.placements();
         let document = self.document.borrow();
@@ -1084,6 +1079,7 @@ impl Window {
         // be uploaded afresh by every frame that draws it, for the rest of the window's life; noted
         // here, the next drawn frame makes the whole cache resident in one pass.
         self.painter.renote_chunks(&mut self.scene);
+        self.images.trim_idle_offscreen(&mut self.content);
         self.maintain_embeds(timestamp);
     }
 
@@ -2178,6 +2174,14 @@ impl Window {
                 self.build_boxes();
                 self.lay_out();
                 let _ = self.deliver_observations();
+                if self.images.has_arrivals()
+                    && self.images.settle(&self.document, &mut self.content)
+                {
+                    self.request_frame();
+                }
+                if self.observe_image_demand(true) {
+                    self.request_frame();
+                }
             }
             return false;
         }

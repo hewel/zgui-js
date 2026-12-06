@@ -1110,3 +1110,455 @@ fn rapid_async_file_swaps_retain_last_attached_tile_and_clear_on_failure_clear_o
     );
     app.shut_down();
 }
+
+#[test]
+fn offscreen_mounted_images_defer_decode_and_pan_back_reuses_uploaded_tile() {
+    // 160x160 RGBA8 == 102,400 B (> RETAIN_SMALL_BYTES) so uploaded tiles release their CPU copy.
+    let big_png = solid_png(160, 160, [20, 140, 240, 255]);
+    let shared_png = solid_png(160, 160, [240, 140, 20, 255]);
+    let offscreen_count = 16usize;
+
+    let mut assets: Vec<(String, Arc<[u8]>)> = vec![
+        ("visible.png".into(), Arc::clone(&big_png)),
+        ("shared_cutout.png".into(), Arc::clone(&shared_png)),
+    ];
+    for idx in 0..offscreen_count {
+        assets.push((format!("offscreen-{idx}.png"), Arc::clone(&big_png)));
+    }
+
+    let css = "\
+        .viewport { display:block; width:400px; height:300px; overflow:hidden; position:relative }\n\
+        .stage { display:block; width:4000px; height:2000px; position:relative }\n\
+        .vis { display:block; position:absolute; left:0px; top:0px; width:160px; height:160px }\n\
+        .strip-vis { display:block; position:absolute; left:180px; top:0px; width:160px; height:160px }\n\
+        .strip-off { display:block; position:absolute; left:1800px; top:0px; width:160px; height:160px }\n\
+        .off { display:block; position:absolute; top:0px }\n";
+
+    let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sprites = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sprites_for_renderer = Arc::clone(&sprites);
+    let handler = App::new()
+        .with_size(400.0, 300.0)
+        .with_stylesheet(css)
+        .with_renderer(Box::new(move |_, target| {
+            Ok(Box::new(
+                support::FrameRecorder::new(target, Arc::clone(&frames))
+                    .with_color_sprites(Arc::clone(&sprites_for_renderer)),
+            ))
+        }))
+        .with_image_policy(ImagePolicy::package_only(assets))
+        .into_handler(move |cx: &mut BuildCx<'_>| {
+            let mut stage = zgui_elements::r#box()
+                .class("stage")
+                .child(
+                    zgui_elements::image()
+                        .class("vis")
+                        .src(Some("visible.png".to_owned())),
+                )
+                // 4-strip cutout sharing one source: 1 visible strip + 3 off-screen strips.
+                .child(
+                    zgui_elements::image()
+                        .class("strip-vis")
+                        .src(Some("shared_cutout.png".to_owned())),
+                )
+                .child(
+                    zgui_elements::image()
+                        .class("strip-off")
+                        .src(Some("shared_cutout.png".to_owned())),
+                )
+                .child(
+                    zgui_elements::image()
+                        .class("strip-off")
+                        .src(Some("shared_cutout.png".to_owned())),
+                )
+                .child(
+                    zgui_elements::image()
+                        .class("strip-off")
+                        .src(Some("shared_cutout.png".to_owned())),
+                );
+            for idx in 0..offscreen_count {
+                // Auto-sized (no explicit width/height) to prove header probes still run off-screen.
+                stage = stage.child(
+                    zgui_elements::image()
+                        .class("off")
+                        .class(Box::leak(format!("off-{idx}").into_boxed_str()) as &'static str)
+                        .style_text(format!("left: {}px", 1000 + idx * 200))
+                        .src(Some(format!("offscreen-{idx}.png"))),
+                );
+            }
+            Box::new(
+                zgui_elements::r#box()
+                    .class("viewport")
+                    .child(stage)
+                    .into_view()
+                    .build(cx),
+            )
+        })
+        .unwrap();
+
+    let mut app = Harness::new(handler);
+    app.settle(8);
+    publish(&mut app);
+
+    let snap = app.app().windows()[0].memory_snapshot();
+    assert_eq!(
+        snap.images.decoded.resident_bytes, 0,
+        "off-screen mounted images must not allocate decoded CPU buffers and visible >64KiB tiles must release after upload: {snap:?}"
+    );
+    assert_eq!(snap.images.ready_variants, 0);
+    assert_eq!(
+        snap.images.uploaded_variants, 2,
+        "only the 2 visible sources (visible.png + shared_cutout.png) should have decoded and uploaded"
+    );
+
+    // Verify off-screen auto-sized image still ran its header probe and received its 160x160 intrinsic layout box.
+    {
+        let window = &app.app().windows()[0];
+        let layout = window.layout().borrow();
+        let off0_size = layout
+            .keys()
+            .into_iter()
+            .filter_map(|box_key| layout.fragments_of_box(box_key).first().copied())
+            .filter_map(|frag_key| layout.fragment(frag_key))
+            .find(|frag| (frag.border_box.origin.x.0 - 1000.0).abs() < 1.0)
+            .map(|frag| (frag.border_box.size.width.0, frag.border_box.size.height.0));
+        assert_eq!(
+            off0_size,
+            Some((160.0, 160.0)),
+            "off-screen images must still probe headers for accurate intrinsic layout"
+        );
+    }
+
+    let resources = app.app().windows()[0].image_resources();
+    assert!(
+        resources
+            .resources
+            .iter()
+            .filter(|r| r.source.starts_with("offscreen-"))
+            .all(|r| !r.visible && r.requested_variant.is_none() && r.attached_variant.is_none()),
+        "off-screen sources must defer variant decode until visible: {resources:?}"
+    );
+
+    // Pan the stage with set_transform_override to bring `offscreen-0.png` (at left:1000px) into the viewport.
+    let stage_node = app.app().windows()[0].nodes_with_class("stage")[0];
+    let dom = DomHandle::from_rc(app.app().windows()[0].dom().clone());
+    dom.set_transform_override(stage_node, zgui_vocab::TransformOverride::new(-1000.0, 0.0, 1.0));
+    app.app().windows()[0].request_frame();
+    app.settle(8);
+    publish(&mut app);
+
+    let after_pan = app.app().windows()[0].image_resources();
+    let off0_res = after_pan
+        .resources
+        .iter()
+        .find(|r| r.source == "offscreen-0.png")
+        .unwrap();
+    assert!(off0_res.visible);
+    assert!(off0_res.uploaded);
+    assert_eq!(off0_res.state, ImageState::Ready);
+    assert!(
+        !sprites.lock().unwrap().last().unwrap().is_empty(),
+        "panned-in image must emit a sprite once decoded and uploaded"
+    );
+    let snap_after_pan = app.app().windows()[0].memory_snapshot();
+    assert_eq!(
+        snap_after_pan.images.decoded.resident_bytes, 0,
+        "panned-in >64KiB image must release CPU texels after GPU atlas upload"
+    );
+
+    // Pan away and pan back: GPU atlas tile is still resident, so pan-back renders immediately
+    // with zero re-decode and no barrier wait needed.
+    dom.set_transform_override(stage_node, zgui_vocab::TransformOverride::new(0.0, 0.0, 1.0));
+    app.app().windows()[0].request_frame();
+    app.settle(8);
+
+    sprites.lock().unwrap().clear();
+    dom.set_transform_override(stage_node, zgui_vocab::TransformOverride::new(-1000.0, 0.0, 1.0));
+    app.app().windows()[0].request_frame();
+    app.settle(8);
+    let back_res = app.app().windows()[0].image_resources();
+    let off0_back = back_res
+        .resources
+        .iter()
+        .find(|r| r.source == "offscreen-0.png")
+        .unwrap();
+    assert!(off0_back.visible);
+    assert!(off0_back.uploaded);
+    assert_eq!(
+        off0_back.state,
+        ImageState::Ready,
+        "pan-back must reuse the resident GPU atlas tile immediately without waiting on decode"
+    );
+    assert!(
+        !sprites.lock().unwrap().last().unwrap().is_empty(),
+        "pan-back must draw immediately from the resident GPU tile"
+    );
+    app.shut_down();
+}
+
+#[test]
+fn offscreen_inflight_and_transparent_decoded_buffers_evict_under_budget_and_idle_trim_without_thrash()
+{
+    use zgui_runtime::{MAINTENANCE_DELAY, budget::CacheLimits};
+
+    // 160x160 RGBA8 == 102,400 B (> RETAIN_SMALL_BYTES).
+    let png_a = solid_png(160, 160, [220, 40, 40, 255]);
+    let png_b = solid_png(160, 160, [40, 220, 40, 255]);
+    let png_c = solid_png(160, 160, [40, 40, 220, 255]);
+    let png_d = solid_png(160, 160, [220, 220, 40, 255]);
+    let single_bytes = 160 * 160 * 4u64;
+
+    // Part 1: Fast-scroll / in-flight decode lands after moving off-screen -> becomes evictable
+    // (NOT re-pinned by ContentCache) -> trimmed by 2s idle maintenance without redraw -> re-decodes on return.
+    {
+        let css = "root { display:block; width:400px; height:300px; overflow:hidden }\n\
+                   .picture { display:block; width:160px; height:160px }\n";
+        let (mut app, sprites) = recorded_window(
+            "inflight.png",
+            css,
+            ImagePolicy::package_only([("inflight.png".into(), Arc::clone(&png_a))]),
+        );
+        app.settle(8);
+        // Probe + decode are now in flight while visible. Move off-screen BEFORE barrier publishes!
+        let node = app.app().windows()[0].nodes_with_class("picture")[0];
+        let dom = DomHandle::from_rc(app.app().windows()[0].dom().clone());
+        dom.set_style_property(node, "margin-top", Some("600px"));
+        app.app().windows()[0].request_frame();
+        app.settle(8);
+        barrier(&mut app);
+        app.settle(8);
+
+        let stranded = app.app().windows()[0].memory_snapshot();
+        assert_eq!(stranded.images.decoded.resident_bytes, single_bytes);
+        assert_eq!(
+            stranded.images.decoded.evictable_bytes, single_bytes,
+            "in-flight decode that landed off-screen must be evictable, not pinned by ContentCache: {stranded:?}"
+        );
+        assert_eq!(stranded.images.decoded.pinned_bytes, 0);
+
+        // Idle maintenance after 2s must release the stranded off-screen CPU buffer without redrawing.
+        app.reset_counts();
+        app.advance(MAINTENANCE_DELAY);
+        assert_eq!(app.frames_requested(), 0, "idle trim requests no frame");
+        let trimmed = app.app().windows()[0].memory_snapshot();
+        assert_eq!(
+            trimmed.images.decoded.resident_bytes, 0,
+            "2s idle maintenance must drop unuploaded off-screen CPU buffers: {trimmed:?}"
+        );
+
+        // Move back on-screen: must seamlessly re-decode, upload, and paint.
+        sprites.lock().unwrap().clear();
+        dom.set_style_property(node, "margin-top", Some("0px"));
+        app.app().windows()[0].request_frame();
+        app.settle(8);
+        publish(&mut app);
+        let restored = &app.app().windows()[0].image_resources().resources[0];
+        assert!(restored.visible && restored.uploaded && restored.state == ImageState::Ready);
+        assert!(!sprites.lock().unwrap().last().unwrap().is_empty());
+        assert_eq!(
+            app.app().windows()[0].memory_snapshot().images.decoded.resident_bytes,
+            0
+        );
+        app.shut_down();
+    }
+
+    // Part 2: In-viewport `opacity: 0` images exceeding `decoded_image_bytes` evict under budget
+    // without decode-evict thrashing, then re-decode cleanly when faded to `opacity: 1`.
+    {
+        let css = "root { display:block; width:400px; height:300px }\n\
+                   image { display:block; position:absolute; left:0px; top:0px; width:160px; height:160px; opacity:0 }\n";
+        let assets = vec![
+            ("t0.png".into(), Arc::clone(&png_a)),
+            ("t1.png".into(), Arc::clone(&png_b)),
+            ("t2.png".into(), Arc::clone(&png_c)),
+            ("t3.png".into(), Arc::clone(&png_d)),
+        ];
+        let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sprites = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sprites_for_renderer = Arc::clone(&sprites);
+        let handler = App::new()
+            .with_size(400.0, 300.0)
+            .with_stylesheet(css)
+            .with_renderer(Box::new(move |_, target| {
+                Ok(Box::new(
+                    support::FrameRecorder::new(target, Arc::clone(&frames))
+                        .with_color_sprites(Arc::clone(&sprites_for_renderer)),
+                ))
+            }))
+            .with_image_policy(ImagePolicy::package_only(assets))
+            .into_handler(|cx: &mut BuildCx<'_>| {
+                Box::new(
+                    zgui_elements::r#box()
+                        .class("root")
+                        .child(
+                            zgui_elements::image()
+                                .class("t0")
+                                .src(Some("t0.png".to_owned())),
+                        )
+                        .child(
+                            zgui_elements::image()
+                                .class("t1")
+                                .src(Some("t1.png".to_owned())),
+                        )
+                        .child(
+                            zgui_elements::image()
+                                .class("t2")
+                                .src(Some("t2.png".to_owned())),
+                        )
+                        .child(
+                            zgui_elements::image()
+                                .class("t3")
+                                .src(Some("t3.png".to_owned())),
+                        )
+                        .into_view()
+                        .build(cx),
+                )
+            })
+            .unwrap();
+        let mut app = Harness::new(handler);
+        app.app_mut().windows_mut()[0].set_cache_limits(CacheLimits {
+            decoded_image_bytes: single_bytes + 16_384,
+            ..CacheLimits::default()
+        });
+        app.settle(8);
+        barrier(&mut app);
+        app.settle(8);
+
+        let bounded = app.app().windows()[0].memory_snapshot();
+        assert!(
+            bounded.images.decoded.resident_bytes <= single_bytes + 16_384,
+            "budget must evict excess opacity:0 decoded buffers below soft limit: {bounded:?}"
+        );
+        assert_eq!(bounded.images.decoded.pinned_bytes, 0);
+
+        // Pump several frames: evicted opacity:0 entries must NOT re-kick (zero thrash).
+        for _ in 0..6 {
+            app.app().windows()[0].request_frame();
+            app.settle(8);
+            let snap = app.app().windows()[0].memory_snapshot();
+            assert_eq!(
+                snap.images.in_flight_pending_decodes, 0,
+                "evicted opacity:0 entries must not thrash by re-decoding while hidden"
+            );
+            assert!(snap.images.decoded.resident_bytes <= single_bytes + 16_384);
+        }
+
+        // Fade an evicted image to `opacity: 1`: must re-decode, upload, and paint cleanly.
+        let evicted_class = ["t0", "t1", "t2", "t3"]
+            .into_iter()
+            .find(|cls| {
+                let src = format!("{cls}.png");
+                app.app().windows()[0]
+                    .image_resources()
+                    .resources
+                    .iter()
+                    .find(|r| r.source == src)
+                    .is_some_and(|r| r.attached_variant.is_none())
+            })
+            .expect("at least one opacity:0 image should have been evicted");
+        let node = app.app().windows()[0].nodes_with_class(evicted_class)[0];
+        let dom = DomHandle::from_rc(app.app().windows()[0].dom().clone());
+        sprites.lock().unwrap().clear();
+        dom.set_style_property(node, "opacity", Some("1"));
+        app.app().windows()[0].request_frame();
+        app.settle(8);
+        publish(&mut app);
+
+        let revealed = app.app().windows()[0].image_resources();
+        let target_src = format!("{evicted_class}.png");
+        let entry = revealed
+            .resources
+            .iter()
+            .find(|r| r.source == target_src)
+            .unwrap();
+        assert!(entry.visible && entry.uploaded && entry.state == ImageState::Ready);
+        assert!(!sprites.lock().unwrap().last().unwrap().is_empty());
+        app.shut_down();
+    }
+}
+
+#[test]
+fn swap_placeholder_survives_offscreen_sibling_budget_eviction() {
+    use zgui_runtime::budget::CacheLimits;
+
+    // 128x128 RGBA8 == 65,536 B == RETAIN_SMALL_BYTES so ContentCache keeps Content::Decoded.
+    let first_png = solid_png(128, 128, [255, 0, 0, 255]);
+    let second_png = solid_png(128, 128, [0, 0, 255, 255]);
+    let css = "root { display:block; width:400px; height:300px; overflow:hidden }\n\
+               .vis { display:block; width:128px; height:128px }\n\
+               .off { display:block; width:128px; height:128px; margin-top:600px }\n";
+
+    let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sprites = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sprites_for_renderer = Arc::clone(&sprites);
+    let handler = App::new()
+        .with_size(400.0, 300.0)
+        .with_stylesheet(css)
+        .with_renderer(Box::new(move |_, target| {
+            Ok(Box::new(
+                support::FrameRecorder::new(target, Arc::clone(&frames))
+                    .with_color_sprites(Arc::clone(&sprites_for_renderer)),
+            ))
+        }))
+        .with_image_policy(ImagePolicy::package_only([
+            ("first.png".into(), Arc::clone(&first_png)),
+            ("second.png".into(), Arc::clone(&second_png)),
+        ]))
+        .into_handler(|cx: &mut BuildCx<'_>| {
+            Box::new(
+                zgui_elements::r#box()
+                    .class("root")
+                    .child(
+                        zgui_elements::image()
+                            .class("vis")
+                            .src(Some("first.png".to_owned())),
+                    )
+                    .child(
+                        zgui_elements::image()
+                            .class("off")
+                            .src(Some("first.png".to_owned())),
+                    )
+                    .into_view()
+                    .build(cx),
+            )
+        })
+        .unwrap();
+
+    let mut app = Harness::new(handler);
+    app.settle(8);
+    publish(&mut app);
+    let initial_tile = sprites.lock().unwrap().last().unwrap()[0];
+
+    // Swap the visible node to `second.png` (still pending behind strict barrier), leaving only
+    // the off-screen sibling pointing at `first.png`, under a 0-byte budget limit!
+    app.app_mut().windows_mut()[0].set_cache_limits(CacheLimits {
+        decoded_image_bytes: 0,
+        ..CacheLimits::default()
+    });
+    let vis_node = app.app().windows()[0].nodes_with_class("vis")[0];
+    let dom = DomHandle::from_rc(app.app().windows()[0].dom().clone());
+    sprites.lock().unwrap().clear();
+    dom.set_attribute(vis_node, AttrName::new("src"), Some("second.png"));
+    app.app().windows()[0].request_frame();
+    app.settle(8);
+
+    // Even with a 0-byte decoded budget and `first.png` only on the off-screen sibling, `vis`
+    // must keep rendering `initial_tile` as its swap placeholder without a blank frame.
+    let drawn = sprites.lock().unwrap();
+    assert!(!drawn.is_empty());
+    assert!(
+        drawn.iter().all(|frame| frame.as_slice() == [initial_tile]),
+        "swap placeholder tile must not be evicted while visible node awaits replacement: {drawn:?}"
+    );
+    drop(drawn);
+
+    publish(&mut app);
+    let after = app.app().windows()[0].image_resources();
+    let vis_res = after
+        .resources
+        .iter()
+        .find(|r| r.source == "second.png")
+        .unwrap();
+    assert!(vis_res.visible && vis_res.uploaded && vis_res.state == ImageState::Ready);
+    app.shut_down();
+}

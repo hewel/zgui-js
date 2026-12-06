@@ -281,7 +281,8 @@ impl Window {
         let limits = self.budgets.limits();
 
         let mut images = self.images.memory_snapshot();
-        include_content_cache_decoded(&mut images, &self.content);
+        let evictable_attached = self.images.evictable_attached_buffer_ids();
+        include_content_cache_decoded(&mut images, &self.content, &evictable_attached);
         images.decoded.soft_limit_bytes = Some(limits.decoded_image_bytes);
 
         let chunk_cache = self.painter.cache();
@@ -392,6 +393,7 @@ impl Window {
 fn include_content_cache_decoded(
     images: &mut ImageMemorySnapshot,
     content: &zgui_paint::content::ContentCache,
+    evictable_attached: &FxHashSet<BufferIdentity>,
 ) {
     let mut loader_ids = FxHashSet::default();
     for buf in &images.decoded_buffers {
@@ -419,10 +421,14 @@ fn include_content_cache_decoded(
 
     // If an orphaned loader variant is still retained as a live ContentCache attachment
     // (such as a swap placeholder), promote it from evictable to pinned so accounting reflects
-    // that ImageLoader eviction cannot release those CPU bytes.
+    // that ImageLoader eviction cannot release those CPU bytes. Active non-visible variants that
+    // `ImageLoader::evict` detaches from ContentCache stay evictable.
     if !content_ids.is_empty() {
         for buf in &mut images.decoded_buffers {
-            if !buf.pinned && content_ids.contains(&buf.identity) {
+            if !buf.pinned
+                && content_ids.contains(&buf.identity)
+                && !evictable_attached.contains(&buf.identity)
+            {
                 buf.pinned = true;
                 let bytes = buf.identity.len as u64;
                 images.decoded.evictable_bytes =

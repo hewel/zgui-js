@@ -225,6 +225,22 @@ enum Probe {
     Failed,
 }
 
+/// Spatial and paint visibility of a live source across all nodes currently showing it,
+/// as last observed by [`ImageLoader::observe_demand`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryVisibility {
+    /// At least one live node is paint-visible (or visibility has not been observed yet).
+    Visible,
+    /// No node is paint-visible, but at least one live node is geometrically inside the viewport
+    /// and clip chain with `opacity <= 0`. Eligible to pre-decode for blink-free fade-in unless
+    /// evicted under budget pressure while hidden.
+    Transparent { since: u64, evicted: bool },
+    /// No live node intersects the viewport and clip chain (`display: none`, `visibility: hidden`,
+    /// clipped out, or scrolled/panned off-screen). New pixel decodes are deferred until visible,
+    /// and any unuploaded CPU texels are evictable.
+    Offscreen { since: u64 },
+}
+
 /// One source and everything showing it.
 struct Entry {
     /// The source's own extent, once the probe has reported it.
@@ -239,6 +255,8 @@ struct Entry {
     active: Option<Class>,
     /// The long edge layout most recently asked for, in device pixels.
     demanded: Option<u32>,
+    /// Strongest visibility observed across `nodes`.
+    visibility: EntryVisibility,
     /// The nodes currently showing this source.
     nodes: FxHashSet<NodeKey>,
     /// Whether some of `nodes` still have to be attached to the best variant.
@@ -262,6 +280,7 @@ impl Entry {
             variants: FxHashMap::default(),
             active: None,
             demanded: None,
+            visibility: EntryVisibility::Visible,
             nodes: FxHashSet::default(),
             attach_owed: false,
             orphaned_at: 0,
@@ -642,13 +661,15 @@ impl ImageLoader {
         !self.completed.strict() && self.kicked != kicked_before
     }
 
-    /// Reads what layout decided each picture's box is, and kicks the decodes those sizes need.
+    /// Reads what layout decided each picture's box is, and kicks the decodes visible boxes need.
     ///
-    /// Decode sizing follows layout demand independently of required-visible capture policy.
-    /// Strict requests additionally use current native placed geometry, clipping and opacity to
-    /// decide whether an unuploaded variant can affect the surface.
+    /// Off-screen, clipped, `display: none`, and `visibility: hidden` nodes keep their header
+    /// probes for accurate layout sizing but defer pixel decoding until they intersect the
+    /// viewport and clip chain. In-viewport `opacity: 0` nodes still pre-decode for blink-free
+    /// fade-in unless previously evicted under budget pressure while hidden.
     ///
-    /// Returns whether live tasks need a polling frame, under [`ImageLoader::settle`]'s contract.
+    /// Returns whether live tasks or a pending attachment need a follow-up frame, under
+    /// [`ImageLoader::settle`]'s contract.
     #[must_use = "a demand that kicked decodes is owed the frame that will poll them"]
     pub(crate) fn observe_demand(
         &mut self,
@@ -658,32 +679,83 @@ impl ImageLoader {
     ) -> bool {
         let kicked_before = self.kicked;
         let mut demands: FxHashMap<SourceKey, u32> = FxHashMap::default();
+        let mut strongest_vis: FxHashMap<SourceKey, visibility::NodeVisibility> =
+            FxHashMap::default();
         for (node, key) in &self.by_node {
-            let native = self.entries.get(key).and_then(|entry| entry.intrinsic);
+            let entry_ref = self.entries.get(key);
+            let native = entry_ref.and_then(|entry| entry.intrinsic);
             let demand = demand_of(layout, *node, native, scale);
-            if let Some(request) = self.requests.get_mut(node) {
-                let visible = match visibility {
-                    Some(view) => view.visible(layout, *node, native.is_none()),
-                    None => {
-                        demand > 0
-                            || (native.is_none()
-                                && layout.boxes_of(*node).iter().any(|box_| {
-                                    layout.node(*box_).style.get_inherited_box().visibility
-                                        == zgui_css::values::size::VisibilityValue::Visible
-                                }))
+            let node_vis = match visibility {
+                Some(view) => view.classify(layout, *node, native.is_none()),
+                None => {
+                    let visible = demand > 0
+                        || (native.is_none()
+                            && layout.boxes_of(*node).iter().any(|box_| {
+                                layout.node(*box_).style.get_inherited_box().visibility
+                                    == zgui_css::values::size::VisibilityValue::Visible
+                            }));
+                    if visible {
+                        visibility::NodeVisibility::Visible
+                    } else {
+                        visibility::NodeVisibility::Offscreen
                     }
-                };
-                if request.visible != visible {
+                }
+            };
+            let paint_visible = matches!(node_vis, visibility::NodeVisibility::Visible);
+            if let Some(request) = self.requests.get_mut(node) {
+                if request.visible != paint_visible {
                     self.revision += 1;
                 }
-                request.visible = visible;
+                request.visible = paint_visible;
             }
-            if demand > 0 {
+            strongest_vis
+                .entry(key.clone())
+                .and_modify(|prev| *prev = (*prev).max(node_vis))
+                .or_insert(node_vis);
+            let eligible_for_demand = match node_vis {
+                visibility::NodeVisibility::Visible => true,
+                visibility::NodeVisibility::Transparent => !matches!(
+                    entry_ref.map(|entry| entry.visibility),
+                    Some(EntryVisibility::Transparent { evicted: true, .. })
+                ),
+                visibility::NodeVisibility::Offscreen => false,
+            };
+            if demand > 0 && eligible_for_demand {
                 let entry = demands.entry(key.clone()).or_insert(0);
                 *entry = (*entry).max(demand);
             }
         }
+        let mut visibility_changed = false;
+        let mut needs_attach_frame = false;
         for (key, entry) in &mut self.entries {
+            if !entry.nodes.is_empty() {
+                let next_vis = match strongest_vis
+                    .get(key)
+                    .copied()
+                    .unwrap_or(visibility::NodeVisibility::Offscreen)
+                {
+                    visibility::NodeVisibility::Visible => EntryVisibility::Visible,
+                    visibility::NodeVisibility::Transparent => match entry.visibility {
+                        EntryVisibility::Transparent { since, evicted } => {
+                            EntryVisibility::Transparent { since, evicted }
+                        }
+                        _ => EntryVisibility::Transparent {
+                            since: self.clock,
+                            evicted: false,
+                        },
+                    },
+                    visibility::NodeVisibility::Offscreen => match entry.visibility {
+                        EntryVisibility::Offscreen { since } => {
+                            EntryVisibility::Offscreen { since }
+                        }
+                        _ => EntryVisibility::Offscreen { since: self.clock },
+                    },
+                };
+                if entry.visibility != next_vis {
+                    entry.visibility = next_vis;
+                    visibility_changed = true;
+                }
+            }
             if !demands.contains_key(key) && entry.demanded.take().is_some() {
                 self.demanded_entries -= 1;
                 self.revision += 1;
@@ -708,8 +780,14 @@ impl ImageLoader {
                 &mut self.kicked,
                 &mut self.decodes_kicked,
             );
+            if entry.attach_owed && entry.best_attachable(self.limits.max_dimension).is_some() {
+                needs_attach_frame = true;
+            }
         }
-        !self.completed.strict() && self.kicked != kicked_before
+        if visibility_changed {
+            self.recount();
+        }
+        (!self.completed.strict() && self.kicked != kicked_before) || needs_attach_frame
     }
 
     /// Whether any live attachment (including a swap placeholder) or cached variant still names `handle`.
@@ -849,6 +927,7 @@ impl ImageLoader {
                     variants,
                     active: None,
                     demanded: None,
+                    visibility: EntryVisibility::Visible,
                     nodes: FxHashSet::default(),
                     attach_owed: true,
                     orphaned_at: 0,
@@ -1284,6 +1363,7 @@ impl ImageLoader {
         let mut uploaded_variants = 0usize;
         let mut decoded_buffers = Vec::new();
 
+        let placeholders = self.placeholder_handles();
         for (key, entry) in &self.entries {
             if entry.nodes.is_empty() {
                 orphaned_sources += 1;
@@ -1313,7 +1393,7 @@ impl ImageLoader {
                     }
                     VariantState::Ready(ready) => {
                         ready_variants += 1;
-                        let pinned = !entry.nodes.is_empty() && entry.active == Some(class);
+                        let pinned = Self::is_variant_pinned(entry, class, variant, &placeholders);
                         decoded_buffers.push(DecodedBufferSnapshot {
                             identity: BufferIdentity::of_slice(ready.decoded.texels.as_slice()),
                             pinned,
@@ -1442,14 +1522,219 @@ impl ImageLoader {
         }
     }
 
+    /// Returns physical buffer identities of active `Ready` variants that [`ImageLoader::evict`]
+    /// can release together with their `ContentCache` attachments.
+    pub(crate) fn evictable_attached_buffer_ids(
+        &self,
+    ) -> FxHashSet<crate::budget::BufferIdentity> {
+        use crate::budget::BufferIdentity;
+
+        let placeholders = self.placeholder_handles();
+        let mut pinned_ids = FxHashSet::default();
+        let mut evictable_active_ids = FxHashSet::default();
+        for entry in self.entries.values() {
+            for (&class, variant) in &entry.variants {
+                let VariantState::Ready(ready) = &variant.state else {
+                    continue;
+                };
+                let pinned = Self::is_variant_pinned(entry, class, variant, &placeholders);
+                let target = if pinned {
+                    &mut pinned_ids
+                } else if !entry.nodes.is_empty() && entry.active == Some(class) {
+                    &mut evictable_active_ids
+                } else {
+                    continue;
+                };
+                let base = BufferIdentity::of_slice(ready.decoded.texels.as_slice());
+                if base.len > 0 {
+                    target.insert(base);
+                }
+                for mip in &ready.mips {
+                    let id = BufferIdentity::of_slice(mip.texels.as_slice());
+                    if id.len > 0 {
+                        target.insert(id);
+                    }
+                }
+            }
+        }
+        evictable_active_ids.retain(|id| !pinned_ids.contains(id));
+        evictable_active_ids
+    }
+
+    /// Returns handles currently pinned as swap placeholders on nodes whose current source does
+    /// not own that handle as its active variant.
+    fn placeholder_handles(&self) -> FxHashSet<u64> {
+        let mut held = FxHashSet::default();
+        for (&node, &handle) in &self.attached_handles {
+            let owned_as_active = self
+                .by_node
+                .get(&node)
+                .and_then(|key| self.entries.get(key))
+                .and_then(|entry| entry.active.and_then(|class| entry.variants.get(&class)))
+                .is_some_and(|variant| variant.handle == handle);
+            if !owned_as_active {
+                held.insert(handle);
+            }
+        }
+        held
+    }
+
+    /// Whether `variant` of `entry` is pinned against budget eviction.
+    fn is_variant_pinned(
+        entry: &Entry,
+        class: Class,
+        variant: &Variant,
+        placeholders: &FxHashSet<u64>,
+    ) -> bool {
+        (!entry.nodes.is_empty()
+            && entry.active == Some(class)
+            && matches!(entry.visibility, EntryVisibility::Visible))
+            || placeholders.contains(&variant.handle)
+    }
+
+    /// Drops `class` (the active `Ready` variant) from `key`, detaching any `entry.nodes`
+    /// attached to its handle (or transitioning to `Uploaded` / re-attaching a surviving
+    /// fallback variant when a GPU tile is already resident) and retiring any dropped handle.
+    fn evict_active_variant(
+        &mut self,
+        key: &SourceKey,
+        class: Class,
+        content: &mut ContentCache,
+    ) -> u64 {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return 0;
+        };
+        if entry.active != Some(class) {
+            return 0;
+        }
+        let Some(variant) = entry.variants.get_mut(&class) else {
+            return 0;
+        };
+        let freed = variant.held_bytes();
+        if freed == 0 {
+            return 0;
+        }
+        let evicted_handle = variant.handle;
+        let nodes: Vec<NodeKey> = entry.nodes.iter().copied().collect();
+        let intrinsic = entry.intrinsic;
+
+        // If this small variant already has a resident GPU tile, drop only its host CPU copy
+        // while keeping the tile attached so scrolling back is instant.
+        if variant.uploaded && content.image_tile_resident(evicted_handle) {
+            let VariantState::Ready(ready) = &variant.state else {
+                return 0;
+            };
+            let size = ready.decoded.size;
+            variant.state = VariantState::Uploaded { size };
+            for node in nodes {
+                if self.attached_handles.get(&node) == Some(&evicted_handle) {
+                    content.set_image_uploaded(
+                        ReplacedId::new(node),
+                        evicted_handle,
+                        intrinsic.unwrap_or(size),
+                    );
+                }
+            }
+            self.revision += 1;
+            return freed;
+        }
+
+        let _ = entry.variants.remove(&class);
+
+        let fallback = entry
+            .best_attachable(self.limits.max_dimension)
+            .and_then(|fb_class| {
+                let fb = entry.variants.get(&fb_class)?;
+                match &fb.state {
+                    VariantState::Uploaded { size } => Some((fb_class, fb.handle, *size, None)),
+                    VariantState::Ready(ready) => Some((
+                        fb_class,
+                        fb.handle,
+                        ready.decoded.size,
+                        Some((
+                            Arc::clone(&ready.decoded.texels),
+                            ready
+                                .mips
+                                .iter()
+                                .map(|level| zgui_paint::MipLevel {
+                                    size: level.size,
+                                    texels: Arc::clone(&level.texels),
+                                })
+                                .collect::<Vec<_>>(),
+                        )),
+                    )),
+                    VariantState::Pending | VariantState::Failed => None,
+                }
+            });
+
+        match &fallback {
+            Some((fb_class, _, _, _)) => {
+                entry.active = Some(*fb_class);
+                entry.attach_owed = false;
+            }
+            None => {
+                entry.active = None;
+                entry.attach_owed = true;
+            }
+        }
+        if let EntryVisibility::Transparent { since, .. } = entry.visibility {
+            entry.visibility = EntryVisibility::Transparent {
+                since,
+                evicted: true,
+            };
+            if entry.demanded.take().is_some() {
+                self.demanded_entries -= 1;
+            }
+        }
+
+        for node in nodes {
+            if self.attached_handles.get(&node) != Some(&evicted_handle) {
+                continue;
+            }
+            let id = ReplacedId::new(node);
+            match &fallback {
+                Some((_, fb_handle, size, None)) => {
+                    content.set_image_uploaded(id, *fb_handle, intrinsic.unwrap_or(*size));
+                    self.attached_handles.insert(node, *fb_handle);
+                }
+                Some((_, fb_handle, size, Some((texels, mips)))) => {
+                    if content
+                        .set_image_shared_mipped(
+                            id,
+                            *fb_handle,
+                            *size,
+                            intrinsic.unwrap_or(*size),
+                            Arc::clone(texels),
+                            mips.clone(),
+                        )
+                        .is_err()
+                    {
+                        debug_assert!(false, "a decode checked its own byte count");
+                    }
+                    self.attached_handles.insert(node, *fb_handle);
+                }
+                None => {
+                    self.detach_node_image(node, content);
+                }
+            }
+        }
+        self.retire_handle(evicted_handle, content);
+        self.revision += 1;
+        freed
+    }
+
     /// Drops decoded texels until `want` bytes have been freed.
     ///
-    /// Unattached variants of shown sources go first — nothing draws them right now — and then
-    /// sources nothing shows, whole, coldest first by when their last node left. The attached
-    /// variant of a shown source is never touched: trimming a picture that is on the screen is
-    /// [`forget`](ImageLoader::forget)'s business, not a budget's. A dropped source's tiles are
-    /// returned with it, unless a replayed range still holds one.
+    /// Eviction order:
+    /// 1. Unattached non-active variants of live sources.
+    /// 2. Orphaned sources nothing shows, coldest first by when their last node left.
+    /// 3. Unuploaded active variants of non-visible live sources (`Offscreen` first, then
+    ///    in-viewport `opacity: 0`), coldest first, detaching their `ContentCache` copies so
+    ///    the backing CPU buffers are actually freed.
+    ///
+    /// Active variants of visible sources and tiles held as swap placeholders are never evicted.
     pub(crate) fn evict(&mut self, want: u64, content: &mut ContentCache) -> u64 {
+        let placeholders = self.placeholder_handles();
         let mut freed = 0;
         let mut evicted_handles = Vec::new();
         for entry in self.entries.values_mut() {
@@ -1461,7 +1746,8 @@ impl ImageLoader {
             }
             let active = entry.active;
             entry.variants.retain(|class, variant| {
-                if freed >= want || Some(*class) == active {
+                if freed >= want || Some(*class) == active || placeholders.contains(&variant.handle)
+                {
                     return true;
                 }
                 let held = variant.held_bytes();
@@ -1479,7 +1765,15 @@ impl ImageLoader {
             let mut orphans: Vec<(SourceKey, u64)> = self
                 .entries
                 .iter()
-                .filter(|(_, entry)| entry.nodes.is_empty() && entry.held_bytes() > 0)
+                .filter(|(_, entry)| {
+                    entry.nodes.is_empty()
+                        && entry
+                            .variants
+                            .values()
+                            .any(|variant| {
+                                variant.held_bytes() > 0 && !placeholders.contains(&variant.handle)
+                            })
+                })
                 .map(|(key, entry)| (key.clone(), entry.orphaned_at))
                 .collect();
             orphans.sort_unstable_by_key(|(_, orphaned_at)| *orphaned_at);
@@ -1487,7 +1781,28 @@ impl ImageLoader {
                 if freed >= want {
                     break;
                 }
-                if let Some(entry) = self.entries.remove(&key) {
+                let has_placeholder = self.entries.get(&key).is_some_and(|entry| {
+                    entry
+                        .variants
+                        .values()
+                        .any(|variant| placeholders.contains(&variant.handle))
+                });
+                if has_placeholder {
+                    if let Some(entry) = self.entries.get_mut(&key) {
+                        entry.variants.retain(|_, variant| {
+                            if freed >= want || placeholders.contains(&variant.handle) {
+                                return true;
+                            }
+                            let held = variant.held_bytes();
+                            if held == 0 {
+                                return true;
+                            }
+                            freed += held;
+                            evicted_handles.push(variant.handle);
+                            false
+                        });
+                    }
+                } else if let Some(entry) = self.entries.remove(&key) {
                     freed += entry.held_bytes();
                     for variant in entry.variants.values() {
                         evicted_handles.push(variant.handle);
@@ -1498,7 +1813,93 @@ impl ImageLoader {
         for handle in evicted_handles {
             self.retire_handle(handle, content);
         }
+        if freed < want {
+            let mut hidden_active: Vec<(u8, u64, SourceKey, Class)> = self
+                .entries
+                .iter()
+                .filter_map(|(key, entry)| {
+                    if entry.nodes.is_empty() {
+                        return None;
+                    }
+                    let (rank, since) = match entry.visibility {
+                        EntryVisibility::Visible => return None,
+                        EntryVisibility::Offscreen { since } => (0u8, since),
+                        EntryVisibility::Transparent { since, .. } => (1u8, since),
+                    };
+                    let active = entry.active?;
+                    let variant = entry.variants.get(&active)?;
+                    if variant.held_bytes() == 0 || placeholders.contains(&variant.handle) {
+                        return None;
+                    }
+                    Some((rank, since, key.clone(), active))
+                })
+                .collect();
+            hidden_active.sort_unstable_by_key(|(rank, since, _, _)| (*rank, *since));
+            for (_, _, key, class) in hidden_active {
+                if freed >= want {
+                    break;
+                }
+                freed += self.evict_active_variant(&key, class, content);
+            }
+        }
         self.recount();
+        freed
+    }
+
+    /// Releases unuploaded large (`> RETAIN_SMALL_BYTES`) decoded CPU buffers for live sources
+    /// that are currently off-screen, once the window has gone idle.
+    ///
+    /// Visible sources, in-viewport `opacity: 0` fade-in candidates, swap placeholders, small
+    /// `<= RETAIN_SMALL_BYTES` pictures, and already-uploaded GPU tiles are left intact.
+    pub(crate) fn trim_idle_offscreen(&mut self, content: &mut ContentCache) -> u64 {
+        let placeholders = self.placeholder_handles();
+        let mut freed = 0u64;
+        let mut evicted_handles = Vec::new();
+        let mut active_victims: Vec<(SourceKey, Class)> = Vec::new();
+
+        for (key, entry) in &mut self.entries {
+            if entry.nodes.is_empty()
+                || !matches!(entry.visibility, EntryVisibility::Offscreen { .. })
+            {
+                continue;
+            }
+            let active = entry.active;
+            entry.variants.retain(|&class, variant| {
+                if Some(class) == active {
+                    return true;
+                }
+                let held = variant.held_bytes();
+                if held <= RETAIN_SMALL_BYTES
+                    || variant.uploaded
+                    || content.image_tile_resident(variant.handle)
+                    || placeholders.contains(&variant.handle)
+                {
+                    return true;
+                }
+                freed += held;
+                evicted_handles.push(variant.handle);
+                false
+            });
+            if let Some(active_class) = active
+                && let Some(variant) = entry.variants.get(&active_class)
+                && variant.held_bytes() > RETAIN_SMALL_BYTES
+                && !variant.uploaded
+                && !content.image_tile_resident(variant.handle)
+                && !placeholders.contains(&variant.handle)
+            {
+                active_victims.push((key.clone(), active_class));
+            }
+        }
+
+        for handle in evicted_handles {
+            self.retire_handle(handle, content);
+        }
+        for (key, class) in active_victims {
+            freed += self.evict_active_variant(&key, class, content);
+        }
+        if freed > 0 {
+            self.recount();
+        }
         freed
     }
 
@@ -1538,6 +1939,7 @@ impl ImageLoader {
     /// because the walk is over a handful of sources and the increments were the part that could
     /// silently drift.
     fn recount(&mut self) {
+        let placeholders = self.placeholder_handles();
         let mut held = 0;
         let mut evictable = 0;
         let mut demanded = 0;
@@ -1548,8 +1950,7 @@ impl ImageLoader {
             for (class, variant) in &entry.variants {
                 let bytes = variant.held_bytes();
                 held += bytes;
-                let pinned = !entry.nodes.is_empty() && entry.active == Some(*class);
-                if !pinned {
+                if !Self::is_variant_pinned(entry, *class, variant, &placeholders) {
                     evictable += bytes;
                 }
             }
@@ -1623,6 +2024,7 @@ impl ImageLoader {
             variants,
             active: Some(class),
             demanded: Some(class),
+            visibility: EntryVisibility::Visible,
             nodes: nodes.iter().copied().collect(),
             attach_owed: false,
             orphaned_at: if nodes.is_empty() { self.clock } else { 0 },
@@ -1653,7 +2055,12 @@ impl ImageLoader {
 /// keeps both variants and decodes nothing. A target that already failed stays failed; without
 /// the memo a broken source would decode once per frame for ever.
 fn wanted_kick(entry: &Entry, max_dimension: u32) -> Option<Class> {
-    if matches!(entry.probe, Probe::Failed) {
+    if matches!(entry.probe, Probe::Failed)
+        || matches!(
+            entry.visibility,
+            EntryVisibility::Offscreen { .. } | EntryVisibility::Transparent { evicted: true, .. }
+        )
+    {
         return None;
     }
     let target = entry.target_class(max_dimension)?;
@@ -2547,5 +2954,188 @@ mod tests {
                 pinned: false,
             }]
         );
+    }
+
+    #[test]
+    fn evict_drops_offscreen_and_transparent_active_variants_coldest_first_and_protects_placeholders()
+    {
+        let node = |idx: u32| {
+            zgui_dom::NodeKey::new(
+                idx,
+                zgui_arena::Generation::FIRST,
+                zgui_arena::DomainId::FIRST,
+            )
+        };
+        let n_vis = node(1);
+        let n_off_old = node(2);
+        let n_off_new = node(3);
+        let n_trans = node(4);
+        let n_swap = node(5);
+        let n_off_shared = node(6);
+
+        let mut loader = ImageLoader::new(IntrinsicTable::new(), 4096);
+        let mut content = ContentCache::new(zgui_atlas::AtlasLimits::default());
+
+        let mk_decoded = |side: u32, byte: u8| zgui_image::Decoded {
+            size: Size::new(side, side),
+            texels: Arc::new(vec![byte; (side * side * 4) as usize]),
+        };
+        // 160x160 RGBA8 == 102,400 B (> RETAIN_SMALL_BYTES).
+        let tex_vis = mk_decoded(160, 1);
+        let tex_off_old = mk_decoded(160, 2);
+        let tex_off_new = mk_decoded(160, 3);
+        let tex_trans = mk_decoded(160, 4);
+        let tex_placeholder = mk_decoded(160, 5);
+        let single_bytes = 160 * 160 * 4u64;
+
+        let off_old_arc = Arc::clone(&tex_off_old.texels);
+        let placeholder_arc = Arc::clone(&tex_placeholder.texels);
+
+        loader.insert_ready_for_tests("vis.png", &[n_vis], tex_vis.clone());
+        loader.insert_ready_for_tests("off_old.png", &[n_off_old], tex_off_old.clone());
+        loader.insert_ready_for_tests("off_new.png", &[n_off_new], tex_off_new.clone());
+        loader.insert_ready_for_tests("trans.png", &[n_trans], tex_trans.clone());
+        loader.insert_ready_for_tests("holder.png", &[n_off_shared], tex_placeholder.clone());
+
+        // Attach all five to ContentCache as normal active attachments.
+        for (n, dec) in [
+            (n_vis, &tex_vis),
+            (n_off_old, &tex_off_old),
+            (n_off_new, &tex_off_new),
+            (n_trans, &tex_trans),
+            (n_off_shared, &tex_placeholder),
+        ] {
+            let h = loader.attached_handle_for_tests(n).unwrap();
+            content
+                .set_image_shared_mipped(
+                    ReplacedId::new(n),
+                    h,
+                    dec.size,
+                    dec.size,
+                    Arc::clone(&dec.texels),
+                    Vec::new(),
+                )
+                .unwrap();
+        }
+        // Visible node `n_swap` is swapping to a new unready source while retaining `holder.png`'s
+        // handle as its swap placeholder.
+        let holder_handle = loader.attached_handle_for_tests(n_off_shared).unwrap();
+        loader
+            .by_node
+            .insert(n_swap, SourceKey::of("next_swap.png"));
+        loader.entries.insert(
+            SourceKey::of("next_swap.png"),
+            Entry {
+                nodes: [n_swap].into_iter().collect(),
+                ..Entry::probing()
+            },
+        );
+        loader.attached_handles.insert(n_swap, holder_handle);
+        content
+            .set_image_shared_mipped(
+                ReplacedId::new(n_swap),
+                holder_handle,
+                tex_placeholder.size,
+                tex_placeholder.size,
+                Arc::clone(&tex_placeholder.texels),
+                Vec::new(),
+            )
+            .unwrap();
+
+        // Mark visibility tiers: off_old (oldest), off_new (newer), trans (opacity 0), holder (offscreen).
+        loader
+            .entries
+            .get_mut(&SourceKey::of("off_old.png"))
+            .unwrap()
+            .visibility = EntryVisibility::Offscreen { since: 10 };
+        loader
+            .entries
+            .get_mut(&SourceKey::of("off_new.png"))
+            .unwrap()
+            .visibility = EntryVisibility::Offscreen { since: 20 };
+        loader
+            .entries
+            .get_mut(&SourceKey::of("trans.png"))
+            .unwrap()
+            .visibility = EntryVisibility::Transparent {
+            since: 5,
+            evicted: false,
+        };
+        loader
+            .entries
+            .get_mut(&SourceKey::of("holder.png"))
+            .unwrap()
+            .visibility = EntryVisibility::Offscreen { since: 1 };
+        loader.recount();
+
+        // Drop local test clones except the two Arc probes so strong_count reflects only loader + content.
+        drop(tex_vis);
+        drop(tex_off_old);
+        drop(tex_off_new);
+        drop(tex_trans);
+        drop(tex_placeholder);
+
+        assert_eq!(
+            loader.evictable_bytes(),
+            single_bytes * 3,
+            "off_old, off_new, and trans are evictable; vis and placeholder-pinned holder stay pinned"
+        );
+        assert_eq!(
+            Arc::strong_count(&off_old_arc),
+            3,
+            "test probe + ImageLoader + ContentCache"
+        );
+
+        // Evicting 1 byte must take `off_old` (coldest Offscreen, ahead of older Transparent `trans`).
+        let freed = loader.evict(1, &mut content);
+        assert_eq!(freed, single_bytes);
+        assert!(!loader.holds_texels_for_tests("off_old.png"));
+        assert_eq!(
+            Arc::strong_count(&off_old_arc),
+            1,
+            "evicting off_old must detach ContentCache so CPU backing allocation is actually freed"
+        );
+        assert!(loader.holds_texels_for_tests("off_new.png"));
+        assert!(loader.holds_texels_for_tests("trans.png"));
+        assert!(loader.holds_texels_for_tests("holder.png"));
+
+        // Idle off-screen trim drops remaining large off-screen `off_new` while sparing `trans`,
+        // `vis`, and placeholder-pinned `holder`.
+        let idle_freed = loader.trim_idle_offscreen(&mut content);
+        assert_eq!(idle_freed, single_bytes);
+        assert!(!loader.holds_texels_for_tests("off_new.png"));
+        assert!(
+            loader.holds_texels_for_tests("trans.png"),
+            "idle off-screen trim spares in-viewport opacity:0 fade-in candidates"
+        );
+        assert!(loader.holds_texels_for_tests("vis.png"));
+        assert!(loader.holds_texels_for_tests("holder.png"));
+
+        // Aggressive eviction takes `trans` (setting `evicted: true`) and leaves `vis` and `holder` intact.
+        let rest_freed = loader.evict(u64::MAX, &mut content);
+        assert_eq!(rest_freed, single_bytes);
+        assert!(!loader.holds_texels_for_tests("trans.png"));
+        assert_eq!(
+            loader
+                .entries
+                .get(&SourceKey::of("trans.png"))
+                .unwrap()
+                .visibility,
+            EntryVisibility::Transparent {
+                since: 5,
+                evicted: true,
+            }
+        );
+        assert_eq!(
+            wanted_kick(loader.entries.get(&SourceKey::of("trans.png")).unwrap(), 4096),
+            None,
+            "evicted transparent entry must not thrash by re-kicking while still hidden"
+        );
+        assert!(loader.holds_texels_for_tests("vis.png"));
+        assert!(
+            loader.holds_texels_for_tests("holder.png"),
+            "swap placeholder held by n_swap must never be evicted"
+        );
+        assert!(Arc::strong_count(&placeholder_arc) >= 3);
     }
 }

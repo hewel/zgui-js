@@ -17,15 +17,17 @@ use crate::images::ImageLoader;
 ///
 /// # What is pinned and what is not
 ///
-/// What is pinned is the *attached variant* of every source a live element shows: evicting it
-/// would blank a picture that is on the screen until a re-decode lands, which is a flicker no
-/// budget is entitled to cause. Everything else — variants nothing is attached to, and the whole
-/// history a scrolled gallery leaves behind — is evictable.
+/// What is pinned is the *attached variant* of every visible source and any tile held as a swap
+/// placeholder: evicting it would blank a picture that is on the screen until a re-decode lands,
+/// which is a flicker no budget is entitled to cause. Everything else — unattached variants,
+/// orphaned history, and unuploaded CPU copies of off-screen or `opacity: 0` sources — is
+/// evictable.
 ///
-/// At steady state the pinned figure trends toward zero of its own accord: once a large
-/// picture's upload has flushed, its tile stands in for its texels and the loader gives the host
-/// copy back. What this budget bounds is the transient — decodes on their way to the screen —
-/// plus retained small pictures and the orphaned history.
+/// Off-screen sources defer pixel decoding until they intersect the viewport and clip chain. For
+/// visible large pictures, once upload has flushed its tile stands in for its texels and the
+/// loader gives the host copy back. What this budget bounds is the transient — decodes on their
+/// way to the screen — plus retained small pictures, in-viewport `opacity: 0` pre-decodes, and
+/// off-screen or orphaned history.
 ///
 /// [`forget`](Budgeted::forget) is stronger, as everywhere: it drops the shown ones too, and the
 /// loader re-decodes them from their sources on the next settle. The old caveat — that a
