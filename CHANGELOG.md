@@ -7,6 +7,16 @@ packages version in lockstep using [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-06
+
+> Note: `0.2.0` was skipped prior to npm publication (`v0.2.1` includes all changes since `0.1.8`).
+
+### Fixed
+
+- Bulk-copy newly allocated `Uint8Array` backing stores in `js-runtime` (`alloc_bytes`) instead of writing byte-by-byte, and honor `RuntimeLimits::standard()` debug entry budgets in `web_globals` multi-megabyte `TextDecoder` tests.
+- Disconnect `LiveWorkerHandle` outbound channel before closing inbound admission so callers observing `E_WORKER_CLOSED` immediately see terminal startup/exit errors via `try_recv()`.
+- Stabilize parallel `host-services` command `ETXTBSY` and malformed `frame_stream_socket` early-close `BrokenPipe` races on Linux CI runners.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added
@@ -289,7 +299,8 @@ All 6 public packages publish in lockstep at `0.1.0`:
   Rust/vendor verification, `ldd`/glibc audit, isolated clean-runner installation verification,
   idempotent fail-closed SRI publishing, and npm Trusted Publishing (OIDC `--provenance`).
 
-[Unreleased]: https://github.com/hewel/zgui-js/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/hewel/zgui-js/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/hewel/zgui-js/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/hewel/zgui-js/compare/v0.1.8...v0.2.0
 [0.1.8]: https://github.com/hewel/zgui-js/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/hewel/zgui-js/compare/v0.1.6...v0.1.7

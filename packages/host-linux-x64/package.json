@@ -1,6 +1,6 @@
 {
   "name": "@hewel/zgui-host-linux-x64",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Prebuilt zgui-host and zgui-static-render binaries for Linux x64 (glibc >= 2.39)",
   "license": "Apache-2.0",
   "type": "module",
