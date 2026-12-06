@@ -49,6 +49,18 @@ pub use crate::fragment::diff::scratch::DiffScratch;
 use crate::fragment::diff::damage::{absorb, overlaps, pairwise_disjoint};
 use crate::fragment::diff::geometry::{Geometry, compare, repositioned_within};
 
+thread_local! {
+    static NEXT_INDEXED_PROBES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Resets and returns how many sibling hit-order probes ran on this thread since the last call.
+///
+/// Always returns zero when `zgui_profile::COUNTERS_ENABLED` is false.
+#[doc(hidden)]
+pub fn take_next_indexed_probes() -> u64 {
+    NEXT_INDEXED_PROBES.with(|count| count.replace(0))
+}
+
 /// What a fragment's geometry did between two frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
@@ -215,11 +227,14 @@ pub fn rebuild_in(
     moves.repaint_only_served = repaint_only_served;
     // Every rigid move the walk made wrote its entries and left the hierarchy above them for here,
     // so that a scroll repairs it once instead of once per entry. Nothing may query the index
-    // between the walk and this line.
-    if pass.passes == split::Passes::Together {
-        pass.hit.settle();
-    } else {
-        split::timed(split::Part::Settle, || pass.hit.settle());
+    // between the walk and this line. Skip when a bulk rebuild is already latched, because
+    // `HitIndex::rebuild` clears any unsettled carries and rebuilds the hierarchy from scratch.
+    if !pass.rebuilding_hit() {
+        if pass.passes == split::Passes::Together {
+            pass.hit.settle();
+        } else {
+            split::timed(split::Part::Settle, || pass.hit.settle());
+        }
     }
     // Retired after the walk rather than during it, because the walk reads a node's marks twice —
     // once to decide whether its subtree settled, and again to decide what a fragment that did not
@@ -236,12 +251,15 @@ pub fn rebuild_in(
     pass.dirty.retire(root_source, ENTERS | Dirty::REBREAK);
     pass.store.forget_recolours();
     let restacked = pass.restacked || pass.renumber;
+    let rebuilding = restacked || hit.should_rebuild();
     // Every fragment that ceased to exist since the last pass, including the ones belonging to
     // boxes this walk never reached because they are no longer in the tree. Their entries would
     // otherwise answer hits for ever, at the place the deleted content used to be, in front of
     // whatever now occupies it.
     for frag in store.drain_retired() {
-        hit.remove(frag);
+        if !rebuilding {
+            hit.remove(frag);
+        }
     }
     // And every coordinate system named after a box that is no longer there. Given back after the
     // walk rather than during it, because a box the walk did visit has just re-established its own
@@ -690,6 +708,15 @@ struct Resolved {
 }
 
 impl<D: FrameDirty> Pass<'_, '_, D> {
+    /// Whether this pass is already guaranteed to end in a full `HitIndex::rebuild`.
+    ///
+    /// Once latched, incremental hit-index writes and hit-order gap lookups are dead weight
+    /// because `HitIndex::rebuild` clears the index and recomputes all entries, orders, and
+    /// `subtree_order` ranges from the store.
+    fn rebuilding_hit(&self) -> bool {
+        self.restacked || self.renumber || self.hit.should_rebuild()
+    }
+
     /// Damages a rectangle for a reason other than a subtree moving rigidly.
     ///
     /// Every absorb in this walk goes through either this or the pair in
@@ -909,6 +936,7 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
         // index carries for them are then numbered for an order that no longer holds.
         if own.contains(Dirty::RESTACK) {
             self.restacked = true;
+            self.hit.request_rebuild();
         }
         let (fragments, moved, born_bars) =
             self.write_fragments(key, &placed, parent, &owed, between);
@@ -940,23 +968,25 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
         let mut non_bar_max: HitOrder = 0;
         let mut first_bar_order: Option<HitOrder> = None;
         let mut kept_bar_max: HitOrder = 0;
-        for index in fragments.clone() {
-            let frag = self.scratch.written[index];
-            let is_bar = defer_bars
-                && self
-                    .store
-                    .fragment(frag)
-                    .is_some_and(|f| matches!(f.kind, FragmentKind::Scrollbar { .. }));
-            if is_bar && born_bars.contains(&frag) {
-                continue;
-            }
-            if let Some(held) = self.hit.order_of(frag) {
-                order = (order.0.min(held), order.1.max(held));
-                if is_bar {
-                    first_bar_order = Some(first_bar_order.map_or(held, |cur| cur.min(held)));
-                    kept_bar_max = kept_bar_max.max(held);
-                } else {
-                    non_bar_max = non_bar_max.max(held);
+        if !self.rebuilding_hit() {
+            for index in fragments.clone() {
+                let frag = self.scratch.written[index];
+                let is_bar = defer_bars
+                    && self
+                        .store
+                        .fragment(frag)
+                        .is_some_and(|f| matches!(f.kind, FragmentKind::Scrollbar { .. }));
+                if is_bar && born_bars.contains(&frag) {
+                    continue;
+                }
+                if let Some(held) = self.hit.order_of(frag) {
+                    order = (order.0.min(held), order.1.max(held));
+                    if is_bar {
+                        first_bar_order = Some(first_bar_order.map_or(held, |cur| cur.min(held)));
+                        kept_bar_max = kept_bar_max.max(held);
+                    } else {
+                        non_bar_max = non_bar_max.max(held);
+                    }
                 }
             }
         }
@@ -1016,12 +1046,26 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
             && (!moved || placed.descent.origin_stable)
             && rematrix::keeps_rectangles(placed.descent.matrix);
         // Deeper visits append their own regions past `children_end` and truncate them again, so
-        // the indices walked here stay this box's children throughout.
+        // the indices walked here stay this box's children throughout. Later siblings'
+        // `subtree_order` is never mutated by earlier siblings, so a forward-only cursor finds
+        // each sibling's next indexed neighbour in amortized O(1) probes per child.
+        let mut next_indexed = children_mark;
+        let mut next_indexed_order: Option<HitOrder> = None;
         for index in children_mark..children_end {
             let child = self.scratch.children[index];
             let clean = self.can_skip(child, owed.node);
-            let next = self.next_indexed_after(index + 1, children_end, children_upper);
-            let child_between = (cursor, next);
+            let child_between = if self.rebuilding_hit() {
+                (0, HitOrder::MAX)
+            } else {
+                let next = self.advance_next_indexed(
+                    &mut next_indexed,
+                    &mut next_indexed_order,
+                    index + 1,
+                    children_end,
+                    children_upper,
+                );
+                (cursor, next)
+            };
             let folded = match movement {
                 // Every shortcut below keeps the name of the coordinate system a child's pieces are
                 // drawn in. A box that gave its own system back or took one, or whose parent's
@@ -1106,7 +1150,7 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
 
         // Place newly-born scrollbar fragments strictly AFTER every child in this subtree and
         // any kept scrollbar fragments, matching `zgui-paint` drawing scrollbars in `leave()`.
-        if !born_bars.is_empty() {
+        if !born_bars.is_empty() && !self.rebuilding_hit() {
             let low = cursor.max(kept_bar_max);
             let high = between.1;
             let born = born_bars.len() as HitOrder;
@@ -1117,7 +1161,8 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
                     low + (high - low) / (born + 1) * index
                 } else {
                     self.renumber = true;
-                    low
+                    self.hit.request_rebuild();
+                    break;
                 };
                 if let Some(entry) =
                     crate::fragment::hit::entry_for(self.store, frag, key_in_gap, scale)
@@ -1162,7 +1207,7 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
             folded = folded.union(FragmentFlags::READS_BACKDROP_BELOW);
         }
         // Every piece belongs to this box, which holds the range for all of them.
-        if !fragments.is_empty() {
+        if !fragments.is_empty() && !self.rebuilding_hit() {
             self.store.set_subtree_order(key, order);
         }
         self.record_fold(fragments.clone(), subtree_ink, folded, disjoint, rigid);
@@ -1175,7 +1220,9 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
         // box's own space. The entries the first composition carried are settled first, because
         // the second one may write the same entries again.
         if content.is_some() && children_bound.contains(FragmentFlags::FIXED_UNDER_SCROLLED) {
-            self.hit.settle();
+            if !self.rebuilding_hit() {
+                self.hit.settle();
+            }
             let outer = self.refused.replace(key);
             let again = self.visit(key, from, parent, generator, between);
             self.refused = outer;
@@ -1329,23 +1376,47 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
         self.hit.note_space_moved();
     }
 
-    /// The first order key painted after the child at `from` among this box's children, or
-    /// `after` when no later sibling indexes anything.
+    /// Advances the per-parent sibling cursor monotonically to the first indexed sibling in
+    /// `from..end`, returning its first order key or `after` when no later sibling indexes
+    /// anything.
     ///
     /// Read off the siblings' folded ranges from the last pass. A sibling about to be composed
     /// again keeps a range that is still a sound upper bound: whatever it becomes is placed
     /// between the cursor and its own next sibling when its turn comes.
-    fn next_indexed_after(&self, from: usize, end: usize, after: HitOrder) -> HitOrder {
-        for index in from..end {
-            let sibling = self.scratch.children[index];
+    fn advance_next_indexed(
+        &self,
+        cursor: &mut usize,
+        cached_order: &mut Option<HitOrder>,
+        from: usize,
+        end: usize,
+        after: HitOrder,
+    ) -> HitOrder {
+        if *cursor >= from {
+            if *cursor >= end {
+                return after;
+            }
+            if let Some(order) = *cached_order {
+                return order;
+            }
+        } else {
+            *cursor = from;
+            *cached_order = None;
+        }
+        while *cursor < end {
+            if zgui_profile::COUNTERS_ENABLED {
+                NEXT_INDEXED_PROBES.with(|count| count.set(count.get() + 1));
+            }
+            let sibling = self.scratch.children[*cursor];
             if let Some(&frag) = self.store.fragments_of_box(sibling).first()
                 && self.store.fragment(frag).is_some()
             {
                 let first = self.store.subtree_order(sibling).0;
                 if first != HitOrder::MAX {
+                    *cached_order = Some(first);
                     return first;
                 }
             }
+            *cursor += 1;
         }
         after
     }
@@ -1579,19 +1650,24 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
 
         let defer_bars =
             self.store.scrollbar_mode(key) == crate::scroll_region::ScrollbarMode::Overlay;
+        let rebuilding = self.rebuilding_hit();
         // Where non-deferred pieces born below take their order keys: after the last kept
         // non-deferred piece and everything painted before this box, and before the first thing
         // its children index. Newly-born overlay scrollbar pieces are ordered AFTER the children.
-        let born_non_bars = (keep..count)
-            .filter(|&slot| {
-                !(defer_bars
-                    && matches!(
-                        self.scratch.kinds[kinds_mark + slot],
-                        FragmentKind::Scrollbar { .. }
-                    ))
-            })
-            .count() as HitOrder;
-        let gap = (born_non_bars > 0).then(|| {
+        let born_non_bars = if rebuilding {
+            0
+        } else {
+            (keep..count)
+                .filter(|&slot| {
+                    !(defer_bars
+                        && matches!(
+                            self.scratch.kinds[kinds_mark + slot],
+                            FragmentKind::Scrollbar { .. }
+                        ))
+                })
+                .count() as HitOrder
+        };
+        let gap = (!rebuilding && born_non_bars > 0).then(|| {
             let mut low = between.0;
             for slot in 0..keep {
                 let kind = self.scratch.kinds[kinds_mark + slot];
@@ -1623,12 +1699,23 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
                 Some(frag) => frag,
                 None => {
                     if defer_bars && matches!(kind, FragmentKind::Scrollbar { .. }) {
+                        // `Pass::update` reads `born_order.is_some()` for `born_empty` damage
+                        // suppression, so always set it for newly inserted fragments.
                         self.born_order = Some(0);
                         let frag = self.store.insert_fragment(key, |fragment| {
                             fragment.kind = kind;
                         });
-                        born_bars.push(frag);
+                        if !self.rebuilding_hit() {
+                            born_bars.push(frag);
+                        }
                         frag
+                    } else if self.rebuilding_hit() {
+                        // Keep `born_order` set to `Some(0)` so `Pass::update` preserves
+                        // `born_empty` damage suppression even while bypassing hit-order math.
+                        self.born_order = Some(0);
+                        self.store.insert_fragment(key, |fragment| {
+                            fragment.kind = kind;
+                        })
                     } else {
                         let (low, high) = gap.unwrap_or(between);
                         non_bar_born_index += 1;
@@ -1638,6 +1725,7 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
                             low + (high - low) / (born_non_bars + 1) * non_bar_born_index
                         } else {
                             self.renumber = true;
+                            self.hit.request_rebuild();
                             low
                         };
                         self.born_order = Some(key_in_gap);
@@ -2172,14 +2260,16 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
                         }
                     }
                 }
-                // Whether the piece's coordinate space is where it was: only then can an entry
-                // that compares equal be trusted to mean nothing moved under the pointer.
-                let stood = previous.as_ref().is_some_and(|previous| {
-                    previous.transform == next.transform
-                        && held.transform_hash == next.extra.transform_hash
-                        && held.clip_transform == next.extra.clip_transform
-                });
-                self.touch_hit(frag, change, stood);
+                if !self.rebuilding_hit() {
+                    // Whether the piece's coordinate space is where it was: only then can an entry
+                    // that compares equal be trusted to mean nothing moved under the pointer.
+                    let stood = previous.as_ref().is_some_and(|previous| {
+                        previous.transform == next.transform
+                            && held.transform_hash == next.extra.transform_hash
+                            && held.clip_transform == next.extra.clip_transform
+                    });
+                    self.touch_hit(frag, change, stood);
+                }
             }
         }
         // An opacity, filter or blend mode applied to the subtree changes every pixel the subtree
@@ -2303,6 +2393,9 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
     /// compares equal to the held one be left alone — see
     /// [`HitIndex::refresh`](crate::fragment::hit::HitIndex::refresh).
     fn touch_hit(&mut self, frag: FragKey, change: Change, stood: bool) {
+        if self.rebuilding_hit() {
+            return;
+        }
         let scale = self.tables.device.scale;
         let held = self.hit.order_of(frag).or(self.born_order).unwrap_or(0);
         if let Some(entry) = crate::fragment::hit::entry_for(self.store, frag, held, scale) {
@@ -2424,5 +2517,314 @@ mod edge_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn forward_cursor_matches_naive_probe_across_mixed_empty_and_reordered_siblings() {
+        use core::cell::Cell;
+        use zgui_arena::DocumentId;
+        use zgui_bits::DamageSet;
+        use zgui_css::StyleDraft;
+        use zgui_css::values::size::{PositionValue, ZIndexValue};
+        use zgui_scene::{ClipTable, Placements, SpatialTree};
+
+        use super::{
+            Anchors, Chase, DiffScratch, Everything, HitIndex, HitOrder, Pass, RigidMoves, Tables,
+            split, take_next_indexed_probes,
+        };
+        use crate::fragment::FragmentKind;
+        use crate::node::box_node::BoxNode;
+        use crate::node::kind::{BoxKind, FormattingContext};
+        use crate::scroll_region::ScrollOffsets;
+        use crate::style::DeviceStyle;
+        use crate::tree::store::LayoutStore;
+
+        let mut store = LayoutStore::new(DocumentId::FIRST);
+        let root = store.insert(BoxNode::new(
+            StyleDraft::initial().build(),
+            BoxKind::Element,
+            FormattingContext::Block,
+        ));
+        store.get_mut(root).expect("live").block_level = true;
+        store.set_root(root);
+
+        // Build 9 children covering mixed old indexed, newly born (no fragment), empty-hit
+        // subtrees (fragment present, subtree_order == (MAX, 0)), and z-index reordered siblings.
+        let mut kids = Vec::new();
+        for idx in 0..9usize {
+            let mut draft = StyleDraft::initial();
+            if idx == 0 {
+                // Reordered to paint last (positive stacking context).
+                draft.box_group().position = PositionValue::Relative;
+                draft.position_group().z_index = ZIndexValue::Integer(2);
+            } else if idx == 7 {
+                // Reordered to paint first (negative stacking context).
+                draft.box_group().position = PositionValue::Relative;
+                draft.position_group().z_index = ZIndexValue::Integer(-1);
+            }
+            let mut node = BoxNode::new(draft.build(), BoxKind::Element, FormattingContext::Block);
+            node.block_level = true;
+            node.parent = Some(root);
+            let child = store.insert(node);
+            store.get_mut(root).expect("live").children.push(child);
+            store.get_mut(root).expect("live").paint_children.push(child);
+            kids.push(child);
+        }
+
+        // Paint order is: [kids[7], kids[1], kids[2], kids[3], kids[4], kids[5], kids[6], kids[8], kids[0]].
+        // Assign mixed states in paint order:
+        // - kids[7]: old indexed (100..=110)
+        // - kids[1]: newly born (no fragment)
+        // - kids[2]: empty-hit subtree (fragment present, subtree_order = (MAX, 0))
+        // - kids[3]: old indexed (200..=250)
+        // - kids[4]: empty-hit subtree
+        // - kids[5]: newly born
+        // - kids[6]: old indexed (300..=300)
+        // - kids[8]: empty-hit subtree
+        // - kids[0]: newly born (trailing unindexed -> must return children_upper)
+        for &(child, range) in &[
+            (kids[7], Some((100, 110))),
+            (kids[2], Some((HitOrder::MAX, 0))),
+            (kids[3], Some((200, 250))),
+            (kids[4], Some((HitOrder::MAX, 0))),
+            (kids[6], Some((300, 300))),
+            (kids[8], Some((HitOrder::MAX, 0))),
+        ] {
+            store.insert_fragment(child, |frag| frag.kind = FragmentKind::Box);
+            if let Some(range) = range {
+                store.set_subtree_order(child, range);
+            }
+        }
+
+        let ordered = crate::fragment::stacking::children_in_paint_order(&store, root);
+        assert_ne!(
+            &*ordered,
+            store.node(root).children.as_slice(),
+            "test fixture must exercise paint-order reordering"
+        );
+
+        let mut clips = ClipTable::rooted();
+        let mut spatial = SpatialTree::with_viewport();
+        let scroll = ScrollOffsets::new();
+        let mut tables = Tables {
+            clips: &mut clips,
+            spatial: &mut spatial,
+            drawn: &Placements::EMPTY,
+            device: DeviceStyle::default(),
+            scroll: &scroll,
+            placements: &[],
+            transform_overrides: &[],
+        };
+        let mut hit = HitIndex::new();
+        let mut dirty = Everything;
+        let mut damage = DamageSet::new();
+        let mut scratch = DiffScratch::default();
+        // Pre-populate scratch with a prefix to validate non-zero `children_mark` offsets.
+        scratch.children.push(root);
+        scratch.children.push(root);
+        let children_mark = scratch.children.len();
+        scratch.children.extend_from_slice(&ordered);
+        let children_end = scratch.children.len();
+
+        let anchors = Anchors::of(&tables, tables.spatial.document());
+        let pass = Pass {
+            store: &mut store,
+            hit: &mut hit,
+            tables: &mut tables,
+            dirty: &mut dirty,
+            damage: &mut damage,
+            scratch: &mut scratch,
+            restacked: false,
+            renumber: false,
+            born_order: None,
+            anchors,
+            moves: RigidMoves::default(),
+            passes: split::current(),
+            refused: None,
+            chase: Chase::default(),
+            resolved: [Cell::new(None), Cell::new(None)],
+            proven: false,
+        };
+
+        let naive = |from: usize, end: usize, after: HitOrder| -> HitOrder {
+            for idx in from..end {
+                let sibling = pass.scratch.children[idx];
+                if let Some(&frag) = pass.store.fragments_of_box(sibling).first()
+                    && pass.store.fragment(frag).is_some()
+                {
+                    let first = pass.store.subtree_order(sibling).0;
+                    if first != HitOrder::MAX {
+                        return first;
+                    }
+                }
+            }
+            after
+        };
+
+        for &children_upper in &[999_999 as HitOrder, HitOrder::MAX] {
+            let _ = take_next_indexed_probes();
+            let mut next_indexed = children_mark;
+            let mut next_order = None;
+            let mut got = Vec::new();
+            let mut expected = Vec::new();
+            for index in children_mark..children_end {
+                got.push(pass.advance_next_indexed(
+                    &mut next_indexed,
+                    &mut next_order,
+                    index + 1,
+                    children_end,
+                    children_upper,
+                ));
+                expected.push(naive(index + 1, children_end, children_upper));
+            }
+            let probes = take_next_indexed_probes();
+            assert_eq!(got, expected, "cursor diverged for upper={children_upper}");
+            assert!(
+                probes <= (children_end - children_mark) as u64,
+                "cursor probed {probes} times for {} children",
+                children_end - children_mark
+            );
+        }
+    }
+
+    #[test]
+    fn born_empty_damage_suppression_holds_when_hit_rebuild_is_latched() {
+        use zgui_arena::DocumentId;
+        use zgui_bits::DamageSet;
+        use zgui_css::StyleDraft;
+        use zgui_css::values::length::{Length, LengthPercentage, NonNegative};
+        use zgui_css::values::size::SizeValue;
+        use zgui_scene::{ClipTable, Placements, SpatialTree};
+
+        use super::{Everything, HitIndex, Tables, rebuild};
+        use crate::NoContent;
+        use crate::node::box_node::BoxNode;
+        use crate::node::kind::{BoxKind, FormattingContext, PaintedContent};
+        use crate::scroll_region::ScrollOffsets;
+        use crate::style::DeviceStyle;
+        use crate::tree::LayoutTree;
+        use crate::tree::store::LayoutStore;
+
+        let build_store = |child_painted: PaintedContent| -> (LayoutStore, crate::BoxKey) {
+            let mut store = LayoutStore::new(DocumentId::FIRST);
+            let mut root_draft = StyleDraft::initial();
+            root_draft.position_group().width = SizeValue::LengthPercentage(NonNegative(
+                LengthPercentage::new_length(Length::new(400.0)),
+            ));
+            root_draft.position_group().height = SizeValue::LengthPercentage(NonNegative(
+                LengthPercentage::new_length(Length::new(300.0)),
+            ));
+            let mut root_node = BoxNode::new(
+                root_draft.build(),
+                BoxKind::Element,
+                FormattingContext::Block,
+            );
+            root_node.block_level = true;
+            let root = store.insert(root_node);
+            store.set_root(root);
+
+            for _ in 0..8 {
+                let mut draft = StyleDraft::initial();
+                draft.position_group().width = SizeValue::LengthPercentage(NonNegative(
+                    LengthPercentage::new_length(Length::new(100.0)),
+                ));
+                draft.position_group().height = SizeValue::LengthPercentage(NonNegative(
+                    LengthPercentage::new_length(Length::new(20.0)),
+                ));
+                let mut child = BoxNode::new(draft.build(), BoxKind::Element, FormattingContext::Block);
+                child.block_level = true;
+                child.parent = Some(root);
+                child.parent_fc = FormattingContext::Block;
+                let key = store.insert(child);
+                store.get_mut(key).expect("live").painted = child_painted;
+                store.get_mut(root).expect("live").children.push(key);
+                store.get_mut(root).expect("live").paint_children.push(key);
+            }
+            let mut content = NoContent;
+            let mut tree = LayoutTree::new(&mut store, &mut content, DeviceStyle::default());
+            assert!(tree.layout_viewport(400.0, 300.0));
+            (store, root)
+        };
+
+        // Cold mount of paintless boxes: `expect_births` latches `rebuilding_hit()`, yet
+        // `born_order` must stay `Some(0)` during `Pass::update` so `born_empty` suppresses damage.
+        let (mut empty_store, empty_root) = build_store(PaintedContent::Box);
+        let mut clips = ClipTable::rooted();
+        let mut spatial = SpatialTree::with_viewport();
+        let scroll = ScrollOffsets::new();
+        let mut hit = HitIndex::new();
+        let mut damage = DamageSet::new();
+        {
+            let mut tables = Tables {
+                clips: &mut clips,
+                spatial: &mut spatial,
+                drawn: &Placements::EMPTY,
+                device: DeviceStyle::default(),
+                scroll: &scroll,
+                placements: &[],
+                transform_overrides: &[],
+            };
+            rebuild(
+                &mut empty_store,
+                &mut hit,
+                &mut tables,
+                &mut Everything,
+                empty_root,
+                &mut damage,
+            );
+        }
+        let first_empty_child = empty_store.node(empty_root).children[0];
+        let first_empty_frag = empty_store.fragments_of_box(first_empty_child)[0];
+        assert!(
+            !empty_store
+                .fragment(first_empty_frag)
+                .expect("live fragment")
+                .ink
+                .is_empty(),
+            "non-vacuity: paintless child must have non-empty ink rect so damage suppression is real"
+        );
+        assert!(
+            damage.is_empty(),
+            "paintless newly born boxes must not emit damage when hit rebuild is latched: {:?}",
+            damage.bounds()
+        );
+
+        // Contrast: boxes that actually paint themselves still emit damage on the same cold path.
+        let (mut painted_store, painted_root) = build_store(PaintedContent::Vector);
+        let mut clips = ClipTable::rooted();
+        let mut spatial = SpatialTree::with_viewport();
+        let mut hit = HitIndex::new();
+        let mut damage = DamageSet::new();
+        {
+            let mut tables = Tables {
+                clips: &mut clips,
+                spatial: &mut spatial,
+                drawn: &Placements::EMPTY,
+                device: DeviceStyle::default(),
+                scroll: &scroll,
+                placements: &[],
+                transform_overrides: &[],
+            };
+            rebuild(
+                &mut painted_store,
+                &mut hit,
+                &mut tables,
+                &mut Everything,
+                painted_root,
+                &mut damage,
+            );
+        }
+        let first_painted_child = painted_store.node(painted_root).children[0];
+        let first_painted_frag = painted_store.fragments_of_box(first_painted_child)[0];
+        let frag = painted_store.fragment(first_painted_frag).expect("live");
+        assert!(
+            !damage.is_empty(),
+            "newly born painted boxes must still emit damage when hit rebuild is latched: kind={:?} flags={:?} ink={:?} clip={:?} bounds={:?}",
+            frag.kind,
+            frag.flags,
+            frag.ink,
+            frag.clip,
+            clips.bounds_placed(frag.clip, &|id| spatial.resolve(id)),
+        );
     }
 }

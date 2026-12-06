@@ -246,6 +246,9 @@ impl<'a, 'b, D: FrameDirty> Walk<'a, 'b, D> {
     /// same corner radii, the same painting order and the same answer about whether it takes
     /// pointer events at all.
     fn reindex(&mut self, frag: FragKey, clip: ClipId) {
+        if self.hit.should_rebuild() {
+            return;
+        }
         if self.hit.carry_by(frag, self.by, clip) {
             return;
         }

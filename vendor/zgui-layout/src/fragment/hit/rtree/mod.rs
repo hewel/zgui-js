@@ -140,7 +140,10 @@ impl RTree {
             let envelope = self.nodes[root]
                 .envelope
                 .union(self.nodes[sibling].envelope);
-            let grown = self.push(Node::internal(vec![root, sibling], envelope));
+            let grown = self.push(Node::internal(
+                smallvec::smallvec![root, sibling],
+                envelope,
+            ));
             self.nodes[root].parent = Some(grown);
             self.nodes[sibling].parent = Some(grown);
             self.root = Some(grown);

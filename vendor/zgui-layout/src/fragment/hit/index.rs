@@ -328,9 +328,19 @@ impl HitIndex {
     /// rebuild. Told so before the first write, the index places none of them one at a time: each
     /// placement before the limit is crossed is work the rebuild does again.
     pub fn expect_births(&mut self, births: usize) {
-        if !self.entries.is_empty() && births > self.entries.len() / CHURN_FRACTION {
+        if (self.entries.is_empty() && births > 0)
+            || (!self.entries.is_empty() && births > self.entries.len() / CHURN_FRACTION)
+        {
             self.owed_rebuild = true;
         }
+    }
+
+    /// Latches a bulk rebuild for the end of the current fragment pass.
+    ///
+    /// Used when painting order itself changes (restack or order-gap exhaustion) so incremental
+    /// writers — including rigid-move carries — skip dead-weight index updates.
+    pub(crate) fn request_rebuild(&mut self) {
+        self.owed_rebuild = true;
     }
 
     /// Whether the index has been touched enough that rebuilding it is the cheaper option.
@@ -818,6 +828,57 @@ mod tests {
             index.hit(corner, &clips, &spatial).as_slice(),
             &[frag(1)],
             "the same corner of a square entry is on it"
+        );
+    }
+
+    #[test]
+    fn expect_births_on_empty_index_latches_only_for_nonzero_births() {
+        let mut index = HitIndex::new();
+        assert!(!index.should_rebuild());
+
+        index.expect_births(0);
+        assert!(
+            !index.should_rebuild(),
+            "an empty frame with zero births must not force a rebuild"
+        );
+
+        index.expect_births(1);
+        assert!(
+            index.should_rebuild(),
+            "cold mount with nonzero births must latch a rebuild before the first write"
+        );
+
+        index.expect_births(0);
+        assert!(
+            index.should_rebuild(),
+            "once latched, rebuild stays owed until rebuild runs"
+        );
+    }
+
+    #[test]
+    fn expect_births_on_populated_index_respects_churn_fraction() {
+        let mut index = HitIndex::new();
+        for id in 1..=20 {
+            index.update(frag(id), HitEntry::new(frag(id), square(10.0)));
+        }
+        // Reset churn/latch as a prior bulk rebuild would.
+        index.churn = 0;
+        index.owed_rebuild = false;
+        let threshold = index.len() / super::CHURN_FRACTION;
+        assert_eq!(threshold, 5);
+
+        index.expect_births(0);
+        assert!(!index.should_rebuild());
+        index.expect_births(threshold);
+        assert!(
+            !index.should_rebuild(),
+            "births at or below len / CHURN_FRACTION stay incremental"
+        );
+
+        index.expect_births(threshold + 1);
+        assert!(
+            index.should_rebuild(),
+            "births above len / CHURN_FRACTION latch a bulk rebuild"
         );
     }
 }

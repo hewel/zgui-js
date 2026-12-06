@@ -2,6 +2,7 @@
 
 use zgui_geom::{Device, DevicePx, Rect};
 
+use crate::fragment::hit::rtree::node::Kind;
 use crate::fragment::hit::rtree::{RTree, envelope_of};
 
 /// Recomputes envelopes from one node up to the root, dropping children that emptied.
@@ -18,10 +19,9 @@ pub(crate) fn refresh(tree: &mut RTree, from: usize) {
     let mut at = Some(from);
     while let Some(index) = at {
         let held = tree.nodes[index].envelope;
-        let envelope = if tree.nodes[index].children.is_none() {
-            envelope_of(tree.nodes[index].entries.iter().map(|entry| entry.1))
-        } else {
-            prune(tree, index)
+        let envelope = match &tree.nodes[index].kind {
+            Kind::Leaf(entries) => envelope_of(entries.iter().map(|entry| entry.1)),
+            Kind::Internal(_) => prune(tree, index),
         };
         tree.nodes[index].envelope = envelope;
         if envelope == held {
@@ -33,12 +33,11 @@ pub(crate) fn refresh(tree: &mut RTree, from: usize) {
 
 /// Drops one interior node's emptied children and reports what remains of its envelope.
 fn prune(tree: &mut RTree, at: usize) -> Rect<DevicePx, Device> {
-    let mut children = tree.nodes[at]
-        .children
-        .take()
-        .expect("an internal node has children");
+    let Kind::Internal(mut children) = core::mem::take(&mut tree.nodes[at].kind) else {
+        unreachable!("an internal node has children");
+    };
     children.retain(|child| !tree.nodes[*child].is_empty());
     let envelope = envelope_of(children.iter().map(|child| tree.nodes[*child].envelope));
-    tree.nodes[at].children = Some(children);
+    tree.nodes[at].kind = Kind::Internal(children);
     envelope
 }

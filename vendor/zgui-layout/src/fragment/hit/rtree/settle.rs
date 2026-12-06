@@ -29,6 +29,7 @@ use zgui_profile::{Counter, counter};
 
 use crate::fragment::FragKey;
 use crate::fragment::hit::rtree::home::Homes;
+use crate::fragment::hit::rtree::node::Kind;
 use crate::fragment::hit::rtree::{Carried, RTree, envelope_of};
 
 /// Writes every rectangle in `moved` where its entry already sits, then repairs the envelopes.
@@ -43,7 +44,10 @@ pub(crate) fn settle(tree: &mut RTree, moved: &[Carried], homes: &mut Homes) {
             tree.place(key, bounds, homes);
             continue;
         };
-        tree.nodes[leaf].entries[slot].1 = bounds;
+        tree.nodes[leaf]
+            .leaf_entries_mut()
+            .expect("home_slot only succeeds on a leaf")[slot]
+            .1 = bounds;
         tree.placements.in_place += 1;
         counter::bump(Counter::HitEntriesMovedInPlace);
         touched.push(leaf);
@@ -88,8 +92,10 @@ fn repair(tree: &mut RTree, mut level: Vec<usize>) {
 /// when it is not.
 fn union_below(tree: &RTree, index: usize) -> Rect<DevicePx, Device> {
     let node = &tree.nodes[index];
-    match &node.children {
-        None => envelope_of(node.entries.iter().map(|entry| entry.1)),
-        Some(children) => envelope_of(children.iter().map(|child| tree.nodes[*child].envelope)),
+    match &node.kind {
+        Kind::Leaf(entries) => envelope_of(entries.iter().map(|entry| entry.1)),
+        Kind::Internal(children) => {
+            envelope_of(children.iter().map(|child| tree.nodes[*child].envelope))
+        }
     }
 }

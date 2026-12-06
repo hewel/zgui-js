@@ -20,7 +20,10 @@ pub(crate) fn take(tree: &mut RTree, key: FragKey, homes: &mut Homes) -> bool {
         homes.remove(key);
         return false;
     };
-    tree.nodes[leaf].entries.swap_remove(slot);
+    tree.nodes[leaf]
+        .leaf_entries_mut()
+        .expect("slot_of only succeeds on a leaf")
+        .swap_remove(slot);
     homes.remove(key);
     tree.len -= 1;
     envelope::refresh(tree, leaf);

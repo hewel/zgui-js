@@ -237,8 +237,9 @@ fn a_click_after_a_scroll_lands_where_the_fragment_tree_says_it_should() {
     );
 }
 
-/// Builds the listing of kind `kind` under `recording`, and checks that the build placed every
-/// entry through one bulk rebuild, so the counts after it have a control.
+/// Builds the listing of kind `kind` under `recording`, and checks that the build populated the
+/// hit index through one bulk rebuild without wasted incremental writes, so the counts after it
+/// have a control.
 fn built(
     recording: &mut Recording,
     clicked: &Clicked,
@@ -255,20 +256,52 @@ fn built(
     let built = recording.measure(|| {
         harness.settle(8);
     });
-    let rebuilds = built.control(Counter::HitIndexRebuilds);
-    // Measured against the document rather than against a round number: every row generates a
-    // fragment and so does the port around them, so a build that placed fewer entries than there
-    // are rows placed nothing worth comparing against. The build's entries reach the hierarchy
-    // through its one bulk rebuild — a fresh document crosses the churn threshold immediately,
-    // and per-entry placement on the way to an owed rebuild is thrown-away work.
-    assert!(
-        built.get(Counter::HitEntriesUpdated) > ROWS as u64,
-        "the build did not write entries at all, so the comparison below has no control: {}",
-        built.get(Counter::HitEntriesUpdated)
-    );
+    // A cold mount latches a bulk rebuild before the fragment walk begins, so dead-weight
+    // incremental writes (`HitEntriesUpdated`) are bypassed and every entry enters the hierarchy
+    // through `HitIndex::rebuild`. Verify both the bulk rebuild and that visible rows actually
+    // resolve through the index, so the post-scroll zero-rebuild / bounded-update assertions below
+    // cannot pass vacuously on an unindexed document.
     assert!(
         built.get(Counter::HitIndexRebuilds) >= 1,
         "the build's entries never reached the hierarchy: no bulk build ran"
+    );
+    assert_eq!(
+        built.get(Counter::HitEntriesUpdated),
+        0,
+        "a cold mount latches a bulk rebuild and must skip dead-weight incremental hit writes: {}",
+        built.get(Counter::HitEntriesUpdated)
+    );
+    let rebuilds = built.control(Counter::HitIndexRebuilds);
+
+    let extents = row_extents(&harness);
+    assert_eq!(
+        extents.len(),
+        ROWS,
+        "the build did not compose every row, so the comparison below has no control"
+    );
+    let window = harness.app().windows().first().expect("a window");
+    let rows = window.nodes_with_class("row");
+    assert_eq!(rows.len(), ROWS, "the document did not build every row");
+    let mut probed = 0usize;
+    for (index, &row) in rows.iter().enumerate() {
+        let Some((x, y, width, height)) = window.node_box_css(row) else {
+            continue;
+        };
+        let mid_y = y + height * 0.5;
+        if mid_y >= 120.0 {
+            break;
+        }
+        let hit = window.chain_at_css(Point::new(CssPx(x + width * 0.5), CssPx(mid_y)));
+        assert_eq!(
+            hit.last().copied(),
+            Some(row),
+            "the cold bulk rebuild did not index row {index} at y={mid_y}"
+        );
+        probed += 1;
+    }
+    assert!(
+        probed >= 5,
+        "the cold hit-index control probed only {probed} visible rows"
     );
     (harness, rebuilds)
 }

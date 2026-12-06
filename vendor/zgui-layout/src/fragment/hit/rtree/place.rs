@@ -65,11 +65,21 @@ pub(crate) fn at(
         return Placed::Reinserted;
     };
     if tree.nodes[leaf].envelope.contains_rect(bounds) {
-        tree.nodes[leaf].entries[slot].1 = bounds;
+        tree.nodes[leaf]
+            .leaf_entries_mut()
+            .expect("slot_of only succeeds on a leaf")[slot]
+            .1 = bounds;
         return Placed::InPlace;
     }
-    if branch_holds(tree, leaf, bounds) || grew(tree.nodes[leaf].entries[slot].1, bounds) {
-        tree.nodes[leaf].entries[slot].1 = bounds;
+    let held = tree.nodes[leaf]
+        .leaf_entries()
+        .expect("slot_of only succeeds on a leaf")[slot]
+        .1;
+    if branch_holds(tree, leaf, bounds) || grew(held, bounds) {
+        tree.nodes[leaf]
+            .leaf_entries_mut()
+            .expect("slot_of only succeeds on a leaf")[slot]
+            .1 = bounds;
         envelope::refresh(tree, leaf);
         return Placed::Stretched;
     }

@@ -436,3 +436,52 @@ fn a_filled_tree_takes_moves_insertions_and_removals() {
     assert_eq!(tree.len(), entries.len());
     agrees_with_a_scan(&tree, &entries, &mut rng, 2_000);
 }
+
+#[test]
+fn bulk_fill_and_splits_never_spill_node_inline_storage() {
+    use super::node::Kind;
+
+    let assert_all_inline = |tree: &Tree, phase: &str| {
+        assert!(!tree.tree.nodes.is_empty(), "{phase}: tree has no nodes");
+        for (idx, node) in tree.tree.nodes.iter().enumerate() {
+            let spilled = match &node.kind {
+                Kind::Leaf(entries) => entries.spilled(),
+                Kind::Internal(children) => children.spilled(),
+            };
+            assert!(
+                !spilled,
+                "{phase}: rtree node {idx} spilled past inline capacity"
+            );
+        }
+    };
+
+    let mut rng = Rng(0x2468_ace0_1357_9bdf);
+    let entries: Vec<(FragKey, Rect<DevicePx, Device>)> = (0..10_000u32)
+        .map(|index| {
+            let bounds = rect(
+                rng.below(4_000) as f32,
+                rng.below(4_000) as f32,
+                1.0 + rng.below(80) as f32,
+                1.0 + rng.below(80) as f32,
+            );
+            (key(index + 1), bounds)
+        })
+        .collect();
+
+    let mut tree = Tree::default();
+    tree.fill(entries);
+    assert_eq!(tree.len(), 10_000);
+    assert_all_inline(&tree, "after 10k bulk::fill");
+
+    for index in 0..500u32 {
+        let bounds = rect(
+            rng.below(4_000) as f32,
+            rng.below(4_000) as f32,
+            12.0,
+            12.0,
+        );
+        tree.insert(key(20_000 + index), bounds);
+    }
+    assert_eq!(tree.len(), 10_500);
+    assert_all_inline(&tree, "after 500 incremental split-triggering inserts");
+}

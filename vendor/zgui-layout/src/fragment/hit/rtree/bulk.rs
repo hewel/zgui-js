@@ -8,6 +8,7 @@
 //! Leaves are left with room in them, so the single insertions that follow a rebuild do not split
 //! every leaf they reach.
 
+use smallvec::SmallVec;
 use zgui_geom::{Device, DevicePx, Rect};
 
 use crate::fragment::FragKey;
@@ -50,7 +51,7 @@ pub(crate) fn fill(
         column.sort_unstable_by(|one, two| down(&one.1).total_cmp(&down(&two.1)));
         for group in column.chunks(FILL) {
             let envelope = envelope_of(group.iter().map(|entry| entry.1));
-            let leaf = tree.push(Node::leaves(group.to_vec(), envelope));
+            let leaf = tree.push(Node::leaves(SmallVec::from_slice(group), envelope));
             for entry in group {
                 tree.file(entry.0, leaf, homes);
             }
@@ -61,7 +62,7 @@ pub(crate) fn fill(
         let mut above = Vec::with_capacity(level.len().div_ceil(FILL));
         for group in level.chunks(FILL) {
             let envelope = envelope_of(group.iter().map(|&node| tree.nodes[node].envelope));
-            let node = tree.push(Node::internal(group.to_vec(), envelope));
+            let node = tree.push(Node::internal(SmallVec::from_slice(group), envelope));
             for &child in group {
                 tree.nodes[child].parent = Some(node);
             }

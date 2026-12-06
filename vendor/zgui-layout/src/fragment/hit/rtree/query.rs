@@ -4,6 +4,7 @@ use zgui_geom::{Device, DevicePx, Point};
 
 use crate::fragment::FragKey;
 use crate::fragment::hit::rtree::RTree;
+use crate::fragment::hit::rtree::node::Kind;
 
 /// Collects every entry under `point` from one subtree.
 ///
@@ -19,16 +20,16 @@ pub(crate) fn collect(
     if !node.envelope.contains(point) {
         return;
     }
-    match &node.children {
-        None => out.extend(
-            node.entries
+    match &node.kind {
+        Kind::Leaf(entries) => out.extend(
+            entries
                 .iter()
                 .filter(|(_, bounds)| bounds.contains(point))
                 .map(|(key, _)| *key),
         ),
-        Some(children) => {
-            for child in children {
-                collect(tree, *child, point, out);
+        Kind::Internal(children) => {
+            for &child in children {
+                collect(tree, child, point, out);
             }
         }
     }
