@@ -523,6 +523,7 @@ impl PaintCache {
             self.drop_record(record, scene, owner, &mut holds);
         }
         self.seen.clear();
+        scene.compact_retired_chunk_notes();
     }
 
     /// What `fragment` costs this frame, given the style it lowers to now.

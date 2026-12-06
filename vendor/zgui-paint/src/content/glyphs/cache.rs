@@ -327,6 +327,25 @@ impl GlyphCache {
         }
     }
 
+    /// Drops cold placements without reporting them as budget evictions on reveal.
+    pub(crate) fn evict_unreferenced(&mut self, atlas: &mut Atlas) -> usize {
+        let before = self.by_tile.len();
+        self.by_tile.retain(|&key, glyph| {
+            if !atlas.remove_if_unreferenced(key) {
+                return true;
+            }
+            self.entries.remove(glyph);
+            false
+        });
+        if self.by_tile.is_empty() {
+            // Blank answers must not prevent the next cold frame from prefetching.
+            self.entries.clear();
+            self.blank_order.clear();
+            self.prefetch_tried = false;
+        }
+        before - self.by_tile.len()
+    }
+
     fn prune_blanks(&mut self) {
         while self.blank_order.len() > COLD_ANSWERS {
             let Some(key) = self.blank_order.pop_front() else {

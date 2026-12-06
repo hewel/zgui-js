@@ -78,6 +78,8 @@ const SUITES = [
       "layout_metrics",
       "--test",
       "a11y",
+      "--test",
+      "maintenance",
     ],
   },
   {
@@ -141,7 +143,15 @@ const SUITES = [
   },
   {
     crate: "zgui-layout",
-    args: ["--lib", "--test", "box_tree", "--test", "scroll_region"],
+    args: [
+      "--lib",
+      "--test",
+      "box_tree",
+      "--test",
+      "scroll_region",
+      "--test",
+      "wide_tree_hit_index",
+    ],
   },
   {
     crate: "zgui-paint",
@@ -219,7 +229,17 @@ const SUITES = [
   },
   {
     crate: "zgui-render-wgpu",
-    args: ["--lib", "--test", "dmabuf_import", "--test", "plan", "--test", "filters"],
+    args: [
+      "--lib",
+      "--test",
+      "device",
+      "--test",
+      "dmabuf_import",
+      "--test",
+      "plan",
+      "--test",
+      "filters",
+    ],
   },
 ];
 

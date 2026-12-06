@@ -87,9 +87,9 @@ pub struct WgpuRenderer {
     /// Where a composed frame is copied to.
     presentation: Presentation,
     /// The persistent target frames are composed into.
-    composed: SceneTexture,
+    composed: Option<SceneTexture>,
     /// The bind group the copy reads the composed target through.
-    composed_binding: wgpu::BindGroup,
+    composed_binding: Option<wgpu::BindGroup>,
     /// The pipelines, shared with every other renderer on this device.
     ///
     /// Shared because compiling one costs the same whichever window asked for it, and because the
@@ -265,8 +265,8 @@ impl WgpuRenderer {
         Self {
             gpu,
             presentation,
-            composed,
-            composed_binding,
+            composed: Some(composed),
+            composed_binding: Some(composed_binding),
             pipelines,
             shared,
             buffers,
@@ -585,7 +585,7 @@ impl WgpuRenderer {
     /// ([`GroupPool::scaled`]).
     pub fn set_group_budget(&mut self, bytes: u64) {
         let precision = self.groups.precision();
-        self.groups = GroupPool::new(self.composed.used().size, bytes);
+        self.groups = GroupPool::new(self.target.size.non_negative(), bytes);
         self.groups.set_precision(precision);
     }
 
@@ -623,12 +623,15 @@ impl WgpuRenderer {
         }
     }
 
-    /// Reads back the persistent target frames are composed into.
+    /// Reads back the persistent target, or returns no pixels if it has been released.
     pub fn read_composed(&self) -> Pixels {
+        let Some(composed) = self.composed.as_ref() else {
+            return Pixels::nothing();
+        };
         readback::read(
             &self.gpu,
-            self.composed.texture(),
-            self.composed.format(),
+            composed.texture(),
+            composed.format(),
             self.target.size,
         )
     }
@@ -763,11 +766,17 @@ impl WgpuRenderer {
     fn resize(&mut self, size: Size<i32, Device>) {
         self.presentation.resize(&self.gpu, size);
         self.groups.resize(size);
-        if self.composed.resize(&self.gpu, size) {
+        if let Some(composed) = &mut self.composed
+            && composed.resize(&self.gpu, size)
+        {
+            if self.full_damage_next {
+                // Nothing usable is in the replaced allocation when the next frame redraws in full.
+                composed.drop_carried();
+            }
             // The new target receives the old picture at the start of the next frame, so the
             // damage the caller gives for the newly exposed bands stays enough.
             self.composed_binding =
-                bind_composed(&self.gpu, &self.pipelines.borrow(), &self.composed);
+                Some(bind_composed(&self.gpu, &self.pipelines.borrow(), composed));
         }
     }
 }

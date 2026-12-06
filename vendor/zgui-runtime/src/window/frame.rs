@@ -37,7 +37,7 @@ use zgui_platform::Clock;
 use zgui_profile::{Counter, counter};
 use zgui_render::{FrameOutcome, RenderTarget, SkipReason};
 
-use crate::window::Window;
+use crate::window::{OCCLUDED_TRIM_DELAY, Window};
 
 /// The fewest document nodes a broad restyle hands to the cascade pool.
 ///
@@ -79,6 +79,8 @@ pub(crate) enum DeadlineKind {
     Render,
     /// Cold-resource trimming only; no paint or presentation is requested.
     Maintenance,
+    /// Drops composed pixels and reconstructible paint on a hidden or starved surface.
+    OccludedTrim,
 }
 
 /// One window's earliest fixed deadline and what reaching it means.
@@ -108,6 +110,14 @@ impl Window {
     /// runs then is built for whatever the window is at that moment rather than for the configure
     /// that installed the deadline.
     pub fn queue(&mut self, event: zgui_platform::SurfaceEvent) -> bool {
+        self.queue_at(event, None)
+    }
+
+    pub(crate) fn queue_at(
+        &mut self,
+        event: zgui_platform::SurfaceEvent,
+        now: Option<Instant>,
+    ) -> bool {
         // Evidence of visibility ends a starvation hold. Input reaches windows the compositor is
         // drawing, and a configure, a focus or an occlusion report is the compositor speaking
         // about this surface — each says the buffers are being consumed again. The request is
@@ -123,6 +133,9 @@ impl Window {
         if self.starved && Self::clears_starvation(&event) {
             self.starved = false;
             self.starve_backoff = crate::window::STARVE_BACKOFF_START;
+            if !self.occluded {
+                self.occluded_trim_due = None;
+            }
             self.request_frame();
         }
         let wants_a_frame = match &event {
@@ -135,9 +148,16 @@ impl Window {
                 let moved = self.occluded != *occluded;
                 // Un-occluding forces a full redraw: nothing observed what the compositor did to
                 // the surface while it was hidden.
-                if self.occluded && !*occluded {
-                    self.damage = DamageSet::full();
-                    self.reconfigure = true;
+                if !*occluded {
+                    self.occluded_trim_due = None;
+                    if moved {
+                        self.damage = DamageSet::full();
+                        self.reconfigure = true;
+                    }
+                } else if moved && !self.occluded_trimmed {
+                    let now = now.unwrap_or_else(|| self.clock.now());
+                    self.occluded_trim_due
+                        .get_or_insert(now + OCCLUDED_TRIM_DELAY);
                 }
                 self.occluded = *occluded;
                 self.handle.set_occluded(*occluded);
@@ -262,10 +282,8 @@ impl Window {
             self.probed_phases.image_demand_scans =
                 self.probed_phases.image_demand_scans.saturating_add(1);
             if is_second_pass {
-                self.probed_phases.image_second_pass_scans = self
-                    .probed_phases
-                    .image_second_pass_scans
-                    .saturating_add(1);
+                self.probed_phases.image_second_pass_scans =
+                    self.probed_phases.image_second_pass_scans.saturating_add(1);
             }
             self.probed_phases.image_demand_nodes_scanned = self
                 .probed_phases
@@ -331,13 +349,18 @@ impl Window {
         }
         zgui_profile::latency::note_with("f.present_held", || format!("{outcome:?}"));
         self.settle_retry(outcome, now);
-        self.show_first_frame(outcome);
+        self.show_first_frame(outcome, now);
     }
 
     /// Records when a frame is owed again after `outcome`, and what a presented frame resets.
     fn settle_retry(&mut self, outcome: FrameOutcome, now: Instant) {
         self.retry_after = match outcome {
+            FrameOutcome::Presented(_) => None,
             FrameOutcome::Skipped(SkipReason::Timeout) => {
+                if !self.starved {
+                    self.occluded_trim_due
+                        .get_or_insert(now + OCCLUDED_TRIM_DELAY);
+                }
                 self.starved = true;
                 let backoff = self.starve_backoff;
                 self.starve_backoff = (backoff * 2).min(crate::window::STARVE_BACKOFF_CAP);
@@ -359,6 +382,11 @@ impl Window {
             // A presented frame is the compositor consuming the surface again, so the next
             // starvation — a workspace switch months later — starts from the short wait.
             self.starve_backoff = crate::window::STARVE_BACKOFF_START;
+            self.starved = false;
+        }
+        // A failed probe re-latches starvation above without shifting an existing deadline.
+        if !self.starved && !self.occluded {
+            self.occluded_trim_due = None;
         }
     }
 
@@ -369,7 +397,7 @@ impl Window {
 
     /// Shows the surface once its first frame has reached it. Where the platform reports no
     /// presentation, that frame also counts as shown.
-    fn show_first_frame(&mut self, outcome: FrameOutcome) {
+    fn show_first_frame(&mut self, outcome: FrameOutcome, now: Instant) {
         if matches!(outcome, FrameOutcome::Presented(_)) && !self.surface.reports_presentation() {
             self.handle.set_presented();
         }
@@ -390,6 +418,8 @@ impl Window {
             self.surface.set_visible(true);
             self.first_frame = false;
             self.occluded = true;
+            self.occluded_trim_due
+                .get_or_insert(now + OCCLUDED_TRIM_DELAY);
             self.request_frame();
         }
     }
@@ -661,7 +691,7 @@ impl Window {
         self.binding.before_paint(timestamp);
         mark("f.paint");
         let paint_start = Instant::now();
-        let outcome = self.paint_and_draw(suppress_first_paint);
+        let (outcome, submitted) = self.paint_and_draw(suppress_first_paint);
         let paint_elapsed = paint_start.elapsed();
         let paint_us = if probed {
             paint_elapsed.as_micros() as u64
@@ -681,10 +711,12 @@ impl Window {
         let interval = self.refresh_interval();
         self.present
             .observed(self.renderer.acquire_block(), cost, interval);
-        // Named for what it counts. A window with nothing moving in it is supposed to leave this
-        // alone, so the assertion written against it — that a still document draws nothing over
-        // three hundred refreshes — reads as zero when it holds rather than as three hundred.
-        if outcome.retires_damage() {
+        // Only a frame that actually reached `renderer.draw` and submitted work retires damage,
+        // clears chunk notes, and counts as drawn. Pre-draw short-circuits for occluded or starved
+        // surfaces must preserve pending damage (including full-repaint obligations after cold trim)
+        // and unconsumed chunk notes until a draw submits.
+        let retires_damage = submitted && outcome.retires_damage();
+        if retires_damage {
             counter::bump(Counter::FramesDrawn);
         }
 
@@ -699,7 +731,7 @@ impl Window {
             self.damage = DamageSet::full();
             self.pace.settle();
             self.request_frame();
-        } else if outcome.retires_damage() {
+        } else if retires_damage {
             self.damage = DamageSet::new();
             self.damage_extent = self.renderer.target().map(|target| target.size);
             // The chunk notes were consumed by the same submission. A skipped frame keeps them
@@ -819,7 +851,9 @@ impl Window {
 
         // Measured from when the last normal frame finished, so a continuously active document
         // never trims a working set and a parked one gets exactly one maintenance wake.
-        self.maintenance_due = Some(clock.now() + crate::window::MAINTENANCE_DELAY);
+        if !self.occluded_trimmed {
+            self.maintenance_due = Some(clock.now() + crate::window::MAINTENANCE_DELAY);
+        }
 
         // After the cascade and therefore after everything that can start or finish an animation,
         // and against the moment the frame was built for rather than the moment it ended. This is
@@ -836,7 +870,7 @@ impl Window {
             self.request_frame();
         }
 
-        self.show_first_frame(outcome);
+        self.show_first_frame(outcome, now);
 
         // Last, with everything this frame produced still standing: the scene it emitted, the
         // damage it answered, the layout it computed, and this report. The handle is cloned out
@@ -858,14 +892,14 @@ impl Window {
             phases.layout_us = layout_us;
             phases.paint_us = paint_us;
             phases.total_us = total_us;
-            phases.image_probes_kicked = self
-                .images
-                .probes_kicked()
-                .saturating_sub(image_probes_before) as u32;
-            phases.image_decodes_kicked = self
-                .images
-                .decodes_kicked()
-                .saturating_sub(image_decodes_before) as u32;
+            phases.image_probes_kicked =
+                self.images
+                    .probes_kicked()
+                    .saturating_sub(image_probes_before) as u32;
+            phases.image_decodes_kicked =
+                self.images
+                    .decodes_kicked()
+                    .saturating_sub(image_decodes_before) as u32;
             if let FrameOutcome::Presented(stats) = outcome {
                 phases.damage_px = stats.damage_px;
                 phases.bytes_uploaded = stats.bytes_uploaded;
@@ -924,11 +958,37 @@ impl Window {
     /// resize's from the frame that last answered a configure, and the blink's from the caret's own
     /// origin. `now` is passed only so that a source can answer whether it has anything left to owe.
     pub fn merged_deadline(&self, now: Instant) -> Option<Instant> {
-        self.scheduled_deadline(now).map(|deadline| deadline.at)
+        [
+            self.render_deadline(now),
+            self.maintenance_due,
+            self.occluded_trim_due,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
-    /// The earliest deadline, keeping maintenance distinct from render-producing work.
-    pub(crate) fn scheduled_deadline(&self, now: Instant) -> Option<ScheduledDeadline> {
+    /// The earliest no-frame maintenance or cold-trim deadline, independent of render delivery.
+    pub(crate) fn maintenance_deadline(&self, now: Instant) -> Option<ScheduledDeadline> {
+        // When cold trim is already due alongside ordinary maintenance, run cold trim first: it
+        // supersedes ordinary maintenance and avoids redundant chunk re-noting.
+        if let Some(at) = self.occluded_trim_due.filter(|&at| at <= now) {
+            return Some(ScheduledDeadline {
+                at,
+                kind: DeadlineKind::OccludedTrim,
+            });
+        }
+        [
+            (self.maintenance_due, DeadlineKind::Maintenance),
+            (self.occluded_trim_due, DeadlineKind::OccludedTrim),
+        ]
+        .into_iter()
+        .filter_map(|(at, kind)| Some(ScheduledDeadline { at: at?, kind }))
+        .min_by_key(|deadline| deadline.at)
+    }
+
+    /// The earliest render-producing deadline (timers, animations, resize, retry, held present).
+    pub(crate) fn render_deadline(&self, now: Instant) -> Option<Instant> {
         let interval = self.refresh_interval();
         // The cadence's phase first, and the held registration moment only when the cadence is
         // parked: while an animation is live the refresh phase governs, and a frame callback
@@ -998,31 +1058,12 @@ impl Window {
         // A held frame is a gate of exactly the same kind and is treated as one: while one is being
         // held every frame is refused, so a moment before it is released is a wake that draws
         // nothing.
-        let render = render.map(|earliest| {
+        render.map(|earliest| {
             [resize, held]
                 .into_iter()
                 .flatten()
                 .fold(earliest, Instant::max)
-        });
-        match (render, self.maintenance_due) {
-            (Some(render), Some(maintenance)) if render <= maintenance => Some(ScheduledDeadline {
-                at: render,
-                kind: DeadlineKind::Render,
-            }),
-            (Some(_), Some(maintenance)) => Some(ScheduledDeadline {
-                at: maintenance,
-                kind: DeadlineKind::Maintenance,
-            }),
-            (Some(render), None) => Some(ScheduledDeadline {
-                at: render,
-                kind: DeadlineKind::Render,
-            }),
-            (None, Some(maintenance)) => Some(ScheduledDeadline {
-                at: maintenance,
-                kind: DeadlineKind::Maintenance,
-            }),
-            (None, None) => None,
-        }
+        })
     }
 
     /// Services a maintenance-only deadline without building or presenting a frame.
@@ -1034,6 +1075,36 @@ impl Window {
         // be uploaded afresh by every frame that draws it, for the rest of the window's life; noted
         // here, the next drawn frame makes the whole cache resident in one pass.
         self.painter.renote_chunks(&mut self.scene);
+        self.maintain_embeds(timestamp);
+    }
+
+    /// Drops resources that a hidden surface can reconstruct on its next draw.
+    pub(crate) fn trim_occluded(&mut self, now: Instant, timestamp: zgui_vocab::Timestamp) {
+        // A parked deadline can be stale if the surface was revealed and hidden again.
+        if self.occluded_trim_due.is_none_or(|due| due > now) {
+            return;
+        }
+        self.occluded_trim_due = None;
+        if !self.occluded && !self.starved {
+            return;
+        }
+        self.maintenance_due = None;
+        self.renderer.release_idle_resources();
+        self.renderer.release_composed_target();
+        self.painter
+            .clear_records(&mut self.scene, &self.content.tile_owner());
+        self.vectors.clear();
+        self.content.evict_reconstructible_occluded();
+        let _ = self.content.flush(self.renderer.texture_sink());
+        self.occluded_trimmed = true;
+        self.damage = DamageSet::full();
+        self.reconfigure = true;
+        // Reconfigure on the next real wake, not on an old resize pacing deadline.
+        self.pace.settle();
+        self.maintain_embeds(timestamp);
+    }
+
+    fn maintain_embeds(&mut self, timestamp: zgui_vocab::Timestamp) {
         let mut cx = crate::embed::EmbedMaintenanceCx {
             renderer: &mut *self.renderer,
             content: &mut self.content,
@@ -1206,7 +1277,7 @@ impl Window {
     /// thrown away afterwards: however many arrived while this frame was being asked for, the one
     /// this builds for is the one the window is now.
     fn reconfigure_surface(&mut self) {
-        if !self.reconfigure {
+        if !self.reconfigure || ((self.occluded || self.starved) && self.occluded_trimmed) {
             return;
         }
         self.reconfigure = false;
@@ -1224,11 +1295,11 @@ impl Window {
         self.pace.answered(now, interval, refresh);
         let size = self.surface.size();
         if self.adaptive_layer_atlas {
-            let device_extent = Size::new(size.width.0.round() as i32, size.height.0.round() as i32);
-            self.content
-                .set_initial_texture_size(crate::app::initial_atlas_texture_size_for_layer_extent(
-                    device_extent,
-                ));
+            let device_extent =
+                Size::new(size.width.0.round() as i32, size.height.0.round() as i32);
+            self.content.set_initial_texture_size(
+                crate::app::initial_atlas_texture_size_for_layer_extent(device_extent),
+            );
         }
         zgui_profile::latency::note_with("w.cfg", || {
             format!(
@@ -1349,11 +1420,11 @@ impl Window {
         }
         self.extent = Some(size);
         if self.adaptive_layer_atlas {
-            let device_extent = Size::new(size.width.0.round() as i32, size.height.0.round() as i32);
-            self.content
-                .set_initial_texture_size(crate::app::initial_atlas_texture_size_for_layer_extent(
-                    device_extent,
-                ));
+            let device_extent =
+                Size::new(size.width.0.round() as i32, size.height.0.round() as i32);
+            self.content.set_initial_texture_size(
+                crate::app::initial_atlas_texture_size_for_layer_extent(device_extent),
+            );
         }
         zgui_profile::latency::note_with("w.resize", || {
             format!(
@@ -1635,7 +1706,11 @@ impl Window {
             else {
                 continue;
             };
-            let Some(space) = self.scene.spatial.of(zgui_scene::PropertyOwner::of(box_key)) else {
+            let Some(space) = self
+                .scene
+                .spatial
+                .of(zgui_scene::PropertyOwner::of(box_key))
+            else {
                 refragment_nodes.push(node);
                 continue;
             };
@@ -1921,7 +1996,10 @@ impl Window {
         // unbounded draw-order band on this very frame so the next frame writes in O(1).
         for &(node, _) in &transform_overrides {
             if let Some(&box_key) = layout.boxes_of(node).first()
-                && let Some(space) = self.scene.spatial.of(zgui_scene::PropertyOwner::of(box_key))
+                && let Some(space) = self
+                    .scene
+                    .spatial
+                    .of(zgui_scene::PropertyOwner::of(box_key))
                 && !self
                     .scene
                     .travel_of(space)
@@ -1964,10 +2042,8 @@ impl Window {
         let watching = self.a11y.held() > 0
             && (self.scene.spatial.written_since_recycle() || self.imperative_space_moved);
         let mut newly_moved = Vec::new();
-        self.host.publish_placements(
-            &self.scene.spatial,
-            watching.then_some(&mut newly_moved),
-        );
+        self.host
+            .publish_placements(&self.scene.spatial, watching.then_some(&mut newly_moved));
         // A content space that moved only because its container scrolled moves nothing the
         // accessibility tree states: every node inside a container is measured relative to it,
         // and the container's own node was marked by the scroll.
@@ -2099,27 +2175,30 @@ impl Window {
         self.first_frame && self.translucent && self.surface.supports_popup_reposition()
     }
 
-    fn paint_and_draw(&mut self, suppress_first_paint: bool) -> FrameOutcome {
+    fn paint_and_draw(&mut self, suppress_first_paint: bool) -> (FrameOutcome, bool) {
         use zgui_profile::latency::mark;
         let (blur_registration, blur_version) = self.blur.slot.snapshot();
         self.blur.snapshot_version = blur_version;
+        if (self.occluded || self.starved) && (suppress_first_paint || self.occluded_trimmed) {
+            if self.occluded_trimmed {
+                self.layout.borrow_mut().drain_retired_paint();
+            }
+            self.surface.clear_staged_blur_region();
+            self.blur.held = None;
+            if blur_version != self.blur.applied_version
+                || !matches!(
+                    blur_registration,
+                    crate::window::blur::BlurRegistration::None
+                )
+            {
+                self.blur.stale = true;
+            }
+            return (FrameOutcome::Skipped(SkipReason::Occluded), false);
+        }
         let vector_before = self.renderer.vector_status();
         let size = self.surface.size();
         let viewport = Size::new(size.width.0 as i32, size.height.0 as i32);
         if suppress_first_paint {
-            if self.occluded || self.starved {
-                self.surface.clear_staged_blur_region();
-                self.blur.held = None;
-                if blur_version != self.blur.applied_version
-                    || !matches!(
-                        blur_registration,
-                        crate::window::blur::BlurRegistration::None
-                    )
-                {
-                    self.blur.stale = true;
-                }
-                return FrameOutcome::Skipped(SkipReason::Occluded);
-            }
             self.scene.begin_frame(viewport);
             self.scene.finish(&DamageSet::full());
             if self.blur.last_applied != crate::window::blur::ResolvedBlur::None {
@@ -2165,7 +2244,13 @@ impl Window {
             {
                 self.blur.stale = true;
             }
-            return outcome;
+            return (outcome, true);
+        }
+        let recovering_trimmed = self.occluded_trimmed;
+        if recovering_trimmed {
+            // Cold trim dropped the composed target and every paint record; keep the full-repaint
+            // obligation intact until a real paint+draw submits.
+            self.damage = DamageSet::full();
         }
         // A built rasteriser takes a shape the mask route declines at no setup cost, so the mask
         // route may decline a shape that changes every frame. A cold one would be built by it.
@@ -2200,7 +2285,11 @@ impl Window {
             // moving pixels the renderer already has replaces the whole port with the bands the
             // move leaves undefined, and everything the frame damaged for any *other* reason is
             // kept and drawn over them.
-            shift = self.scroll_shift(viewport).ok();
+            shift = if recovering_trimmed {
+                None
+            } else {
+                self.scroll_shift(viewport).ok()
+            };
             if let Some(shift) = shift {
                 // Everything this frame owes that the copy does not answer: what it owed before
                 // any layout pass, what the passes damaged beyond their movement, what the stages
@@ -2539,7 +2628,7 @@ impl Window {
             {
                 self.blur.stale = true;
             }
-            return FrameOutcome::Skipped(SkipReason::Occluded);
+            return (FrameOutcome::Skipped(SkipReason::Occluded), false);
         }
         let prefer_shapes = self.surface.prefers_blur_shapes();
         let blur_candidate = {
@@ -2587,6 +2676,9 @@ impl Window {
         }
         let draw_start = self.probe.is_some().then(Instant::now);
         let outcome = self.renderer.draw(&self.scene, &self.damage);
+        if recovering_trimmed && outcome.retires_damage() {
+            self.occluded_trimmed = false;
+        }
         if let Some(t) = draw_start {
             self.probed_phases.draw_us = self
                 .probed_phases
@@ -2647,7 +2739,7 @@ impl Window {
                 self.vello_initializers = complex_this_frame;
             }
         }
-        outcome
+        (outcome, true)
     }
 }
 

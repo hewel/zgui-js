@@ -71,6 +71,9 @@ pub(crate) const STARVE_BACKOFF_CAP: Duration = Duration::from_secs(16);
 
 /// How long after its last normal frame a window waits before it trims idle resources.
 pub const MAINTENANCE_DELAY: Duration = Duration::from_secs(2);
+
+/// How long a hidden or starved surface retains its composed target and reconstructible paint.
+pub const OCCLUDED_TRIM_DELAY: Duration = Duration::from_secs(5);
 use crate::timer::Timers;
 use crate::wake::FrameGate;
 
@@ -602,6 +605,10 @@ pub struct Window {
     starve_backoff: Duration,
     /// One wall-clock deadline for shedding cold renderer and embed high-water resources.
     maintenance_due: Option<Instant>,
+    /// Cold trim is measured from loss of visibility, not the last background frame.
+    occluded_trim_due: Option<Instant>,
+    /// Keeps background frames from rebuilding paint after a cold trim.
+    occluded_trimmed: bool,
     /// How many offered frames were held back so that they would start closer to being shown.
     held: u64,
     /// The clock the pacing is measured on.
@@ -980,6 +987,8 @@ impl Window {
             starved: false,
             starve_backoff: STARVE_BACKOFF_START,
             maintenance_due: None,
+            occluded_trim_due: None,
+            occluded_trimmed: false,
             held: 0,
             clock,
             first_frame: true,

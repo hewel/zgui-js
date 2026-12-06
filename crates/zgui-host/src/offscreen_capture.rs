@@ -344,6 +344,9 @@ impl Renderer for CaptureRenderer {
     fn release_idle_resources(&mut self) -> u64 {
         self.inner.release_idle_resources()
     }
+    fn release_composed_target(&mut self) -> u64 {
+        self.inner.release_composed_target()
+    }
     // Offscreen capture has no swapchain handover; avoid leaking real-wall GPU acquisition jitter.
     fn acquire_block(&self) -> Duration {
         Duration::ZERO
@@ -593,7 +596,17 @@ fn read_and_crop_node(
 
 #[cfg(test)]
 mod tests {
-    use super::capture_alpha_mode;
+    use super::{CaptureHandle, CaptureRegistry, capture_alpha_mode, renderer_factory};
+    use zgui::{
+        platform::SurfaceEvent,
+        reactive::{
+            RwSignal,
+            prelude::{Get, Set},
+        },
+        runtime::{App, AppError, window::OCCLUDED_TRIM_DELAY},
+        view::{BuildCx, IntoView, View},
+    };
+    use zgui_platform_headless::Harness;
     use zgui_render_wgpu::wgpu::CompositeAlphaMode;
 
     #[test]
@@ -610,5 +623,87 @@ mod tests {
             capture_alpha_mode(opaque.translucent(), CompositeAlphaMode::Opaque),
             CompositeAlphaMode::PreMultiplied
         );
+    }
+
+    #[test]
+    fn capture_renderer_releases_composed_target_and_repaints_after_reveal() {
+        let registry = CaptureRegistry::new();
+        let reg = registry.clone();
+        let is_blue = RwSignal::new(false);
+        let runtime = match App::new()
+            .with_size(128.0, 64.0)
+            .with_stylesheet(
+                "root { display: block; width: 128px; height: 64px }
+                 .red { display: block; width: 128px; height: 64px; background-color: rgb(255, 0, 0) }
+                 .blue { display: block; width: 128px; height: 64px; background-color: rgb(0, 0, 255) }",
+            )
+            .with_renderer(renderer_factory(move |surface| reg.register(surface)))
+            .into_handler(move |cx: &mut BuildCx<'_>| {
+                Box::new(
+                    (move || {
+                        if is_blue.get() {
+                            zgui::elements::r#box().class("blue")
+                        } else {
+                            zgui::elements::r#box().class("red")
+                        }
+                    })
+                    .into_view()
+                    .build(cx),
+                )
+            }) {
+            Ok(runtime) => runtime,
+            Err(AppError::GpuUnavailable(_)) => return,
+            Err(error) => panic!("unexpected runtime error: {error}"),
+        };
+
+        let mut harness = Harness::new(runtime);
+        if harness.app().windows().is_empty() {
+            return;
+        }
+        harness.settle(8);
+        let surface_id = harness.app().windows()[0].surface().id();
+        let handle: CaptureHandle = registry.get(surface_id).expect("registered capture handle");
+
+        let targets_before = harness.app().windows()[0].renderer().memory().targets;
+        assert_eq!(targets_before, 128 * 64 * 4);
+        assert!(harness.app().windows()[0].renderer().shifts_composed_pixels());
+        let presented_before = handle
+            .read_current(harness.app().windows()[0].renderer())
+            .expect("initial presented pixels");
+        assert_eq!(presented_before.pixels.rgba(64, 32), [255, 0, 0, 255]);
+        let draw_before = handle.state().presented_draw.expect("initial presented draw");
+
+        // Occlusion + cold trim must forward release_composed_target to WgpuRenderer while
+        // preserving last-presented capture state independently.
+        harness.deliver_to_first(SurfaceEvent::Occluded(true));
+        harness.settle(8);
+        harness.advance(OCCLUDED_TRIM_DELAY);
+
+        assert_eq!(
+            harness.app().windows()[0].renderer().memory().targets,
+            0,
+            "CaptureRenderer must forward release_composed_target to WgpuRenderer"
+        );
+        assert!(!harness.app().windows()[0].renderer().shifts_composed_pixels());
+        assert_eq!(handle.state().presented_draw, Some(draw_before));
+        let still_readable = handle
+            .read_current(harness.app().windows()[0].renderer())
+            .expect("last-presented offscreen texture remains distinct from released composed target");
+        assert_eq!(still_readable.pixels.rgba(64, 32), [255, 0, 0, 255]);
+
+        // Mutate the view while trimmed, then reveal and verify post-reveal pixels and target restoration.
+        is_blue.set(true);
+        harness.deliver_to_first(SurfaceEvent::Occluded(false));
+        assert!(harness.settle(8) > 0);
+        assert_eq!(
+            harness.app().windows()[0].renderer().memory().targets,
+            targets_before
+        );
+        assert!(harness.app().windows()[0].renderer().shifts_composed_pixels());
+        let after_reveal = handle
+            .read_current(harness.app().windows()[0].renderer())
+            .expect("post-reveal presented pixels");
+        assert_eq!(after_reveal.pixels.rgba(64, 32), [0, 0, 255, 255]);
+        assert!(after_reveal.presentation_id > presented_before.presentation_id);
     }
 }

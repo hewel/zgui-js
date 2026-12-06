@@ -484,6 +484,7 @@ impl FrameBuffers {
     /// Shrinks device and host high-water buffers after wall-clock idleness.
     pub fn release_idle(&mut self, gpu: &Gpu) -> u64 {
         let mut freed = self.globals.release() + self.blocks.release() + self.mark_draws.release();
+        freed += self.effect_params.release();
         freed += self.vectors.shrink(gpu);
         freed += self.clips.shrink(gpu);
         freed += self.paints.shrink(gpu);

@@ -18,6 +18,7 @@ use crate::gpu::timing::{GpuTimer, PassQueries, TimedWork};
 use crate::pipeline::kind::PipelineKind;
 use crate::renderer::{WgpuRenderer, readback};
 use crate::target::acquire::{Acquisition, SurfaceAction};
+use crate::target::scene_texture::SceneTexture;
 use crate::target::swapchain::Presentation;
 
 impl Renderer for WgpuRenderer {
@@ -72,10 +73,9 @@ impl Renderer for WgpuRenderer {
         Some(self)
     }
 
-    /// Yes: this renderer composes every frame into a target that outlives it, so the pixels a
-    /// scroll moves are already here.
+    /// Scroll shifts can reuse pixels only while the composed target is retained.
     fn shifts_composed_pixels(&self) -> bool {
-        true
+        self.composed.is_some()
     }
 
     /// Yes, unless the configure moved the scale or the opacity, each of which leaves the next
@@ -92,7 +92,9 @@ impl Renderer for WgpuRenderer {
         // A second shift before a draw would be two movements of one region with only the first
         // one's pixels to move, so the later one wins and the caller owes the whole port as damage
         // — which it does anyway, because it only ever asks for one per frame.
-        self.pending_shift = Some(shift);
+        if self.composed.is_some() {
+            self.pending_shift = Some(shift);
+        }
     }
 
     fn draw(&mut self, scene: &Scene, damage: &DamageSet) -> FrameOutcome {
@@ -135,6 +137,17 @@ impl Renderer for WgpuRenderer {
         if self.presentation.reconfigure_pending() {
             self.resize(self.target.size);
         }
+        let formats = self.formats();
+        let composed = self.composed.get_or_insert_with(|| {
+            self.full_damage_next = true;
+            let composed = SceneTexture::new(&self.gpu, self.target.size, formats.scene);
+            self.composed_binding = Some(super::bind_composed(
+                &self.gpu,
+                &self.pipelines.borrow(),
+                &composed,
+            ));
+            composed
+        });
         // Anything that threw the composed target away, or changed the surface underneath it,
         // leaves it holding nothing this frame may rely on — so the damage set it was handed is
         // widened to all of it exactly once, here, rather than at each of the places that noticed.
@@ -144,7 +157,7 @@ impl Renderer for WgpuRenderer {
             // again, and a shift against a target the renderer has just declared it cannot rely on
             // would move pixels that are not there.
             self.pending_shift = None;
-            self.composed.drop_carried();
+            composed.drop_carried();
             &everything
         } else {
             damage
@@ -160,18 +173,20 @@ impl Renderer for WgpuRenderer {
         if damage.is_empty()
             && !self.present_composed_next
             && self.pending_shift.is_none()
-            && !self.composed.carrying()
+            && !composed.carrying()
         {
             zgui_profile::latency::mark("draw.undamaged");
             return FrameOutcome::Skipped(SkipReason::Undamaged);
         }
 
-        let redrawn: u64 = damage::rects(damage, self.composed.used())
+        let used = composed.used();
+        let allocated = composed.allocated();
+        let format = composed.format();
+        let redrawn: u64 = damage::rects(damage, used)
             .iter()
             .map(|rect| damage::area(*rect))
             .sum();
 
-        let formats = self.presentation.formats();
         // Before anything is planned: a display list may name an effect declared since the last
         // frame, and a pipeline built from it has to exist by the time the batch is issued.
         self.pipelines.borrow_mut().sync_effects(&self.gpu);
@@ -234,16 +249,16 @@ impl Renderer for WgpuRenderer {
                 self.subpixel_order,
                 scene.frame_clock(),
                 &self.buffers.effect_offsets,
-                self.composed.used().size,
-                self.composed.format(),
-                self.composed.allocated(),
+                used.size,
+                format,
+                allocated,
             );
             plan_segments(
                 builder,
                 scene,
                 damage,
                 marks,
-                self.composed.used(),
+                used,
                 &externals,
                 vectors.as_ref(),
             )
@@ -257,24 +272,25 @@ impl Renderer for WgpuRenderer {
         self.composed_rects.extend_from_slice(&plan.rects);
         // First of all: a target reallocated by a resize receives the picture of the one it
         // replaced, which the shift below and every pass after it build on.
-        if let Some(carried) = self.composed.carry(&mut encoder) {
-            zgui_profile::latency::note_with("r.carry", || format!("{carried:?}"));
-            self.composed_rects.push(self.composed.used());
-        }
-        // Before anything this frame draws, and after nothing: the passes below clear and redraw
-        // each damage rectangle, and the pixels this moves are the ones outside them.
-        if let Some(shift) = self.pending_shift.take() {
-            if let Some(moved_to) = shift.destination() {
-                self.composed_rects.push(moved_to);
+        if let Some(composed) = &mut self.composed {
+            if let Some(carried) = composed.carry(&mut encoder) {
+                zgui_profile::latency::note_with("r.carry", || format!("{carried:?}"));
+                self.composed_rects.push(used);
             }
-            let moved = crate::frame::shift::apply(
-                &self.gpu,
-                &mut encoder,
-                &self.composed,
-                &mut self.shift_scratch,
-                shift,
-            );
-            zgui_profile::latency::note("r.shift", format!("by={:?} moved={moved}", shift.by));
+            // The passes clear and redraw damage after this copy, so it moves only old pixels.
+            if let Some(shift) = self.pending_shift.take() {
+                if let Some(moved_to) = shift.destination() {
+                    self.composed_rects.push(moved_to);
+                }
+                let moved = crate::frame::shift::apply(
+                    &self.gpu,
+                    &mut encoder,
+                    composed,
+                    &mut self.shift_scratch,
+                    shift,
+                );
+                zgui_profile::latency::note("r.shift", format!("by={:?} moved={moved}", shift.by));
+            }
         }
         damage::rows_of(&self.composed_rects, &mut self.composed_rows);
         self.presentation.note_written(&self.composed_rects);
@@ -330,7 +346,7 @@ impl Renderer for WgpuRenderer {
             zgui_profile::latency::mark("sub.held");
             self.present_composed_next = true;
             self.pipelines.borrow().persist();
-            counter::add(Counter::DamagePx, Self::redrawn(damage, &self.composed));
+            counter::add(Counter::DamagePx, redrawn);
             return FrameOutcome::Skipped(SkipReason::Held);
         }
 
@@ -411,9 +427,8 @@ impl Renderer for WgpuRenderer {
         // needs it, and freeing it would buy the length of one reallocation; the group pool is the
         // part that grows with what the document nests and stays grown after it stops.
         zgui_render::TargetPoolReport {
-            // The shift scratch is here rather than beside the composed target, because unlike the
-            // composed target it *is* releasable: a window that stops scrolling never needs it
-            // again, and it is the size of one.
+            // Shift scratch belongs to the pool because it can also be released on a visible
+            // surface: a window that stops scrolling no longer needs it.
             resident: self.groups.bytes()
                 + self
                     .shift_scratch
@@ -438,10 +453,24 @@ impl Renderer for WgpuRenderer {
         let mut freed = self.release_cached_targets();
         freed += self.buffers.release_idle(&self.gpu);
         freed += self.atlas.release_idle();
+        freed += self.staging.release();
         if let Some(vectors) = self.vectors.as_mut() {
             freed += vectors.release_idle_resources();
         }
         freed
+    }
+
+    fn release_composed_target(&mut self) -> u64 {
+        self.composed_binding = None;
+        // A backdrop filter may also have bound the composed view for sampling.
+        self.buffers.forget_view_binds();
+        self.full_damage_next = true;
+        self.pending_shift = None;
+        self.present_composed_next = false;
+        self.held = false;
+        self.composed
+            .take()
+            .map_or(0, |composed| composed.total_bytes())
     }
 
     fn acquire_block(&self) -> std::time::Duration {
@@ -455,14 +484,15 @@ impl Renderer for WgpuRenderer {
         // and one number would hide whichever of the two is spending the headroom.
         let own = MemoryReport {
             fixed: 0,
-            targets: self.composed.bytes() + self.groups.bytes(),
+            targets: self.composed.as_ref().map_or(0, SceneTexture::total_bytes)
+                + self.groups.bytes(),
             scratch: self.marks_scratch.bytes()
                 + self
                     .shift_scratch
                     .as_ref()
                     .map_or(0, crate::frame::shift::ShiftScratch::bytes),
             atlases: self.atlas.bytes(),
-            buffers: self.buffers.bytes() + self.atlas.staging_bytes(),
+            buffers: self.buffers.bytes() + self.atlas.staging_bytes() + self.staging.bytes(),
         };
         match &self.vectors {
             Some(raster) => own.plus(raster.memory()),
@@ -637,7 +667,10 @@ impl WgpuRenderer {
             buffers: &self.buffers,
             atlas: &self.atlas,
             pool: &self.groups,
-            composed: &self.composed,
+            composed: self
+                .composed
+                .as_ref()
+                .expect("draw ensures a composed target"),
             sampler: &self.sampler,
             externals: &self.externals,
             vectors: self.vectors.as_deref(),
@@ -804,14 +837,12 @@ impl WgpuRenderer {
         if !self.verify || !image.readable || !presented.acquisition.response().presents {
             return;
         }
+        let Some(composed) = self.composed.as_ref() else {
+            return;
+        };
         let size = self.target.size;
         let shown = readback::read(&self.gpu, &image.texture, image.texture.format(), size);
-        let composed = readback::read(
-            &self.gpu,
-            self.composed.texture(),
-            self.composed.format(),
-            size,
-        );
+        let composed = readback::read(&self.gpu, composed.texture(), composed.format(), size);
         'rows: for y in 0..size.height {
             for x in 0..size.width {
                 let (left, right) = (shown.rgba(x, y), composed.rgba(x, y));
@@ -851,14 +882,6 @@ impl WgpuRenderer {
         self.gpu.queue().submit([encoder.finish()]);
     }
 
-    /// How many pixels `damage` redrew of the composed target.
-    fn redrawn(damage: &DamageSet, composed: &crate::target::scene_texture::SceneTexture) -> u64 {
-        damage::rects(damage, composed.used())
-            .iter()
-            .map(|rect| damage::area(*rect))
-            .sum()
-    }
-
     /// A command encoder for this frame's own work.
     fn frame_encoder(&self) -> wgpu::CommandEncoder {
         self.gpu
@@ -891,7 +914,7 @@ impl WgpuRenderer {
                         return owed;
                     }
                 }
-                let used = self.composed.used();
+                let used = Rect::new(zgui_geom::Point::new(0, 0), self.target.size.non_negative());
                 // A cropping swap chain can be larger than the frame. Only the frame's extent is
                 // shown, so only that is copied, and nothing reads past the composed target.
                 let Some(texture) = presented.surface_texture.as_ref().map(|it| &it.texture) else {
@@ -956,7 +979,7 @@ impl WgpuRenderer {
             multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &self.composed_binding, &[]);
+        pass.set_bind_group(0, self.composed_binding.as_ref(), &[]);
         let mut drawn = 0;
         let mut copied = 0;
         for rect in scissors {

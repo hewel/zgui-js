@@ -166,6 +166,14 @@ impl Staging {
         Self::default()
     }
 
+    pub(crate) fn release(&mut self) -> u64 {
+        self.buffer.take().map_or(0, |buffer| buffer.size())
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        self.buffer.as_ref().map_or(0, wgpu::Buffer::size)
+    }
+
     /// The buffer, grown to `bytes` if what is held is smaller.
     ///
     /// Never shrinks: the caller reads one surface over and over, so the size settles after the

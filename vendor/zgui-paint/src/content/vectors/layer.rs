@@ -580,13 +580,33 @@ impl VectorLayerCache {
         freed
     }
 
+    /// Returns every layer raster no paint record holds, including tiles drawn last frame.
+    pub(crate) fn evict_unreferenced(&mut self, atlas: &mut Atlas) -> usize {
+        let removed = self
+            .entries
+            .values()
+            .map(|entry| entry.key)
+            .chain(self.tile_entries().map(|(key, _)| key))
+            .chain(self.superseded.iter().copied())
+            .filter(|&key| atlas.remove_if_unreferenced(key))
+            .collect::<rustc_hash::FxHashSet<_>>();
+        self.superseded.retain(|&key| atlas.contains(key));
+        self.forget_removed(&removed);
+        removed.len()
+    }
+
     /// Drops the entries whose tiles the atlas removed.
     pub(crate) fn forget_tiles(&mut self, removed: &[AtlasKey]) {
+        if !removed.is_empty() {
+            self.forget_removed(&removed.iter().copied().collect());
+        }
+    }
+
+    fn forget_removed(&mut self, removed: &rustc_hash::FxHashSet<AtlasKey>) {
         if removed.is_empty() {
             return;
         }
-        let removed: rustc_hash::FxHashSet<AtlasKey> = removed.iter().copied().collect();
-        self.forget_tile_rasters(&removed);
+        self.forget_tile_rasters(removed);
         if self.entries.is_empty() {
             return;
         }

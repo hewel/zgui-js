@@ -122,6 +122,13 @@ impl PathGlyphs {
         self.sheets.retain(|_, key| !removed.contains(key));
     }
 
+    pub(crate) fn evict_unreferenced(&mut self, atlas: &mut Atlas) -> usize {
+        let before = self.sheets.len();
+        self.sheets
+            .retain(|_, key| !atlas.remove_if_unreferenced(*key));
+        before - self.sheets.len()
+    }
+
     /// Forgets every sheet and every split.
     pub(crate) fn clear(&mut self) {
         self.sheets.clear();

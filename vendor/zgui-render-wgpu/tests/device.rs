@@ -128,22 +128,22 @@ fn resizing_keeps_the_composed_target_within_its_size_class_and_still_draws() {
     let Some(mut renderer) = plain_renderer() else {
         return;
     };
-    let before = renderer.memory().targets;
+    let configure = |renderer: &mut zgui_render_wgpu::WgpuRenderer, side| {
+        renderer.configure(RenderTarget::new(Size::new(side, side), Scale::new(1.0)));
+    };
+    let small = renderer.memory().targets;
+    configure(&mut renderer, 100);
+    assert_eq!(renderer.memory().targets, small);
 
-    // Inside the same class: nothing is reallocated.
-    renderer.configure(RenderTarget::new(Size::new(200, 200), Scale::new(1.0)));
-    assert_eq!(
-        renderer.memory().targets,
-        before,
-        "a size inside the class reuses the allocation"
-    );
+    configure(&mut renderer, 200);
+    let medium = renderer.memory().targets;
+    assert!(medium > small);
+    configure(&mut renderer, 250);
+    assert_eq!(renderer.memory().targets, medium);
 
     // Past it: reallocated, and the frame after it still composes correctly at the new extent.
-    renderer.configure(RenderTarget::new(Size::new(300, 300), Scale::new(1.0)));
-    assert!(
-        renderer.memory().targets > before,
-        "a size past the class grows the allocation"
-    );
+    configure(&mut renderer, 300);
+    assert!(renderer.memory().targets > medium);
 
     let mut scene = Scene::new();
     scene.begin_frame(Size::new(300, 300));
@@ -155,6 +155,224 @@ fn resizing_keeps_the_composed_target_within_its_size_class_and_still_draws() {
     let pixels = present(&mut renderer, &scene);
     assert_eq!(pixels.size(), Size::new(300, 300));
     assert_eq!(pixels.rgba(299, 299), [255, 0, 0, 255], "the far corner");
+}
+
+#[test]
+fn narrow_surfaces_commit_only_their_composed_size_class() {
+    let Some(mut renderer) = plain_renderer() else {
+        return;
+    };
+    let mut scene = Scene::new();
+    for (w, h, bytes) in [
+        (1920, 32, 524_288),
+        (1280, 32, 327_680),
+        (3840, 96, 1_966_080),
+        (48, 1080, 327_680),
+        (1920, 1080, 10_485_760),
+    ] {
+        renderer.release_composed_target();
+        let size = Size::new(w, h);
+        renderer.configure(RenderTarget::new(size, Scale::new(1.0)));
+        scene.begin_frame(size);
+        scene.finish(&DamageSet::full());
+        assert!(matches!(
+            renderer.draw(&scene, &DamageSet::new()),
+            zgui_render::FrameOutcome::Presented(_)
+        ));
+        assert_eq!(renderer.memory().targets, bytes, "{w}x{h}");
+    }
+}
+
+#[test]
+fn narrow_size_class_boundaries_do_not_thrash_during_resize() {
+    let Some(mut renderer) = plain_renderer() else {
+        return;
+    };
+    for (boundary, bytes) in [(32, 1024 * 64), (64, 1024 * 128), (128, 1024 * 256)] {
+        for height in [
+            boundary + 1,
+            boundary,
+            boundary - 1,
+            boundary + 1,
+            boundary - 1,
+        ] {
+            renderer.configure(RenderTarget::new(Size::new(256, height), Scale::new(1.0)));
+            assert_eq!(renderer.memory().targets, bytes, "height {height}");
+        }
+    }
+}
+
+fn two_color_scene(size: Size<i32, zgui_geom::Device>, damage: &DamageSet) -> Scene {
+    let mut scene = Scene::new();
+    scene.begin_frame(size);
+    let red = scene
+        .paints
+        .add(zgui_scene::Paint::Solid(opaque(255, 0, 0)));
+    let blue = scene
+        .paints
+        .add(zgui_scene::Paint::Solid(opaque(0, 0, 255)));
+    scene.push_quad(Quad::filled(rect(0.0, 0.0, 64.0, 128.0), red));
+    scene.push_quad(Quad::filled(
+        rect(64.0, 0.0, (size.width - 64) as f32, 128.0),
+        blue,
+    ));
+    scene.finish(damage);
+    scene
+}
+
+#[test]
+fn two_allocating_resizes_carry_the_last_drawn_pixels() {
+    let Some(mut renderer) = plain_renderer() else {
+        return;
+    };
+    let original = two_color_scene(target().size, &DamageSet::full());
+    present(&mut renderer, &original);
+    let carried_bytes = renderer.memory().targets;
+    for width in [200, 300] {
+        renderer.configure(RenderTarget::new(Size::new(width, SIDE), Scale::new(1.0)));
+    }
+    let active_300 = (512 * SIDE * 4) as u64;
+    assert_eq!(
+        renderer.memory().targets,
+        active_300 + carried_bytes,
+        "memory().targets must include carried_bytes() until draw() carries the old allocation"
+    );
+
+    let mut exposed = DamageSet::new();
+    exposed.absorb(zgui_geom::Rect::new(
+        zgui_geom::Point::new(SIDE, 0),
+        Size::new(300 - SIDE, SIDE),
+    ));
+    let scene = two_color_scene(Size::new(300, SIDE), &exposed);
+    assert!(matches!(
+        renderer.draw(&scene, &exposed),
+        zgui_render::FrameOutcome::Presented(_)
+    ));
+    assert_eq!(
+        renderer.memory().targets,
+        active_300,
+        "carried allocation must be dropped once draw() completes the carry"
+    );
+    let carried = renderer.read_presented().expect("offscreen pixels");
+    assert_eq!(carried.rgba(8, 8), [255, 0, 0, 255]);
+    assert_eq!(carried.rgba(299, 8), [0, 0, 255, 255]);
+    assert_eq!(carried, present(&mut renderer, &scene));
+}
+
+#[test]
+fn releasing_composed_drops_both_allocations_and_repaints_undamaged_input() {
+    let Some(mut renderer) = plain_renderer() else {
+        return;
+    };
+    let scene = two_color_scene(target().size, &DamageSet::new());
+    let before = present(&mut renderer, &scene);
+    let original = renderer.memory().targets;
+    renderer.set_present_gate(Box::new(|| false));
+    assert_eq!(
+        renderer.draw(&scene, &DamageSet::full()),
+        zgui_render::FrameOutcome::Skipped(zgui_render::SkipReason::Held)
+    );
+    renderer.configure(RenderTarget::new(Size::new(200, SIDE), Scale::new(1.0)));
+    let expected_resized = (256 * SIDE * 4) as u64;
+    let before_release = renderer.memory().targets;
+    assert_eq!(before_release, original + expected_resized);
+    let freed = renderer.release_composed_target();
+    let after_release = renderer.memory().targets;
+    assert_eq!(after_release, 0);
+    assert_eq!(freed, before_release - after_release);
+    assert_eq!(renderer.release_composed_target(), 0);
+    assert_eq!(renderer.read_composed().size(), Size::new(0, 0));
+    assert!(!renderer.shifts_composed_pixels());
+    assert!(!matches!(
+        renderer.present_held(),
+        zgui_render::FrameOutcome::Presented(_)
+    ));
+    renderer.configure(target());
+    assert_eq!(
+        renderer.memory().targets,
+        0,
+        "configure must not reallocate"
+    );
+
+    renderer.set_present_gate(Box::new(|| true));
+    let zgui_render::FrameOutcome::Presented(stats) = renderer.draw(&scene, &DamageSet::new())
+    else {
+        panic!("a released target needs a new frame even with no incoming damage");
+    };
+    assert_eq!(stats.damage_px, (SIDE * SIDE) as u64);
+    assert_eq!(renderer.read_presented().expect("offscreen pixels"), before);
+}
+
+#[test]
+fn idle_trim_releases_effect_uniforms_and_readback_staging() {
+    use std::sync::LazyLock;
+    use zgui_render_wgpu::{EffectProgram, ParamsField, ParamsLayout, Pixels};
+    use zgui_scene::{ShadedQuad, ShaderParams, ShaderReads};
+    use zgui_wgsl::ShaderMode;
+
+    static SOURCE: LazyLock<String> = LazyLock::new(|| {
+        zgui_wgsl::effect(
+            ShaderMode::Paint,
+            "
+            struct Params { color: vec4<f32> }
+            fn shade(input: ShaderInput, params: Params) -> vec4<f32> { return params.color; }
+            ",
+        )
+    });
+    let Some(mut renderer) = plain_renderer() else {
+        return;
+    };
+    let mode = ShaderMode::Paint;
+    let id = zgui_scene::declare_shader("idle-trim-test", mode, ShaderReads::NOTHING, &[], 0.0);
+    zgui_render_wgpu::declare(
+        id,
+        EffectProgram {
+            mode,
+            label: "test.idle-trim",
+            representation: &[],
+            source: &SOURCE,
+            params: ParamsLayout {
+                size: 16,
+                fields: &[ParamsField {
+                    name: "color",
+                    offset: 0,
+                    size: 16,
+                }],
+            },
+        },
+    );
+    let mut scene = Scene::new();
+    scene.begin_frame(target().size);
+    renderer.release_idle_resources();
+    let idle = renderer.memory().buffers;
+
+    let params = [1.0_f32, 0.0, 0.0, 1.0].map(f32::to_ne_bytes);
+    let slot = scene
+        .shader_params
+        .intern(ShaderParams::of(params.as_flattened()));
+    scene.push_shaded(ShadedQuad::new(rect(0.0, 0.0, 48.0, 48.0), id, slot));
+    scene.finish(&DamageSet::full());
+    let before = present(&mut renderer, &scene);
+    assert_eq!(
+        before.rgba(24, 24),
+        [255, 0, 0, 255],
+        "the shader read its uniform"
+    );
+    assert!(renderer.release_idle_resources() > 0);
+    assert_eq!(
+        renderer.memory().buffers,
+        idle,
+        "effect uniforms survived trim"
+    );
+
+    let mut banded = Pixels::nothing();
+    assert!(renderer.read_presented_bands(&mut banded, &[]));
+    assert_eq!(banded, before);
+    let staging_bytes = renderer.memory().buffers - idle;
+    assert_eq!(staging_bytes, 65_536);
+    assert_eq!(renderer.release_idle_resources(), staging_bytes);
+    assert_eq!(renderer.memory().buffers, idle);
+    assert_eq!(present(&mut renderer, &scene), before);
 }
 
 #[test]
@@ -369,7 +587,7 @@ fn what_the_renderer_holds_is_reported_in_the_parts_a_budget_is_written_against(
     // figure rather than that it is positive is what catches it being reported in the units a
     // device budgets a render pass in — eight bytes for a four-byte texel — which would put every
     // memory budget out by a factor of two against an atlas measured in real bytes.
-    let class = zgui_render_wgpu::target::scene_texture::size_class(SIDE) as u64;
+    let class = zgui_render_wgpu::target::scene_texture::composed_size_class(SIDE) as u64;
     assert_eq!(
         memory.targets,
         4 * class * class,

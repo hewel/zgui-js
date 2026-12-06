@@ -676,6 +676,9 @@ test(
       );
       for (const s of ledger.surfaces) {
         assert.ok(s.gpu.atlasesBytes > 0 && s.gpu.atlasesBytes <= 524_288, JSON.stringify(s));
+        // 640x36 narrow bars use the 64px short-axis composed size class (768x64x4 = 196,608 B),
+        // saving 75% vs the 256px class (786,432 B).
+        assert.equal(s.gpu.targetsBytes, 768 * 64 * 4, JSON.stringify(s));
       }
       assert.ok(
         ledger.gpu.atlasLogical.textures >= 2 && ledger.gpu.atlasLogical.textures <= 4,
@@ -709,6 +712,164 @@ test(
           ledger.cpu.frameStreamsCpuBytes,
         JSON.stringify(ledger.cpu),
       );
+    } finally {
+      await temp.cleanup();
+    }
+  },
+  { timeout: 60000 },
+);
+
+const NARROW_BAR_AND_POPUP_SOURCE = `
+import { For, Image, LayerSurface, PopupSurface, renderShell, useMonitors } from "@hewel/zgui";
+
+export const hostApiVersion = 1;
+
+export function mount() {
+  return renderShell(() => {
+    const monitors = useMonitors();
+    return (
+      <For each={monitors()} keyed={m => m.id}>
+        {monitor => (
+          <>
+            <LayerSurface
+              name="bar-top"
+              output={monitor().id}
+              layer="top"
+              anchor={["top", "left", "right"]}
+              height={32}
+            >
+              <row style={{ width: "100%", height: "32px", gap: "8px", alignItems: "center" }}>
+                <Image
+                  testId="bar-icon"
+                  src="assets/tile.png"
+                  style={{ width: "20px", height: "20px", objectFit: "cover" }}
+                />
+                <label testId="bar-label">Top bar</label>
+              </row>
+            </LayerSurface>
+            <PopupSurface
+              name="compact-popup"
+              parent="bar-top"
+              anchorRect={{ x: 16, y: 0, width: 80, height: 32 }}
+              width={240}
+              height={180}
+            >
+              <column style={{ width: "240px", height: "180px", padding: "12px", gap: "8px" }}>
+                <Image
+                  testId="popup-icon"
+                  src="assets/tile.png"
+                  style={{ width: "24px", height: "24px", objectFit: "cover" }}
+                />
+                <label testId="popup-label">Compact popup</label>
+              </column>
+            </PopupSurface>
+          </>
+        )}
+      </For>
+    );
+  });
+}
+`;
+
+test(
+  "narrow 1920x32 layer bar and open compact popup stay within P2 composed-target and progressive-atlas GPU budgets",
+  async () => {
+    const temp = await createTempWorkspace("preview-work-bar-popup-");
+    try {
+      const redPng = await readFile(RED_PNG_PATH);
+      const shellProfile = await writeShellProfile(temp.dir);
+      const bundle = await buildFixtureApp(
+        path.join(temp.dir, "app-bar-popup"),
+        "bar-popup",
+        NARROW_BAR_AND_POPUP_SOURCE,
+        {
+          rawSource: true,
+          assets: { "tile.png": redPng },
+          capabilities: { shellSurfaces: true },
+        },
+      );
+
+      const { out } = await runScenario({
+        projectDir: temp.dir,
+        bundle,
+        name: "bar-and-compact-popup",
+        profile: shellProfile,
+        requiredCapabilities: ["pixels", "surface.multiple", "virtual-time"],
+        steps: [
+          {
+            id: "set-monitor",
+            op: "monitors.set",
+            monitors: [
+              {
+                id: "dp-1",
+                name: "DP-1",
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale: 1,
+                refreshRateMilliHz: 60000,
+              },
+            ],
+          },
+          { id: "cap-bar", op: "capture", captureId: "bar-init", surface: "bar-top" },
+          { id: "cap-popup", op: "capture", captureId: "popup-init", surface: "compact-popup" },
+        ],
+      });
+
+      const [metrics, barFrame, popupFrame, barTree, popupTree, barPng, popupPng] =
+        await Promise.all([
+          readMetrics(out),
+          readFrame(out, "surfaces/bar-top/bar-init"),
+          readFrame(out, "surfaces/compact-popup/popup-init"),
+          readTree(out, "surfaces/bar-top/bar-init"),
+          readTree(out, "surfaces/compact-popup/popup-init"),
+          readPng(path.join(out, "captures/surfaces/bar-top/bar-init.png")),
+          readPng(path.join(out, "captures/surfaces/compact-popup/popup-init.png")),
+        ]);
+
+      assert.equal(barFrame.readiness.requiredAssetsReady, true);
+      assert.equal(popupFrame.readiness.requiredAssetsReady, true);
+      assert.deepEqual([barPng.width, barPng.height], [1920, 32]);
+      assert.deepEqual([popupPng.width, popupPng.height], [240, 180]);
+      for (const [tree, png, testId] of [
+        [barTree, barPng, "bar-icon"],
+        [popupTree, popupPng, "popup-icon"],
+      ]) {
+        const iconBounds = getNode(tree, testId).boundsDevice;
+        assert.deepEqual(
+          pixelAt(
+            png,
+            Math.round(iconBounds.x + iconBounds.width / 2),
+            Math.round(iconBounds.y + iconBounds.height / 2),
+          ),
+          [255, 0, 0, 255],
+        );
+      }
+
+      const ledger = metrics.memoryLedger;
+      assert.equal(metrics.availability.memoryLedger, true);
+      const bar = ledger.surfaces.find(s => s.surfaceName === "bar-top");
+      const popup = ledger.surfaces.find(s => s.surfaceName === "compact-popup");
+      assert.ok(bar, JSON.stringify(ledger.surfaces));
+      assert.ok(popup, JSON.stringify(ledger.surfaces));
+
+      // 1920x32 RGBA8 composed target: 2048x64x4 = 524,288 B (0.5 MiB vs 2.0 MiB before P2, -75%).
+      assert.equal(bar.gpu.targetsBytes, 2048 * 64 * 4, JSON.stringify(bar.gpu));
+      // Progressive 256px atlas pages: <= 2 * 256x256x4 = 524,288 B (vs 5-8 MiB at 1024px, -93.75%).
+      assert.ok(
+        bar.gpu.atlasesBytes > 0 && bar.gpu.atlasesBytes <= 524_288,
+        JSON.stringify(bar.gpu),
+      );
+      assert.equal(bar.gpu.atlasLogical.textures, 2, JSON.stringify(bar.gpu.atlasLogical));
+
+      // Open compact 240x180 PopupSurface progressive 256px atlas:
+      // 256x256 glyph + 256x256 color pages <= 524,288 B (vs 5-8 MiB at 1024px, -93.75%).
+      assert.ok(
+        popup.gpu.atlasesBytes > 0 && popup.gpu.atlasesBytes <= 524_288,
+        JSON.stringify(popup.gpu),
+      );
+      assert.equal(popup.gpu.atlasLogical.textures, 2, JSON.stringify(popup.gpu.atlasLogical));
     } finally {
       await temp.cleanup();
     }

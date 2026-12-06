@@ -610,6 +610,29 @@ impl Scene {
         self.chunk_notes.clear();
     }
 
+    /// Drops pending `Inserted` chunk notes whose revisions are retired later in the same
+    /// unconsumed batch, freeing their `Arc<ChunkPrims>` payloads immediately while preserving
+    /// every `Retired` note the renderer may still need to apply.
+    pub fn compact_retired_chunk_notes(&mut self) {
+        if self.chunk_notes.is_empty() {
+            return;
+        }
+        let mut retired = rustc_hash::FxHashSet::default();
+        let mut compacted = Vec::with_capacity(self.chunk_notes.len());
+        for note in self.chunk_notes.drain(..).rev() {
+            match note {
+                ChunkNote::Retired { revision } => {
+                    retired.insert(revision);
+                    compacted.push(ChunkNote::Retired { revision });
+                }
+                ChunkNote::Inserted { revision, .. } if retired.contains(&revision) => {}
+                other => compacted.push(other),
+            }
+        }
+        compacted.reverse();
+        self.chunk_notes = compacted;
+    }
+
     /// Copies the operations in `range` of this frame's log into `chunk`, re-based so every
     /// entry indexes the chunk's own arrays.
     ///

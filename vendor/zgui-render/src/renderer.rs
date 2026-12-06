@@ -146,6 +146,12 @@ pub trait Renderer {
         self.release_cached_targets()
     }
 
+    /// Releases the persistent composed scene target when a surface is hidden or occluded,
+    /// returning the bytes freed. The next draw reallocates it with full damage.
+    fn release_composed_target(&mut self) -> u64 {
+        0
+    }
+
     /// How long the last frame waited to be handed a surface to present into.
     ///
     /// A queued presentation mode makes the acquisition the loop's only brake: with every image in

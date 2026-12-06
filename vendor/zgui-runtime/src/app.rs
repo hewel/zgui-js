@@ -650,6 +650,7 @@ fn first_extent(
 const SMALL_LAYER_ATLAS_TEXTURE_SIZE: i32 = 256;
 const SMALL_LAYER_STRIP_MAX_PX: i32 = 128;
 const SMALL_LAYER_AREA_MAX_PX2: i64 = 256 * 256;
+const SMALL_POPUP_AREA_MAX_PX2: i64 = 512 * 512;
 
 /// Chooses the optional smaller initial atlas shelf page size for a `Layer` extent.
 ///
@@ -682,10 +683,20 @@ fn initial_atlas_texture_size_for_surface(
     role: &zgui_platform::SurfaceRole,
     first_extent: Size<i32, zgui_geom::Device>,
 ) -> Option<i32> {
-    if !matches!(role, zgui_platform::SurfaceRole::Layer(_)) {
-        return None;
+    use zgui_platform::SurfaceRole;
+
+    match role {
+        SurfaceRole::Layer(_) => initial_atlas_texture_size_for_layer_extent(first_extent),
+        // Auto-sized popups have no useful extent until their first layout. A small start
+        // doesn't cap their working set: each subsequent shelf page can grow.
+        SurfaceRole::Popup(_) => {
+            let (w, h) = (first_extent.width, first_extent.height);
+            (w.min(h) <= SMALL_LAYER_STRIP_MAX_PX
+                || i64::from(w) * i64::from(h) <= SMALL_POPUP_AREA_MAX_PX2)
+                .then_some(SMALL_LAYER_ATLAS_TEXTURE_SIZE)
+        }
+        _ => None,
     }
-    initial_atlas_texture_size_for_layer_extent(first_extent)
 }
 
 /// The layout pool an application runs with, resolved the same way as the cascade's.
@@ -985,7 +996,7 @@ impl Runtime {
                     // scale change, an occlusion — changes what the next frame is drawn against.
                     // An event describing a state the window is already in — the same extent
                     // again, an occlusion that has not changed — asks for nothing.
-                    if window.queue(other) {
+                    if window.queue_at(other, Some(cx.clock().now())) {
                         window.request_frame();
                     }
                 }
@@ -1397,6 +1408,8 @@ impl Runtime {
         );
         handle.set_focused(starts_focused);
         let close = Rc::clone(&self.live[index].spec.close);
+        // Layers adjust the initial class on resize. Popups keep the opening policy and rely on
+        // progressive shelf growth as their content is measured or changes.
         let adaptive_layer_atlas = matches!(
             self.live[index].spec.attributes.role,
             zgui_platform::SurfaceRole::Layer(_)
@@ -2108,23 +2121,35 @@ impl AppHandler for Runtime {
             });
         self.parked.clear();
         for window in &mut self.windows {
-            let Some(deadline) = window.scheduled_deadline(now) else {
-                continue;
-            };
-            if deadline.at > now {
-                self.parked
-                    .push((window.surface().id(), deadline.at, deadline.kind));
-                policy = policy.merge(IdlePolicy::BlockUntil(deadline.at));
-            } else {
-                // A deadline that has already passed is never installed. The platform recomputes
-                // the time remaining on every turn, finds none, and reports it reached again for
-                // ever — a loop that runs no frames while burning a core. The answer is the frame
-                // it was asking for, now, and a park on nothing.
+            // Service and park no-frame maintenance/trim deadlines independently of render
+            // delivery so an earlier unserviced redraw cannot starve idle or occluded trims.
+            while let Some(deadline) = window.maintenance_deadline(now) {
+                if deadline.at > now {
+                    self.parked
+                        .push((window.surface().id(), deadline.at, deadline.kind));
+                    policy = policy.merge(IdlePolicy::BlockUntil(deadline.at));
+                    break;
+                }
                 match deadline.kind {
-                    crate::window::frame::DeadlineKind::Render => window.request_frame(),
                     crate::window::frame::DeadlineKind::Maintenance => {
-                        window.maintain(cx.clock().timestamp())
+                        window.maintain(cx.clock().timestamp());
                     }
+                    crate::window::frame::DeadlineKind::OccludedTrim => {
+                        window.trim_occluded(now, cx.clock().timestamp());
+                    }
+                    crate::window::frame::DeadlineKind::Render => unreachable!(),
+                }
+            }
+            if let Some(at) = window.render_deadline(now) {
+                if at > now {
+                    self.parked.push((
+                        window.surface().id(),
+                        at,
+                        crate::window::frame::DeadlineKind::Render,
+                    ));
+                    policy = policy.merge(IdlePolicy::BlockUntil(at));
+                } else {
+                    window.request_frame();
                 }
             }
         }
@@ -2159,6 +2184,9 @@ impl AppHandler for Runtime {
                     crate::window::frame::DeadlineKind::Render => window.request_frame(),
                     crate::window::frame::DeadlineKind::Maintenance => {
                         window.maintain(cx.clock().timestamp())
+                    }
+                    crate::window::frame::DeadlineKind::OccludedTrim => {
+                        window.trim_occluded(now, cx.clock().timestamp())
                     }
                 }
             }
@@ -2262,6 +2290,20 @@ mod tests {
             );
         }
 
+        let lock = SurfaceRole::Lock(MonitorTarget::from("DP-1"));
+        for role in [SurfaceRole::Toplevel, lock] {
+            for (w, h) in [(640, 36), (200, 200), (0, 36)] {
+                assert_eq!(
+                    initial_atlas_texture_size_for_surface(&role, Size::<i32, Device>::new(w, h)),
+                    None,
+                    "{role:?} at {w}x{h} must retain the default 1024px baseline",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compact_strip_and_unmeasured_popups_start_small() {
         let popup = SurfaceRole::Popup(PopupPlacement::below(
             SurfaceId::new(1),
             Rect::<CssPx, Css>::new(
@@ -2269,15 +2311,16 @@ mod tests {
                 Size::new(CssPx(32.0), CssPx(32.0)),
             ),
         ));
-        let lock = SurfaceRole::Lock(MonitorTarget::from("DP-1"));
-        for role in [SurfaceRole::Toplevel, popup, lock] {
-            for (w, h) in [(640, 36), (200, 200), (0, 36)] {
-                assert_eq!(
-                    initial_atlas_texture_size_for_surface(&role, Size::<i32, Device>::new(w, h)),
-                    None,
-                    "non-layer role {role:?} at {w}x{h} must retain the default 1024px baseline",
-                );
-            }
+        for (w, h) in [(0, 0), (800, 0), (0, 800), (800, 128), (512, 512)] {
+            assert_eq!(
+                initial_atlas_texture_size_for_surface(&popup, Size::new(w, h)),
+                Some(256),
+                "popup {w}x{h}"
+            );
         }
+        assert_eq!(
+            initial_atlas_texture_size_for_surface(&popup, Size::new(513, 512)),
+            None
+        );
     }
 }

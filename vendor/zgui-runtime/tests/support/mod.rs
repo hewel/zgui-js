@@ -200,6 +200,8 @@ pub struct FrameRecorder {
     color_sprites: Option<Arc<Mutex<Vec<Vec<zgui_scene::SpriteTile>>>>>,
     memory: Option<MemoryReport>,
     pool: Option<TargetPoolReport>,
+    composed_releases: usize,
+    times_out: Option<std::rc::Rc<std::cell::Cell<bool>>>,
 }
 
 impl FrameRecorder {
@@ -213,6 +215,8 @@ impl FrameRecorder {
             color_sprites: None,
             memory: None,
             pool: None,
+            composed_releases: 0,
+            times_out: None,
         }
     }
 
@@ -227,6 +231,8 @@ impl FrameRecorder {
             color_sprites: None,
             memory: Some(memory),
             pool: Some(pool),
+            composed_releases: 0,
+            times_out: None,
         }
     }
 
@@ -238,6 +244,22 @@ impl FrameRecorder {
         color_sprites: Arc<Mutex<Vec<Vec<zgui_scene::SpriteTile>>>>,
     ) -> Self {
         self.color_sprites = Some(color_sprites);
+        self
+    }
+
+    /// How many times the runtime asked to release the composed target.
+    pub fn composed_releases(&self) -> usize {
+        self.composed_releases
+    }
+
+    /// Atlas pages that have actually reached the texture sink and not been destroyed.
+    pub fn live_atlas_textures(&self) -> usize {
+        self.inner.atlas().live_textures()
+    }
+
+    /// Simulates acquisition timeout after composing whenever the flag is set.
+    pub fn with_timeout(mut self, times_out: std::rc::Rc<std::cell::Cell<bool>>) -> Self {
+        self.times_out = Some(times_out);
         self
     }
 }
@@ -259,8 +281,20 @@ impl Renderer for FrameRecorder {
         self.inner.texture_sink()
     }
 
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
+    fn release_composed_target(&mut self) -> u64 {
+        self.composed_releases += 1;
+        self.inner.release_composed_target()
+    }
+
     fn draw(&mut self, scene: &Scene, damage: &DamageSet) -> FrameOutcome {
         let mut outcome = self.inner.draw(scene, damage);
+        if self.times_out.as_ref().is_some_and(|flag| flag.get()) {
+            outcome = FrameOutcome::Skipped(zgui_render::SkipReason::Timeout);
+        }
         if let (Some(memory), FrameOutcome::Presented(stats)) = (self.memory, &mut outcome) {
             stats.memory = memory;
         }

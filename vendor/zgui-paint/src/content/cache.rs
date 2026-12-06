@@ -670,6 +670,16 @@ impl ContentCache {
         freed
     }
 
+    /// Drops unheld glyph and vector rasters after an occluded surface releases its paint records.
+    ///
+    /// Image attachments and their tiles are left intact. Flush queued operations to release empty
+    /// texture pages on the device.
+    pub fn evict_reconstructible_occluded(&mut self) -> usize {
+        self.glyphs.evict_unreferenced(&mut self.atlas)
+            + self.vector_masks.evict_unreferenced(&mut self.atlas)
+            + self.vector_layers.evict_unreferenced(&mut self.atlas)
+    }
+
     /// Drops every tile and destroys every texture, which a lost device makes necessary.
     ///
     /// The attached images survive, because their texels are held here rather than on the device:
@@ -1198,5 +1208,152 @@ impl ResourceOwner for FrameContent<'_> {
 
     fn refusals(&self) -> u64 {
         self.writing.borrow().atlas.refusals()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use zgui_arena::{DomainId, Generation};
+    use zgui_atlas::MemorySink;
+    use zgui_color::Color;
+    use zgui_geom::{Affine2, Point, Rect};
+    use zgui_scene::kurbo::{Affine, BezPath, Cap, Join};
+    use zgui_scene::{VectorId, peniko};
+    use zgui_testkit_scene::{MonoRaster, glyph_id};
+    use zgui_text::{FaceId, GlyphKey, RasterStyle, SubpixelOffset};
+
+    use super::*;
+    use crate::content::images::source_of;
+    use crate::content::vectors::{Drawing, VectorMaskStyle, outlines};
+    use crate::emit::vector::ShapePaint;
+
+    #[test]
+    fn cold_trim_destroys_only_unheld_reconstructible_tiles() {
+        let mut cache = ContentCache::new(AtlasLimits::default());
+        cache.begin_frame();
+        let glyph = {
+            let mut rasterising = Rasterising {
+                glyphs: &mut cache.glyphs,
+                atlas: &mut cache.atlas,
+                vector_masks: &mut cache.vector_masks,
+                vector_layers: &mut cache.vector_layers,
+                named: Vec::new(),
+            };
+            rasterising
+                .tile_for(
+                    &MonoRaster::new(),
+                    &GlyphKey::new(
+                        FaceId(0),
+                        glyph_id('A'),
+                        16.0,
+                        SubpixelOffset(0),
+                        RasterStyle::Grayscale,
+                    ),
+                )
+                .expect("rasterised glyph")
+        };
+        let mut triangle = BezPath::new();
+        triangle.move_to((1.0, 1.0));
+        triangle.line_to((14.0, 2.0));
+        triangle.line_to((3.0, 14.0));
+        triangle.close_path();
+        let triangle = Arc::new(triangle);
+        let mask = cache
+            .vector_masks
+            .tile_for(
+                &mut cache.atlas,
+                VectorMaskRequest {
+                    owner: VectorId(1),
+                    path: &triangle,
+                    placement: Affine::IDENTITY,
+                    style: VectorMaskStyle::Fill(peniko::Fill::NonZero),
+                    density: [1.0, 1.0],
+                    scale: 1.0,
+                    bounds: Rect::new(Point::new(0, 0), Size::new(16, 16)),
+                },
+            )
+            .expect("rasterised vector mask");
+        let drawing = Drawing::placed_shapes(outlines(
+            std::slice::from_ref(triangle.as_ref()),
+            Affine::IDENTITY,
+        ));
+        let LayerAnswer::Sprite {
+            key: layer,
+            tile: layer_tile,
+            ..
+        } = cache.layer(LayerRequest {
+            owner: VectorId(2),
+            revision: 1,
+            drawing: &drawing,
+            paint: ShapePaint {
+                fill: Color::BLACK,
+                stroke: None,
+                stroke_width: 1.0,
+                stroke_cap: Cap::Butt,
+                stroke_join: Join::Miter,
+            },
+            spatial: Some(Affine2::new(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)),
+        })
+        else {
+            panic!("expected a rasterised vector layer");
+        };
+        assert!(cache.layer_level0_bytes() > 0);
+        assert!(cache.atlas.retain(glyph.key));
+        assert!(cache.atlas.retain(layer));
+
+        let image = ReplacedId::new(zgui_dom::NodeKey::new(
+            3,
+            Generation::FIRST,
+            DomainId::FIRST,
+        ));
+        let size = Size::new(8, 8);
+        let handle = 42;
+        cache
+            .set_image_shared(image, handle, size, Arc::new(vec![255; 8 * 8 * 4]))
+            .unwrap();
+        let (_, Some(image_key)) = source_of(&mut cache.atlas, &cache.images[&image])
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("shared image was not uploaded");
+        };
+        let image_tile = cache.atlas.get(image_key).expect("image tile");
+        let name = cache.name(image_key);
+        cache.place(name, image_tile);
+        cache.set_image_uploaded(image, handle, size);
+
+        let mut sink = MemorySink::new();
+        cache.flush(&mut sink).unwrap();
+        assert!(sink.size_of(glyph.tile.texture).is_some());
+        assert!(sink.size_of(layer_tile.texture).is_some());
+        assert!(sink.size_of(image_tile.texture).is_some());
+        assert_eq!(cache.evict_reconstructible_occluded(), 1);
+        assert!(!cache.atlas.contains(mask.key));
+        assert!(cache.atlas.contains(glyph.key));
+        assert!(cache.atlas.contains(layer));
+
+        assert!(cache.atlas.release(glyph.key));
+        assert!(cache.atlas.release(layer));
+        assert_eq!(cache.evict_reconstructible_occluded(), 2);
+        assert_eq!(cache.evict_reconstructible_occluded(), 0);
+        assert!(!cache.atlas.contains(glyph.key));
+        assert!(!cache.atlas.contains(layer));
+        assert_eq!(cache.layer_bytes(), 0);
+        assert_eq!(cache.layer_level0_bytes(), 0);
+        assert_eq!(cache.glyphs.held(), 0);
+        cache.flush(&mut sink).unwrap();
+        assert_eq!(sink.size_of(glyph.tile.texture), None);
+        // Removing the layer tile cannot destroy the page it shares with the image.
+        assert!(sink.size_of(image_tile.texture).is_some());
+        assert_eq!(sink.live_textures(), 1);
+        assert!(cache.image_tile_resident(handle));
+        assert_eq!(cache.registry().tile(name), Some(image_tile));
+        assert!(
+            source_of(&mut cache.atlas, &cache.images[&image])
+                .unwrap()
+                .is_some()
+        );
     }
 }

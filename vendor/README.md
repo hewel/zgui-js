@@ -151,3 +151,16 @@ Regression gates:
 bun run test:vendor zgui-image zgui-paint zgui-runtime zgui zgui-platform-wayland
 cargo test -q --manifest-path vendor/zgui-runtime/Cargo.toml --test image_policy --test images_end_to_end --test scroll_arrival --offline
 ```
+
+## Wide-tree layout and cold surface memory
+
+- **`zgui-layout`: wide sibling lists and cold hit-index rebuilds.** Per-child lookahead repeatedly scanned the unindexed tail of a wide parent. A forward-only sibling cursor reuses the next indexed order. Cold mounts request a hit-index rebuild before the walk and skip incremental index writes that the rebuild would discard (with `zgui-runtime`'s `scroll_hit` cold-build control updated to verify the bulk rebuild, zero pre-rebuild `HitEntriesUpdated` writes, and live hit probes directly). STR R-tree nodes hold bounded entries inline in `SmallVec`, avoiding a heap allocation per node.
+- **`zgui-render` and `zgui-render-wgpu`: narrow and releasable composed targets.** Rounding both axes to 256px stranded most of the allocation on narrow shell strips. Composed targets use 64px and 128px tiers on narrow axes without changing other allocations or resize hysteresis. Hidden surfaces can release the current target and any pending carry; `WgpuRenderer::memory().targets` and `release_composed_target()` both report `SceneTexture::total_bytes()` (active + carried), and the next draw reallocates and redraws in full. Idle trim also frees effect uniforms and banded readback buffers.
+- **`zgui-scene`, `zgui-paint`, and `zgui-runtime`: cold trim after five seconds of occlusion or presentation starvation.** Ordinary idle maintenance retained composed pixels and replay-owned atlas tiles indefinitely. Cold trim drops paint records, compacts invalidated `ChunkNote::Inserted` payloads out of `Scene.chunk_notes` while keeping pending retirements, flushes empty glyph and vector pages to the renderer, and preserves image attachments, clipped and shared image tiles, and image residency. `Window::queue` defaults occlusion timestamps to the window clock, no-frame maintenance/trim deadlines schedule independently of stalled render delivery, and skipped pre-draw frames preserve full-repaint obligations and chunk notes until a real draw submits.
+- **`zgui-runtime`: progressive popup atlases.** Compact, strip-shaped, and unmeasured popups start empty atlas pools at 256px instead of committing a 1024px page on their first upload. Additional pages still double toward 1024px, so denser popup content can grow without a smaller hard limit.
+
+Regression gates:
+
+```sh
+bun run test:vendor zgui-layout zgui-scene zgui-render zgui-render-wgpu zgui-paint zgui-runtime
+```

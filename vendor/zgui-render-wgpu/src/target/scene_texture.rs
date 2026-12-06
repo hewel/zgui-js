@@ -22,6 +22,18 @@ pub fn size_class(length: i32) -> i32 {
     (length.div_ceil(SIZE_CLASS as u32) * SIZE_CLASS as u32) as i32
 }
 
+/// The allocation class of one composed-target axis, with smaller steps for narrow surfaces.
+pub fn composed_size_class(length: i32) -> i32 {
+    let length = length.max(1);
+    if length <= 64 {
+        64
+    } else if length <= 128 {
+        128
+    } else {
+        size_class(length)
+    }
+}
+
 /// The persistent colour target every frame composes into, at the surface's *size class*.
 ///
 /// A frame is never composed straight into an acquired surface texture. Every acquisition yields a
@@ -75,8 +87,10 @@ impl SceneTexture {
             !format.is_srgb(),
             "the composed target must not encode: {format:?}"
         );
-        let allocated: Size<i32, Device> =
-            Size::new(size_class(size.width), size_class(size.height));
+        let allocated = Size::<i32, Device>::new(
+            composed_size_class(size.width),
+            composed_size_class(size.height),
+        );
         let texture = gpu.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("zgui.scene"),
             size: wgpu::Extent3d {
@@ -109,7 +123,10 @@ impl SceneTexture {
     /// [`SceneTexture::carry`] copies it into the new one, so the next frame only owes what the new
     /// extent exposes.
     pub fn resize(&mut self, gpu: &Gpu, size: Size<i32, Device>) -> bool {
-        let wanted: Size<i32, Device> = Size::new(size_class(size.width), size_class(size.height));
+        let wanted = Size::<i32, Device>::new(
+            composed_size_class(size.width),
+            composed_size_class(size.height),
+        );
         let allocated = self.allocated();
         let fits = size.width <= allocated.width && size.height <= allocated.height;
         let area = |extent: Size<i32, Device>| extent.width as i64 * extent.height as i64;
@@ -204,15 +221,31 @@ impl SceneTexture {
     /// that figure is eight bytes for a four-byte texel, and reporting it here would put every
     /// memory budget out by a factor of two against an atlas measured in real bytes.
     pub fn bytes(&self) -> u64 {
-        let allocated = self.allocated();
-        let per_texel = self.format.block_copy_size(None).unwrap_or(4) as u64;
-        per_texel * allocated.width.max(0) as u64 * allocated.height.max(0) as u64
+        self.texture_bytes(&self.texture)
+    }
+
+    /// Bytes still held by a previous allocation awaiting a carry.
+    pub fn carried_bytes(&self) -> u64 {
+        self.carried
+            .as_ref()
+            .map_or(0, |carried| self.texture_bytes(&carried.texture))
+    }
+
+    /// Total device bytes held by both the active target and any carried allocation.
+    pub fn total_bytes(&self) -> u64 {
+        self.bytes() + self.carried_bytes()
+    }
+
+    fn texture_bytes(&self, texture: &wgpu::Texture) -> u64 {
+        let size = texture.size();
+        let per_texel = u64::from(self.format.block_copy_size(None).unwrap_or(4));
+        per_texel * u64::from(size.width) * u64::from(size.height)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SIZE_CLASS, size_class};
+    use super::{SIZE_CLASS, composed_size_class, size_class};
 
     #[test]
     fn a_size_rounds_up_to_its_class_and_never_to_nothing() {
@@ -223,6 +256,23 @@ mod tests {
         assert_eq!(size_class(SIZE_CLASS + 1), 2 * SIZE_CLASS);
         assert_eq!(size_class(1920), 2048);
         assert_eq!(size_class(1080), 1280);
+    }
+
+    #[test]
+    fn composed_targets_use_smaller_classes_only_on_narrow_axes() {
+        for ((width, height), wanted) in [
+            ((1920, 32), (2048, 64)),
+            ((1280, 32), (1280, 64)),
+            ((3840, 96), (3840, 128)),
+            ((48, 1080), (64, 1280)),
+            ((1920, 1080), (2048, 1280)),
+        ] {
+            assert_eq!(
+                (composed_size_class(width), composed_size_class(height)),
+                wanted
+            );
+        }
+        assert_eq!(composed_size_class(0), 64);
     }
 
     #[test]

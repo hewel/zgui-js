@@ -771,6 +771,15 @@ impl VectorMaskCache {
         self.path_glyphs.forget_tiles(removed);
     }
 
+    pub(crate) fn evict_unreferenced(&mut self, atlas: &mut Atlas) -> usize {
+        let before = atlas.len();
+        self.entries
+            .retain(|_, key| !atlas.remove_if_unreferenced(*key));
+        self.superseded
+            .retain(|&key| !atlas.remove_if_unreferenced(key) && atlas.contains(key));
+        before - atlas.len() + self.path_glyphs.evict_unreferenced(atlas)
+    }
+
     /// Forgets every geometry identity after the atlas itself is cleared.
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
