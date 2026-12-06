@@ -1305,8 +1305,10 @@ impl LiveWorkerHandle {
                 if let Some(error) = error {
                     *thread_error.lock().expect("worker terminal error lock") = Some(error);
                 }
-                drop(in_rx);
+                // Disconnect outbound before inbound so any caller observing E_WORKER_CLOSED from
+                // post_message immediately sees the terminal error and Terminated via try_recv.
                 drop(out_tx);
+                drop(in_rx);
                 // The owner may already have drained the last event. Wake it for disconnection.
                 if !thread_cancel.load(Ordering::Acquire) {
                     wake();
