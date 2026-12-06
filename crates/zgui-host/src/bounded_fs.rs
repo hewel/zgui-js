@@ -3,9 +3,9 @@
 use std::{
     error::Error,
     fmt,
-    fs::{self, File, OpenOptions},
+    fs::{File, OpenOptions},
     io::{self, Read},
-    path::{Component, Path, PathBuf},
+    path::{Component, Path},
 };
 
 #[derive(Debug)]
@@ -65,11 +65,97 @@ pub(crate) fn relative_path(name: &str) -> Result<&Path, BoundedReadError> {
 /// Opens a regular file inside `root`, rejecting symlinks along every relative component.
 pub(crate) fn open_contained(root: &Path, relative: &str, limit: u64) -> Result<(File, u64), BoundedReadError> {
     let relative = relative_path(relative)?;
-    let mut resolved = PathBuf::from(root);
+    #[cfg(unix)]
+    {
+        open_contained_unix(root, relative, limit)
+    }
+    #[cfg(not(unix))]
+    {
+        open_contained_fallback(root, relative, limit)
+    }
+}
+
+#[cfg(unix)]
+fn open_contained_unix(root: &Path, relative: &Path, limit: u64) -> Result<(File, u64), BoundedReadError> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    fn to_cstring(bytes: &[u8]) -> Result<CString, BoundedReadError> {
+        CString::new(bytes).map_err(|_| BoundedReadError::InvalidPath)
+    }
+
+    fn retry_open(mut op: impl FnMut() -> libc::c_int) -> Result<OwnedFd, BoundedReadError> {
+        loop {
+            let fd = op();
+            if fd >= 0 {
+                // SAFETY: `fd >= 0` is a freshly opened descriptor owned exclusively here.
+                return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error.into());
+            }
+        }
+    }
+
+    let root_c = to_cstring(root.as_os_str().as_bytes())?;
+    // Anchor traversal on an open directory descriptor for `root` so concurrent ancestor renames
+    // or symlink swaps cannot redirect subsequent relative component opens outside `root`.
+    let mut dir_fd = retry_open(|| {
+        // SAFETY: `root_c` is a valid NUL-terminated path.
+        unsafe { libc::open(root_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) }
+    })?;
+
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            return Err(BoundedReadError::InvalidPath);
+        };
+        let name_c = to_cstring(name.as_bytes())?;
+        if components.peek().is_some() {
+            // Omit `O_DIRECTORY` here: on Linux `O_DIRECTORY | O_NOFOLLOW` fails with `ENOTDIR`
+            // instead of `ELOOP` on a symlink. Open with `O_NOFOLLOW | O_NONBLOCK` so any symlink
+            // atomically reports `ELOOP`, then verify the opened fd is a directory via `fstat`.
+            let next_fd = retry_open(|| {
+                // SAFETY: `dir_fd` is a live directory fd and `name_c` is NUL-terminated.
+                unsafe {
+                    libc::openat(
+                        dir_fd.as_raw_fd(),
+                        name_c.as_ptr(),
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                    )
+                }
+            })?;
+            let next_file = File::from(next_fd);
+            if !next_file.metadata()?.is_dir() {
+                return Err(io::Error::from_raw_os_error(libc::ENOTDIR).into());
+            }
+            dir_fd = next_file.into();
+        } else {
+            let leaf_fd = retry_open(|| {
+                // SAFETY: `dir_fd` is a live directory fd and `name_c` is NUL-terminated.
+                unsafe {
+                    libc::openat(
+                        dir_fd.as_raw_fd(),
+                        name_c.as_ptr(),
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                    )
+                }
+            })?;
+            return validate_open_file(File::from(leaf_fd), limit);
+        }
+    }
+    Err(BoundedReadError::InvalidPath)
+}
+
+#[cfg(not(unix))]
+fn open_contained_fallback(root: &Path, relative: &Path, limit: u64) -> Result<(File, u64), BoundedReadError> {
+    let mut resolved = std::path::PathBuf::from(root);
     let mut leaf = None;
     for component in relative.components() {
         resolved.push(component);
-        let metadata = fs::symlink_metadata(&resolved)?;
+        let metadata = std::fs::symlink_metadata(&resolved)?;
         if metadata.file_type().is_symlink() {
             return Err(BoundedReadError::Symlink);
         }
@@ -84,11 +170,6 @@ pub(crate) fn open_contained(root: &Path, relative: &str, limit: u64) -> Result<
     }
     let mut options = OpenOptions::new();
     options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
     validate_open_file(options.open(&resolved)?, limit)
 }
 
@@ -135,7 +216,11 @@ fn read_bounded_reader(mut reader: impl Read, capacity: usize, limit: u64) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
     struct TempDir(PathBuf);
 
@@ -177,11 +262,26 @@ mod tests {
 
         #[cfg(unix)]
         {
+            let deep = nested.join("inner");
+            fs::create_dir(&deep).unwrap();
+            fs::write(deep.join("leaf.txt"), b"nested").unwrap();
+            assert_eq!(read_contained(&dir.0, "sub/inner/leaf.txt", 16).unwrap(), b"nested");
+
             std::os::unix::fs::symlink(nested.join("ok.txt"), dir.0.join("leaf-link.txt")).unwrap();
             assert!(matches!(read_contained(&dir.0, "leaf-link.txt", 16), Err(BoundedReadError::Symlink)));
 
             std::os::unix::fs::symlink(&nested, dir.0.join("dir-link")).unwrap();
             assert!(matches!(read_contained(&dir.0, "dir-link/ok.txt", 16), Err(BoundedReadError::Symlink)));
+            assert!(matches!(read_contained(&dir.0, "dir-link", 16), Err(BoundedReadError::Symlink)));
+
+            std::os::unix::fs::symlink(nested.join("ok.txt"), dir.0.join("file-link")).unwrap();
+            assert!(matches!(read_contained(&dir.0, "file-link/child.txt", 16), Err(BoundedReadError::Symlink)));
+
+            std::os::unix::fs::symlink(dir.0.join("missing"), dir.0.join("dangling")).unwrap();
+            assert!(matches!(read_contained(&dir.0, "dangling", 16), Err(BoundedReadError::Symlink)));
+            assert!(matches!(read_contained(&dir.0, "dangling/child.txt", 16), Err(BoundedReadError::Symlink)));
+
+            assert!(matches!(read_contained(&dir.0, "big.txt/child.txt", 16), Err(BoundedReadError::Io(_))));
         }
     }
 

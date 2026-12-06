@@ -1,6 +1,6 @@
 //! Hermetic preview configuration. Resource limits are mirrored in the JSON schemas.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fs,
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -15,6 +15,7 @@ use crate::bounded_fs::{self, BoundedReadError};
 use super::Error;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
+type FontData = Arc<dyn AsRef<[u8]> + Send + Sync>;
 const MAX_JSON_BYTES: u64 = 64 * 1024;
 const MAX_FONT_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TOTAL_FONT_BYTES: u64 = 64 * 1024 * 1024;
@@ -213,35 +214,7 @@ pub(crate) fn load(path: &Path, overrides: &Overrides) -> Result<LoadedProfile> 
     let manifest: FontManifest = parse_json(&manifest_bytes, "font manifest")?;
     validate_manifest(&manifest)?;
     let root = manifest_path.parent().expect("canonical file has parent");
-    let fonts = Fonts::shipped_only();
-    let mut evidence = Vec::with_capacity(manifest.faces.len());
-    let mut total_bytes = 0_u64;
-    for face in &manifest.faces {
-        let data = read_font_resource(root, &face.path, MAX_FONT_BYTES)?;
-        total_bytes += data.len() as u64;
-        if total_bytes > MAX_TOTAL_FONT_BYTES {
-            return Err(font_error("declared fonts exceed the 64 MiB total font budget"));
-        }
-        let actual_hash = sha256(&data);
-        if actual_hash != face.sha256 {
-            return Err(Error::new("E_FONT_HASH", 2, format!("font {}: SHA-256 mismatch (expected {}, got {actual_hash})", face.path, face.sha256)));
-        }
-        let license = read_font_resource(root, &face.license_path, MAX_LICENSE_BYTES)?;
-        if std::str::from_utf8(&license).map_or(true, |text| text.trim().is_empty()) {
-            return Err(font_error(format!("license {} must be nonempty UTF-8 text", face.license_path)));
-        }
-        let byte_length = data.len();
-        fonts.register(Arc::new(data), Some(&face.family))
-            .map_err(|error| font_error(format!("cannot register font {} as {:?}: {error:?}", face.path, face.family)))?;
-        evidence.push(json!({
-            "family": face.family,
-            "path": face.path,
-            "sha256": actual_hash,
-            "bytes": byte_length,
-            "licensePath": face.license_path,
-            "licenseSha256": sha256(&license),
-        }));
-    }
+    let LoadedFaces { fonts, evidence, .. } = load_manifest_faces(root, &manifest)?;
     let font_family_css = font_css(&manifest.fallback_order);
     let font_evidence = canonical(json!({
         "mode": "shipped-only", "faces": evidence, "fallbackOrder": manifest.fallback_order,
@@ -404,15 +377,99 @@ fn validate_manifest(manifest: &FontManifest) -> Result<()> {
     Ok(())
 }
 
-fn read_font_resource(root: &Path, name: &str, maximum: u64) -> Result<Vec<u8>> {
-    bounded_fs::read_contained(root, name, maximum).map_err(|error| match error {
+struct LoadedFaces {
+    fonts: Fonts,
+    evidence: Vec<Value>,
+    #[cfg(test)]
+    unique_font_bytes: u64,
+    #[cfg(test)]
+    registered_data: Vec<FontData>,
+}
+
+fn load_manifest_faces(root: &Path, manifest: &FontManifest) -> Result<LoadedFaces> {
+    let fonts = Fonts::shipped_only();
+    let mut font_cache: HashMap<String, (FontData, String, usize)> = HashMap::new();
+    let mut license_cache: HashMap<String, String> = HashMap::new();
+    let mut evidence = Vec::with_capacity(manifest.faces.len());
+    let mut total_bytes = 0_u64;
+    #[cfg(test)]
+    let mut registered_data = Vec::with_capacity(manifest.faces.len());
+
+    for face in &manifest.faces {
+        let (data, actual_hash, byte_length) = if let Some(cached) = font_cache.get(&face.path) {
+            (Arc::clone(&cached.0), cached.1.clone(), cached.2)
+        } else {
+            let bytes = read_font_resource(root, &face.path, MAX_FONT_BYTES)?;
+            let byte_length = bytes.len();
+            total_bytes = total_bytes.saturating_add(byte_length as u64);
+            if total_bytes > MAX_TOTAL_FONT_BYTES {
+                return Err(font_error("declared fonts exceed the 64 MiB total font budget"));
+            }
+            let actual_hash = sha256(&bytes);
+            let data: FontData = Arc::new(bytes);
+            font_cache.insert(
+                face.path.clone(),
+                (Arc::clone(&data), actual_hash.clone(), byte_length),
+            );
+            (data, actual_hash, byte_length)
+        };
+        if actual_hash != face.sha256 {
+            return Err(Error::new(
+                "E_FONT_HASH",
+                2,
+                format!("font {}: SHA-256 mismatch (expected {}, got {actual_hash})", face.path, face.sha256),
+            ));
+        }
+        let license_sha256 = if let Some(cached) = license_cache.get(&face.license_path) {
+            cached.clone()
+        } else {
+            let license = read_font_resource(root, &face.license_path, MAX_LICENSE_BYTES)?;
+            if !std::str::from_utf8(&license).is_ok_and(|text| !text.trim().is_empty()) {
+                return Err(font_error(format!("license {} must be nonempty UTF-8 text", face.license_path)));
+            }
+            let digest = sha256(&license);
+            license_cache.insert(face.license_path.clone(), digest.clone());
+            digest
+        };
+        #[cfg(test)]
+        registered_data.push(Arc::clone(&data));
+        fonts
+            .register(data, Some(&face.family))
+            .map_err(|error| font_error(format!("cannot register font {} as {:?}: {error:?}", face.path, face.family)))?;
+        evidence.push(json!({
+            "family": face.family,
+            "path": face.path,
+            "sha256": actual_hash,
+            "bytes": byte_length,
+            "licensePath": face.license_path,
+            "licenseSha256": license_sha256,
+        }));
+    }
+
+    Ok(LoadedFaces {
+        fonts,
+        evidence,
+        #[cfg(test)]
+        unique_font_bytes: total_bytes,
+        #[cfg(test)]
+        registered_data,
+    })
+}
+
+fn map_bounded_read_error(name: &str, maximum: u64, error: BoundedReadError) -> Error {
+    match error {
         BoundedReadError::InvalidPath => font_error(format!("invalid font resource path {name:?}")),
         BoundedReadError::Symlink => font_error(format!("font resource escapes its declared root: {name}")),
         BoundedReadError::NotRegularFile | BoundedReadError::TooLarge { .. } => {
             invalid(format!("resource {name} must be a regular file of at most {maximum} bytes"))
         }
         BoundedReadError::Io(io) => font_error(format!("font resource {name}: {io}")),
-    })
+    }
+}
+
+fn read_font_resource(root: &Path, name: &str, maximum: u64) -> Result<Vec<u8>> {
+    bounded_fs::read_contained(root, name, maximum)
+        .map_err(|error| map_bounded_read_error(name, maximum, error))
 }
 
 fn sha256(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
@@ -562,5 +619,171 @@ mod tests {
         manifest["faces"][0]["sha256"] = json!(sha256(b"not a font"));
         fs::write(temp.0.join("fonts.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
         assert_eq!(load(&temp.0.join("profile.json"), &Overrides::default()).err().unwrap().code, "E_FONT");
+    }
+
+    #[test]
+    fn duplicate_font_paths_deduplicate_backing_storage_and_validate_every_alias() {
+        let temp = TempDir::new();
+        let shipped_font = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../preview/fonts/NotoSans-Regular.ttf");
+        let font_bytes = fs::read(&shipped_font).unwrap();
+        let font_hash = sha256(&font_bytes);
+        fs::write(temp.0.join("shared.ttf"), &font_bytes).unwrap();
+        fs::write(temp.0.join("LICENSE"), b"OFL-1.1 test license").unwrap();
+
+        let mut profile = default_profile();
+        profile.fonts.manifest = "fonts.json".into();
+        fs::write(temp.0.join("profile.json"), serde_json::to_vec(&profile).unwrap()).unwrap();
+
+        let manifest = FontManifest {
+            schema_version: 1,
+            faces: vec![
+                FontFace {
+                    family: "Alias One".into(),
+                    path: "shared.ttf".into(),
+                    sha256: font_hash.clone(),
+                    license_path: "LICENSE".into(),
+                },
+                FontFace {
+                    family: "Alias Two".into(),
+                    path: "shared.ttf".into(),
+                    sha256: font_hash.clone(),
+                    license_path: "LICENSE".into(),
+                },
+            ],
+            fallback_order: vec!["Alias One".into(), "Alias Two".into()],
+        };
+        let loaded = load_manifest_faces(&temp.0, &manifest).unwrap();
+        assert_eq!(loaded.registered_data.len(), 2);
+        assert!(
+            Arc::ptr_eq(&loaded.registered_data[0], &loaded.registered_data[1]),
+            "duplicate face.path entries must share the same backing FontData allocation"
+        );
+        assert_eq!(
+            (*loaded.registered_data[0]).as_ref().as_ptr(),
+            (*loaded.registered_data[1]).as_ref().as_ptr(),
+        );
+        assert_eq!(
+            loaded.unique_font_bytes,
+            font_bytes.len() as u64,
+            "unique physical font bytes must be counted once across aliases"
+        );
+        assert_eq!(loaded.evidence.len(), 2);
+        assert_eq!(loaded.evidence[0]["family"], "Alias One");
+        assert_eq!(loaded.evidence[1]["family"], "Alias Two");
+        assert_eq!(loaded.evidence[0]["sha256"], font_hash);
+        assert_eq!(loaded.evidence[1]["sha256"], font_hash);
+        assert_eq!(loaded.evidence[0]["bytes"], font_bytes.len());
+        assert_eq!(loaded.evidence[1]["bytes"], font_bytes.len());
+
+        // Mutating or truncating the font file on disk after load must not affect the registered
+        // owned snapshot or violate its verified evidence digest.
+        fs::write(temp.0.join("shared.ttf"), b"corrupted").unwrap();
+        assert_eq!(sha256((*loaded.registered_data[0]).as_ref()), font_hash);
+        fs::write(temp.0.join("shared.ttf"), b"").unwrap();
+        assert_eq!((*loaded.registered_data[1]).as_ref(), font_bytes.as_slice());
+
+        // Restore the file for the hash-mismatch alias check below.
+        fs::write(temp.0.join("shared.ttf"), &font_bytes).unwrap();
+
+        // Second alias sharing the cached path with a mismatched SHA-256 must still fail.
+        let mismatched = json!({
+            "schemaVersion": 1,
+            "faces": [
+                {"family": "Alias One", "path": "shared.ttf", "sha256": font_hash, "licensePath": "LICENSE"},
+                {"family": "Alias Two", "path": "shared.ttf", "sha256": "0".repeat(64), "licensePath": "LICENSE"},
+            ],
+            "fallbackOrder": ["Alias One", "Alias Two"],
+        });
+        fs::write(temp.0.join("fonts.json"), serde_json::to_vec(&mismatched).unwrap()).unwrap();
+        let error = load(&temp.0.join("profile.json"), &Overrides::default()).err().unwrap();
+        assert_eq!(error.code, "E_FONT_HASH");
+    }
+
+    #[test]
+    fn zero_byte_font_file_fails_cleanly() {
+        let temp = TempDir::new();
+        let mut profile = default_profile();
+        profile.fonts.manifest = "fonts.json".into();
+        fs::write(temp.0.join("profile.json"), serde_json::to_vec(&profile).unwrap()).unwrap();
+        fs::write(temp.0.join("LICENSE"), b"test license").unwrap();
+        fs::write(temp.0.join("empty.ttf"), b"").unwrap();
+
+        assert!(read_font_resource(&temp.0, "empty.ttf", MAX_FONT_BYTES).unwrap().is_empty());
+
+        let mut manifest = json!({
+            "schemaVersion": 1,
+            "faces": [{
+                "family": "Empty",
+                "path": "empty.ttf",
+                "sha256": "0".repeat(64),
+                "licensePath": "LICENSE",
+            }],
+            "fallbackOrder": ["Empty"],
+        });
+        fs::write(temp.0.join("fonts.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert_eq!(
+            load(&temp.0.join("profile.json"), &Overrides::default()).err().unwrap().code,
+            "E_FONT_HASH"
+        );
+
+        manifest["faces"][0]["sha256"] = json!(sha256(b""));
+        fs::write(temp.0.join("fonts.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert_eq!(
+            load(&temp.0.join("profile.json"), &Overrides::default()).err().unwrap().code,
+            "E_FONT"
+        );
+    }
+
+    #[test]
+    fn shipped_preview_profiles_preserve_exact_digest_and_deduplicate_faces() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let default_loaded = load(&root.join("preview/profiles/default.json"), &Overrides::default()).unwrap();
+        assert_eq!(
+            default_loaded.digest,
+            "646b427d222d120b2912c87a30036073ebfac84a77fcf25ae600d783ec7ef2a5",
+            "default.json profile digest must remain byte-identical"
+        );
+        let wall_loaded = load(&root.join("preview/profiles/wall-static.json"), &Overrides::default()).unwrap();
+        assert_eq!(
+            wall_loaded.digest,
+            "48feb5a4a31d769620ebcfd84c44499d45d2836fe32438f0a3c8024211e5cabc",
+            "wall-static.json profile digest must remain byte-identical"
+        );
+
+        let fonts_root = root.join("preview/fonts");
+        let manifest_bytes = fs::read(fonts_root.join("fonts.json")).unwrap();
+        let manifest: FontManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+        let loaded = load_manifest_faces(&fonts_root, &manifest).unwrap();
+        let latin_len = fs::metadata(fonts_root.join("NotoSans-Regular.ttf")).unwrap().len();
+        let cjk_len = fs::metadata(fonts_root.join("NotoSansCJKsc-Regular.otf")).unwrap().len();
+        assert_eq!(loaded.registered_data.len(), 9);
+        assert_eq!(loaded.evidence.len(), 9);
+        assert_eq!(
+            default_loaded.font_evidence["faces"],
+            Value::Array(loaded.evidence.clone()),
+            "deduplicated font loading must emit byte-identical fontEvidence face entries"
+        );
+        let unique_paths: BTreeSet<&str> = loaded
+            .evidence
+            .iter()
+            .map(|entry| entry["path"].as_str().expect("face path"))
+            .collect();
+        assert_eq!(unique_paths.len(), 2, "shipped manifest must reference exactly 2 unique font files");
+        assert!(
+            !Arc::ptr_eq(&loaded.registered_data[0], &loaded.registered_data[1]),
+            "Latin and CJK faces must keep distinct backing mappings"
+        );
+        assert_eq!(
+            loaded.unique_font_bytes,
+            latin_len + cjk_len,
+            "8 Latin aliases + 1 CJK face must count only the 2 unique physical font files"
+        );
+        for index in 2..loaded.registered_data.len() {
+            assert!(
+                Arc::ptr_eq(&loaded.registered_data[0], &loaded.registered_data[index]),
+                "Latin alias at index {index} must share backing storage with Preview Latin"
+            );
+        }
     }
 }
