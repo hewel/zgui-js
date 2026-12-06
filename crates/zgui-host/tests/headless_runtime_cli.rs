@@ -1002,27 +1002,34 @@ export function mount(root) {
         onMessage() {},
     });
 
-    const startMs = Date.now();
-    idA = globalThis.requestAnimationFrame(tickA);
-    idB = ui.requestAnimationFrame(tickB);
-
-    const stopTimer = setTimeout(() => {
-        stopped = true;
-        globalThis.cancelAnimationFrame(idA);
-        globalThis.cancelAnimationFrame(idB);
-        sock.send(JSON.stringify({
-            event: "report",
-            elapsedMs: Date.now() - startMs,
-            countA,
-            countB,
-            sameStamps,
-            strictlyAdvancing,
-        }));
-        ui.closeWindow(true);
-    }, 180);
+    let startMs = 0;
+    let stopTimer = 0;
+    // Wait for the initial frame (and shader compilation / first virtual-clock sync) to settle
+    // before arming the 180 ms measurement window and concurrent rAF loops.
+    const warmupId = globalThis.requestAnimationFrame(() => {
+        if (stopped) return;
+        startMs = Date.now();
+        idA = globalThis.requestAnimationFrame(tickA);
+        idB = ui.requestAnimationFrame(tickB);
+        stopTimer = setTimeout(() => {
+            stopped = true;
+            globalThis.cancelAnimationFrame(idA);
+            globalThis.cancelAnimationFrame(idB);
+            sock.send(JSON.stringify({
+                event: "report",
+                elapsedMs: Date.now() - startMs,
+                countA,
+                countB,
+                sameStamps,
+                strictlyAdvancing,
+            }));
+            ui.closeWindow(true);
+        }, 180);
+    });
 
     return () => {
         stopped = true;
+        globalThis.cancelAnimationFrame(warmupId);
         clearTimeout(stopTimer);
         globalThis.cancelAnimationFrame(idA);
         globalThis.cancelAnimationFrame(idB);
