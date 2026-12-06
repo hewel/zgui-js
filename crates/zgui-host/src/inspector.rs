@@ -11,7 +11,7 @@
 
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     io::{BufRead, BufReader, Write},
     os::unix::{
         fs::PermissionsExt,
@@ -650,6 +650,7 @@ impl DevInspector {
         include_tree: bool,
         include_profile: bool,
         surface_filter: Option<&str>,
+        query: &TreeQuery,
     ) -> Value {
         let session_locked = any_session_locked(sessions);
         let primary = sessions.iter().copied().find(|s| !s.is_retired());
@@ -676,6 +677,7 @@ impl DevInspector {
                     session.generation,
                     session_locked,
                     include_tree,
+                    query,
                 ));
             }
         }
@@ -918,9 +920,10 @@ fn frame_meta_json(frame: FrameMeta) -> Value {
 
 fn inspector_node_json(
     node: SnapshotNodeEntry<Option<CoherentLayout>>,
+    compact: bool,
 ) -> Value {
     let layout = node.layout;
-    json!({
+    let mut obj = json!({
         "token": format!("node-{}", node.token),
         "parent": node.parent.map(|t| format!("node-{t}")),
         "kind": node.kind,
@@ -937,10 +940,142 @@ fn inspector_node_json(
             "focused": node.focused,
         },
         "boundsLogical": layout.as_ref().and_then(|l| l.bounds_logical.clone()),
-        "boxModel": layout.as_ref().and_then(|l| l.box_model.clone()),
-        "computedStyle": layout.as_ref().and_then(|l| l.computed_style.clone()),
-        "scrollMetrics": layout.and_then(|l| l.scroll_metrics),
-    })
+    });
+    if !compact {
+        obj["boxModel"] = json!(layout.as_ref().and_then(|l| l.box_model.clone()));
+        obj["computedStyle"] = json!(layout.as_ref().and_then(|l| l.computed_style.clone()));
+        obj["scrollMetrics"] = json!(layout.and_then(|l| l.scroll_metrics));
+    }
+    obj
+}
+
+struct TreePageMeta {
+    total_nodes: usize,
+    matched_nodes: usize,
+    returned_nodes: usize,
+    offset: usize,
+    limit: Option<usize>,
+    has_more: bool,
+    next_offset: Option<usize>,
+    compact: bool,
+    root_found: Option<bool>,
+}
+
+impl TreePageMeta {
+    fn to_json(&self) -> Value {
+        let mut obj = json!({
+            "totalNodes": self.total_nodes,
+            "matchedNodes": self.matched_nodes,
+            "returnedNodes": self.returned_nodes,
+            "offset": self.offset,
+            "limit": self.limit,
+            "hasMore": self.has_more,
+            "nextOffset": self.next_offset,
+            "compact": self.compact,
+        });
+        if let Some(found) = self.root_found {
+            obj["rootFound"] = json!(found);
+        }
+        obj
+    }
+}
+
+fn filter_tree_nodes<L>(
+    nodes: Vec<SnapshotNodeEntry<L>>,
+    query: &TreeQuery,
+) -> (Vec<SnapshotNodeEntry<L>>, TreePageMeta) {
+    let total_nodes = nodes.len();
+    let has_root_selector = query.root.is_some() || query.root_test_id.is_some();
+    let mut depth_of: HashMap<u64, usize> = HashMap::with_capacity(total_nodes.min(256));
+    let mut root_found = false;
+    let mut matched = Vec::new();
+
+    for node in nodes {
+        let depth = if has_root_selector {
+            if !root_found {
+                let is_root = query
+                    .root
+                    .as_deref()
+                    .is_some_and(|tok| format!("node-{}", node.token) == tok)
+                    || query
+                        .root_test_id
+                        .as_deref()
+                        .is_some_and(|tid| node.test_id.as_deref() == Some(tid));
+                if !is_root {
+                    continue;
+                }
+                root_found = true;
+                depth_of.insert(node.token, 0);
+                0
+            } else {
+                let Some(parent_depth) = node.parent.and_then(|p| depth_of.get(&p).copied()) else {
+                    continue;
+                };
+                let d = parent_depth + 1;
+                depth_of.insert(node.token, d);
+                d
+            }
+        } else {
+            let d = node
+                .parent
+                .and_then(|p| depth_of.get(&p).copied())
+                .map_or(0, |pd| pd + 1);
+            depth_of.insert(node.token, d);
+            d
+        };
+
+        if let Some(max_d) = query.max_depth
+            && depth > max_d
+        {
+            continue;
+        }
+        if let Some(tid) = query.test_id.as_deref()
+            && node.test_id.as_deref() != Some(tid)
+        {
+            continue;
+        }
+        if let Some(role) = query.role.as_deref()
+            && !node
+                .role
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case(role))
+        {
+            continue;
+        }
+        if let Some(kind) = query.kind.as_deref()
+            && !node.kind.eq_ignore_ascii_case(kind)
+        {
+            continue;
+        }
+        matched.push(node);
+    }
+
+    let matched_nodes = matched.len();
+    let start = query.offset.min(matched_nodes);
+    let end = match query.limit {
+        Some(lim) => start.saturating_add(lim).min(matched_nodes),
+        None => matched_nodes,
+    };
+    let page: Vec<SnapshotNodeEntry<L>> = matched
+        .into_iter()
+        .skip(start)
+        .take(end.saturating_sub(start))
+        .collect();
+    let returned_nodes = page.len();
+    let has_more = end < matched_nodes;
+    let next_offset = has_more.then_some(end);
+    let meta = TreePageMeta {
+        total_nodes,
+        matched_nodes,
+        returned_nodes,
+        offset: query.offset,
+        limit: query.limit,
+        has_more,
+        next_offset,
+        compact: query.compact,
+        root_found: has_root_selector.then_some(root_found),
+    };
+    (page, meta)
 }
 
 fn snapshot_surface(
@@ -950,6 +1085,7 @@ fn snapshot_surface(
     generation: u64,
     session_locked: bool,
     include_tree: bool,
+    query: &TreeQuery,
 ) -> Value {
     let snap = native_snapshot::capture_surface(
         window,
@@ -958,7 +1094,7 @@ fn snapshot_surface(
             exclude_lock_surfaces: true,
             session_locked,
             include_tree,
-            include_style_and_box: true,
+            include_style_and_box: !query.compact,
             redaction: RedactionMode::AllSecure,
             budgets: SnapshotBudgets::default(),
         },
@@ -989,6 +1125,12 @@ fn snapshot_surface(
                 "frame": frame_meta_json(frame),
             });
             if let Some(tree) = tree {
+                let (nodes, page) = if query.is_default() {
+                    (tree.nodes, None)
+                } else {
+                    let (filtered, meta) = filter_tree_nodes(tree.nodes, query);
+                    (filtered, Some(meta))
+                };
                 payload["metadataRevision"] = json!(tree.metadata_revision);
                 payload["truncation"] = json!({
                     "nodes": tree.nodes_truncated,
@@ -996,25 +1138,31 @@ fn snapshot_surface(
                     "maxNodes": DEFAULT_MAX_NODES,
                     "maxTextBytes": DEFAULT_MAX_TEXT_BYTES,
                 });
+                if let Some(page) = page {
+                    payload["page"] = page.to_json();
+                }
                 payload["nodes"] = Value::Array(
-                    tree.nodes
+                    nodes
                         .into_iter()
                         .map(|n| {
-                            inspector_node_json(SnapshotNodeEntry {
-                                native: n.native,
-                                token: n.token,
-                                parent: n.parent,
-                                kind: n.kind,
-                                test_id: n.test_id,
-                                classes: n.classes,
-                                source: n.source,
-                                role: n.role,
-                                text: n.text,
-                                text_truncated: n.text_truncated,
-                                redacted: n.redacted,
-                                focused: n.focused,
-                                layout: Some(n.layout),
-                            })
+                            inspector_node_json(
+                                SnapshotNodeEntry {
+                                    native: n.native,
+                                    token: n.token,
+                                    parent: n.parent,
+                                    kind: n.kind,
+                                    test_id: n.test_id,
+                                    classes: n.classes,
+                                    source: n.source,
+                                    role: n.role,
+                                    text: n.text,
+                                    text_truncated: n.text_truncated,
+                                    redacted: n.redacted,
+                                    focused: n.focused,
+                                    layout: Some(n.layout),
+                                },
+                                query.compact,
+                            )
                         })
                         .collect(),
                 );
@@ -1036,6 +1184,12 @@ fn snapshot_surface(
                 "frame": frame_meta_json(frame),
             });
             if let Some(tree) = tree {
+                let (nodes, page) = if query.is_default() {
+                    (tree.nodes, None)
+                } else {
+                    let (filtered, meta) = filter_tree_nodes(tree.nodes, query);
+                    (filtered, Some(meta))
+                };
                 payload["metadataRevision"] = json!(tree.metadata_revision);
                 payload["truncation"] = json!({
                     "nodes": tree.nodes_truncated,
@@ -1043,25 +1197,31 @@ fn snapshot_surface(
                     "maxNodes": DEFAULT_MAX_NODES,
                     "maxTextBytes": DEFAULT_MAX_TEXT_BYTES,
                 });
+                if let Some(page) = page {
+                    payload["page"] = page.to_json();
+                }
                 payload["nodes"] = Value::Array(
-                    tree.nodes
+                    nodes
                         .into_iter()
                         .map(|n| {
-                            inspector_node_json(SnapshotNodeEntry {
-                                native: n.native,
-                                token: n.token,
-                                parent: n.parent,
-                                kind: n.kind,
-                                test_id: n.test_id,
-                                classes: n.classes,
-                                source: n.source,
-                                role: n.role,
-                                text: n.text,
-                                text_truncated: n.text_truncated,
-                                redacted: n.redacted,
-                                focused: n.focused,
-                                layout: None,
-                            })
+                            inspector_node_json(
+                                SnapshotNodeEntry {
+                                    native: n.native,
+                                    token: n.token,
+                                    parent: n.parent,
+                                    kind: n.kind,
+                                    test_id: n.test_id,
+                                    classes: n.classes,
+                                    source: n.source,
+                                    role: n.role,
+                                    text: n.text,
+                                    text_truncated: n.text_truncated,
+                                    redacted: n.redacted,
+                                    focused: n.focused,
+                                    layout: None,
+                                },
+                                query.compact,
+                            )
                         })
                         .collect(),
                 );
@@ -1071,8 +1231,93 @@ fn snapshot_surface(
     }
 }
 
+/// Optional subtree filter, depth cap, pagination, and compactness parameters for tree queries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TreeQuery {
+    pub root: Option<String>,
+    pub root_test_id: Option<String>,
+    pub test_id: Option<String>,
+    pub role: Option<String>,
+    pub kind: Option<String>,
+    pub max_depth: Option<usize>,
+    pub offset: usize,
+    pub limit: Option<usize>,
+    pub compact: bool,
+}
+
+impl TreeQuery {
+    fn is_default(&self) -> bool {
+        self.root.is_none()
+            && self.root_test_id.is_none()
+            && self.test_id.is_none()
+            && self.role.is_none()
+            && self.kind.is_none()
+            && self.max_depth.is_none()
+            && self.offset == 0
+            && self.limit.is_none()
+            && !self.compact
+    }
+
+    fn from_json(req: &Value) -> Result<Self, String> {
+        let root = parse_optional_nonempty_str(req, "root")?;
+        let root_test_id = parse_optional_nonempty_str(req, "rootTestId")?;
+        if root.is_some() && root_test_id.is_some() {
+            return Err("specify at most one of root or rootTestId".into());
+        }
+        let test_id = parse_optional_nonempty_str(req, "testId")?;
+        let role = parse_optional_nonempty_str(req, "role")?;
+        let kind = parse_optional_nonempty_str(req, "kind")?;
+        let max_depth = parse_optional_usize(req, "maxDepth")?;
+        let offset = parse_optional_usize(req, "offset")?.unwrap_or(0);
+        let limit = parse_optional_usize(req, "limit")?.map(|n| n.min(DEFAULT_MAX_NODES));
+        let compact = parse_optional_bool(req, "compact")?;
+        Ok(Self {
+            root,
+            root_test_id,
+            test_id,
+            role,
+            kind,
+            max_depth,
+            offset,
+            limit,
+            compact,
+        })
+    }
+}
+
+fn parse_optional_nonempty_str(req: &Value, field: &str) -> Result<Option<String>, String> {
+    match req.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.clone())),
+        _ => Err(format!("invalid {field}: expected non-empty string")),
+    }
+}
+
+fn parse_optional_usize(req: &Value, field: &str) -> Result<Option<usize>, String> {
+    match req.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| format!("invalid {field}: expected non-negative integer")),
+    }
+}
+
+fn parse_optional_bool(req: &Value, field: &str) -> Result<bool, String> {
+    match req.get(field) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        _ => Err(format!("invalid {field}: expected boolean")),
+    }
+}
+
 pub(crate) enum InspectAction {
-    Snapshot { include_tree: bool, include_profile: bool },
+    Snapshot {
+        include_tree: bool,
+        include_profile: bool,
+        query: TreeQuery,
+    },
     Pick { action: String, token: Option<String> },
     Memory,
 }
@@ -1089,9 +1334,12 @@ impl InspectRequest {
         let mut encoded = serde_json::to_string(payload)
             .unwrap_or_else(|_| "{\"error\":\"failed to serialize inspector snapshot\"}".into());
         if encoded.len() > MAX_RESPONSE_BYTES {
+            let actual_bytes = encoded.len();
             encoded = json!({
                 "error": "inspector snapshot exceeded response byte budget",
                 "maxBytes": MAX_RESPONSE_BYTES,
+                "actualBytes": actual_bytes,
+                "hint": "filter or paginate with surface, root/rootTestId, testId, role, kind, maxDepth, offset, limit, or compact:true",
             })
             .to_string();
         }
@@ -1181,9 +1429,25 @@ fn handle_client(mut stream: UnixStream, tx: &mpsc::SyncSender<InspectRequest>, 
     };
     let op = req.get("op").and_then(Value::as_str).unwrap_or("snapshot");
     let action = match op {
-        "snapshot" => InspectAction::Snapshot { include_tree: true, include_profile: true },
-        "tree" => InspectAction::Snapshot { include_tree: true, include_profile: false },
-        "profile" => InspectAction::Snapshot { include_tree: false, include_profile: true },
+        "snapshot" | "tree" => {
+            let query = match TreeQuery::from_json(&req) {
+                Ok(q) => q,
+                Err(msg) => {
+                    let _ = writeln!(stream, "{}", json!({ "error": msg }));
+                    return;
+                }
+            };
+            InspectAction::Snapshot {
+                include_tree: true,
+                include_profile: op == "snapshot",
+                query,
+            }
+        }
+        "profile" => InspectAction::Snapshot {
+            include_tree: false,
+            include_profile: true,
+            query: TreeQuery::default(),
+        },
         "memory" => InspectAction::Memory,
         "pick" => {
             let pick_action = req
@@ -1236,20 +1500,48 @@ fn handle_client(mut stream: UnixStream, tx: &mpsc::SyncSender<InspectRequest>, 
     }
 }
 
-/// CLI client helper for `zgui-host inspect --socket <path> [--op snapshot|tree|profile|memory|pick] [--surface <name>]`
+/// CLI client helper for `zgui-host inspect --socket <path> [--op snapshot|tree|profile|memory|pick] [--surface <name>] ...`
 /// and `zgui-host inspect pick --socket <path> [--off|--status|--select <node-N>]`.
 pub(crate) fn run_cli_inspect(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let (path, payload) = parse_cli_inspect_args(args)?;
+    let response = send_socket_request(&path, &payload)?;
+    println!("{response}");
+    Ok(())
+}
+
+fn parse_cli_inspect_args(args: &[String]) -> Result<(PathBuf, Value), Box<dyn std::error::Error>> {
     let mut socket: Option<PathBuf> = None;
     let mut op = "snapshot".to_owned();
     let mut pick_action: Option<String> = None;
     let mut pick_token: Option<String> = None;
     let mut surface: Option<String> = None;
+    let mut root: Option<String> = None;
+    let mut root_test_id: Option<String> = None;
+    let mut test_id: Option<String> = None;
+    let mut role: Option<String> = None;
+    let mut kind: Option<String> = None;
+    let mut max_depth: Option<usize> = None;
+    let mut offset: Option<usize> = None;
+    let mut limit: Option<usize> = None;
+    let mut compact = false;
     let mut i = 0;
     if args.first().is_some_and(|arg| arg == "pick") {
         op = "pick".to_owned();
         pick_action = Some("toggle".to_owned());
         i = 1;
     }
+    let parse_nonempty = |value: Option<&String>, flag: &str| -> Result<String, Box<dyn std::error::Error>> {
+        let s = value.ok_or_else(|| format!("{flag} requires a value"))?;
+        if s.trim().is_empty() {
+            return Err(format!("{flag} requires a non-empty value").into());
+        }
+        Ok(s.clone())
+    };
+    let parse_uint = |value: Option<&String>, flag: &str| -> Result<usize, Box<dyn std::error::Error>> {
+        let s = value.ok_or_else(|| format!("{flag} requires a non-negative integer"))?;
+        s.parse::<usize>()
+            .map_err(|_| format!("{flag} requires a non-negative integer").into())
+    };
     while i < args.len() {
         match args[i].as_str() {
             "--socket" => {
@@ -1267,11 +1559,19 @@ pub(crate) fn run_cli_inspect(args: &[String]) -> Result<(), Box<dyn std::error:
             }
             "--action" => {
                 i += 1;
-                pick_action = Some(args.get(i).ok_or("--action requires enable, disable, toggle, status, or select")?.clone());
+                pick_action = Some(
+                    args.get(i)
+                        .ok_or("--action requires enable, disable, toggle, status, or select")?
+                        .clone(),
+                );
             }
             "--token" | "--select" => {
                 i += 1;
-                pick_token = Some(args.get(i).ok_or("--token requires a node token (e.g. node-1)")?.clone());
+                pick_token = Some(
+                    args.get(i)
+                        .ok_or("--token requires a node token (e.g. node-1)")?
+                        .clone(),
+                );
                 pick_action.get_or_insert_with(|| "select".to_owned());
             }
             "--on" => {
@@ -1287,9 +1587,47 @@ pub(crate) fn run_cli_inspect(args: &[String]) -> Result<(), Box<dyn std::error:
                 i += 1;
                 surface = Some(args.get(i).ok_or("--surface requires a surface name")?.clone());
             }
+            "--root" => {
+                i += 1;
+                root = Some(parse_nonempty(args.get(i), "--root")?);
+            }
+            "--root-test-id" => {
+                i += 1;
+                root_test_id = Some(parse_nonempty(args.get(i), "--root-test-id")?);
+            }
+            "--test-id" => {
+                i += 1;
+                test_id = Some(parse_nonempty(args.get(i), "--test-id")?);
+            }
+            "--role" => {
+                i += 1;
+                role = Some(parse_nonempty(args.get(i), "--role")?);
+            }
+            "--kind" => {
+                i += 1;
+                kind = Some(parse_nonempty(args.get(i), "--kind")?);
+            }
+            "--max-depth" => {
+                i += 1;
+                max_depth = Some(parse_uint(args.get(i), "--max-depth")?);
+            }
+            "--offset" => {
+                i += 1;
+                offset = Some(parse_uint(args.get(i), "--offset")?);
+            }
+            "--limit" => {
+                i += 1;
+                limit = Some(parse_uint(args.get(i), "--limit")?);
+            }
+            "--compact" => {
+                compact = true;
+            }
             other => return Err(format!("unknown inspect option: {other}").into()),
         }
         i += 1;
+    }
+    if root.is_some() && root_test_id.is_some() {
+        return Err("specify at most one of --root or --root-test-id".into());
     }
     let path = socket.ok_or("inspect requires --socket <path>")?;
     let mut payload = json!({ "op": op });
@@ -1302,9 +1640,34 @@ pub(crate) fn run_cli_inspect(args: &[String]) -> Result<(), Box<dyn std::error:
     if let Some(token) = pick_token {
         payload["token"] = json!(token);
     }
-    let response = send_socket_request(&path, &payload)?;
-    println!("{response}");
-    Ok(())
+    if let Some(root) = root {
+        payload["root"] = json!(root);
+    }
+    if let Some(root_test_id) = root_test_id {
+        payload["rootTestId"] = json!(root_test_id);
+    }
+    if let Some(test_id) = test_id {
+        payload["testId"] = json!(test_id);
+    }
+    if let Some(role) = role {
+        payload["role"] = json!(role);
+    }
+    if let Some(kind) = kind {
+        payload["kind"] = json!(kind);
+    }
+    if let Some(max_depth) = max_depth {
+        payload["maxDepth"] = json!(max_depth);
+    }
+    if let Some(offset) = offset {
+        payload["offset"] = json!(offset);
+    }
+    if let Some(limit) = limit {
+        payload["limit"] = json!(limit);
+    }
+    if compact {
+        payload["compact"] = json!(true);
+    }
+    Ok((path, payload))
 }
 
 pub(crate) fn send_socket_request(path: &Path, req: &Value) -> std::io::Result<String> {
@@ -1466,7 +1829,7 @@ mod tests {
         "#;
         let h = InspectorHarness::new("inspector-test", source);
         let session = h.session();
-        let snap = h.inspector.capture_snapshot(&h.runtime, &[&session], true, true, None);
+        let snap = h.inspector.capture_snapshot(&h.runtime, &[&session], true, true, None, &TreeQuery::default());
         let serialized = serde_json::to_string(&snap).unwrap();
 
         assert!(serialized.contains("Public Greeting"));
@@ -1493,7 +1856,7 @@ mod tests {
         // Mutating DOM after frame marks snapshot incoherent and drops stale layout/style joins.
         let doc_root = session.primary().unwrap().region.root;
         session.primary().unwrap().region.dom.set_attribute(doc_root, AttrName::new("data-mutated"), Some("1"));
-        let incoherent = h.inspector.capture_snapshot(&h.runtime, &[&session], true, false, None);
+        let incoherent = h.inspector.capture_snapshot(&h.runtime, &[&session], true, false, None, &TreeQuery::default());
         assert_eq!((incoherent["surfaces"][0]["coherent"].as_bool(), incoherent["surfaces"][0]["coherenceStatus"].as_str()),
             (Some(false), Some("historical-incoherent")));
         for node in incoherent["surfaces"][0]["nodes"].as_array().unwrap() {
@@ -1502,7 +1865,7 @@ mod tests {
 
         // Locking session excludes all surfaces.
         let _ = session.update_lock_state(zgui::platform::SessionLockState::Locked);
-        let locked = h.inspector.capture_snapshot(&h.runtime, &[&session], true, false, None);
+        let locked = h.inspector.capture_snapshot(&h.runtime, &[&session], true, false, None, &TreeQuery::default());
         assert_eq!((locked["sessionLocked"].as_bool(), locked["surfaces"][0]["excluded"].as_bool(), locked["surfaces"][0]["reason"].as_str()),
             (Some(true), Some(true), Some("session-lock-surface-forbidden")));
         assert!(!serde_json::to_string(&locked).unwrap().contains("Public Greeting"));
@@ -1520,7 +1883,7 @@ mod tests {
         let mut answered = false;
         while std::time::Instant::now() < deadline {
             if let Some(req) = server.try_recv() {
-                assert!(matches!(req.action, InspectAction::Snapshot { include_tree: false, include_profile: true }));
+                assert!(matches!(req.action, InspectAction::Snapshot { include_tree: false, include_profile: true, .. }));
                 req.reply(&json!({ "readOnly": true, "profiler": { "frameCount": 0 } }));
                 answered = true;
                 break;
@@ -1551,7 +1914,7 @@ mod tests {
         "#;
         let h = InspectorHarness::new("picker-test", source);
         let session = h.session();
-        let snap = h.inspector.capture_snapshot(&h.runtime, &[&session], true, false, None);
+        let snap = h.inspector.capture_snapshot(&h.runtime, &[&session], true, false, None, &TreeQuery::default());
         let card = snap["surfaces"][0]["nodes"].as_array().unwrap().iter().find(|n| n["testId"] == "inspect-card").unwrap();
         assert_eq!((card["source"].as_str(), &card["classes"]), (Some("app/src/main.tsx:12:5"), &json!(["demo-card"])));
 
@@ -1694,7 +2057,7 @@ mod tests {
         );
         assert!(ledger["js"]["usedHeapBytes"].as_u64().unwrap_or(0) > 0);
 
-        let snap = inspector.capture_snapshot(&runtime, &[&session], false, true, None);
+        let snap = inspector.capture_snapshot(&runtime, &[&session], false, true, None, &TreeQuery::default());
         assert_eq!(snap["memory"]["schemaVersion"], 1);
         assert_eq!(
             snap["memory"]["cpu"]["sharedDedupSavingsBytes"].as_u64(),
@@ -1737,7 +2100,7 @@ mod tests {
                 .is_ok()
         );
         let locked_mem = inspector.capture_memory(&runtime, &[&session]);
-        let locked_snap = inspector.capture_snapshot(&runtime, &[&session], false, false, None);
+        let locked_snap = inspector.capture_snapshot(&runtime, &[&session], false, false, None, &TreeQuery::default());
         for payload in [&locked_mem["memory"], &locked_snap["memory"]] {
             let locked_surfaces = payload["surfaces"].as_array().unwrap();
             assert_eq!(locked_surfaces.len(), 3, "expected main + bar + lock surface");
@@ -1788,7 +2151,7 @@ mod tests {
         // Both sessions appear in memory ledger JS breakdown when unlocked.
         let unlocked = h1
             .inspector
-            .capture_snapshot(&h1.runtime, &[&s1, &s2], true, false, None);
+            .capture_snapshot(&h1.runtime, &[&s1, &s2], true, false, None, &TreeQuery::default());
         assert_eq!(unlocked["sessionLocked"].as_bool(), Some(false));
         assert_eq!(unlocked["memory"]["js"]["sessions"].as_array().map(Vec::len), Some(2));
         assert!(serde_json::to_string(&unlocked).unwrap().contains("Session A Secret Text"));
@@ -1798,7 +2161,7 @@ mod tests {
         let _ = s2.update_lock_state(zgui::platform::SessionLockState::Locked);
         let locked_snap = h1
             .inspector
-            .capture_snapshot(&h1.runtime, &[&s1, &s2], true, false, None);
+            .capture_snapshot(&h1.runtime, &[&s1, &s2], true, false, None, &TreeQuery::default());
         assert_eq!(locked_snap["sessionLocked"].as_bool(), Some(true));
         assert_eq!(locked_snap["surfaces"][0]["excluded"].as_bool(), Some(true));
         assert_eq!(
@@ -1828,5 +2191,365 @@ mod tests {
 
         h1.stop();
         h2.stop();
+    }
+
+    #[test]
+    fn tree_query_filters_subtrees_depths_attributes_paginates_and_fits_large_trees_in_budget() {
+        // Build a large multi-artboard-like tree (600+ nodes) whose full unfiltered `--op tree`
+        // exceeds MAX_RESPONSE_BYTES (512 KiB), plus nested subtrees, roles, kinds, and a secure field.
+        let source = r#"
+            export const hostApiVersion = 1;
+            export function mount(root) {
+                const stage = __zgui.createElement("box");
+                __zgui.setProperty(stage, "testId", "stage");
+                __zgui.insertNode(root, stage, null);
+
+                for (let b = 0; b < 110; b++) {
+                    const board = __zgui.createElement("box");
+                    __zgui.setProperty(board, "testId", `board-${b}`);
+                    __zgui.setProperty(board, "style", "width: 200px; height: 40px; padding: 4px; margin: 2px;");
+                    const header = __zgui.createElement("row");
+                    __zgui.setProperty(header, "testId", `board-header-${b}`);
+                    const btn = __zgui.createElement("control");
+                    __zgui.setProperty(btn, "role", "button");
+                    __zgui.setProperty(btn, "testId", `board-btn-${b}`);
+                    const lbl = __zgui.createElement("text");
+                    __zgui.insertNode(lbl, __zgui.createTextNode(`Board ${b} Title Label`), null);
+                    const sub = __zgui.createElement("box");
+                    __zgui.setProperty(sub, "testId", `board-body-${b}`);
+                    const deep = __zgui.createElement("text");
+                    __zgui.setProperty(deep, "testId", `board-deep-${b}`);
+                    __zgui.insertNode(deep, __zgui.createTextNode(`Deep body text for board ${b}`), null);
+
+                    __zgui.insertNode(btn, lbl, null);
+                    __zgui.insertNode(header, btn, null);
+                    __zgui.insertNode(sub, deep, null);
+                    __zgui.insertNode(board, header, null);
+                    __zgui.insertNode(board, sub, null);
+                    __zgui.insertNode(stage, board, null);
+                }
+
+                const sec = __zgui.createElement("field");
+                __zgui.setProperty(sec, "secure", true);
+                __zgui.setProperty(sec, "testId", "board-secret");
+                __zgui.setProperty(sec, "value", "TOP_SECRET_QUERY_999");
+                __zgui.insertNode(stage, sec, null);
+                return () => {};
+            }
+        "#;
+
+        let h = InspectorHarness::new("tree-query-test", source);
+        let session = h.session();
+
+        // 1. Unfiltered full `--op tree` on 660+ nodes exceeds MAX_RESPONSE_BYTES (512 KiB).
+        let full = h.inspector.capture_snapshot(
+            &h.runtime,
+            &[&session],
+            true,
+            false,
+            Some("main"),
+            &TreeQuery::default(),
+        );
+        let full_bytes = serde_json::to_string(&full).unwrap().len();
+        assert!(
+            full_bytes > MAX_RESPONSE_BYTES,
+            "fixture must exceed 512 KiB unfiltered (got {full_bytes} bytes)"
+        );
+        assert!(
+            full["surfaces"][0].get("page").is_none(),
+            "default unfiltered query keeps legacy surface schema without extra page metadata"
+        );
+
+        // 2. Socket reply enforces 512 KiB cap with structured actualBytes & hint.
+        let (tx, rx) = mpsc::sync_channel(1);
+        let overflow_req = InspectRequest {
+            action: InspectAction::Snapshot {
+                include_tree: true,
+                include_profile: false,
+                query: TreeQuery::default(),
+            },
+            surface: Some("main".into()),
+            reply: tx,
+        };
+        overflow_req.reply(&full);
+        let overflow_json: Value = serde_json::from_str(&rx.recv().unwrap()).unwrap();
+        assert_eq!(
+            overflow_json["error"].as_str(),
+            Some("inspector snapshot exceeded response byte budget")
+        );
+        assert_eq!(overflow_json["maxBytes"].as_u64(), Some(MAX_RESPONSE_BYTES as u64));
+        assert_eq!(overflow_json["actualBytes"].as_u64(), Some(full_bytes as u64));
+        assert!(overflow_json["hint"].as_str().unwrap().contains("rootTestId"));
+
+        // 3. `maxDepth: 2` + `compact: true` returns a compact top-level overview well under 512 KiB.
+        let overview_q = TreeQuery {
+            max_depth: Some(2),
+            compact: true,
+            ..Default::default()
+        };
+        let overview = h.inspector.capture_snapshot(
+            &h.runtime,
+            &[&session],
+            true,
+            false,
+            Some("main"),
+            &overview_q,
+        );
+        let overview_encoded = serde_json::to_string(&overview).unwrap();
+        assert!(
+            overview_encoded.len() < MAX_RESPONSE_BYTES,
+            "compact depth-limited overview must fit easily under 512 KiB (got {})",
+            overview_encoded.len()
+        );
+        let overview_nodes = overview["surfaces"][0]["nodes"].as_array().unwrap();
+        assert!(overview_nodes.iter().any(|n| n["testId"] == "board-0"));
+        assert!(
+            overview_nodes.iter().all(|n| n["testId"] != "board-deep-0"),
+            "maxDepth: 2 must exclude deep descendants"
+        );
+        assert!(
+            overview_nodes.iter().all(|n| n.get("boxModel").is_none() && n.get("computedStyle").is_none() && n.get("scrollMetrics").is_none()),
+            "compact mode must omit boxModel, computedStyle, and scrollMetrics"
+        );
+
+        // 4. Subtree filtering by `rootTestId` returns only that subtree with full style/boxModel,
+        //    and `maxDepth: 1` relative to that root trims deeper grandchildren.
+        let sub_q = TreeQuery {
+            root_test_id: Some("board-42".into()),
+            ..Default::default()
+        };
+        let sub = h.inspector.capture_snapshot(
+            &h.runtime,
+            &[&session],
+            true,
+            false,
+            Some("main"),
+            &sub_q,
+        );
+        let sub_surface = &sub["surfaces"][0];
+        assert_eq!(sub_surface["page"]["rootFound"], true);
+        let sub_nodes = sub_surface["nodes"].as_array().unwrap();
+        assert!(sub_nodes.iter().any(|n| n["testId"] == "board-42"));
+        assert!(sub_nodes.iter().any(|n| n["testId"] == "board-deep-42"));
+        assert!(sub_nodes.iter().all(|n| n["testId"] != "board-41" && n["testId"] != "board-43"));
+        assert!(
+            sub_nodes[0]["boxModel"].is_object(),
+            "non-compact subtree query preserves full boxModel"
+        );
+        let board_42_token = sub_nodes[0]["token"].as_str().unwrap().to_owned();
+
+        // Same subtree by `root` token + `maxDepth: 1`:
+        let tok_q = TreeQuery {
+            root: Some(board_42_token),
+            max_depth: Some(1),
+            ..Default::default()
+        };
+        let tok_sub = h.inspector.capture_snapshot(
+            &h.runtime,
+            &[&session],
+            true,
+            false,
+            Some("main"),
+            &tok_q,
+        );
+        let tok_nodes = tok_sub["surfaces"][0]["nodes"].as_array().unwrap();
+        assert_eq!(tok_sub["surfaces"][0]["page"]["rootFound"], true);
+        assert!(tok_nodes.iter().any(|n| n["testId"] == "board-42"));
+        assert!(tok_nodes.iter().any(|n| n["testId"] == "board-header-42"));
+        assert!(tok_nodes.iter().any(|n| n["testId"] == "board-body-42"));
+        assert!(
+            tok_nodes.iter().all(|n| n["testId"] != "board-deep-42" && n["testId"] != "board-btn-42"),
+            "maxDepth: 1 relative to subtree root excludes grandchildren"
+        );
+
+        // Missing root reports `rootFound: false` and empty nodes cleanly.
+        let missing = h.inspector.capture_snapshot(
+            &h.runtime,
+            &[&session],
+            true,
+            false,
+            Some("main"),
+            &TreeQuery {
+                root_test_id: Some("does-not-exist".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(missing["surfaces"][0]["page"]["rootFound"], false);
+        assert_eq!(missing["surfaces"][0]["page"]["matchedNodes"], 0);
+        assert!(missing["surfaces"][0]["nodes"].as_array().unwrap().is_empty());
+
+        // 5. Role + kind filtering + pagination (`offset` / `limit` / `hasMore` / `nextOffset`)
+        //    walks all 110 buttons deterministically with zero duplicates or gaps.
+        let mut collected_buttons = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let page_q = TreeQuery {
+                role: Some("button".into()), // case-insensitive match against "Button"
+                kind: Some("element".into()),
+                offset,
+                limit: Some(30),
+                compact: true,
+                ..Default::default()
+            };
+            let resp = h.inspector.capture_snapshot(
+                &h.runtime,
+                &[&session],
+                true,
+                false,
+                Some("main"),
+                &page_q,
+            );
+            assert!(serde_json::to_string(&resp).unwrap().len() < MAX_RESPONSE_BYTES);
+            let page = &resp["surfaces"][0]["page"];
+            assert_eq!(page["matchedNodes"].as_u64(), Some(110));
+            for n in resp["surfaces"][0]["nodes"].as_array().unwrap() {
+                collected_buttons.push(n["testId"].as_str().unwrap().to_owned());
+            }
+            if !page["hasMore"].as_bool().unwrap() {
+                assert!(page["nextOffset"].is_null());
+                break;
+            }
+            offset = page["nextOffset"].as_u64().unwrap() as usize;
+        }
+        assert_eq!(collected_buttons.len(), 110);
+        assert_eq!(collected_buttons[0], "board-btn-0");
+        assert_eq!(collected_buttons[109], "board-btn-109");
+
+        // 6. Security: querying a secure field directly by testId STILL redacts value, and locking
+        //    the session STILL excludes the surface even with explicit filters.
+        let sec = h.inspector.capture_snapshot(
+            &h.runtime,
+            &[&session],
+            true,
+            false,
+            Some("main"),
+            &TreeQuery {
+                test_id: Some("board-secret".into()),
+                ..Default::default()
+            },
+        );
+        let sec_json = serde_json::to_string(&sec).unwrap();
+        assert!(!sec_json.contains("TOP_SECRET_QUERY_999"));
+        assert_eq!(sec["surfaces"][0]["nodes"][0]["redacted"], true);
+
+        let _ = session.update_lock_state(zgui::platform::SessionLockState::Locked);
+        let locked = h.inspector.capture_snapshot(
+            &h.runtime,
+            &[&session],
+            true,
+            false,
+            Some("main"),
+            &TreeQuery {
+                root_test_id: Some("board-0".into()),
+                compact: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(locked["surfaces"][0]["excluded"], true);
+        assert!(locked["surfaces"][0]["nodes"].as_array().unwrap().is_empty());
+
+        // 7. CLI parser & socket validation reject invalid / mutually exclusive parameters cleanly.
+        let parsed = parse_cli_inspect_args(&[
+            "--socket".into(),
+            "/tmp/test.sock".into(),
+            "--op".into(),
+            "tree".into(),
+            "--surface".into(),
+            "main".into(),
+            "--root-test-id".into(),
+            "stage".into(),
+            "--role".into(),
+            "button".into(),
+            "--kind".into(),
+            "element".into(),
+            "--max-depth".into(),
+            "3".into(),
+            "--offset".into(),
+            "10".into(),
+            "--limit".into(),
+            "50".into(),
+            "--compact".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.0, PathBuf::from("/tmp/test.sock"));
+        assert_eq!(
+            parsed.1,
+            json!({
+                "op": "tree",
+                "surface": "main",
+                "rootTestId": "stage",
+                "role": "button",
+                "kind": "element",
+                "maxDepth": 3,
+                "offset": 10,
+                "limit": 50,
+                "compact": true,
+            })
+        );
+        assert!(parse_cli_inspect_args(&[
+            "--socket".into(),
+            "/tmp/test.sock".into(),
+            "--op".into(),
+            "tree".into(),
+            "--root".into(),
+            "node-1".into(),
+            "--root-test-id".into(),
+            "stage".into(),
+        ])
+        .is_err());
+        assert!(TreeQuery::from_json(&json!({ "root": "node-1", "rootTestId": "stage" })).is_err());
+        assert!(TreeQuery::from_json(&json!({ "limit": -5 })).is_err());
+        assert!(TreeQuery::from_json(&json!({ "compact": "yes" })).is_err());
+
+        // End-to-end socket routing of `--op tree` query fields and error rejection.
+        let sock = std::env::temp_dir().join(format!(
+            "zgui-dev-inspect-tree-query-{}.sock",
+            std::process::id()
+        ));
+        let mut server = DevInspectorServer::start(sock.clone(), h.platform.waker()).unwrap();
+        let sock_client = sock.clone();
+        let client = thread::spawn(move || {
+            let err_reply = send_socket_request(
+                &sock_client,
+                &json!({ "op": "tree", "root": "node-1", "rootTestId": "stage" }),
+            )
+            .unwrap();
+            let ok_reply = send_socket_request(
+                &sock_client,
+                &json!({ "op": "tree", "surface": "main", "rootTestId": "board-0", "maxDepth": 1, "limit": 5, "compact": true }),
+            )
+            .unwrap();
+            (err_reply, ok_reply)
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut answered = false;
+        while std::time::Instant::now() < deadline {
+            if let Some(req) = server.try_recv() {
+                match &req.action {
+                    InspectAction::Snapshot {
+                        include_tree: true,
+                        include_profile: false,
+                        query,
+                    } => {
+                        assert_eq!(query.root_test_id.as_deref(), Some("board-0"));
+                        assert_eq!(query.max_depth, Some(1));
+                        assert_eq!(query.limit, Some(5));
+                        assert!(query.compact);
+                        req.reply(&json!({ "ok": true }));
+                        answered = true;
+                        break;
+                    }
+                    _ => panic!("expected tree snapshot action"),
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(answered);
+        let (err_reply, ok_reply) = client.join().unwrap();
+        assert!(err_reply.contains("at most one of root or rootTestId"));
+        assert!(ok_reply.contains("\"ok\":true"));
+        server.stop();
+
+        h.stop();
     }
 }

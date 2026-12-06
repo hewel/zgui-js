@@ -828,6 +828,30 @@ test("zgui-js inspect and dev forward arguments and validate --headless/--scale"
   ).stdout;
   assert.deepEqual(JSON.parse(inspectOut).args, ["inspect", ...inspectArgs]);
 
+  const treeFilterArgs = [
+    "--socket",
+    "/tmp/zgui-test.sock",
+    "--op",
+    "tree",
+    "--surface",
+    "main",
+    "--root-test-id",
+    "stage",
+    "--role",
+    "button",
+    "--max-depth",
+    "3",
+    "--offset",
+    "0",
+    "--limit",
+    "100",
+    "--compact",
+  ];
+  const treeFilterOut = (
+    await run([cli, "inspect", "--host-executable", host, ...treeFilterArgs], { cwd: dir })
+  ).stdout;
+  assert.deepEqual(JSON.parse(treeFilterOut).args, ["inspect", ...treeFilterArgs]);
+
   const appDir = await initLinkedApp(dir, "app");
   const devBase = [cli, "dev", appDir, "--host-executable", host];
   const launched = JSON.parse(

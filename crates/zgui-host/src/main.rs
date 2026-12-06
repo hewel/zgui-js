@@ -206,12 +206,14 @@ impl Application {
                 inspector::InspectAction::Snapshot {
                     include_tree,
                     include_profile,
+                    query,
                 } => inspector.capture_snapshot(
                     &self.native,
                     &all_sessions,
                     *include_tree,
                     *include_profile,
                     req.surface.as_deref(),
+                    query,
                 ),
                 inspector::InspectAction::Pick { action, token } => inspector.handle_pick_command(
                     &self.native,
@@ -1017,7 +1019,7 @@ const USAGE: &str = "\
 Usage: zgui-host [OPTIONS] [-- APP_ARGS...]
        zgui-host preview <COMMAND> [OPTIONS]
        zgui-host msg <APP_ID> [ARGS...]
-       zgui-host inspect --socket <PATH> [--op snapshot|tree|profile|memory] [--surface <NAME>]
+       zgui-host inspect --socket <PATH> [--op snapshot|tree|profile|memory] [--surface <NAME>] [--root <NODE>|--root-test-id <ID>] [--test-id <ID>] [--role <ROLE>] [--kind <KIND>] [--max-depth <N>] [--offset <N>] [--limit <N>] [--compact]
        zgui-host compile-bytecode --input <JS> --output <V8BC> [--module-name <NAME>] [--source-dir <DIR>]
        zgui-host preflight --bundle <DIR>
 

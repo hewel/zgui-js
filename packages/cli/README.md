@@ -19,7 +19,7 @@ On Linux `x86_64` with GNU `glibc >= 2.39`, Bun installs `@hewel/zgui-host-linux
 - `zgui-js preview [DIR] [--watch] [--profile F] [--fixture F] [--scenario F] [--out DIR] [--max-js-heap-used-bytes N] [--max-js-heap-post-dispose-bytes N]` runs headless Vulkan preview captures and scenario assertions.
 - `zgui-js package [DIR] --out DIR [--bytecode] [--desktop-entry] [--pure-shell] [--headless]` builds a runnable Linux app directory including `licenses/`.
 - `zgui-js doctor [--json]` checks Bun, `zgui-host` ABI, Wayland, Vulkan, XDG portal, `tsrs`, and `oxlint`.
-- `zgui-js inspect [--ui] --socket PATH [--op snapshot|tree|profile|memory | pick]` queries a `--dev-inspect` socket, toggles the element picker, or opens the Inspector window.
+- `zgui-js inspect [--ui] --socket PATH [--op snapshot|tree|profile|memory | pick] [--surface NAME] [--root NODE|--root-test-id ID] [--test-id ID] [--role ROLE] [--kind KIND] [--max-depth N] [--offset N] [--limit N] [--compact]` queries a `--dev-inspect` socket, toggles the element picker, or opens the Inspector window.
 - `zgui-js smoke` runs the compiler and runtime smoke build check.
 
 ## License
