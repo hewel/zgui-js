@@ -1110,3 +1110,259 @@ fn memory_ledger_capture_dedups_unrestricted_legacy_registry_against_raw_rgba_bl
     drop(shared);
     drop(legacy);
 }
+
+#[test]
+fn multi_raf_callbacks_settle_in_one_frame_without_spurious_redraws() {
+    use zgui::platform::{AppHandler, Clock, Surface};
+
+    fn run_turn(
+        runtime: &mut zgui::runtime::Runtime,
+        host: &mut SessionHost,
+        cx: &zgui_platform_headless::Headless,
+        monitors: &[Monitor],
+    ) {
+        assert!(
+            host.turn(runtime, cx, ImageChoice::PackageOnly, monitors, &no_retry())
+                .is_ok(),
+            "unexpected turn error"
+        );
+    }
+
+    fn pump_held_clock(
+        runtime: &mut zgui::runtime::Runtime,
+        host: &mut SessionHost,
+        cx: &zgui_platform_headless::Headless,
+        monitors: &[Monitor],
+        limit: usize,
+    ) -> usize {
+        let mut redraws = 0;
+        for _ in 0..limit {
+            let mut progressed = false;
+            for surface in cx.offscreens() {
+                if surface.take_pending_redraw() {
+                    redraws += 1;
+                    progressed = true;
+                    host.surface_event(runtime, cx, surface.id(), SurfaceEvent::RedrawRequested)
+                        .unwrap();
+                    run_turn(runtime, host, cx, monitors);
+                }
+            }
+            let wakes = cx.drain_wakes();
+            if !wakes.is_empty() {
+                progressed = true;
+                for reason in wakes {
+                    runtime.wake(cx, reason);
+                }
+                run_turn(runtime, host, cx, monitors);
+            }
+            if !progressed {
+                match runtime.idle(cx) {
+                    zgui::platform::IdlePolicy::BlockUntil(at) if at <= cx.virtual_clock().now() => {
+                        runtime.deadline_reached(cx);
+                        run_turn(runtime, host, cx, monitors);
+                        continue;
+                    }
+                    _ => {}
+                }
+                if cx.offscreens().iter().any(|s| s.has_pending_redraw()) || cx.has_pending_wakes()
+                {
+                    continue;
+                }
+                break;
+            }
+        }
+        redraws
+    }
+
+    fn read_stats(session: &Session) -> String {
+        session
+            .engine
+            .borrow_mut()
+            .as_mut()
+            .unwrap()
+            .evaluate_script("globalThis.__stats()")
+            .unwrap()
+    }
+
+    // 1. Primary window cases: 2 global, 2 primary-bridge, mixed global+bridge, and 3 globals + cb2 microtask.
+    let cases = [
+        (
+            "two-global",
+            r#"
+            export const hostApiVersion = 1;
+            let a = 0, b = 0, ta = -1, tb = -1, idA = 0, idB = 0;
+            globalThis.__stats = () => JSON.stringify({ a, b, same: ta === tb, ta });
+            export function mount() {
+                const tickA = ts => { a++; ta = ts; idA = requestAnimationFrame(tickA); };
+                const tickB = ts => { b++; tb = ts; idB = requestAnimationFrame(tickB); };
+                idA = requestAnimationFrame(tickA);
+                idB = requestAnimationFrame(tickB);
+                return () => { cancelAnimationFrame(idA); cancelAnimationFrame(idB); };
+            }
+            "#,
+        ),
+        (
+            "two-primary-bridge",
+            r#"
+            export const hostApiVersion = 1;
+            let a = 0, b = 0, ta = -1, tb = -1, idA = 0, idB = 0;
+            globalThis.__stats = () => JSON.stringify({ a, b, same: ta === tb, ta });
+            export function mount() {
+                const tickA = ts => { a++; ta = ts; idA = __zgui.requestAnimationFrame(tickA); };
+                const tickB = ts => { b++; tb = ts; idB = __zgui.requestAnimationFrame(tickB); };
+                idA = __zgui.requestAnimationFrame(tickA);
+                idB = __zgui.requestAnimationFrame(tickB);
+                return () => { cancelAnimationFrame(idA); cancelAnimationFrame(idB); };
+            }
+            "#,
+        ),
+        (
+            "mixed-global-and-bridge",
+            r#"
+            export const hostApiVersion = 1;
+            let a = 0, b = 0, ta = -1, tb = -1, idA = 0, idB = 0;
+            globalThis.__stats = () => JSON.stringify({ a, b, same: ta === tb, ta });
+            export function mount() {
+                const tickA = ts => { a++; ta = ts; idA = requestAnimationFrame(tickA); };
+                const tickB = ts => { b++; tb = ts; idB = __zgui.requestAnimationFrame(tickB); };
+                idA = requestAnimationFrame(tickA);
+                idB = __zgui.requestAnimationFrame(tickB);
+                return () => { cancelAnimationFrame(idA); cancelAnimationFrame(idB); };
+            }
+            "#,
+        ),
+    ];
+
+    for (label, source) in cases {
+        let fx = Fixture::new(source, "");
+        let mut app = PrimaryApp::new(
+            &fx,
+            SessionPolicy::live(host_services::Executor::new(2, 64).unwrap()),
+        );
+        app.cx.offscreens()[0].set_refresh_rate_millihertz(Some(60_000));
+        let initial_redraws = pump_held_clock(&mut app.runtime, &mut app.host, &app.cx, &[], 32);
+        assert!(
+            initial_redraws <= 2,
+            "{label}: unexpected spin on initial settle ({initial_redraws} redraws)"
+        );
+        let first: serde_json::Value = serde_json::from_str(&read_stats(&app.session)).unwrap();
+        assert_eq!(
+            (first["a"].as_u64(), first["b"].as_u64(), first["same"].as_bool()),
+            (Some(1), Some(1), Some(true)),
+            "{label}: expected 1 tick each at held clock, got {first}"
+        );
+        // Must stay idle with zero pending redraws or wakes at dt = 0.
+        assert_eq!(
+            pump_held_clock(&mut app.runtime, &mut app.host, &app.cx, &[], 16),
+            0,
+            "{label}: must not spin at dt = 0"
+        );
+        // Advance one refresh interval (17ms) -> exactly 1 more tick each with advancing timestamp.
+        app.cx.virtual_clock().advance(Duration::from_millis(17));
+        let next_redraws = pump_held_clock(&mut app.runtime, &mut app.host, &app.cx, &[], 16);
+        assert_eq!(next_redraws, 1, "{label}: expected 1 redraw after 17ms");
+        let second: serde_json::Value = serde_json::from_str(&read_stats(&app.session)).unwrap();
+        assert_eq!(
+            (second["a"].as_u64(), second["b"].as_u64(), second["same"].as_bool()),
+            (Some(2), Some(2), Some(true)),
+            "{label}: expected 2 ticks each after 17ms, got {second}"
+        );
+        assert!(second["ta"].as_f64().unwrap() > first["ta"].as_f64().unwrap());
+        assert!(app.session.retire().failure.is_none());
+    }
+
+    // 2. Three concurrent rAF callbacks + microtask DOM mutation in callback #2 must all settle
+    //    in the SAME frame (not strand cb3 or cb2's microtask out of frame).
+    let three_fx = Fixture::new(
+        r#"
+        export const hostApiVersion = 1;
+        let a = 0, b = 0, c = 0, micro = 0, idA = 0, idB = 0, idC = 0;
+        globalThis.__stats = () => JSON.stringify({ a, b, c, micro });
+        export function mount(root) {
+            const label = __zgui.createTextNode('init');
+            __zgui.insertNode(root, label, null);
+            const tickA = () => { a++; idA = requestAnimationFrame(tickA); };
+            const tickB = () => {
+                b++;
+                Promise.resolve().then(() => { micro++; __zgui.replaceText(label, 'm' + micro); });
+                idB = requestAnimationFrame(tickB);
+            };
+            const tickC = () => { c++; idC = requestAnimationFrame(tickC); };
+            idA = requestAnimationFrame(tickA);
+            idB = requestAnimationFrame(tickB);
+            idC = requestAnimationFrame(tickC);
+            return () => {
+                cancelAnimationFrame(idA);
+                cancelAnimationFrame(idB);
+                cancelAnimationFrame(idC);
+                __zgui.clearRoot(root);
+            };
+        }
+        "#,
+        "",
+    );
+    let mut three = PrimaryApp::new(
+        &three_fx,
+        SessionPolicy::live(host_services::Executor::new(2, 64).unwrap()),
+    );
+    three.cx.offscreens()[0].set_refresh_rate_millihertz(Some(60_000));
+    let redraws = pump_held_clock(&mut three.runtime, &mut three.host, &three.cx, &[], 32);
+    assert!(redraws <= 2, "three-raf must not spin ({redraws} redraws)");
+    let s1: serde_json::Value = serde_json::from_str(&read_stats(&three.session)).unwrap();
+    assert_eq!(
+        (s1["a"].as_u64(), s1["b"].as_u64(), s1["c"].as_u64(), s1["micro"].as_u64()),
+        (Some(1), Some(1), Some(1), Some(1)),
+        "all 3 callbacks and cb2's microtask must complete in frame 1: {s1}"
+    );
+    assert!(three.session.retire().failure.is_none());
+
+    // 3. Pure-shell LayerSurface with two pinned api.requestAnimationFrame self-rearmers.
+    let shell_fx = Fixture::new(
+        r#"
+        export const hostApiVersion = 1;
+        let a = 0, b = 0, ta = -1, tb = -1, idA = 0, idB = 0;
+        globalThis.__stats = () => JSON.stringify({ a, b, same: ta === tb, ta });
+        export function mount() {
+            const layer = __zguiShell.openLayer('panel', { width: 64, height: 32 }, (_root, api) => {
+                const tickA = ts => { a++; ta = ts; idA = api.requestAnimationFrame(tickA); };
+                const tickB = ts => { b++; tb = ts; idB = api.requestAnimationFrame(tickB); };
+                idA = api.requestAnimationFrame(tickA);
+                idB = api.requestAnimationFrame(tickB);
+                return () => { cancelAnimationFrame(idA); cancelAnimationFrame(idB); };
+            });
+            return () => __zguiShell.closeLayer(layer);
+        }
+        "#,
+        "",
+    )
+    .with_capabilities(Capabilities {
+        shell_surfaces: true,
+        ..Default::default()
+    });
+    let mut sh = PureShell::new(&shell_fx, false, false);
+    sh.cx.offscreens()[0].set_refresh_rate_millihertz(Some(60_000));
+    let shell_redraws = pump_held_clock(&mut sh.runtime, &mut sh.host, &sh.cx, &sh.monitors, 32);
+    assert!(
+        shell_redraws <= 2,
+        "pure-shell two-raf must not spin ({shell_redraws} redraws)"
+    );
+    let sh1: serde_json::Value = serde_json::from_str(&read_stats(&sh.session())).unwrap();
+    assert_eq!(
+        (sh1["a"].as_u64(), sh1["b"].as_u64(), sh1["same"].as_bool()),
+        (Some(1), Some(1), Some(true)),
+        "pure-shell layer must deliver 1 tick each at held clock: {sh1}"
+    );
+    sh.cx.virtual_clock().advance(Duration::from_millis(17));
+    assert_eq!(
+        pump_held_clock(&mut sh.runtime, &mut sh.host, &sh.cx, &sh.monitors, 16),
+        1
+    );
+    let sh2: serde_json::Value = serde_json::from_str(&read_stats(&sh.session())).unwrap();
+    assert_eq!(
+        (sh2["a"].as_u64(), sh2["b"].as_u64(), sh2["same"].as_bool()),
+        (Some(2), Some(2), Some(true))
+    );
+    assert!(sh2["ta"].as_f64().unwrap() > sh1["ta"].as_f64().unwrap());
+    sh.host.stop_shell_surfaces(&mut sh.runtime, &sh.cx);
+    assert!(sh.session().retire().failure.is_none());
+}

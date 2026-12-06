@@ -228,6 +228,13 @@ impl CheckpointAdmission {
     }
 }
 
+/// Result of one `Session::checkpoint` slice separating owner progress from visual invalidation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CheckpointOutcome {
+    pub(crate) worked: bool,
+    pub(crate) needs_frame: bool,
+}
+
 /// Cumulative checkpoint pacing telemetry split between out-of-frame and in-frame turns.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -791,6 +798,7 @@ pub(crate) struct Session {
     phase0_cursor: Cell<bool>,
     checkpoint_telemetry: Cell<CheckpointTelemetry>,
     deferred_strict_rejection_slices: Cell<u8>,
+    last_blob_revocations: Cell<u64>,
     waker: Arc<dyn Waker>,
     notifications_after: Cell<u32>,
 }
@@ -1111,6 +1119,7 @@ impl Session {
                 )));
                 bridge
             });
+            let initial_blob_revocations = work.image_blobs().revocations();
             Self {
                 disposer: RefCell::new(None),
                 primary,
@@ -1158,6 +1167,7 @@ impl Session {
                 phase0_cursor: Cell::new(false),
                 checkpoint_telemetry: Cell::new(CheckpointTelemetry::default()),
                 deferred_strict_rejection_slices: Cell::new(0),
+                last_blob_revocations: Cell::new(initial_blob_revocations),
                 waker,
                 notifications_after: Cell::new(0),
             }
@@ -2081,12 +2091,9 @@ impl Session {
     }
 
     fn wake_owner(&self) {
-        let reason =
-            self.primary()
-                .map_or(WakeReason::AppWork, |primary| WakeReason::ReactiveWork {
-                    surfaces: vec![primary.surface].into_boxed_slice(),
-                });
-        self.waker.wake(reason);
+        // Continuation work only needs the owner loop to run another checkpoint slice; real
+        // visual invalidations request their own frames without forcing a spurious redraw.
+        self.waker.wake(WakeReason::AppWork);
     }
 
     fn dispatch_step(&self, step: BridgeStep<'_>) -> DispatchOutcome {
@@ -2132,7 +2139,12 @@ impl Session {
         DispatchOutcome::Executed
     }
 
+    #[cfg(test)]
     pub(crate) fn checkpoint(&self) -> Result<bool> {
+        self.checkpoint_outcome().map(|outcome| outcome.worked)
+    }
+
+    pub(crate) fn checkpoint_outcome(&self) -> Result<CheckpointOutcome> {
         let result = self.checkpoint_inner(false);
         self.mark_reported(result)
     }
@@ -2148,7 +2160,7 @@ impl Session {
         }
     }
 
-    fn checkpoint_inner(&self, in_frame: bool) -> Result<bool> {
+    fn checkpoint_inner(&self, in_frame: bool) -> Result<CheckpointOutcome> {
         let result = self.checkpoint_work(in_frame);
         // A native provider guard can throw during any job/event entry. Preserve
         // its typed contract failure even when that entry returned a JS exception.
@@ -2188,21 +2200,21 @@ impl Session {
         self.work.offer_control(inbound);
     }
 
-    fn checkpoint_work(&self, in_frame: bool) -> Result<bool> {
+    fn checkpoint_work(&self, in_frame: bool) -> Result<CheckpointOutcome> {
         if let Some(error) = self.fault.borrow_mut().take() {
             return Err(error);
         }
         self.check_contract()?;
         self.has_queued_notifications()?;
         if self.shutdown_started.get() {
-            return Ok(false);
+            return Ok(CheckpointOutcome::default());
         }
         let Ok(mut engine) = self.engine.try_borrow_mut() else {
             self.wake_owner();
-            return Ok(false);
+            return Ok(CheckpointOutcome::default());
         };
         let Some(engine) = engine.as_mut() else {
-            return Ok(false);
+            return Ok(CheckpointOutcome::default());
         };
         let started = Instant::now();
         let hard_end = self.deadline(started + engine.limits().job_timeout);
@@ -2218,8 +2230,13 @@ impl Session {
         }
         self.redeem_startup_activation();
         const MICROTASK_PHASE: usize = 3;
-        let mut worked = self.frame_streams().take_changed();
-        let mut remaining = [32, 32, 32, 1, 32, 16, 16, 16];
+        let before_docs_mutated = self.bridges.work_counts().docs_mutated;
+        let frame_streams_changed = self.frame_streams().take_changed();
+        let mut worked = frame_streams_changed;
+        // Budget one V8 microtask checkpoint per possible macro step in the slice (sum of the
+        // other seven phases) so consecutive callbacks (e.g. >= 2 rAFs) settle inside one frame
+        // instead of breaking early on V8's conservative `checkpoint_due` flag.
+        let mut remaining = [32, 32, 32, 176, 32, 16, 16, 16];
         let mut idle_phases = 0usize;
         let mut steps_run = 0usize;
         let mut macro_steps = 0usize;
@@ -2499,7 +2516,15 @@ impl Session {
         if worked {
             self.record_dev_warnings(engine);
         }
-        Ok(worked)
+        let current_revocations = self.image_blobs().revocations();
+        let blobs_revoked =
+            current_revocations != self.last_blob_revocations.replace(current_revocations);
+        let docs_mutated = self.bridges.work_counts().docs_mutated != before_docs_mutated;
+        let needs_frame = frame_streams_changed || docs_mutated || blobs_revoked;
+        Ok(CheckpointOutcome {
+            worked,
+            needs_frame,
+        })
     }
 
     fn drain_and_log_rejections(

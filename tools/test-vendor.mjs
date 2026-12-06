@@ -57,6 +57,8 @@ const SUITES = [
       "--test",
       "held_frame",
       "--test",
+      "frame_callback",
+      "--test",
       "frame_report",
       "--test",
       "focus_trap",

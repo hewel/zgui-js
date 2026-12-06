@@ -950,3 +950,139 @@ export function mount(root) {
         "headless secure-ink exited non-zero ({status}): {stderr_text}"
     );
 }
+
+#[test]
+fn headless_multi_raf_callbacks_pace_to_refresh_without_busy_spin() {
+    let _gpu_guard = HEADLESS_GPU_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ws = TempWorkspace::new("multi-raf");
+    let sock_path = ws.0.join("ctl.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind ctl socket");
+
+    let css = ".root { display: flex; width: 160px; height: 80px; background-color: rgb(24, 24, 24); }";
+    let app_js = r#"
+export const hostApiVersion = 1;
+export function mount(root) {
+    const ui = globalThis.__zgui;
+    const svc = globalThis.__zguiServices;
+    const box = ui.createElement("box");
+    ui.setProperty(box, "class", "root");
+    ui.insertNode(root, box, null);
+
+    let countA = 0;
+    let countB = 0;
+    let sameStamps = true;
+    let strictlyAdvancing = true;
+    let lastA = -1;
+    let lastB = -1;
+    let idA = 0;
+    let idB = 0;
+    let stopped = false;
+
+    const tickA = ts => {
+        if (stopped) return;
+        countA += 1;
+        if (lastA >= 0 && !(ts > lastA)) strictlyAdvancing = false;
+        lastA = ts;
+        idA = globalThis.requestAnimationFrame(tickA);
+    };
+    const tickB = ts => {
+        if (stopped) return;
+        countB += 1;
+        if (lastB >= 0 && !(ts > lastB)) strictlyAdvancing = false;
+        if (ts !== lastA) sameStamps = false;
+        lastB = ts;
+        idB = ui.requestAnimationFrame(tickB);
+    };
+
+    const endpoint = svc.getAuthorizedEndpoint("ctl");
+    const sock = svc.connectUnixSocket(endpoint, {
+        framing: "line",
+        onMessage() {},
+    });
+
+    const startMs = Date.now();
+    idA = globalThis.requestAnimationFrame(tickA);
+    idB = ui.requestAnimationFrame(tickB);
+
+    const stopTimer = setTimeout(() => {
+        stopped = true;
+        globalThis.cancelAnimationFrame(idA);
+        globalThis.cancelAnimationFrame(idB);
+        sock.send(JSON.stringify({
+            event: "report",
+            elapsedMs: Date.now() - startMs,
+            countA,
+            countB,
+            sameStamps,
+            strictlyAdvancing,
+        }));
+        ui.closeWindow(true);
+    }, 180);
+
+    return () => {
+        stopped = true;
+        clearTimeout(stopTimer);
+        globalThis.cancelAnimationFrame(idA);
+        globalThis.cancelAnimationFrame(idB);
+        sock.close();
+        ui.clearRoot(root);
+    };
+}
+"#;
+
+    let bundle = ws.write_bundle(
+        "bundle",
+        app_js,
+        css,
+        json!({ "namedSockets": ["ctl"] }),
+        Some(json!({
+            "title": "Multi rAF Pace",
+            "width": 160,
+            "height": 80
+        })),
+        true,
+    );
+
+    let mut cmd = ws.headless_command(&bundle);
+    cmd.args(["--exit-after-ms", "5000"])
+        .arg("--bind-socket")
+        .arg(format!("ctl={}", sock_path.display()))
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn headless multi-raf zgui-host");
+
+    let stream = accept_with_child(&listener, &mut child, Duration::from_secs(10));
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let report = read_json_line(&mut reader, &mut child, "multi-raf report");
+    assert_eq!(report["event"], "report", "unexpected report: {report}");
+
+    let count_a = report["countA"].as_u64().expect("countA");
+    let count_b = report["countB"].as_u64().expect("countB");
+    let elapsed_ms = report["elapsedMs"].as_u64().expect("elapsedMs").max(1);
+    // Refresh-paced 60 Hz over ~180 ms yields ~10-12 ticks; allow generous headroom for CI jitter
+    // while still failing decisively on a dt~0.1 ms busy-spin (which produces 200+ ticks).
+    let max_expected = (elapsed_ms / 16).saturating_mul(2).max(20);
+    assert!(
+        count_a >= 2 && count_b >= 2,
+        "expected rAF progress over {elapsed_ms}ms, got {report}"
+    );
+    assert!(
+        count_a <= max_expected && count_b <= max_expected,
+        "multi-rAF busy-spun over {elapsed_ms}ms (cap {max_expected}): {report}"
+    );
+    assert_eq!(report["sameStamps"], true, "siblings must share frame timestamps: {report}");
+    assert_eq!(report["strictlyAdvancing"], true, "successive batches must advance in time: {report}");
+
+    let stderr_handle = child.stderr.take().unwrap();
+    let status = wait_for_exit(child, Duration::from_secs(5));
+    let mut stderr_text = String::new();
+    std::io::Read::read_to_string(&mut BufReader::new(stderr_handle), &mut stderr_text).unwrap();
+    assert!(
+        status.success(),
+        "headless multi-raf exited non-zero ({status}): {stderr_text}"
+    );
+}

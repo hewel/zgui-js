@@ -435,8 +435,10 @@ impl<A: AppHandler> Harness<A> {
     /// Panics when either kind of resume outnumbers the frames that have run, plus one.
     pub fn assert_park_invariant(&self) {
         let drawing = self.resumes - self.idle_resumes;
+        // An idle occluded window can fire two bounded one-shot maintenance wakes without
+        // painting: idle scratch release (2 s) and occluded cold trim (5 s).
         assert!(
-            drawing <= self.frames + 1 && self.idle_resumes <= self.frames + 1,
+            drawing <= self.frames + 1 && self.idle_resumes <= self.frames + 2,
             "the loop reported {} expired deadlines against {} frames, {} of them asking for no \
              frame. A deadline reported reached that produces no frame is not a stall: it is a \
              busy loop running no frames at all, and this ratio is the only thing that separates \

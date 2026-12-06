@@ -1410,13 +1410,13 @@ impl SessionHost {
                 faults.push((document, session.generation, error));
                 continue;
             }
-            match session.checkpoint() {
-                Ok(worked) => {
+            match session.checkpoint_outcome() {
+                Ok(outcome) => {
                     if let Err(error) = session.reconcile_inert_drags() {
                         faults.push((document, session.generation, error));
                         continue;
                     }
-                    if worked {
+                    if outcome.needs_frame {
                         session.request_frames(|document| surface.request_frame(document));
                     }
                     if self.dev_banner_enabled && let Some(warning) = session.take_dev_warning() {

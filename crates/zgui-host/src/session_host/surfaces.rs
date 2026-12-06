@@ -313,21 +313,21 @@ impl SessionHost {
 
     fn step_shell(&mut self, runtime: &mut Runtime, cx: &dyn PlatformCx, images: ImageChoice, session: &Rc<Session>) -> Result<()> {
         let state = cx.session_lock_state();
-        let mut worked = session.update_monitors(&self.monitors)?;
-        worked |= session.update_lock_state(state)?;
+        let mut needs_frame = session.update_monitors(&self.monitors)?;
+        needs_frame |= session.update_lock_state(state)?;
         if session.primary().is_none() {
-            worked |= Self::sync_preferences(session, cx)?;
+            needs_frame |= Self::sync_preferences(session, cx)?;
         }
         self.shell_windows.settle(runtime, cx, images, &self.monitors, session, LockReconcile::Current)?;
         let surface = RuntimeSurface::new(runtime, cx, images);
         if session.primary().is_none() || session.shell.has_lock_command() {
             surface.validate_fonts(session)?;
-            worked |= session.checkpoint()?;
+            needs_frame |= session.checkpoint_outcome()?.needs_frame;
         }
         self.dev_banners.retain(|document, _| surface.surface(*document).is_some());
         self.clear_locked_dev_banners(&surface);
         self.drain_session_dev_warning(&surface, session);
-        if worked { session.request_frames(|document| surface.request_frame(document)); }
+        if needs_frame { session.request_frames(|document| surface.request_frame(document)); }
         // A checkpoint can close an existing lock UI or enqueue a child
         // mount. Let that structural work succeed before performing commands.
         if cx.is_exiting() || session.shell.is_dirty() || session.shell.locks_are_dirty() || !session.lock_commands_ready() {

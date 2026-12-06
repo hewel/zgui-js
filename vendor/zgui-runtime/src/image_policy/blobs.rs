@@ -184,7 +184,8 @@ impl ImageBlobs {
         self.assets().get(&self.id(src)?).cloned()
     }
 
-    pub(crate) fn revocations(&self) -> u64 {
+    /// Monotonic counter incremented whenever a live blob handle is released.
+    pub fn revocations(&self) -> u64 {
         self.0.revocations.load(Ordering::Acquire)
     }
 

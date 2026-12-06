@@ -580,3 +580,167 @@ test(
     assert.deepEqual([shRes.teardown.clean, shRes.teardown.resources], [true, emptyResources]);
   },
 );
+
+test(
+  "concurrent requestAnimationFrame loops (createSpring + independent global rAF, plus pure-shell) pace to refresh without dt=0 spin",
+  { timeout: 60000 },
+  async () => {
+    const primaryBundle = await buildFixtureApp(
+      path.join(temp.dir, "multi-raf-primary"),
+      "multi-raf-primary",
+      `import { createSignal, createSpring, onCleanup, renderApp, type NativeNode } from "@hewel/zgui";
+       export const hostApiVersion = 1;
+       function App() {
+         const [target, setTarget] = createSignal(100);
+         const spring = createSpring(target, { initial: 0, stiffness: 120, damping: 20 });
+         const [aCount, setACount] = createSignal(0);
+         const [bCount, setBCount] = createSignal(0);
+         const [stamps, setStamps] = createSignal("");
+         const logA: number[] = [];
+         const logB: number[] = [];
+         let idA = 0;
+         let idB = 0;
+         const tickA = (ts: number) => {
+           logA.push(Math.round(ts));
+           setACount(logA.length);
+           idA = requestAnimationFrame(tickA);
+         };
+         const tickB = (ts: number) => {
+           logB.push(Math.round(ts));
+           setBCount(logB.length);
+           const same = logA.length === logB.length && logA.every((v, i) => v === logB[i]);
+           const mono = logB.every((v, i) => i === 0 || v > logB[i - 1]!);
+           setStamps(\`\${logA.length}:\${logB.length}:\${same}:\${mono}\`);
+           idB = requestAnimationFrame(tickB);
+         };
+         idA = requestAnimationFrame(tickA);
+         idB = requestAnimationFrame(tickB);
+         onCleanup(() => {
+           cancelAnimationFrame(idA);
+           cancelAnimationFrame(idB);
+           setTarget(0);
+         });
+         return <column>
+           <text testId="counts">{\`\${aCount()}:\${bCount()}\`}</text>
+           <text testId="stamps">{stamps()}</text>
+           <text testId="spring">{String(Math.round(spring()))}</text>
+         </column>;
+       }
+       export function mount(root: NativeNode) { return renderApp(() => <App />, root); }`,
+      { rawSource: true },
+    );
+
+    const { result } = await run("multi-raf-primary", primaryBundle, [
+      { id: "settle-0a", op: "settle" },
+      { id: "settle-0b", op: "settle" },
+      assertText("counts-0", "counts", "1:1"),
+      assertText("stamps-0", "stamps", "1:1:true:true"),
+      advance("adv-1", 17),
+      assertText("counts-1", "counts", "2:2"),
+      assertText("stamps-1", "stamps", "2:2:true:true"),
+      advance("adv-2", 17),
+      advance("adv-3", 17),
+      assertText("counts-3", "counts", "4:4"),
+      assertText("stamps-3", "stamps", "4:4:true:true"),
+    ]);
+    assert.deepEqual([result.teardown.clean, result.teardown.resources], [true, emptyResources]);
+
+    const [shellProfile, shellBundle] = await Promise.all([
+      writeDerivedProfile("pure-shell-raf.json", { pureShell: true }),
+      buildFixtureApp(
+        path.join(temp.dir, "multi-raf-shell"),
+        "multi-raf-shell",
+        `import { For, LayerSurface, createSignal, createSpring, onCleanup, renderShell, useMonitors } from "@hewel/zgui";
+         export const hostApiVersion = 1;
+         function Bar() {
+           const [target] = createSignal(100);
+           const spring = createSpring(target, { initial: 0, stiffness: 120, damping: 20 });
+           const [a, setA] = createSignal(0);
+           const [b, setB] = createSignal(0);
+           const [ok, setOk] = createSignal("pending");
+           const logA: number[] = [];
+           const logB: number[] = [];
+           let idA = 0;
+           let idB = 0;
+           const tickA = (ts: number) => {
+             logA.push(Math.round(ts));
+             setA(logA.length);
+             idA = requestAnimationFrame(tickA);
+           };
+           const tickB = (ts: number) => {
+             logB.push(Math.round(ts));
+             setB(logB.length);
+             const same = logA.length === logB.length && logA.every((v, i) => v === logB[i]);
+             const mono = logB.every((v, i) => i === 0 || v > logB[i - 1]!);
+             setOk(\`\${logA.length}:\${logB.length}:\${same}:\${mono}\`);
+             idB = requestAnimationFrame(tickB);
+           };
+           idA = requestAnimationFrame(tickA);
+           idB = requestAnimationFrame(tickB);
+           onCleanup(() => {
+             cancelAnimationFrame(idA);
+             cancelAnimationFrame(idB);
+           });
+           return <column>
+             <text testId="counts">{\`\${a()}:\${b()}\`}</text>
+             <text testId="stamps">{ok()}</text>
+             <text testId="spring">{String(Math.round(spring()))}</text>
+           </column>;
+         }
+         export function mount() {
+           return renderShell(() => {
+             const monitors = useMonitors();
+             return <For each={monitors()} keyed={m => m.id}>{m => (
+               <LayerSurface name="bar" output={m().id} anchor={["top", "left", "right"]} height={80}>
+                 <Bar />
+               </LayerSurface>
+             )}</For>;
+           });
+         }`,
+        { rawSource: true, capabilities: { shellSurfaces: true } },
+      ),
+    ]);
+    const { result: shRes } = await run(
+      "multi-raf-shell",
+      shellBundle,
+      [
+        {
+          id: "plug",
+          op: "monitors.set",
+          monitors: [
+            {
+              id: "left",
+              name: "Left",
+              x: 0,
+              y: 0,
+              width: 240,
+              height: 200,
+              scale: 1,
+              refreshRateMilliHz: 60000,
+            },
+          ],
+        },
+        { id: "settle-0a", op: "settle" },
+        { id: "settle-0b", op: "settle" },
+        assertText("sh-counts-0", "counts", "1:1", "bar"),
+        assertText("sh-stamps-0", "stamps", "1:1:true:true", "bar"),
+        advance("sh-adv-1", 17),
+        assertText("sh-counts-1", "counts", "2:2", "bar"),
+        assertText("sh-stamps-1", "stamps", "2:2:true:true", "bar"),
+        advance("sh-adv-2", 17),
+        assertText("sh-counts-2", "counts", "3:3", "bar"),
+        assertText("sh-stamps-2", "stamps", "3:3:true:true", "bar"),
+      ],
+      {
+        profile: shellProfile,
+        requiredCapabilities: [
+          "virtual-time",
+          "surface.multiple",
+          "selectors.test-id",
+          "tree.inspect",
+        ],
+      },
+    );
+    assert.deepEqual([shRes.teardown.clean, shRes.teardown.resources], [true, emptyResources]);
+  },
+);

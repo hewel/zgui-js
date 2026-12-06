@@ -261,6 +261,12 @@ pub struct Window {
     /// deadline recomputed from the present moment is pushed forward by every wake the window has
     /// for any other reason. See [`AnimationCadence`](crate::AnimationCadence).
     animation: crate::window::anim::cadence::AnimationCadence,
+    /// The refresh phase governing `requestAnimationFrame` callback batches.
+    ///
+    /// Kept separate from [`Self::animation`] so out-of-band redraws (input, timers, captures, or
+    /// owner continuations) render without prematurely draining the next refresh's callbacks, and
+    /// so cancelling or stopping callbacks drops their park deadline immediately.
+    raf_cadence: crate::window::anim::cadence::AnimationCadence,
     /// How long after the start of the last frame the stepped animations, whose values hold still,
     /// owe their next tick. Set by the animation stage and turned into `hold_due` when
     /// the frame paces its animations.
@@ -891,6 +897,7 @@ impl Window {
             frame_clock: zgui_scene::FrameClock::default(),
             animator: zgui_anim::Animator::new(),
             animation: crate::window::anim::cadence::AnimationCadence::parked(),
+            raf_cadence: crate::window::anim::cadence::AnimationCadence::parked(),
             hold_after: None,
             hold_due: None,
             scene: Scene::new(),

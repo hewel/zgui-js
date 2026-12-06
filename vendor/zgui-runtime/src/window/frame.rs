@@ -154,10 +154,13 @@ impl Window {
                         self.damage = DamageSet::full();
                         self.reconfigure = true;
                     }
-                } else if moved && !self.occluded_trimmed {
-                    let now = now.unwrap_or_else(|| self.clock.now());
-                    self.occluded_trim_due
-                        .get_or_insert(now + OCCLUDED_TRIM_DELAY);
+                } else if moved {
+                    self.raf_cadence.park();
+                    if !self.occluded_trimmed {
+                        let now = now.unwrap_or_else(|| self.clock.now());
+                        self.occluded_trim_due
+                            .get_or_insert(now + OCCLUDED_TRIM_DELAY);
+                    }
                 }
                 self.occluded = *occluded;
                 self.handle.set_occluded(*occluded);
@@ -518,7 +521,7 @@ impl Window {
         // for: what one writes settles in this frame, and one that registers again runs in the
         // next, one refresh interval later.
         mark("f.raf");
-        self.run_frame_callbacks(timestamp);
+        self.run_frame_callbacks(now, timestamp);
         // Before the flush and therefore before the restyle: the elements this decides have to
         // cascade again are marked before the traversal goes looking for work, and the values it
         // writes for the ones that do not are in place before anything is painted.
@@ -994,16 +997,8 @@ impl Window {
     /// The earliest render-producing deadline (timers, animations, resize, retry, held present).
     pub(crate) fn render_deadline(&self, now: Instant) -> Option<Instant> {
         let interval = self.refresh_interval();
-        // The cadence's phase first, and the held registration moment only when the cadence is
-        // parked: while an animation is live the refresh phase governs, and a frame callback
-        // registered mid-frame must not pull the next frame earlier than it. The fallback is what
-        // buys the *first* frame for a registration made outside any frame — a resolved future, a
-        // platform callback — whose moment is already in the past by the time the loop parks.
-        let animation = self
-            .animation
-            .due()
-            .or_else(|| self.host.frame_callbacks_since())
-            .filter(|_| !(self.occluded || self.starved));
+        let animation = self.animation.due().filter(|_| !(self.occluded || self.starved));
+        let raf = self.raf_deadline();
         let timer = self.timers.borrow().peek_for(self.dom.document_id(), now);
         let resize = if self.reconfigure {
             self.pace.due(interval)
@@ -1036,6 +1031,7 @@ impl Window {
         let retry = self.retry_after.filter(|_| !self.occluded);
         let render = [
             animation,
+            raf,
             timer,
             self.gesture_deadline(),
             resize,
@@ -1157,10 +1153,23 @@ impl Window {
 
     /// Whether anything in the document is animating.
     ///
-    /// One bit, read once. It is the sole input to the animation deadline, which is why it is
-    /// marked by both the cheap and the expensive animation paths rather than only by the one that
-    /// restyles.
-    pub fn is_animating(&self) -> bool {
+    /// The next refresh deadline owed solely by pending frame callbacks.
+    ///
+    /// Returns `None` whenever no frame callbacks are pending or the surface is hidden/starved,
+    /// so stopping or cancelling callbacks immediately releases the park deadline while keeping
+    /// the phase available if another callback arrives within the same refresh interval.
+    fn raf_deadline(&self) -> Option<Instant> {
+        if self.occluded || self.starved || !self.host.has_frame_callbacks() {
+            return None;
+        }
+        match (self.raf_cadence.due(), self.host.frame_callbacks_since()) {
+            (Some(due), Some(since)) => Some(due.max(since)),
+            (Some(due), None) => Some(due),
+            (None, since) => since,
+        }
+    }
+
+    pub(crate) fn is_non_raf_animating(&self) -> bool {
         if self.is_scrolling() || self.is_drag_scrolling() || self.overlay_scrollbars.is_animating()
         {
             return true;
@@ -1170,17 +1179,19 @@ impl Window {
         if self.embed_animating {
             return true;
         }
-        // A pending frame callback is one by the same measure: it asked for the next frame, and
-        // it stops asking by not registering again.
-        if self.host.has_frame_callbacks() {
-            return true;
-        }
         let document = self.document.borrow();
         let Some(root) = document.root_index() else {
             return false;
         };
         let dirty = document.store().core(root).dirty();
         (dirty.own() | dirty.subtree()).contains(Dirty::ANIMATING)
+    }
+
+    /// One bit, read once. It is the sole input to the animation deadline, which is why it is
+    /// marked by both the cheap and the expensive animation paths rather than only by the one that
+    /// restyles.
+    pub fn is_animating(&self) -> bool {
+        self.is_non_raf_animating() || self.host.has_frame_callbacks()
     }
 
     /// Ends the press the router is tracking when the desktop took over a drag.
@@ -1214,15 +1225,47 @@ impl Window {
     /// Runs every pending frame callback once, with the moment this frame is for.
     ///
     /// The batch is drained before anything runs, so a callback that registers again from its own
-    /// body waits for the next frame — and the store is never borrowed while a callback runs, so
-    /// one may cancel, re-register or drop its own handle.
-    fn run_frame_callbacks(&mut self, at: zgui_vocab::Timestamp) -> usize {
+    /// body waits for the next refresh — and early redraws before the next refresh deadline leave
+    /// the pending batch untouched so non-vsync redraws cannot busy-spin self-rearming callbacks.
+    fn run_frame_callbacks(&mut self, now: Instant, at: zgui_vocab::Timestamp) -> usize {
         // Timer-driven housekeeping frames still run while hidden; they must
         // not consume callbacks reserved for the next visible frame.
-        if self.occluded {
+        if self.occluded || !self.host.has_frame_callbacks() {
             return 0;
         }
+        let interval = self.refresh_interval();
+        if let Some(due) = self.raf_cadence.due() {
+            // Platform-paced backends (Wayland `wl_surface.frame`) can deliver compositor vsync
+            // callbacks slightly earlier than the nominal refresh interval; tolerate up to 1/4
+            // interval there so vsync jitter never skips a refresh while display-paced/headless
+            // surfaces enforce exact cadence.
+            let tolerance = match self.surface.present_pacing() {
+                zgui_platform::PresentPacing::Platform => interval / 4,
+                _ => std::time::Duration::ZERO,
+            };
+            if now + tolerance < due {
+                return 0;
+            }
+            if self
+                .host
+                .frame_callbacks_since()
+                .is_some_and(|since| since >= due)
+            {
+                // Fresh registration after an idle gap restarts the phase at `now`.
+                self.raf_cadence.park();
+            } else if now < due {
+                // Early compositor vsync within tolerance: advance past `due` so a second redraw
+                // right at `due` cannot fire the newly re-registered batch immediately.
+                self.raf_cadence.advance(due, interval);
+            }
+        }
         let due = self.host.take_frame_callbacks();
+        if due.is_empty() {
+            return 0;
+        }
+        if self.raf_cadence.due().is_none_or(|d| d <= now) {
+            self.raf_cadence.advance(now, interval);
+        }
         for callback in &due {
             // Inside the non-reactive zone, exactly as a timer's callback is: a callback that
             // reads a signal is reading it, not subscribing whatever scope happens to be current.

@@ -13,7 +13,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use zgui_platform::SurfaceEvent;
+use zgui_platform::{Surface, SurfaceEvent};
 use zgui_runtime::RuntimeHost;
 use zgui_view::{BuildCx, IntoView, View, ViewHost};
 use zgui_vocab::Timestamp;
@@ -247,5 +247,96 @@ fn an_occluded_window_holds_its_callbacks_and_runs_them_when_it_is_shown() {
         1,
         "the held callback runs once the window is shown"
     );
+    harness.assert_park_invariant();
+}
+
+#[test]
+fn early_redraws_do_not_consume_pending_frame_callbacks_before_next_refresh() {
+    let mut harness = window_on(60_000);
+    let host = host_of(&harness);
+    let active: Rc<RefCell<Vec<zgui_view::FrameRequestId>>> = Rc::default();
+    let stamps_a: Rc<RefCell<Vec<Timestamp>>> = Rc::default();
+    let stamps_b: Rc<RefCell<Vec<Timestamp>>> = Rc::default();
+
+    struct Loop {
+        host: Rc<RuntimeHost>,
+        stamps: Rc<RefCell<Vec<Timestamp>>>,
+        slot: Rc<Cell<Option<zgui_view::FrameRequestId>>>,
+    }
+    fn arm(looper: &Rc<Loop>) {
+        let again = Rc::clone(looper);
+        let id = looper.host.request_frame_callback(Rc::new(move |at| {
+            again.stamps.borrow_mut().push(at);
+            arm(&again);
+        }));
+        looper.slot.set(Some(id));
+    }
+
+    let slot_a = Rc::new(Cell::new(None));
+    let slot_b = Rc::new(Cell::new(None));
+    arm(&Rc::new(Loop {
+        host: Rc::clone(&host),
+        stamps: Rc::clone(&stamps_a),
+        slot: Rc::clone(&slot_a),
+    }));
+    arm(&Rc::new(Loop {
+        host: Rc::clone(&host),
+        stamps: Rc::clone(&stamps_b),
+        slot: Rc::clone(&slot_b),
+    }));
+
+    harness.settle(4);
+    assert_eq!(
+        (stamps_a.borrow().len(), stamps_b.borrow().len()),
+        (1, 1),
+        "initial registration fires both siblings once"
+    );
+    assert_eq!(
+        *stamps_a.borrow(),
+        *stamps_b.borrow(),
+        "siblings in one refresh share the exact same timestamp"
+    );
+
+    // Explicit early redraws at dt = 0 and mid-interval must render without draining next refresh's rAF batch.
+    harness.platform().offscreens()[0].request_redraw();
+    harness.pump();
+    harness.advance(Duration::from_millis(8));
+    harness.platform().offscreens()[0].request_redraw();
+    harness.pump();
+    assert_eq!(
+        (stamps_a.borrow().len(), stamps_b.borrow().len()),
+        (1, 1),
+        "early redraws before the refresh deadline must not consume pending rAF successors"
+    );
+
+    // Reaching the refresh deadline delivers both successors once with an advancing shared timestamp.
+    harness.advance(Duration::from_millis(9));
+    harness.pump();
+    assert_eq!(
+        (stamps_a.borrow().len(), stamps_b.borrow().len()),
+        (2, 2),
+        "both successors must fire once when the refresh interval elapses"
+    );
+    assert_eq!(*stamps_a.borrow(), *stamps_b.borrow());
+    assert!(stamps_a.borrow()[1] > stamps_a.borrow()[0]);
+
+    // Cancelling all active handles drops the rAF deadline immediately without an extra frame.
+    if let Some(id) = slot_a.take() {
+        active.borrow_mut().push(id);
+    }
+    if let Some(id) = slot_b.take() {
+        active.borrow_mut().push(id);
+    }
+    for id in active.borrow().iter().copied() {
+        host.cancel_frame_callback(id);
+    }
+    assert!(!harness.app().windows()[0].is_animating());
+    harness.reset_counts();
+    assert_eq!(
+        harness.run_for(Duration::from_secs(2), Duration::from_millis(16)),
+        0,
+        "cancelled rAF callbacks must not trigger further frames"
+    );
+    assert_eq!(harness.parked_deadline(), None);
     harness.assert_park_invariant();
 }

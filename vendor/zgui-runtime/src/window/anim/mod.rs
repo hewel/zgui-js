@@ -113,11 +113,19 @@ impl Window {
             .take()
             .filter(|_| !(self.occluded || self.starved))
             .map(|after| now + after);
-        if self.occluded || self.starved || !self.is_animating() {
+        if self.occluded || self.starved {
             self.animation.park();
+            self.raf_cadence.park();
             return;
         }
-        self.animation.advance(now, self.refresh_interval());
+        if self.is_non_raf_animating() {
+            self.animation.advance(now, self.refresh_interval());
+        } else {
+            self.animation.park();
+        }
+        if !self.host.has_frame_callbacks() {
+            self.raf_cadence.park();
+        }
     }
 
     /// Marks the animations this frame's cascade created, which its tick could not have seen.

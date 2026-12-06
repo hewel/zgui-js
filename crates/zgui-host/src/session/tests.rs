@@ -1442,7 +1442,7 @@ fn strict_checkpoint_allows_late_catches_during_sustained_timers() {
     .unwrap();
     session.mount().unwrap();
     let slices = u32::from(MAX_DEFERRED_STRICT_REJECTION_SLICES) + 2;
-    let timers = 2 * slices;
+    let timers = 2 * slices + 1;
     script(&session, &format!("schedule({timers}); 'scheduled'"));
     native.host.advance(Duration::from_millis(1));
     for _ in 0..slices {
