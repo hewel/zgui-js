@@ -4,7 +4,7 @@ This specification defines the build pipeline, sealed package format, V8 executi
 
 ## Build pipeline and package sealing
 
-`@hewel/zgui-build` compiles applications into immutable directories under `.zgui-generations/` and atomically updates the `dist` symlink on success. Editing files inside an already published directory is unsupported.
+`@hewel/zgui-build` compiles applications into immutable directories under `.zgui-generations/` and atomically updates the `dist` symlink on success. After activation, `publishGeneration` prunes older unreferenced UUID generations down to a bounded retention window (default 3, configurable via `retainGenerations`) while preserving the active `dist` target, immediate predecessor, and any in-flight `.building-*` staging directories. Editing files inside an already published directory is unsupported.
 
 1. **JSX lowering.** `@solidjs/compiler` compiles JSX and TSX modules with `generate: "universal"`, `moduleName: "@hewel/zgui/renderer"`, and `sourceMap: true`. Plain `.ts` and `.js` modules skip JSX compilation.
 2. **TypeScript stripping, template lowering, and bundling.** Rolldown strips TypeScript with `onlyRemoveTypeImports: true`, runs `zgui-static-templates` (`packages/build/src/static-templates.ts`) to fold static JSX subtrees into native `instantiateTemplate` and `createElementWithText` calls with composed v3 source maps, emits ES2022 modules, and preserves a single physical `solid-js` graph. Duplicate `solid-js` copies fail the build.

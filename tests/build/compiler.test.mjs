@@ -17,8 +17,10 @@ import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
 import {
+  DEFAULT_RETAIN_GENERATIONS,
   bundle,
   contentDigest,
+  pruneGenerations,
   publishApplication,
   publishGeneration,
   workspaceRoot,
@@ -1454,4 +1456,114 @@ export function mount(root: NativeNode) {
   );
   assert.ok(original.source.endsWith("src/main.tsx"));
   assert.deepEqual([original.line, original.column], [26, 2]);
+});
+
+test("publishGeneration prunes stale UUID generations while preserving active, predecessor, in-flight staging, and rollback safety", async t => {
+  const dir = await fixture(t);
+  const generationsDir = path.join(dir, ".zgui-generations");
+  const makeFiles = tag => new Map([["app.mjs", Buffer.from(`export const tag = "${tag}";\n`)]]);
+
+  // Pre-create an in-flight staging directory, a non-UUID helper file, and a UUID-named symlink
+  // (must never be pruned even though its basename looks like a UUID).
+  await mkdir(path.join(generationsDir, ".building-concurrent-in-flight"), { recursive: true });
+  await writeFile(path.join(generationsDir, ".building-concurrent-in-flight/partial.mjs"), "wip");
+  await writeFile(path.join(generationsDir, "keep-me.txt"), "sentinel");
+  const uuidSymlink = "00000000-0000-0000-0000-000000000001";
+  await symlink("keep-me.txt", path.join(generationsDir, uuidSymlink));
+
+  const publishedTargets = [];
+  for (let i = 1; i <= 6; i++) {
+    const dist = await publishGeneration(dir, makeFiles(`gen-${i}`));
+    publishedTargets.push(path.basename(await realpath(dist)));
+    // Nudge ordering slightly across fast back-to-back writes on coarse filesystems.
+    await new Promise(resolve => setTimeout(resolve, 2));
+  }
+
+  const remaining = await readdir(generationsDir);
+  assert.ok(
+    remaining.includes(".building-concurrent-in-flight"),
+    "in-flight .building-* staging directories must never be pruned",
+  );
+  assert.ok(remaining.includes("keep-me.txt"), "non-UUID entries must never be pruned");
+  assert.ok(
+    remaining.includes(uuidSymlink),
+    "symlinks inside .zgui-generations must never be pruned",
+  );
+
+  const uuidDirs = remaining.filter(
+    name =>
+      name !== uuidSymlink &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(name),
+  );
+  assert.equal(
+    uuidDirs.length,
+    DEFAULT_RETAIN_GENERATIONS,
+    `expected ${DEFAULT_RETAIN_GENERATIONS} retained generations, got ${uuidDirs.join(", ")}`,
+  );
+  assert.deepEqual(
+    new Set(uuidDirs),
+    new Set(publishedTargets.slice(-DEFAULT_RETAIN_GENERATIONS)),
+    "active generation and most recent predecessors must be kept while oldest generations are pruned",
+  );
+  assert.equal(path.basename(await realpath(path.join(dir, "dist"))), publishedTargets[5]);
+
+  // A failed verification must roll back only its own unactivated generation and skip pruning.
+  const beforeFailure = new Set(await readdir(generationsDir));
+  await assert.rejects(
+    publishGeneration(dir, makeFiles("gen-fail"), {
+      retainGenerations: 1,
+      async verify() {
+        throw new Error("preflight rejected");
+      },
+    }),
+    /preflight rejected/,
+  );
+  assert.deepEqual(
+    new Set(await readdir(generationsDir)),
+    beforeFailure,
+    "failed publication must preserve all previously retained generations without pruning",
+  );
+  assert.equal(path.basename(await realpath(path.join(dir, "dist"))), publishedTargets[5]);
+
+  // Explicit retainGenerations: 1 keeps only the newly active generation (plus non-UUID sentinels).
+  const distSingle = await publishGeneration(dir, makeFiles("gen-single"), {
+    retainGenerations: 1,
+  });
+  const activeSingle = path.basename(await realpath(distSingle));
+  const afterSingle = (await readdir(generationsDir)).filter(
+    name =>
+      name !== uuidSymlink &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(name),
+  );
+  assert.deepEqual(afterSingle, [activeSingle]);
+  assert.equal(
+    await readFile(path.join(distSingle, "app.mjs"), "utf8"),
+    'export const tag = "gen-single";\n',
+  );
+
+  // Concurrent swap safety: if dist was swapped to another generation before pruning finishes,
+  // both the caller-pinned generation and the live dist target survive even under retainGenerations: 1.
+  const distOther = await publishGeneration(dir, makeFiles("gen-other"), {
+    retainGenerations: 2,
+  });
+  const activeOther = path.basename(await realpath(distOther));
+  await pruneGenerations(dir, {
+    retainGenerations: 1,
+    keep: [path.join(generationsDir, activeSingle)],
+  });
+  const afterConcurrent = (await readdir(generationsDir)).filter(
+    name =>
+      name !== uuidSymlink &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(name),
+  );
+  assert.deepEqual(new Set(afterConcurrent), new Set([activeSingle, activeOther]));
+
+  // Invalid retainGenerations values fail fast without mutating existing generations.
+  for (const bad of [0, -2, 1.5, Number.NaN]) {
+    await assert.rejects(
+      publishGeneration(dir, makeFiles("gen-bad"), { retainGenerations: bad }),
+      RangeError,
+    );
+  }
+  assert.equal(path.basename(await realpath(path.join(dir, "dist"))), activeOther);
 });

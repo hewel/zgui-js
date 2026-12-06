@@ -149,6 +149,7 @@ export interface BuildApplicationOptions {
   extraCapabilities?: Capabilities;
   capabilitiesFile?: string;
   cssModuleInclude?: readonly string[] | undefined;
+  retainGenerations?: number | undefined;
 }
 
 export interface SyncCssModuleTypesOptions {

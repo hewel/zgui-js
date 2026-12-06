@@ -112,6 +112,7 @@ export function watchApplication(
     extraCapabilities,
     capabilitiesFile,
     cssModuleInclude,
+    retainGenerations,
     onSuccess = ({ dist, manifest }) => console.log(`Published ${dist} ${manifest.buildId}`),
     onError = error =>
       console.error(
@@ -315,6 +316,7 @@ export function watchApplication(
           hostSearchFrom,
           extraCapabilities,
           capabilitiesFile,
+          retainGenerations,
           signal: controller.signal,
         });
         const publicationDirectory = await realpath(published.dist);

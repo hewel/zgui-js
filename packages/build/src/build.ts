@@ -21,13 +21,18 @@ import {
   preflightBundle,
   resolveNativeHost,
 } from "./host.ts";
-import { publishGeneration, resourcePath } from "./publication.ts";
+import {
+  DEFAULT_RETAIN_GENERATIONS,
+  pruneGenerations,
+  publishGeneration,
+  resourcePath,
+} from "./publication.ts";
 import { readManifestPolicy } from "./manifest-policy.ts";
 import { syncCssModuleTypes, validateStylesheet } from "./css.ts";
 import { workspaceRoot } from "./sdk.ts";
 import { ensureSdkPackagesBuilt } from "./sdk-packages.ts";
 
-export { publishGeneration };
+export { DEFAULT_RETAIN_GENERATIONS, pruneGenerations, publishGeneration };
 export { workspaceRoot };
 const require = createRequire(import.meta.url);
 
@@ -286,6 +291,7 @@ export async function buildApplication(
     extraCapabilities,
     capabilitiesFile,
     cssModuleInclude,
+    retainGenerations,
   }: BuildApplicationOptions = {},
   {
     signal,
@@ -329,6 +335,7 @@ export async function buildApplication(
     signal,
     extraCapabilities,
     capabilitiesFile,
+    retainGenerations,
   });
 }
 
@@ -387,6 +394,7 @@ export async function publishApplication(
     onPreflightPassed,
     extraCapabilities,
     capabilitiesFile,
+    retainGenerations,
   }: BuildApplicationOptions & {
     root: string;
     appDirectory: string;
@@ -578,11 +586,10 @@ export async function publishApplication(
   signal?.throwIfAborted();
   files.set("manifest.json", Buffer.from(JSON.stringify(manifest, null, 2) + "\n"));
   signal?.throwIfAborted();
-  const dist = await publishGeneration(
-    appDirectory,
-    files,
-    preflight === false
-      ? undefined
+  const dist = await publishGeneration(appDirectory, files, {
+    ...(retainGenerations !== undefined ? { retainGenerations } : {}),
+    ...(preflight === false
+      ? {}
       : {
           async verify(packageDirectory) {
             if (!resolvedHost) {
@@ -598,7 +605,7 @@ export async function publishApplication(
               onPreflightPassed?.(packageDirectory);
             }
           },
-        },
-  );
+        }),
+  });
   return { dist, manifest };
 }
