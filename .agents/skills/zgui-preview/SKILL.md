@@ -39,7 +39,7 @@ Choose one of two workflows:
   4. **Inspect evidence**:
      - Check `<out>/result.json`: `status === "passed"`, `exitCode === 0`, `firstError === null`, `assertions.failed === 0`, and `teardown.clean === true`.
      - On unexpected test failure, `tests/preview/harness.mjs` automatically retains the output directory and prints its path alongside `firstError` (`E_WATCHDOG` includes `lastCompletedStep` / `inFlightStep` progress details).
-     - Inspect `<out>/captures/<captureId>.frame.json` (geometry, `alphaMode`, readiness, resource counts) and `<out>/captures/<captureId>.png` (straight-alpha 8-bit RGBA PNG; decode and sample pixels programmatically or view the PNG directly).
+     - Inspect `<out>/captures/<captureId>.frame.json` (geometry, `alphaMode`, readiness, resource counts), `<out>/captures/<captureId>.png` (straight-alpha 8-bit RGBA PNG; decode and sample pixels programmatically or view the PNG directly), `<out>/metrics.json` (`ussBytes`, `availability`, cumulative `workCounts`, and cross-surface `memoryLedger`), and `<out>/steps.jsonl` (per-step frame subphases and `workCounts` deltas).
 
 ## 3. Transparent & shell surface verification
 
@@ -62,7 +62,7 @@ target/debug/zgui-host preview compare \
   --out <diff-dir>
 ```
 
-- Strict comparison validates compatibility before pixel diffing: physical extent, scale, font config, `renderer.adapter`/`driver`, `renderer.alphaMode`, `Cargo.lock` digest, and profile/scenario/fixture digests must match.
+- Strict comparison validates compatibility before pixel diffing: physical extent, scale, font config, `jsEngine`/`jsEngineVersion`/`jsEngineAbi`, `renderer.adapter`/`driver`, `renderer.alphaMode`, `Cargo.lock` and `bun.lock` digests, and profile/scenario/fixture digests must match.
 - Comparing `llvmpipe` against a hardware RADV baseline, or an opaque run against a transparent run, intentionally exits `2` (`E_BASELINE_INCOMPATIBLE`) instead of silently scoring mismatched pixels.
 
 ## 5. Troubleshooting

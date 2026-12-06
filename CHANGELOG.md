@@ -7,6 +7,29 @@ packages version in lockstep using [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Add `createCanvasBuffer()` (`@hewel/zgui` and worker-safe `@hewel/zgui/canvas-buffer`) for packed `ZCV1` binary canvas scene commands, plus binary `Uint8Array` and raw RGBA8 `postImagePixels` (`WorkerImageHandle`) channels on compute workers.
+- Add `connectTypedUnixSocket` and `createUnixSocketRpc` in `@hewel/zgui-services` for runtime-validated text frames and bounded multiplexed RPC over `"length"`-framed Unix sockets while preserving binary side channels.
+- Add cross-surface `MemoryLedger` snapshots (`zgui-js inspect --op memory`, `zgui-js inspect --op snapshot`, and preview `metrics.json`) with process USS/PSS/RSS, JS, deduplicated CPU asset/image buffers, GPU targets/atlases, and session-lock redaction.
+- Add per-step and run-level `workCounts` telemetry in preview (`bridgeCalls`, `nodesCreated`, `nodesRemoved`, `bridgesEntered`, `docsMutated`, image scan/decode counters, `monitorTopologyRebuilds`, `surfacesPresented`).
+- Add Rolldown static JSX subtree lowering (`zgui-static-templates`) backed by native `compileTemplate`, `instantiateTemplate`, and `createElementWithText` fast paths in `crates/ui-bridge`.
+
+### Changed
+
+- **Breaking:** Migrate the embedded JavaScript engine from QuickJS-NG (`rquickjs`) to V8 158 (`v8` `158.0.0`) with pointer compression enabled (`v8_enable_pointer_compression`). Replace `.qjsb` (`qjs-bytecode-v1`) artifacts with source-inclusive `ZGV8` (`.v8bc`, `v8-codecache-v1`) code-cache containers and `.zv8r` host caches (128 MiB LRU, 48 MiB per entry) keyed by `engineAbi`.
+- Unify managed JS heap and external `ArrayBuffer` backing-store limits into one shared budget: 128 MiB UI / 32 MiB default worker / 128 MiB worker pool / 32 MiB per-direction mailbox (`standard`), and 256 MiB / 64 MiB / 256 MiB / 64 MiB (`extended`), with CLI bounds 16 MiB–1 GiB heap and 32 KiB–16 MiB stack.
+- Link static `jemalloc` (`tikv-jemallocator`, `narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:0`) as the Linux glibc host global allocator to bypass `rusty_v8`'s uninitialized PartitionAlloc libc shim.
+- Adopt fair soft-sliced owner-thread checkpoints (`Session::checkpoint`), lazy per-bridge turn activation with RAII `WriteBatchGuard`s, JS parent topology caching (`knownParents`) with native retirement epochs, and O(1) `sync_monitors` and `ImageLoader` idle gating.
+- Pass premultiplied raw RGBA8 frames (`registerImagePixels`, `postImagePixels`, and sealed `memfd` Unix sockets) zero-copy into decoded image texels via exact-capacity `Arc<Vec<u8>>`.
+- Eliminate O(N²) wide-tree fragment diffs in `vendor/zgui-layout` with a forward-only sibling cursor and `SmallVec` inline STR R-tree nodes; add narrow `composed_size_class` targets (64 / 128 / 256·k), progressive 256 px initial atlases for small `LayerSurface` and compact `PopupSurface` surfaces, 2 s idle scratch release, and 5 s `OccludedTrim` cold surface eviction.
+- Initialize `usvg::fontdb::Database` lazily on first SVG parse in `crates/zgui-static-core`, and deduplicate preview font alias buffers across shared `Arc` storage.
+
+### Fixed
+
+- Serialize internal preview recovery checkpoints and progress files as compact JSON with concise canonical frame outcome labels to stay within output size budgets.
+- Traverse relative path components in Unix `bounded_fs::open_contained` via anchored `openat(..., O_NOFOLLOW)` to close intermediate-symlink TOCTOU windows.
+
 ## [0.1.8] - 2026-12-02
 
 ### Added

@@ -3,11 +3,11 @@ name: zgui-dev
 description: Develop native UI apps and Wayland desktop shells with @hewel/zgui, @hewel/zgui/primitives, @hewel/zgui/router, @hewel/zgui-services, @hewel/zgui-cli, and @hewel/zgui-build. Use when building TSX screens, CSS Modules (*.module.css) styles, shell surfaces (LayerSurface, PopupSurface, SessionLockSurface, WindowSurface), host services (HTTP/SSE/WS, SQLite, local files, clipboard, Unix sockets, commands, control messages, workers, image handles), vector/spring animations, or configuring zgui.capabilities manifests.
 ---
 
-Guide for authoring native QuickJS-NG + Solid 2.0.1 applications and Wayland desktop shells targeting `zgui-js`. For the full machine-checked export list, read [`llms.txt`](../../../llms.txt).
+Guide for authoring native V8 158 + Solid 2.0.1 applications and Wayland desktop shells targeting `zgui-js`. For the full machine-checked export list, read [`llms.txt`](../../../llms.txt).
 
 ## Architecture & runtime model
 
-- **Host, not browser**: bundles run in QuickJS-NG (ES2022) driving Rust native nodes via `@hewel/zgui` (no DOM or browser globals).
+- **Host, not browser**: bundles run in V8 158 with pointer compression (ES2022) driving Rust native nodes via `@hewel/zgui` (no DOM or browser globals).
 - **Mandatory module entrypoint**: `src/main.tsx` must export `export const hostApiVersion = 1;` and `export function mount(root: NativeNode): () => void { return renderApp(() => <App />, root); }` (or `renderShell(() => <Shell />, root)` for `--pure-shell`).
 - **Owner-scoped native lifetimes**: construct conditional native nodes inside the Solid owner that controls their visibility (`<Show>`, `<For>`, `<Switch>`). Removing a node invalidates its handle at the end of the turn; re-showing creates a fresh node, so keep stateful signals/memos above the branch or memoize independent subtrees separately.
 - **Ref-bound leases**: wire node-bound leases (`observeGeometry`, `trapFocus`, `lockScroll`, `registerDismissLayer`) to a signal accessor (`const [el, setEl] = createSignal<NativeNode | null>(null); observeGeometry(el, ...); <scroll ref={setEl} />`) in the component body instead of inside JSX `ref` callbacks.
@@ -31,7 +31,7 @@ Guide for authoring native QuickJS-NG + Solid 2.0.1 applications and Wayland des
    - For CSS Modules rules, `createSpring` (`initial`, `settled`, `jump`, `impulse`, `configure`, shared per-bridge rAF ticker), `createRetainedPresence`, `<vector>` (`svg` / `createCanvasScene`), and wheel/scroll handling, read [`references/styling-and-motion.md`](references/styling-and-motion.md).
 4. **Build, inspect, package, lint, and typecheck**:
    - Target `@hewel/zgui/tsconfig.native.json` (or `"jsxImportSource": "@hewel/zgui"`).
-   - CLI workflow (`@hewel/zgui-cli` / `zgui-js`): `zgui-js doctor`, `zgui-js typecheck [--project FILE] [--include GLOB] [--types-only]`, `zgui-js dev [--dev-inspect SOCK]`, `zgui-js build [--bytecode]`, `zgui-js inspect [--ui] --socket SOCK [--op tree|profile | pick]`, `zgui-js package --out DIR [--bytecode]`.
+   - CLI workflow (`@hewel/zgui-cli` / `zgui-js`): `zgui-js doctor`, `zgui-js typecheck [--project FILE] [--include GLOB] [--types-only]`, `zgui-js dev [--dev-inspect SOCK] [--headless] [--strict-typecheck]`, `zgui-js build [--bytecode]`, `zgui-js inspect [--ui] --socket SOCK [--op snapshot|tree|profile|memory | pick]`, `zgui-js package --out DIR [--bytecode] [--pure-shell] [--headless]`.
    - Programmatic API (`@hewel/zgui-build`): `buildApplication`, `watchApplication`, `devApplication`, `previewApplication`, `packageApplication`, `syncCssModuleTypes`.
 5. **Verify visually in headless preview**:
    - Hand off to the `zgui-preview` skill to verify rendered layout, alpha transparency, multi-surface lifecycle, and clean resource teardown (`teardown.clean === true`).

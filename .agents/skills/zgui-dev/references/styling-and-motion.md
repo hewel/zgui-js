@@ -31,7 +31,7 @@ Without a ref, capture `const regionOwner = getOwner()` inside the mounted regio
 - Prefer `@hewel/zgui/components` primitives over hand-rolling focus traps, dismiss layers, poppers, or roving focus.
 - Core low-level primitives from `@hewel/zgui`:
   - `<Button>`, `<TextField>`, `<TextArea>`, `<Image>`, `<Portal>`
-  - `focus`, `trapFocus`, `registerDismissLayer`, `lockScroll`, `observeGeometry`, `getWindowRect`, `getTextContent`, `precedes`, `isAnimating`
+  - `focus`, `trapFocus`, `registerDismissLayer`, `lockScroll`, `observeGeometry`, `getWindowRect`, `getLayoutMetrics`, `getTextContent`, `getDocumentSelection`, `setDocumentSelection`, `selectDocumentAll`, `clearDocumentSelection`, `setTransformOverride`, `createCanvasBuffer`, `precedes`, `isAnimating`
 - When modifying exports in `@hewel/zgui/components`, update `llms.txt` and `docs/specs/ui-and-styling.md`.
 
 ## Vector graphics (`<vector>` & `createCanvasScene`)
@@ -45,4 +45,4 @@ Without a ref, capture `const regionOwner = getOwner()` inside the mounted regio
 - **Imperative spring controls**: `spring.jump(value)` snaps position, clears velocity, and re-animates toward the current target; `spring.impulse(velocityDelta)` adds velocity (in target units/second) without moving position while syncing same-turn target updates; `spring.configure(physics)` updates `SpringPhysicsOptions` live (rejecting `initial`). Reduced-motion and disposed springs treat valid jumps/impulses as no-ops; non-finite values throw `RangeError` in every mode.
 - **Retained exit presence**: use `createRetainedPresence(sourceAccessor, { settled? })` from `@hewel/zgui/primitives` to keep the last non-nullish payload (`0`, `""`, `false`, and function values are present) mounted until both CSS exit animations (1,000 ms CSS deadline) and an optional reactive `settled` accessor (such as `spring.settled`, never overridden by the CSS deadline) complete, then unmount and clear `value()` atomically.
 - **Wheel / scroll events**: attach `onWheel` or `onWheelCapture` on `<box>` elements to handle smooth touchpad or discrete mouse wheel deltas (for example volume/brightness sliders or workspace switching on a Wayland bar). For custom-styled sliders, compose `@hewel/zgui/primitives`'s `SliderPrimitive` (attaching `trackRef` to the stationary travel track, setting `pointerStep` independently of keyboard `step`, and layering wheel/spring polish in the skin).
-- **Budgets**: keep reactive trees and event handlers within QuickJS stack and per-entry wall budgets (`--max-js-stack-bytes`, `maxJsEntryWallMs`), and avoid allocating deeply nested eager portals during initial synchronous mount.
+- **Budgets**: keep reactive trees and event handlers within V8 stack and per-entry wall budgets (`--max-js-stack-bytes`, `maxJsEntryWallMs`), and avoid allocating deeply nested eager portals during initial synchronous mount.

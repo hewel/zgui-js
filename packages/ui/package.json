@@ -23,7 +23,7 @@
     "native-ui",
     "desktop",
     "wayland",
-    "quickjs",
+    "v8",
     "tsx"
   ],
   "engines": {

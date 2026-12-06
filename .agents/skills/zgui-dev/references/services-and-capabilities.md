@@ -35,9 +35,15 @@ Call host service APIs during mount, effects, or event handlers (never at module
 | Package text asset | `loadTextAsset(path)` | `readTextAsset(path)` (`{ promise, cancel }`) |
 | Package image asset | `loadImageAsset(path)` | `registerImageAsset(path)` (`{ src, release }`) |
 | Dynamic encoded bytes (PNG/JPEG/WebP/SVG) | `loadImageBytes(uint8Array)` | `registerImageBytes(uint8Array)` (`{ src, release }`) |
-| Unix domain socket (`"line"` or `"length"` framing) | `connectUnixSocket(path, opts)` | — (also returns `.close()`) |
+| Premultiplied raw RGBA8 pixels (zero-copy `Arc`) | `loadImagePixels(uint8Array, w, h, opts)` | `registerImagePixels(uint8Array, w, h, opts)` (`{ src, release }`) |
+| Unix domain socket (`"line"` or `"length"` framing) | `connectUnixSocket(path, opts)` / `connectTypedUnixSocket` / `createUnixSocketRpc` | — (also returns `.close()`) |
+| Raw `memfd` RGBA8 socket images (`0x04`) | `onRawImage(socket, handler)` | `acceptRawImages(socket)` |
 | Subprocess (direct `exec`, no shell) | `spawnCommand(program, args, opts)` | — (buffered returns `{ promise, cancel }`; `stream: true` returns `{ cancel, kill }`) |
 | Inbound CLI control messages (`zgui-host msg`) | `onControlMessage(handler)` | — (returns unsubscribe `() => void`) |
+| Isolated V8 compute worker | `spawnWorker(entry, opts)` | — (supports JSON, binary `Uint8Array`, and `postImagePixels`) |
+| Versioned KV state & cancellable host query | `createKvState`, `createHostQuery` | `openKvStore`, `openDatabase` |
+
+For the full capability-gated service catalog (SQLite, workspace and system files, clipboard, HTTP/SSE/WebSocket, DMA-BUF frame streams, descriptor handoff, activation, and `jiff`/`icu4x` locale/time APIs), read [`docs/specs/shell-and-services.md`](../../../../docs/specs/shell-and-services.md).
 
 - **`length` framing binary images**: in `connectUnixSocket(path, { framing: "length", onMessage, onBinaryImage })`, frames prefixed with kind byte `0x00` deliver UTF-8 to `onMessage`, and frames prefixed with `0x01` deliver a session-scoped `ImageHandle` to `onBinaryImage` (release it explicitly when replaced or disposed).
 - **Dynamic image bytes**: `loadImageBytes(bytes)` / `registerImageBytes(bytes)` enforces session memory/count budgets and returns an opaque `zgui-blob://` `src` accepted by `<Image src={handle.src} />`.

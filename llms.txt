@@ -19,7 +19,7 @@
 - `zgui-js preview [DIR] [--watch] [--profile F] [--fixture F] [--scenario F] [--out DIR] [--max-js-heap-used-bytes N] [--max-js-heap-post-dispose-bytes N]` runs headless Vulkan preview capture and assertions.
 - `zgui-js package [DIR] --out DIR [--bytecode] [--desktop-entry] [--pure-shell] [--headless]` assembles a runnable Linux app directory.
 - `zgui-js doctor [--json] [--host-root DIR] [--host-executable PATH]` checks Bun, `zgui-host` ABI, Wayland, Vulkan, portal, `tsrs`, and `oxlint`.
-- `zgui-js inspect [--ui] [--socket PATH] [--op tree|profile | pick]` inspects a live `--dev-inspect` session or opens the Inspector window.
+- `zgui-js inspect [--ui] [--socket PATH] [--op snapshot|tree|profile|memory | pick]` inspects a live `--dev-inspect` session or opens the Inspector window.
 - `zgui-js smoke` builds the compiler and runtime smoke fixture.
 
 ## Core SDK (`@hewel/zgui`)

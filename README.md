@@ -2,7 +2,7 @@
 
 Native Linux desktop applications and Wayland shells written in TypeScript, TSX, Solid 2.0, and Lightning CSS Modules, with no WebView and no browser DOM.
 
-Bun compiles application code at build time into an immutable, SHA-256 sealed package (JavaScript or optional QuickJS `.qjsb` bytecode). At runtime, Bun stops. A single Rust `zgui-host` process executes the package inside QuickJS-NG (`rquickjs`) and drives upstream `zgui` for the native UI tree, Stylo CSS, Taffy and Parley layout, GPU rendering, input dispatch, and capability-gated host services.
+Bun compiles application code at build time into an immutable, SHA-256 sealed package (JavaScript or optional V8 `.v8bc` code-cache containers). At runtime, Bun stops. A single Rust `zgui-host` process executes the package inside V8 158 (with pointer compression) and drives upstream `zgui` for the native UI tree, Stylo CSS, Taffy and Parley layout, GPU rendering, input dispatch, and capability-gated host services.
 
 > `zgui-js` builds on pinned revisions of [`zortax/zgui`](https://github.com/zortax/zgui). It is independently maintained and is not affiliated with `zgui`.
 
@@ -12,7 +12,7 @@ Bun compiles application code at build time into an immutable, SHA-256 sealed pa
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.png" />
   <img
-    alt="zgui-js architecture: Bun compiles TSX, TypeScript, and CSS Modules through packages/build into a SHA-256 sealed package. At runtime a single Rust zgui-host process runs QuickJS-NG, Solid 2.0, and capability-gated host-services across ui-bridge into upstream zgui for both live Wayland surfaces and headless offscreen previews."
+    alt="zgui-js architecture: Bun compiles TSX, TypeScript, and CSS Modules through packages/build into a SHA-256 sealed package. At runtime a single Rust zgui-host process runs V8 158, Solid 2.0, and capability-gated host-services across ui-bridge into upstream zgui for both live Wayland surfaces and headless offscreen previews."
     src="docs/assets/architecture-light.png"
   />
 </picture>
@@ -22,8 +22,8 @@ Rendered natively by [`crates/zgui-static-render`](crates/zgui-static-render). R
 Four boundaries organize the runtime and SDK (domain terms are defined in [`GLOSSARY.md`](GLOSSARY.md)):
 
 1. **Zero-DOM native UI and Lightning CSS Modules (`@hewel/zgui`).** A Solid 2.0 universal renderer drives opaque native node handles across `crates/ui-bridge`, paired with `@hewel/zgui/components`, unstyled `@hewel/zgui/primitives`, `@hewel/zgui/router`, `@hewel/zgui/icons`, and Lightning CSS Modules (`lightningcss-v1`).
-2. **Immutable packages and fast dev loop (`packages/build`, `packages/cli`, `crates/zgui-host`).** Builds typecheck with pinned `tsrs`, compile TSX with `@solidjs/compiler` (Oxc), merge CSS with Lightning CSS, and seal packages with SHA-256 digests. In `dev`, `tsrs` runs asynchronously, CSS-only edits hot-swap Stylo stylesheets without restarting QuickJS, and JS edits run atomic staged reloads with `createDevState`.
-3. **Shared offscreen preview and visual inspector (`crates/zgui-host/src/preview`, `apps/devtools/inspector`).** Headless previews run the exact production package loader, QuickJS engine, bridge, layout, and GPU renderer on `zgui-platform-headless`, writing sealed `result.json` evidence and PNG captures. Live `--dev-inspect` sessions expose a `0600` Unix socket, an in-window picker (`Ctrl+Shift+I`), and a self-hosted Inspector window (`zgui-js inspect --ui`).
+2. **Immutable packages and fast dev loop (`packages/build`, `packages/cli`, `crates/zgui-host`).** Builds typecheck with pinned `tsrs`, compile TSX with `@solidjs/compiler` (Oxc), merge CSS with Lightning CSS, and seal packages with SHA-256 digests. In `dev`, `tsrs` runs asynchronously, CSS-only edits hot-swap Stylo stylesheets without restarting V8, and JS edits run atomic staged reloads with `createDevState`.
+3. **Shared offscreen preview and visual inspector (`crates/zgui-host/src/preview`, `apps/devtools/inspector`).** Headless previews run the exact production package loader, V8 runtime, bridge, layout, and GPU renderer on `zgui-platform-headless`, writing sealed `result.json` evidence and PNG captures. Live `--dev-inspect` sessions expose a `0600` Unix socket, an in-window picker (`Ctrl+Shift+I`), and a self-hosted Inspector window (`zgui-js inspect --ui`).
 4. **Capability-gated host services (`crates/js-runtime`, `crates/host-services`, `@hewel/zgui-services`).** JavaScript runs without `window`, `document`, `fetch`, `process`, or `Intl`. All host I/O (origin-allowlisted HTTP, SSE, WebSocket, SQLite, local and system files, clipboard, Unix sockets, DMA-BUF frame streams, descriptor handoff, commands, control messages, and compute workers) requires explicit manifest capabilities and retires with its session generation.
 
 ## Requirements
@@ -40,11 +40,11 @@ No Rust or C toolchain is required on Linux `x86_64` (`glibc >= 2.39`):
 
 ### Building from source
 
-| Component        | Requirement                                                                                                                                                |
-| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Rust             | `1.100.0` (pinned in [`rust-toolchain.toml`](rust-toolchain.toml))                                                                                         |
-| Native toolchain | C and C++ compiler plus development headers for `rquickjs`, Wayland, Vulkan, Fontconfig, FreeType, and `libxkbcommon` (or [`shell.nix`](shell.nix) on Nix) |
-| JS dev tools     | Pinned `tsrs`, `oxlint`, `eslint-plugin-solid`, and `oxfmt` installed locally via Bun                                                                      |
+| Component        | Requirement                                                                                                                                                                              |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Rust             | `1.100.0` (pinned in [`rust-toolchain.toml`](rust-toolchain.toml))                                                                                                                       |
+| Native toolchain | C and C++ compiler (for `jemalloc` and native build scripts) plus development headers for Wayland, Vulkan, Fontconfig, FreeType, and `libxkbcommon` (or [`shell.nix`](shell.nix) on Nix) |
+| JS dev tools     | Pinned `tsrs`, `oxlint`, `eslint-plugin-solid`, and `oxfmt` installed locally via Bun                                                                                                    |
 
 ## Published packages
 
@@ -143,7 +143,7 @@ Install the tracked pre-commit hook with `bun run hooks:install`. Set `ZGUI_CARG
 ## Specifications and reference docs
 
 - [`docs/specs/architecture.md`](docs/specs/architecture.md) describes system boundaries, design decisions, workspace layout, vendored crates, and pinned dependencies.
-- [`docs/specs/runtime-and-build.md`](docs/specs/runtime-and-build.md) defines the build pipeline, sealed packages, QuickJS execution, resource profiles, memory guardrails, dev loop, and inspector.
+- [`docs/specs/runtime-and-build.md`](docs/specs/runtime-and-build.md) defines the build pipeline, sealed packages, V8 execution, resource profiles, memory guardrails, dev loop, and inspector.
 - [`docs/specs/ui-and-styling.md`](docs/specs/ui-and-styling.md) defines native elements, events, editing, selection, vector drawing, styling, Stylo fast paths, Oxlint presets, components, and headless primitives.
 - [`docs/specs/shell-and-services.md`](docs/specs/shell-and-services.md) defines Wayland shell surfaces, background blur, retained-lock recovery, capabilities, grants, and `@hewel/zgui-services`.
 - [`docs/specs/preview.md`](docs/specs/preview.md) defines headless preview CLI commands, exit codes, profiles, fixtures, scenarios, and visual comparison.

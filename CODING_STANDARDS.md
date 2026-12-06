@@ -6,7 +6,7 @@ These engineering standards cover design decisions that automated checks do not 
 
 - **Owner-scoped native nodes.** Keep conditional native nodes inside the Solid owner that controls their presence. A removed node becomes invalid when its bridge turn finishes. Re-showing creates a fresh node, so memoize independent content separately if you want to preserve state.
 - **Solid 2.0 batching and callbacks.** Reading a signal synchronously after `setSignal(v)` inside the same `createEffect` returns the previous value. Derive follow-up work from the local value or a reactive effect instead. Wrap intentional non-tracking reads in `untrack(...)`. Never call parent signal setters synchronously inside `children` render callbacks or `createMemo`. Declare interface callbacks as function properties (`readonly fn: (...) => ...`) rather than method syntax so callers satisfy `typescript(unbound-method)`.
-- **Same-turn overlay construction.** Build nested overlay content inside the same-turn `createEffect` in `packages/ui/src/components/overlay.ts` so eager `Portal` construction stays within QuickJS stack budgets on initially open dialogs.
+- **Same-turn overlay construction.** Build nested overlay content inside the same-turn `createEffect` in `packages/ui/src/components/overlay.ts` so eager `Portal` construction stays within V8 stack budgets on initially open dialogs.
 - **Batched root lifecycle.** Batch native root mounting and disposal so tree-order reactions settle once and teardown never registers events on retiring sessions.
 - **Fix boundary violations at the seam.** When `bun run lint` or `packages/build/src/validate.ts` flags a boundary violation, fix the SDK or component seam instead of weakening lint rules.
 
@@ -15,7 +15,7 @@ These engineering standards cover design decisions that automated checks do not 
 - **Bounded Rust array reads.** Read inbound JS array lengths in Rust with one bounded `u32` snapshot before allocation, without consulting mutable JavaScript globals.
 - **Atomic inline styles.** A native `style` update replaces all application inline declarations, including `--*` custom properties. Emit dynamic styles and `--*` variables together in one `NativeStyle` object or string.
 - **Host-owned dev overlays and lock isolation.** Inserting a host-owned overlay (`PickerOverlay` or `DevBanner`) increments `window.dom().revision()`. Keep same-frame hover-to-click hit testing resilient to that revision bump, never evaluate app JS getters, redact secure inputs, and refuse dev overlays and inspection on `SessionLockSurface`.
-- **QuickJS bytecode contract.** `zgui-host compile-bytecode` keeps `strip_source: true` and `strip_debug: false` so sidecar `.mjs.map` remapping stays exact, and passes `--source-dir` so static sibling chunks resolve deterministically.
+- **V8 code-cache contract.** `zgui-host compile-bytecode` emits source-inclusive `ZGV8` (`.v8bc`) containers sealed to the active `engineAbi` so sidecar `.mjs.map` remapping stays exact, and passes `--source-dir` so static sibling chunks resolve deterministically.
 - **Runtime budgets.** Keep interactive trees and event handlers within `--max-js-stack-bytes` and profile memory and duration budgets.
 
 ## Scoped styles and upstream resources

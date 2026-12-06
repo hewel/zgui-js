@@ -1,6 +1,6 @@
 # Architecture
 
-`zgui-js` runs TypeScript and TSX applications natively on Linux without a WebView or a browser DOM. Bun compiles application code at build time into a SHA-256 sealed package. At runtime, Bun stops. A single Rust `zgui-host` process executes the package in QuickJS-NG (`rquickjs`) and drives the native `zgui` engine for styling, layout, text, input, and GPU rendering.
+`zgui-js` runs TypeScript and TSX applications natively on Linux without a WebView or a browser DOM. Bun compiles application code at build time into a SHA-256 sealed package. At runtime, Bun stops. A single Rust `zgui-host` process executes the package in V8 158 (with pointer compression) and drives the native `zgui` engine for styling, layout, text, input, and GPU rendering.
 
 ## System boundaries
 
@@ -11,23 +11,23 @@ packages/ui (TSX, Solid 2.0, styles.d.ts, primitives, components)
   packages/build (@solidjs/compiler Oxc, Lightning CSS Modules, Rolldown)
   packages/cli (zgui-js CLI, @hewel/zgui-host-* binary lookup)
   crates/zgui-host (package loader, Wayland and headless hosting, reload, inspector, preview)
-  crates/js-runtime (QuickJS-NG runtime, verified module loader, turn guards)
+  crates/js-runtime (V8 158 runtime, verified module and .v8bc code-cache loader, watchdog and turn guards)
   crates/ui-bridge (JS to DOM operations, properties.rs, canvas.rs, events.rs)
   crates/host-services (network, SQLite, files, sockets, commands, clipboard, workers)
   vendor/zgui-* (DOM arena, Stylo cascade, Taffy layout, Parley text, Vello and wgpu paint)
 ```
 
-Live desktop windows, multi-surface Wayland shells, and headless offscreen previews run the exact same package loader, QuickJS engine, `ui-bridge`, layout, and GPU renderer. Preview replaces only the platform backend (`zgui-platform-headless`) and external I/O providers (`Fixture runtime`).
+Live desktop windows, multi-surface Wayland shells, and headless offscreen previews run the exact same package loader, V8 engine, `ui-bridge`, layout, and GPU renderer. Preview replaces only the platform backend (`zgui-platform-headless`) and external I/O providers (`Fixture runtime`).
 
 ## Design decisions
 
 Each boundary below reflects an explicit engineering tradeoff.
 
 - **No browser DOM or WebView.** Application code mutates opaque native node handles through `crates/ui-bridge`. There is no `window`, `document`, `fetch`, `process`, or `Intl`.
-- **Single QuickJS session across all surfaces.** A desktop shell with multiple monitors, bars, popups, and lock screens shares one Solid 2.0 reactive graph, one theme state, and one IPC pool. Splitting surfaces into separate JS runtimes would force JSON serialization across theme and selection updates.
+- **Single V8 session across all surfaces.** A desktop shell with multiple monitors, bars, popups, and lock screens shares one Solid 2.0 reactive graph, one theme state, and one IPC pool. Splitting surfaces into separate JS runtimes would force JSON serialization across theme and selection updates.
 - **Domain-agnostic runtime.** `zgui-js` owns pixel, input, layer-shell, popup, and session-lock protocols plus generic IPC transports (Unix sockets, allowlisted commands, control messages, and DMA-BUF frame streams). Desktop daemons such as NetworkManager, BlueZ, PipeWire, PAM, CalDAV sync, and media codecs live outside `zgui-host` in separate processes.
 - **No AST hot module replacement.** Live AST signal patching cannot preserve native node handles, focus traps, scroll locks, or host service leases across arbitrary edits. `zgui-host` hot-swaps CSS-only edits in place and uses atomic staged reload with opt-in `createDevState` snapshots for JS edits.
-- **Native host time, locale, and media outside JS heap.** IANA time zones (`jiff`), locale formatting and natural collation (`icu4x`), encoded images (`Image handle`), and video frames (`Frame stream`) stay in Rust memory so they do not exhaust QuickJS heap and turn budgets.
+- **Native host time, locale, and media outside JS heap.** IANA time zones (`jiff`), locale formatting and natural collation (`icu4x`), encoded images (`Image handle`), and video frames (`Frame stream`) stay in Rust memory so they do not exhaust V8 heap and turn budgets.
 - **Bun and Rust native toolchain.** All build, typecheck, lint, and formatting stages use native tools: Bun, Rolldown, `@solidjs/compiler` (Oxc with WASI fallback), Lightning CSS, `tsrs`, `oxlint`, `oxfmt`, and Cargo. Babel and StyleX are not used.
 
 ## Workspace packages, apps, and crates
@@ -43,9 +43,9 @@ Each boundary below reflects an explicit engineering tradeoff.
 | `packages/host-linux-arm64` | Reserved private Linux `aarch64` host package                                                                                                                                                             |
 | `apps/devtools/inspector`   | Self-hosted `zgui-js` visual Inspector window (`zgui-js inspect --ui`)                                                                                                                                    |
 | `apps/examples/*`           | Runnable example applications, including `counter`, `css-modules`, `md-editor`, `md-preview`, `gallery`, `motion-lab`, `sysmon`, and `workspace`                                                          |
-| `crates/zgui-host`          | Package and bytecode loader, Wayland and headless host, atomic and CSS-only reload, dev banner, visual inspector, and preview runner                                                                      |
-| `crates/js-runtime`         | Embedded QuickJS-NG engine, verified module and bytecode loader, turn guards, and Web globals                                                                                                             |
-| `crates/ui-bridge`          | QuickJS to native DOM bridge (`properties.rs`, `canvas.rs`, `events.rs`, `dismiss.rs`, `editing.rs`)                                                                                                      |
+| `crates/zgui-host`          | Package and code-cache loader, Wayland and headless host, atomic and CSS-only reload, dev banner, visual inspector, memory ledger, and preview runner                                                     |
+| `crates/js-runtime`         | Embedded V8 158 engine (pointer compression), verified module and `ZGV8` code-cache loader, watchdog and turn guards, and Web globals                                                                     |
+| `crates/ui-bridge`          | V8 to native DOM bridge (`properties.rs`, compiled templates, lazy turns, `canvas.rs`, `events.rs`, `dismiss.rs`, `editing.rs`, topology epochs, and work counts)                                         |
 | `crates/host-services`      | Async network, SQLite, workspace files, system files, grants, clipboard, Unix sockets, commands, control channel, and compute workers                                                                     |
 | `crates/zgui-static-core`   | Shared static resource validation, confined image reads, SVG decode, and pixel capture helpers                                                                                                            |
 | `crates/zgui-static-render` | Headless layout, text selection, and GPU rasterization library and v1 socket daemon                                                                                                                       |
@@ -95,7 +95,8 @@ Keep `Cargo.lock` and `bun.lock` pinned when working in this repository.
 | --------------------- | ------------------------------------------------------------------------------------------- |
 | Rust                  | `1.100.0` (`rust-toolchain.toml`)                                                           |
 | `zortax/zgui`         | `b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6` (plus patched `fontique` from the same revision) |
-| `rquickjs`            | `73fcd6062ee615aeb2a4675cd32be67a56e93973` (`std`, `macro`, `loader`)                       |
+| `v8`                  | `158.0.0` (`v8_enable_pointer_compression`)                                                 |
+| `tikv-jemallocator`   | `0.6` (`unprefixed_malloc_on_supported_platforms`, Linux glibc host global allocator)       |
 | Bun                   | `>= 1.4.4` (`bunfig.toml` uses `linker = "isolated"`)                                       |
 | Solid 2.0             | `solid-js`, `@solidjs/universal`, `@solidjs/signals`, and `@solidjs/compiler` at `2.0.1`    |
 | CSS Modules           | `lightningcss` `1.33.0` (`lightningcss-v1` profile)                                         |

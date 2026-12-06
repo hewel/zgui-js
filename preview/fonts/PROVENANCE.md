@@ -16,6 +16,6 @@ Upstream license files:
 
 ## Profile font manifest contract
 
-Both `../profiles/default.json` and `../profiles/wall-static.json` reference `fonts.json`. Paths inside the manifest resolve relative to its directory, rejecting traversal and symlink escapes. SHA-256 hashes and nonempty UTF-8 license files are required, and failures never fall back to system fonts.
+All three shipped profiles (`../profiles/default.json`, `../profiles/functional.json`, and `../profiles/wall-static.json`) reference `fonts.json`. Paths inside the manifest resolve relative to its directory, rejecting traversal and symlink escapes. Alias entries targeting the same font file deduplicate into one shared `Arc` buffer in memory without changing `fontEvidence` or profile digests. SHA-256 hashes and nonempty UTF-8 license files are required, and failures never fall back to system fonts.
 
 Limits: profile and font manifests each cap at 64 KiB, individual fonts at 32 MiB, combined fonts at 64 MiB, and each license file at 64 KiB. Profile digests hash compact sorted-key UTF-8 JSON for `{ "profile": resolvedProfile, "fontEvidence": fontEvidence }` with no machine-specific absolute paths.

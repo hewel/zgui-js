@@ -23,7 +23,7 @@
     "sqlite",
     "wayland",
     "desktop",
-    "quickjs"
+    "v8"
   ],
   "engines": {
     "bun": ">=1.4.4"
