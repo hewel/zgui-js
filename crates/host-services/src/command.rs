@@ -783,10 +783,22 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
             .expect("make the shebang-less text file executable");
         let path = path.to_str().expect("test path is UTF-8");
-        let process = Process::spawn(path.into(), vec![], Mode::Buffered, wake)
-            .expect("start worker for shebang-less file");
-        let Event::Error(error) = observe(&inbox, || process.try_recv()) else {
-            panic!("spawn must not implicitly run the shell for an unrecognized executable");
+        let txtbsy = io::Error::from_raw_os_error(libc::ETXTBSY).into();
+        let mut retries = 0;
+        let error = loop {
+            let process = Process::spawn(path.into(), vec![], Mode::Buffered, Arc::clone(&wake))
+                .expect("start worker for shebang-less file");
+            let Event::Error(error) = observe(&inbox, || process.try_recv()) else {
+                panic!("spawn must not implicitly run the shell for an unrecognized executable");
+            };
+            // Under parallel `cargo test`, a sibling thread's `fork()` can briefly inherit the
+            // writable fd from `fs::write` before `execve` closes `O_CLOEXEC` descriptors,
+            // returning transient `ETXTBSY`.
+            if error != txtbsy || retries >= 20 {
+                break error;
+            }
+            retries += 1;
+            thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(
             error,

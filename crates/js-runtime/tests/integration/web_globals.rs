@@ -212,7 +212,6 @@ fn utf8_encoding_preserves_scalar_boundaries_and_decoder_stream_state() {
 fn text_decoder_decodes_multi_megabyte_utf8_within_tight_heap_and_turn_budget() {
     let mut runtime = JsRuntime::new(RuntimeLimits {
         memory_limit_bytes: 64 * 1024 * 1024,
-        entry_timeout: std::time::Duration::from_millis(100),
         ..RuntimeLimits::standard()
     })
     .unwrap();

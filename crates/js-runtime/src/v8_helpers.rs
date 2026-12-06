@@ -115,8 +115,21 @@ fn alloc_buffer<'s>(s: &mut S<'s, '_>, len: usize) -> JsResult<L<'s, ArrayBuffer
 /// Copy bytes into a Uint8Array charged to the runtime's backing-store allocator.
 pub fn alloc_bytes<'s>(s: &mut S<'s, '_>, bytes: &[u8]) -> JsResult<L<'s, Uint8Array>> {
     let buf = alloc_buffer(s, bytes.len())?;
-    for (cell, &byte) in buf.get_backing_store().iter().zip(bytes) {
-        cell.set(byte);
+    if !bytes.is_empty() {
+        let store = buf.get_backing_store();
+        assert_eq!(store.len(), bytes.len());
+        // SAFETY: `buf` was just created by `alloc_buffer(s, bytes.len())` and has not been
+        // exposed to JavaScript or shared across threads. `BackingStore` derefs to `[Cell<u8>]`
+        // (`#[repr(transparent)]` over `UnsafeCell<u8>`), so `store.as_ptr()` carries full slice
+        // provenance over `bytes.len()` writable bytes that cannot overlap `bytes`.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                store.as_ptr().cast::<u8>().cast_mut(),
+                bytes.len(),
+            );
+        }
     }
     Uint8Array::new(s, buf, 0, bytes.len()).ok_or(PendingException)
 }

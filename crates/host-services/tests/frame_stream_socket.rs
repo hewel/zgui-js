@@ -78,7 +78,14 @@ fn control(peer: &mut UnixStream) -> Value {
     serde_json::from_slice(&bytes[1..]).unwrap()
 }
 
-fn submit(peer: &mut UnixStream, frame: u64, stride: u64, size: u64, rights_at: usize) {
+fn submit_frame(
+    peer: &mut UnixStream,
+    frame: u64,
+    stride: u64,
+    size: u64,
+    rights_at: usize,
+    allow_early_close: bool,
+) {
     use std::os::fd::AsFd;
     let fd = File::from(memfd_create(NAME, MemfdFlags::CLOEXEC).unwrap());
     fd.set_len(size).unwrap();
@@ -107,7 +114,22 @@ fn submit(peer: &mut UnixStream, frame: u64, stride: u64, size: u64, rights_at: 
         .unwrap(),
         1
     );
-    peer.write_all(&bytes[rights_at + 1..]).unwrap();
+    if let Err(error) = peer.write_all(&bytes[rights_at + 1..]) {
+        // A malformed frame rejected at the SCM_RIGHTS byte can close the socket before
+        // the trailing payload bytes are written.
+        assert!(
+            allow_early_close
+                && matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ),
+            "unexpected write failure after SCM_RIGHTS: {error}"
+        );
+    }
+}
+
+fn submit(peer: &mut UnixStream, frame: u64, stride: u64, size: u64, rights_at: usize) {
+    submit_frame(peer, frame, stride, size, rights_at, false);
 }
 
 fn received_fds() -> usize {
@@ -182,7 +204,7 @@ fn live_frame_credits_keep_the_latest_pending_and_close_every_descriptor() {
         if opt_in {
             assert_eq!(control(&mut peer)["type"], "hello");
         }
-        submit(&mut peer, 1, stride, size, offset);
+        submit_frame(&mut peer, 1, stride, size, offset, true);
         let Event::Close(Some(error)) = next_event(&socket, &notices) else {
             panic!("malformed submit must close the socket")
         };
