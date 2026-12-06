@@ -14,13 +14,13 @@ include = ["/src", "/build", "/build.rs", "/README.md", "/LICENSE", "/NOTICE"]
 [workspace]
 
 [dependencies]
-zgui-atlas = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-geom = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-interned = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-profile = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-scene = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-text = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-text-style = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
+zgui-atlas = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-geom = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-interned = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-profile = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-scene = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-text = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-text-style = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
 parley = "0.11.0"
 fontique = "0.11.0"
 skrifa = "0.44.0"
@@ -30,14 +30,14 @@ rustc-hash = "2.1"
 smallvec = "1.15"
 
 [dev-dependencies]
-zgui-profile = { features = ["counters"], git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
+zgui-profile = { features = ["counters"], git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
 
 [lints.rust]
 missing_docs = "deny"
 unsafe_code = "deny"
 
 [patch.crates-io]
-fontique = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
+fontique = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
 
 [patch."https://github.com/zortax/zgui"]
 zgui-atlas = { path = "../zgui-atlas" }

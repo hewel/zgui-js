@@ -4,67 +4,298 @@
     "framePhases": true,
     "jsEntryDuration": true,
     "jsHeap": true,
+    "memoryLedger": true,
     "mutationCost": false,
     "nativeFrames": true,
     "rss": true,
-    "wallDuration": true
+    "wallDuration": true,
+    "workCounts": true
   },
   "captures": 2,
   "checkpoints": {
     "generation": 1,
     "inFrameCount": 3,
-    "inFrameTotalUs": 541,
-    "maxStepUs": 484,
+    "inFrameTotalUs": 570,
+    "maxStepUs": 511,
     "mode": "deterministic-fixed-quota",
     "outOfFrameCount": 12,
-    "outOfFrameTotalUs": 282,
+    "outOfFrameTotalUs": 217,
     "softYields": 0,
     "tailOverflows": 0
   },
   "framePhases": {
-    "a11yUs": 57,
-    "boxesUs": 87,
+    "a11yUs": 55,
+    "boxesUs": 89,
     "bytesUploaded": 5376,
     "damagePx": 1655148,
     "drawCalls": 7,
-    "drawUs": 1271,
-    "fragmentsUs": 105,
+    "drawUs": 1333,
+    "fragmentsUs": 116,
     "frames": 3,
     "heldLayoutPasses": 1,
-    "layoutUs": 688,
-    "measureUs": 481,
-    "paintEmitUs": 1140,
-    "paintUs": 3874,
+    "imageDecodesKicked": 0,
+    "imageDemandNodesScanned": 0,
+    "imageDemandScans": 0,
+    "imageProbesKicked": 0,
+    "imageSecondPassScans": 0,
+    "layoutUs": 646,
+    "measureUs": 430,
+    "paintEmitUs": 1178,
+    "paintUs": 3806,
     "presentedFrames": 2,
     "relaidOutPasses": 2,
     "repaintOnlyFallback": 3,
     "repaintOnlyServed": 0,
     "skippedFrames": 0,
-    "styleUs": 250,
-    "totalUs": 6364,
+    "styleUs": 260,
+    "totalUs": 6253,
     "undamagedFrames": 1,
-    "uploadUs": 1400
+    "uploadUs": 1232
   },
-  "jsHeapBytes": 918392,
-  "jsHeapLiveBytes": 752236,
-  "jsHeapPostDisposeBytes": 745408,
+  "jsHeapBytes": 942872,
+  "jsHeapLiveBytes": 774284,
+  "jsHeapPostDisposeBytes": 767436,
   "jsMemoryLimitBytes": 134217728,
   "jsStackLimitBytes": 1048576,
-  "maxJsEntryDurationUs": 2073,
+  "maxJsEntryDurationUs": 2474,
+  "memoryLedger": {
+    "cpu": {
+      "blobEncodedBytes": 0,
+      "blobRawRgbaBytes": 0,
+      "decodedAliasDedupSavingsBytes": 0,
+      "decodedImages": {
+        "evictableBytes": 0,
+        "pinnedBytes": 0,
+        "residentBytes": 0,
+        "softLimitBytes": 67108864
+      },
+      "encodedRawSurfaceSumBytes": 0,
+      "encodedUniqueBytes": 0,
+      "fixtureFilesBytes": 0,
+      "frameStreamsCpuBytes": 0,
+      "glyphsHeldEntries": 26,
+      "imageHandlePools": {
+        "directLiveBytes": 0,
+        "directReservedBytes": 0,
+        "socketEncodedLiveBytes": 0,
+        "socketEncodedReservedBytes": 0,
+        "socketRawLiveBytes": 0,
+        "socketRawReservedBytes": 0
+      },
+      "inFlightEstimatedDecodedBytes": 0,
+      "inFlightPendingDecodes": 0,
+      "inFlightPendingProbes": 0,
+      "inFlightQueuedDecodedBytes": 0,
+      "legacyRegisteredBytes": 0,
+      "packageAssetsBytes": 0,
+      "paintChunks": {
+        "evictableBytes": 4320,
+        "pinnedBytes": 0,
+        "residentBytes": 4320,
+        "softLimitBytes": 67108864
+      },
+      "placedVectorDrawings": {
+        "evictableEntries": 0,
+        "limitEntries": 16384,
+        "pinnedEntries": 0,
+        "residentEntries": 0
+      },
+      "shapedParagraphs": {
+        "evictableEntries": 2,
+        "limitEntries": 16384,
+        "pinnedEntries": 3,
+        "residentEntries": 5
+      },
+      "sharedDedupSavingsBytes": 0,
+      "totalTrackedBytes": 4320
+    },
+    "gpu": {
+      "atlasLogical": {
+        "glyphAndImage": {
+          "evictableBytes": 4158496,
+          "pinnedBytes": 35808,
+          "residentBytes": 4194304,
+          "softLimitBytes": 268435456
+        },
+        "glyphsHeldEntries": 26,
+        "pendingUploadBytes": 0,
+        "referencedTiles": 23,
+        "textures": 1,
+        "tiles": 24,
+        "totalLogicalBytes": 4194304,
+        "vectorLayers": {
+          "evictableBytes": 0,
+          "pinnedBytes": 0,
+          "residentBytes": 0,
+          "softLimitBytes": 23520000
+        },
+        "vectorLayersHeldBytes": 0
+      },
+      "atlasesBytes": 4194304,
+      "buffersBytes": 557952,
+      "embedCallbackOwnedBytes": 0,
+      "embedProducerOwnedBytes": 0,
+      "fixedBytes": 0,
+      "pooledTargetLeases": 0,
+      "pooledTargets": {
+        "evictableBytes": 0,
+        "pinnedBytes": 0,
+        "residentBytes": 0,
+        "softLimitBytes": null
+      },
+      "scratchBytes": 0,
+      "targetsBytes": 7864320,
+      "totalDeviceBytes": 12616576
+    },
+    "js": {
+      "arrayBufferLiveBytes": 16,
+      "arrayBufferPeakBytes": 16,
+      "peakHeapBytes": 942872,
+      "sessions": [
+        {
+          "arrayBufferLiveBytes": 16,
+          "arrayBufferPeakBytes": 16,
+          "generation": 1,
+          "memoryLimitBytes": 134217728,
+          "peakHeapBytes": 942872,
+          "stackLimitBytes": 1048576,
+          "usedHeapBytes": 942872,
+          "workerReservedHeapBytes": 0
+        }
+      ],
+      "usedHeapBytes": 942872,
+      "workerReservedHeapBytes": 0
+    },
+    "process": {
+      "privateCleanBytes": 72183808,
+      "privateDirtyBytes": 79507456,
+      "pssAnonBytes": 79507456,
+      "pssBytes": 165136384,
+      "pssFileBytes": 85628928,
+      "rssBytes": 183328768,
+      "ussBytes": 151691264
+    },
+    "schemaVersion": 1,
+    "surfaces": [
+      {
+        "budgetEpoch": 3,
+        "cpu": {
+          "decodedImages": {
+            "evictableBytes": 0,
+            "pinnedBytes": 0,
+            "residentBytes": 0,
+            "softLimitBytes": 67108864
+          },
+          "encodedReferencedBytes": 0,
+          "encodedVisibleBytes": 0,
+          "glyphsHeldEntries": 26,
+          "inFlightEstimatedDecodedBytes": 0,
+          "inFlightPendingDecodes": 0,
+          "inFlightPendingProbes": 0,
+          "inFlightQueuedDecodedBytes": 0,
+          "legacyRegisteredBytes": 0,
+          "liveImageSources": 0,
+          "orphanedImageSources": 0,
+          "paintChunks": {
+            "evictableBytes": 4320,
+            "pinnedBytes": 0,
+            "residentBytes": 4320,
+            "softLimitBytes": 67108864
+          },
+          "placedVectorDrawings": {
+            "evictableEntries": 0,
+            "limitEntries": 16384,
+            "pinnedEntries": 0,
+            "residentEntries": 0
+          },
+          "readyImageVariants": 0,
+          "shapedParagraphs": {
+            "evictableEntries": 2,
+            "limitEntries": 16384,
+            "pinnedEntries": 3,
+            "residentEntries": 5
+          },
+          "uploadedImageVariants": 0
+        },
+        "documentId": "DocumentId(0)",
+        "gpu": {
+          "atlasLogical": {
+            "glyphAndImage": {
+              "evictableBytes": 4158496,
+              "pinnedBytes": 35808,
+              "residentBytes": 4194304,
+              "softLimitBytes": 268435456
+            },
+            "glyphsHeldEntries": 26,
+            "pendingUploadBytes": 0,
+            "referencedTiles": 23,
+            "textures": 1,
+            "tiles": 24,
+            "totalLogicalBytes": 4194304,
+            "vectorLayers": {
+              "evictableBytes": 0,
+              "pinnedBytes": 0,
+              "residentBytes": 0,
+              "softLimitBytes": 23520000
+            },
+            "vectorLayersHeldBytes": 0
+          },
+          "atlasesBytes": 4194304,
+          "buffersBytes": 557952,
+          "embedCallbackOwnedBytes": 0,
+          "embedProducerOwnedBytes": 0,
+          "fixedBytes": 0,
+          "pooledTargetLeases": 0,
+          "pooledTargets": {
+            "evictableBytes": 0,
+            "pinnedBytes": 0,
+            "residentBytes": 0,
+            "softLimitBytes": null
+          },
+          "scratchBytes": 0,
+          "targetsBytes": 7864320,
+          "totalDeviceBytes": 12616576
+        },
+        "redacted": false,
+        "sessionGeneration": 1,
+        "surfaceId": "SurfaceId(1)",
+        "surfaceName": "main"
+      }
+    ]
+  },
   "nativeFrames": 3,
   "previewOverhead": {
     "checkpointsWritten": 3,
-    "fontValidationUs": 36,
+    "fontValidationUs": 27,
     "inspectUs": 280,
-    "resourcesUs": 38,
+    "resourcesUs": 33,
     "semanticsUs": 69,
-    "serializePublishUs": 1507,
-    "totalUs": 1930
+    "serializePublishUs": 1939,
+    "totalUs": 2348
   },
-  "privateDirtyBytes": 73973760,
-  "pssAnonBytes": 73973760,
-  "pssBytes": 141614080,
-  "pssFileBytes": 67640320,
-  "rssBytes": 178774016,
-  "wallDurationUs": 221199
+  "privateCleanBytes": 72249344,
+  "privateDirtyBytes": 79507456,
+  "pssAnonBytes": 79507456,
+  "pssBytes": 165201920,
+  "pssFileBytes": 85694464,
+  "rssBytes": 183394304,
+  "ussBytes": 151756800,
+  "wallDurationUs": 230910,
+  "workCounts": {
+    "bridgeCalls": 36,
+    "bridgesEntered": 2,
+    "docsMutated": 2,
+    "generation": 1,
+    "imageDecodesKicked": 0,
+    "imageDemandNodesScanned": 0,
+    "imageDemandScans": 0,
+    "imageProbesKicked": 0,
+    "imageSecondPassScans": 0,
+    "monitorTopologyRebuilds": 0,
+    "nodesCreated": 13,
+    "nodesRemoved": 4,
+    "surfacesPresented": {
+      "main": 2
+    }
+  }
 }

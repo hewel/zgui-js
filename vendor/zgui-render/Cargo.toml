@@ -16,13 +16,13 @@ include = ["/src", "/build", "/build.rs", "/README.md", "/LICENSE", "/NOTICE"]
 [dependencies]
 web-time = "1.1.0"
 thiserror = "2.0.19"
-zgui-atlas = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-bits = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-geom = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-scene = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
+zgui-atlas = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-bits = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-geom = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-scene = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
 
 [dev-dependencies]
-zgui-color = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
+zgui-color = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
 
 [lints.rust]
 missing_docs = "deny"

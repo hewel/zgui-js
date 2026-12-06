@@ -21,11 +21,11 @@ include = ["/src", "/build", "/build.rs", "/README.md", "/LICENSE", "/NOTICE"]
 # bit a scroll produces), the layout store (to read the region an offset is clamped against) and
 # the vocabulary a scroll is reported in — and nothing above any of them.
 [dependencies]
-zgui-bits = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-dom = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-geom = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-layout = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-vocab = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
+zgui-bits = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-dom = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-geom = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-layout = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-vocab = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
 
 rustc-hash = "2.1"
 smallvec = "1.15"
@@ -33,8 +33,8 @@ smallvec = "1.15"
 [dev-dependencies]
 # Box keys are fabricated in the tests that are about the bookkeeping rather than about a document:
 # which container an offset belongs to is a map key, and a map key needs no layout engine behind it.
-zgui-arena = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-interned = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
+zgui-arena = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-interned = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
 
 [lints.rust]
 missing_docs = "deny"

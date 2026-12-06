@@ -26,21 +26,21 @@ libc.workspace = true
 parley = { version = "=0.11.1", default-features = false, features = ["complex-scripts"] }
 png = "=0.18.1"
 toml = "=1.2.1"
-zgui-platform-headless = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-render-wgpu = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-layout = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-dom = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-view-dom = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-css = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-view = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6", features = [
+zgui-platform-headless = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-render-wgpu = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-layout = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-dom = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-view-dom = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-css = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-view = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18", features = [
   "stub-backend",
 ] }
-zgui-style = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-text-style = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
+zgui-style = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-text-style = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
 accesskit = "=0.24.1"
 accesskit_consumer = "=0.38.0"
-zgui-render-vector-vello = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6", version = "0.1.0" }
-zgui-profile = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
+zgui-render-vector-vello = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18", version = "0.1.0" }
+zgui-profile = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
 
 [target.'cfg(all(target_os = "linux", not(target_env = "musl")))'.dependencies]
 tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"] }
@@ -50,6 +50,6 @@ sha2.workspace = true
 
 [dev-dependencies]
 web-time = "1.1.0"
-zgui-a11y = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-image = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
-zgui-testkit-scene = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
+zgui-a11y = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-image = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+zgui-testkit-scene = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }

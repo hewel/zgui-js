@@ -69,6 +69,10 @@ const SUITES = [
       "--test",
       "window_state",
       "--test",
+      "parent_window",
+      "--test",
+      "surface_recovery",
+      "--test",
       "windowless",
       "--test",
       "document_selection",
@@ -217,7 +221,7 @@ const SUITES = [
   },
   {
     crate: "zgui-view",
-    args: ["--lib", "--test", "keyed_reconciliation"],
+    args: ["--lib", "--test", "keyed_reconciliation", "--test", "listener_zone"],
   },
   {
     crate: "zgui-view-dom",

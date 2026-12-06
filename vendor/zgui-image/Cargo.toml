@@ -11,13 +11,13 @@ keywords = ["gui", "ui", "css", "reactive", "wgpu"]
 categories = ["gui"]
 include = ["/src", "/build", "/build.rs", "/README.md", "/LICENSE", "/NOTICE"]
 
-# Standalone snapshot of upstream b985e192; sibling crates retain the same revision.
+# Standalone snapshot of upstream e5ee44fb; sibling crates retain the same revision.
 [workspace]
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 thiserror = "2.0.19"
-zgui-geom = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
+zgui-geom = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
 
 [lints.rust]
 missing_docs = "deny"

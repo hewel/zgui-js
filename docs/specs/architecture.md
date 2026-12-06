@@ -94,7 +94,7 @@ Keep `Cargo.lock` and `bun.lock` pinned when working in this repository.
 | Component             | Pinned identity                                                                             |
 | --------------------- | ------------------------------------------------------------------------------------------- |
 | Rust                  | `1.100.0` (`rust-toolchain.toml`)                                                           |
-| `zortax/zgui`         | `b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6` (plus patched `fontique` from the same revision) |
+| `zortax/zgui`         | `e5ee44fb3c2bdeaf78364330ff24e8ed62677a18` (plus patched `fontique` from the same revision) |
 | `v8`                  | `158.0.0` (`v8_enable_pointer_compression`)                                                 |
 | `tikv-jemallocator`   | `0.6` (`unprefixed_malloc_on_supported_platforms`, Linux glibc host global allocator)       |
 | Bun                   | `>= 1.4.4` (`bunfig.toml` uses `linker = "isolated"`)                                       |

@@ -1,6 +1,6 @@
 # Vendored `zgui` patches
 
-All twenty-two vendored crates under `vendor/` come from `zortax/zgui` revision `b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6`, keeping their original Apache-2.0 `LICENSE` and `NOTICE` files (plus file-scoped MPL-2.0 in `vendor/zgui-style/src/driver/recalc.rs` and GPL-3.0-or-later in `vendor/zgui-platform-wayland/src/driver/niri-blur-shape-v1.xml`). Each crate keeps a standalone manifest excluded from the root Cargo workspace and selected via `[patch."https://github.com/zortax/zgui"]` in `Cargo.toml`.
+All twenty-two vendored crates under `vendor/` come from `zortax/zgui` revision `e5ee44fb3c2bdeaf78364330ff24e8ed62677a18`, keeping their original Apache-2.0 `LICENSE` and `NOTICE` files (plus file-scoped MPL-2.0 in `vendor/zgui-style/src/driver/recalc.rs` and GPL-3.0-or-later in `vendor/zgui-platform-wayland/src/driver/niri-blur-shape-v1.xml`). Each crate keeps a standalone manifest excluded from the root Cargo workspace and selected via `[patch."https://github.com/zortax/zgui"]` in `Cargo.toml`.
 
 See [`docs/specs/architecture.md`](../docs/specs/architecture.md) for the crate ownership table. Run all registered vendored suites with `bun run test:vendor` or scope to one crate with `bun run test:vendor <crate>`. Remove a local patch only when an upgraded upstream revision implements its contract and passes its regression gate.
 

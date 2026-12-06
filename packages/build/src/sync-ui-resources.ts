@@ -2,7 +2,7 @@ import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const REVISION = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6";
+const REVISION = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18";
 const workspaceRoot = fileURLToPath(new URL("../../../", import.meta.url));
 
 export interface ResourceSnapshot {

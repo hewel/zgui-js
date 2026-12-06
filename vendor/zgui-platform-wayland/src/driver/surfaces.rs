@@ -121,13 +121,18 @@ impl WaylandState {
                     .map(zgui_vocab::SharedString::as_str);
                 self.make_layer(wl, placement, application, wanted, bound)
             }
-            _ => Ok(Role::Toplevel(Box::new(Toplevel::new(
-                &self.xdg,
-                &self.qh,
-                wl,
-                id,
-                attributes.decorations,
-            )))),
+            _ => {
+                let mut window = Toplevel::new(&self.xdg, &self.qh, wl, id, attributes.decorations);
+                // The shell relates a window only to another window.
+                if let Some(parent) = attributes
+                    .parent
+                    .and_then(|parent| self.live.surface(parent))
+                    && parent.role().window().is_some()
+                {
+                    window.belong_to(Arc::downgrade(&parent), attributes.modal);
+                }
+                Ok(Role::Toplevel(Box::new(window)))
+            }
         }
     }
 

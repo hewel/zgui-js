@@ -6,7 +6,7 @@ prebuilt `zgui-host` binaries, and packaged desktop applications.
 
 ## 1. Upstream `zgui` (`zortax/zgui`)
 
-- **Source:** https://github.com/zortax/zgui (pinned revision `b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6`)
+- **Source:** https://github.com/zortax/zgui (pinned revision `e5ee44fb3c2bdeaf78364330ff24e8ed62677a18`)
 - **License:** Apache License, Version 2.0
 - **Scope:** Vendored native crates under `vendor/` (linked into `zgui-host`) and adapted UI
   stylesheet/theme/icon resources under `@hewel/zgui` (`packages/ui/upstream/{LICENSE,NOTICE,ORIGIN}`).

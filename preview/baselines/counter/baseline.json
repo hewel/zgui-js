@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
   "run": "run",
-  "artifactsDigest": "sha256:0e207dd7a4444a5b1f3fa92f321953580364f7aa686e1d85bead627caa4be204",
+  "artifactsDigest": "sha256:498da17213e818559b5ff480d8f867f751f960909ae1168ac6bab46f32315ec5",
   "policyDigest": "sha256:618dc201dcc2cc976d3b0ff41d440eca02b71b68c79b01d10814734b044bbeb9",
   "review": {
     "by": "coding-assistant",
-    "at": "2026-12-05T10:10:00Z",
-    "summary": "Reseal counter baseline after adding static tikv-jemallocator to zgui-host (Cargo.lock digest update). Verified initial.png (51a9fcdd04...) and after-increment.png (420d80053e...) remain byte-for-byte identical.",
-    "buildId": "sha256:e28f1e0471f40f010a55776fd81a90344fa73ca1c0a79b010e89b8b46d340ab0",
+    "at": "2026-12-06T03:22:00Z",
+    "summary": "Reseal counter baseline after upgrading upstream zgui to e5ee44fb (PRs #101, #102, #65; Cargo.lock digest update). Verified initial.png (51a9fcdd04...) and after-increment.png (420d80053e...) remain byte-for-byte identical.",
+    "buildId": "sha256:e3aada437a557ba78bde0d4e84fde7ad202d021557b1f6ff96edac055b082966",
     "captures": [
       {
         "captureId": "initial",

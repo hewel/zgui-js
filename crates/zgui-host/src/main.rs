@@ -1632,7 +1632,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         std::env::var("ZGUI_PLATFORM").unwrap_or_else(|_| "desktop-auto".into())
     };
     eprintln!(
-        "zgui=b985e192 v8={} fontique=patched platform-selection={platform_label}",
+        "zgui=e5ee44fb v8={} fontique=patched platform-selection={platform_label}",
         js_runtime::v8::VERSION_STRING,
     );
     let result = if headless {

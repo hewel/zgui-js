@@ -46,7 +46,7 @@ unused_qualifications = "warn"
 all = "warn"
 
 [workspace.dependencies]
-zgui = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
+zgui = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
 v8 = { version = "158.0.0", features = ["v8_enable_pointer_compression"] }
 rustc-hash = "2.1"
 libc = "0.2"
@@ -109,7 +109,7 @@ strip = "symbols"
 codegen-units = 1
 
 [patch.crates-io]
-fontique = { git = "https://github.com/zortax/zgui", rev = "b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6" }
+fontique = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
 
 [patch."https://github.com/zortax/zgui"]
 zgui-dom = { path = "vendor/zgui-dom" }

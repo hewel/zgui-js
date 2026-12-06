@@ -2,16 +2,16 @@
   "application": {
     "artifactDigests": {
       "app.css": "sha256:b05068e6e801f30ac62bb436535f8dec95897b1f9a44016227a384cff0b0f425",
-      "app.mjs": "sha256:7dd1caf0895066ca1b2a0f4b2b4cc2cc514d52cf8885658401341672b6e4e9c0",
-      "app.mjs.map": "sha256:d43b2e936456eafbcea96f59bb70b3dc12c624b6583b15ea017fde7fe086e448",
-      "build-info.json": "sha256:41e61492da791ee0f864e3aa09519263eca84ccd1936ded70c1115357caeb62f"
+      "app.mjs": "sha256:68d8766af9157ac910882ffdb1963f949f71af5c5aa98ef4c66d702b7fb69ce5",
+      "app.mjs.map": "sha256:6d6f9af460675a7d38a15f3a15590e88eb4a9db40ec59225a5321c3e765cc377",
+      "build-info.json": "sha256:68961ee9c060e0b9d387e741be4f3bc13f4d91b7fc5031c77ea3f06e0a7afb2b"
     },
-    "buildId": "sha256:e28f1e0471f40f010a55776fd81a90344fa73ca1c0a79b010e89b8b46d340ab0",
-    "entryDigest": "sha256:7dd1caf0895066ca1b2a0f4b2b4cc2cc514d52cf8885658401341672b6e4e9c0",
+    "buildId": "sha256:e3aada437a557ba78bde0d4e84fde7ad202d021557b1f6ff96edac055b082966",
+    "entryDigest": "sha256:68d8766af9157ac910882ffdb1963f949f71af5c5aa98ef4c66d702b7fb69ce5",
     "fonts": [],
     "id": "dev.example.counter",
     "sourceMap": "app.mjs.map",
-    "sourceMapDigest": "sha256:d43b2e936456eafbcea96f59bb70b3dc12c624b6583b15ea017fde7fe086e448",
+    "sourceMapDigest": "sha256:6d6f9af460675a7d38a15f3a15590e88eb4a9db40ec59225a5321c3e765cc377",
     "styleSystem": {
       "configDigest": "sha256:864ab49f77e8240f0abc9c85c23764f2eb766d29c61091c83c908d47e69f1ee1",
       "name": "lightningcss",
@@ -64,7 +64,7 @@
   },
   "dependencies": {
     "bunLockDigest": "sha256:80bdb9a59995f0ea9d5003496b65d07878012eabdca564b2fcb13fdd725a51b3",
-    "cargoLockDigest": "sha256:02d693fe029134a446334522958f2e352b621f7a3178016b3a3dd902154744cd",
+    "cargoLockDigest": "sha256:ac12a4c6ab1bc3ba909fabe516064af70e05397ad82198bf96e7b0a8d6486298",
     "javascriptIdentityKind": "exact bun lockfile v2 package resolution keys",
     "jsEngine": "V8",
     "jsEngineAbi": "v8-codecache-v1:15.8.62.23-rusty:1b861362:x86_64:linux:le:64:ptrcomp",
@@ -912,7 +912,7 @@
       },
       {
         "name": "fontique",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.11.1"
       },
       {
@@ -3823,42 +3823,41 @@
       },
       {
         "name": "zgui-anim",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
         "name": "zgui-arena",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
         "name": "zgui-atlas",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
         "version": "0.1.0"
       },
       {
         "name": "zgui-bits",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
         "name": "zgui-canvas",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
         "name": "zgui-color",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
         "name": "zgui-css",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
         "name": "zgui-custom",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
@@ -3867,17 +3866,17 @@
       },
       {
         "name": "zgui-edit",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
         "name": "zgui-elements",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
         "name": "zgui-geom",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
@@ -3886,7 +3885,6 @@
       },
       {
         "name": "zgui-image",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
         "version": "0.1.0"
       },
       {
@@ -3895,7 +3893,7 @@
       },
       {
         "name": "zgui-interned",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
@@ -3920,22 +3918,22 @@
       },
       {
         "name": "zgui-platform-web",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
         "name": "zgui-platform-winit",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
         "name": "zgui-profile",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
         "name": "zgui-reactive",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
@@ -3944,12 +3942,12 @@
       },
       {
         "name": "zgui-render-vector-coverage",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
         "name": "zgui-render-vector-vello",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
@@ -3970,12 +3968,12 @@
       },
       {
         "name": "zgui-shader",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
         "name": "zgui-shader-macro",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
@@ -3992,7 +3990,7 @@
       },
       {
         "name": "zgui-svg",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
@@ -4001,7 +3999,7 @@
       },
       {
         "name": "zgui-text",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
@@ -4010,27 +4008,27 @@
       },
       {
         "name": "zgui-text-style",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
         "name": "zgui-ui",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
         "name": "zgui-ui-icons",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
         "name": "zgui-ui-primitives",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
         "name": "zgui-ui-tokens",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
@@ -4043,7 +4041,7 @@
       },
       {
         "name": "zgui-view-macro",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
@@ -4052,12 +4050,12 @@
       },
       {
         "name": "zgui-wgpu",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
         "name": "zgui-wgsl",
-        "source": "git+https://github.com/zortax/zgui?rev=b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6#b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6",
+        "source": "git+https://github.com/zortax/zgui?rev=e5ee44fb3c2bdeaf78364330ff24e8ed62677a18#e5ee44fb3c2bdeaf78364330ff24e8ed62677a18",
         "version": "0.1.0"
       },
       {
@@ -4447,7 +4445,7 @@
   "host": {
     "profile": "debug",
     "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
-    "sourceTreeDigest": "sha256:04334edf89a8f2980b1b85bf9e7f419b3963da75cb50cbbfa2f20b8637814b46",
+    "sourceTreeDigest": "sha256:e22954bed7a05c9704804d57b4e11afc7b3be4a6f6280a84d05025fdd657317a",
     "sourceTreeScope": "workspace Rust sources, manifests, lockfiles and local native patches; includes test sources",
     "target": "x86_64-unknown-linux-gnu",
     "version": "0.1.8"

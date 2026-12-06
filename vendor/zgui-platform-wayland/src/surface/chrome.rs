@@ -337,8 +337,9 @@ pub fn pre_present(surface: &WaylandSurface, size: Size<i32, Device>, scale: f64
     if !surface.active() || !surface.parent_mapped() {
         return;
     }
-    let (metadata, fractional) = {
+    let (metadata, fractional, shows) = {
         let mut shared = surface.shared();
+        let shows = !shared.shown;
         shared.presented = true;
         shared.mapped = true;
         shared.shown = true;
@@ -346,8 +347,13 @@ pub fn pre_present(surface: &WaylandSurface, size: Size<i32, Device>, scale: f64
         (
             shared.frame_metadata(size, scale, surface.role().xdg_surface().is_some()),
             shared.ladder.is_fractional(),
+            shows,
         )
     };
+    // Before the commit that shows the window, which is when a tiling compositor reads it.
+    if shows {
+        surface.claim_parent();
+    }
     if let Some((logical, window_geometry)) = metadata {
         // A surface with a viewport is always mapped through it: the buffer can be larger than the
         // frame, and only the frame's extent is shown.

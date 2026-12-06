@@ -139,6 +139,6 @@ fn main() {
     icons!(ui; SEARCH, SPINNER, ELLIPSIS, PANEL_LEFT);
     println!(
         "{}",
-        json!({"revision":"b985e19296b625f6f9ee1b66d6a5ff09d9de7ff6", "styles":styles, "themes":themes, "tokens":Theme::properties(), "icons":icons})
+        json!({"revision":"e5ee44fb3c2bdeaf78364330ff24e8ed62677a18", "styles":styles, "themes":themes, "tokens":Theme::properties(), "icons":icons})
     );
 }
