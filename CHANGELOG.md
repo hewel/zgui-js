@@ -7,11 +7,15 @@ packages version in lockstep using [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-06
+
 ### Added
 
 - Add `createCanvasBuffer()` (`@hewel/zgui` and worker-safe `@hewel/zgui/canvas-buffer`) for packed `ZCV1` binary canvas scene commands, plus binary `Uint8Array` and raw RGBA8 `postImagePixels` (`WorkerImageHandle`) channels on compute workers.
 - Add `connectTypedUnixSocket` and `createUnixSocketRpc` in `@hewel/zgui-services` for runtime-validated text frames and bounded multiplexed RPC over `"length"`-framed Unix sockets while preserving binary side channels.
 - Add cross-surface `MemoryLedger` snapshots (`zgui-js inspect --op memory`, `zgui-js inspect --op snapshot`, and preview `metrics.json`) with process USS/PSS/RSS, JS, deduplicated CPU asset/image buffers, GPU targets/atlases, and session-lock redaction.
+- Add subtree filtering (`--root`, `--root-test-id`, `--test-id`, `--role`, `--kind`), `--max-depth`, `--offset`/`--limit` pagination, and `--compact` output to `--dev-inspect --op tree` and `snapshot` so large DOM trees can be inspected within the 512 KiB response cap.
+- Add automatic post-activation pruning of stale `.zgui-generations/<uuid>` directories in `@hewel/zgui-build` (`publishGeneration`, retaining 3 generations by default, configurable via `retainGenerations`) while preserving active symlink targets and in-flight `.building-*` staging directories.
 - Add per-step and run-level `workCounts` telemetry in preview (`bridgeCalls`, `nodesCreated`, `nodesRemoved`, `bridgesEntered`, `docsMutated`, image scan/decode counters, `monitorTopologyRebuilds`, `surfacesPresented`).
 - Add Rolldown static JSX subtree lowering (`zgui-static-templates`) backed by native `compileTemplate`, `instantiateTemplate`, and `createElementWithText` fast paths in `crates/ui-bridge`.
 
@@ -20,6 +24,8 @@ packages version in lockstep using [Semantic Versioning](https://semver.org/).
 - **Breaking:** Migrate the embedded JavaScript engine from QuickJS-NG (`rquickjs`) to V8 158 (`v8` `158.0.0`) with pointer compression enabled (`v8_enable_pointer_compression`). Replace `.qjsb` (`qjs-bytecode-v1`) artifacts with source-inclusive `ZGV8` (`.v8bc`, `v8-codecache-v1`) code-cache containers and `.zv8r` host caches (128 MiB LRU, 48 MiB per entry) keyed by `engineAbi`.
 - Unify managed JS heap and external `ArrayBuffer` backing-store limits into one shared budget: 128 MiB UI / 32 MiB default worker / 128 MiB worker pool / 32 MiB per-direction mailbox (`standard`), and 256 MiB / 64 MiB / 256 MiB / 64 MiB (`extended`), with CLI bounds 16 MiB–1 GiB heap and 32 KiB–16 MiB stack.
 - Link static `jemalloc` (`tikv-jemallocator`, `narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:0`) as the Linux glibc host global allocator to bypass `rusty_v8`'s uninitialized PartitionAlloc libc shim.
+- Upgrade pinned upstream `zortax/zgui` from `b985e192` to `e5ee44fb` (`xdg-dialog-v1` parent window and modal dialog hints, non-reactive event listener zones, `dynamic_linking`, and full-damage retry after recovered or outdated surface outcomes).
+- Defer off-screen image decodes by viewport visibility in `vendor/zgui-runtime` (`ImageLoader`), allow unuploaded off-screen CPU image buffers to be evicted under budget pressure or after a 2 s idle trim, and re-decode seamlessly when scrolled back into view.
 - Adopt fair soft-sliced owner-thread checkpoints (`Session::checkpoint`), lazy per-bridge turn activation with RAII `WriteBatchGuard`s, JS parent topology caching (`knownParents`) with native retirement epochs, and O(1) `sync_monitors` and `ImageLoader` idle gating.
 - Pass premultiplied raw RGBA8 frames (`registerImagePixels`, `postImagePixels`, and sealed `memfd` Unix sockets) zero-copy into decoded image texels via exact-capacity `Arc<Vec<u8>>`.
 - Eliminate O(N²) wide-tree fragment diffs in `vendor/zgui-layout` with a forward-only sibling cursor and `SmallVec` inline STR R-tree nodes; add narrow `composed_size_class` targets (64 / 128 / 256·k), progressive 256 px initial atlases for small `LayerSurface` and compact `PopupSurface` surfaces, 2 s idle scratch release, and 5 s `OccludedTrim` cold surface eviction.
@@ -27,6 +33,7 @@ packages version in lockstep using [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Retain active GPU image tiles across asynchronous `src` swaps in `vendor/zgui-runtime` and `vendor/zgui-paint` to avoid blank-frame flashes.
 - Serialize internal preview recovery checkpoints and progress files as compact JSON with concise canonical frame outcome labels to stay within output size budgets.
 - Traverse relative path components in Unix `bounded_fs::open_contained` via anchored `openat(..., O_NOFOLLOW)` to close intermediate-symlink TOCTOU windows.
 
@@ -282,7 +289,8 @@ All 6 public packages publish in lockstep at `0.1.0`:
   Rust/vendor verification, `ldd`/glibc audit, isolated clean-runner installation verification,
   idempotent fail-closed SRI publishing, and npm Trusted Publishing (OIDC `--provenance`).
 
-[Unreleased]: https://github.com/hewel/zgui-js/compare/v0.1.8...HEAD
+[Unreleased]: https://github.com/hewel/zgui-js/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/hewel/zgui-js/compare/v0.1.8...v0.2.0
 [0.1.8]: https://github.com/hewel/zgui-js/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/hewel/zgui-js/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/hewel/zgui-js/compare/v0.1.5...v0.1.6

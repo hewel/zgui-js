@@ -1771,7 +1771,7 @@ dependencies = [
 
 [[package]]
 name = "host-services"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "flate2",
@@ -2445,7 +2445,7 @@ dependencies = [
 
 [[package]]
 name = "js-runtime"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "libc",
  "serde_json",
@@ -5118,7 +5118,7 @@ dependencies = [
 
 [[package]]
 name = "ui-bridge"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "js-runtime",
  "rustc-hash 2.1.3",
@@ -6695,7 +6695,7 @@ dependencies = [
 
 [[package]]
 name = "zgui-host"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "accesskit",
  "accesskit_consumer",
@@ -7106,7 +7106,7 @@ dependencies = [
 
 [[package]]
 name = "zgui-static-core"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "cssparser",
  "png 0.18.1",
@@ -7124,7 +7124,7 @@ dependencies = [
 
 [[package]]
 name = "zgui-static-render"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "base64",
  "bincode",
