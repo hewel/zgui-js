@@ -16,6 +16,18 @@ use crate::node::element::classes::ClassSpan;
 use crate::node::element::ident::IdentTable;
 use crate::node::inner::NodeInner;
 
+/// Upper bound on queued inline-style audit targets before falling back to a full scan.
+const MAX_DIRTY_INLINE_STYLES: usize = 2048;
+
+/// Inline-style writes recorded since the previous audit drain.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DirtyInlineStyles {
+    /// Specific node keys whose inline styles were written or updated.
+    Nodes(Vec<NodeKey>),
+    /// More than [`MAX_DIRTY_INLINE_STYLES`] writes occurred; callers must scan the document.
+    Overflow,
+}
+
 /// Everything a worker thread can reach from a node handle.
 ///
 /// A record holds a raw pointer back to the store that owns it, which is what keeps a handle one
@@ -68,6 +80,12 @@ pub struct DocumentStore {
     dropped: u64,
     /// Monotonic counter bumped whenever any node's effective inertness may have changed.
     inert_generation: std::sync::atomic::AtomicU64,
+    /// Monotonic counter bumped whenever any node receives a new or modified inline style.
+    inline_style_generation: u64,
+    /// Nodes whose inline styles were written since the previous audit drain.
+    dirty_inline_styles: Vec<NodeKey>,
+    /// Whether [`Self::dirty_inline_styles`] exceeded [`MAX_DIRTY_INLINE_STYLES`].
+    dirty_inline_styles_overflow: bool,
     /// The inline style blocks that elements share.
     shared_blocks: crate::side::inline_style::SharedBlocks,
 }
@@ -116,6 +134,9 @@ impl DocumentStore {
             dirty_overflow: std::sync::Mutex::new(FxHashMap::default()),
             dropped: 0,
             inert_generation: std::sync::atomic::AtomicU64::new(0),
+            inline_style_generation: 0,
+            dirty_inline_styles: Vec::new(),
+            dirty_inline_styles_overflow: false,
             shared_blocks: crate::side::inline_style::SharedBlocks::default(),
         }
     }
@@ -555,6 +576,38 @@ impl DocumentStore {
     pub(crate) fn bump_inert_generation(&self) {
         self.inert_generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Monotonic counter incremented whenever any node receives a new or modified inline style.
+    ///
+    /// Allows runtime policy auditors to skip frames whose DOM mutations touched no inline styles.
+    pub fn inline_style_generation(&self) -> u64 {
+        self.inline_style_generation
+    }
+
+    /// Records that `key` received a non-empty inline style write.
+    pub(crate) fn note_inline_style_written(&mut self, key: NodeKey) {
+        self.inline_style_generation = self.inline_style_generation.wrapping_add(1);
+        if self.dirty_inline_styles_overflow {
+            return;
+        }
+        if self.dirty_inline_styles.len() >= MAX_DIRTY_INLINE_STYLES {
+            self.dirty_inline_styles.clear();
+            self.dirty_inline_styles_overflow = true;
+            return;
+        }
+        self.dirty_inline_styles.push(key);
+    }
+
+    /// Drains the nodes whose inline styles were written since the previous call.
+    pub fn take_dirty_inline_styles(&mut self) -> DirtyInlineStyles {
+        if self.dirty_inline_styles_overflow {
+            self.dirty_inline_styles_overflow = false;
+            self.dirty_inline_styles.clear();
+            DirtyInlineStyles::Overflow
+        } else {
+            DirtyInlineStyles::Nodes(std::mem::take(&mut self.dirty_inline_styles))
+        }
     }
 
     /// Whether `index` or any native ancestor in the same document carries [`zgui_vocab::UiState::INERT`].

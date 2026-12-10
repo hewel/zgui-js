@@ -48,7 +48,7 @@ import {
   useStylesheet,
   withDefaults,
 } from "./shared.js";
-import { portalThemeScope, useTheme } from "./theme.js";
+import { portalThemeScope, useTheme, useThemeScope } from "./theme.js";
 import { sheet } from "./generated/OverlayStyle.js";
 
 export { createOverlayState, OverlayContext };
@@ -100,6 +100,7 @@ export function raiseSurface(wanted: NativeOverlayLayer): Elevation {
 export function overlayPortal(elevation: Elevation, build: () => NativeChild): NativeNode {
   useStylesheet(sheet);
   const theme = useTheme();
+  const themeScope = useThemeScope();
   const body = (): NativeNode => {
     const box = createElement("box");
     setProp(box, "class", "zui-overlay-depth");
@@ -130,7 +131,7 @@ export function overlayPortal(elevation: Elevation, build: () => NativeChild): N
             root,
             provide(ElevationContext, elevation, () => {
               const content = body();
-              return theme ? portalThemeScope(theme, content) : content;
+              return theme ? portalThemeScope(theme, themeScope, content) : content;
             }),
           );
         });

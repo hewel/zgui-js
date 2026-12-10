@@ -102,7 +102,11 @@ impl Edit<'_> {
         if parsed.is_none() && slot.is_none() {
             return;
         }
+        let has_block = parsed.is_some();
         *slot = parsed.map(|block| wrapped(&lock, block));
+        if has_block {
+            store.note_inline_style_written(key);
+        }
         self.recascade(node);
     }
 
@@ -161,7 +165,11 @@ impl Edit<'_> {
             }
             _ => {}
         }
+        let has_block = next.is_some();
         *slot = next;
+        if has_block {
+            store.note_inline_style_written(key);
+        }
         self.recascade(node);
         Ok(())
     }
@@ -255,6 +263,9 @@ impl Edit<'_> {
             *self.store().columns_mut().inline_style.get_mut(key) = Some(fresh);
         }
         if changed {
+            if value.is_some() {
+                self.store().note_inline_style_written(key);
+            }
             self.recascade(node);
         }
         Some(changed)

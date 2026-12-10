@@ -259,6 +259,159 @@ test("ThemeProvider updates root/nested sheets and rejects CSS injection, unknow
   assert.equal([...h.stylesheets.values()].filter(c => c.includes(":root")).length, 1);
 });
 
+test("same-document overlay portals reuse ThemeProvider stylesheets without install/remove churn", async t => {
+  const mod = await moduleFor(
+    t,
+    `
+    import { createSignal, flush, renderApp } from "@hewel/zgui";
+    import type { NativeNode } from "@hewel/zgui";
+    import {
+      DropdownMenu,
+      DropdownMenuContent,
+      DropdownMenuTrigger,
+      MenuItem,
+      ThemeProvider,
+    } from "@hewel/zgui/components";
+    const [rootOpen, setRootOpen] = createSignal(false);
+    const [nestedOpen, setNestedOpen] = createSignal(false);
+    export const api = { flush, setRootOpen, setNestedOpen };
+    export const mount = (root: NativeNode) =>
+      renderApp(
+        () => (
+          <ThemeProvider scheme="light">
+            <DropdownMenu open={rootOpen()} onOpenChange={setRootOpen}>
+              <DropdownMenuTrigger testId="root-trigger">Root</DropdownMenuTrigger>
+              <DropdownMenuContent>
+                <MenuItem testId="root-item">Export CSV</MenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+            <ThemeProvider light={{ preset: "ocean", tokens: { "--zui-color-primary": "#112233" } }}>
+              <DropdownMenu open={nestedOpen()} onOpenChange={setNestedOpen}>
+                <DropdownMenuTrigger testId="nested-trigger">Nested</DropdownMenuTrigger>
+                <DropdownMenuContent>
+                  <MenuItem testId="nested-item">Nested CSV</MenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </ThemeProvider>
+          </ThemeProvider>
+        ),
+        root,
+      );
+  `,
+  );
+
+  const h = createHost();
+  const rootNode = h.makeNode("root");
+  const frameQueue = [];
+  let nextFrameId = 1;
+  h.host.requestAnimationFrame = cb => {
+    const id = nextFrameId++;
+    frameQueue.push({ id, cb });
+    return id;
+  };
+  h.host.cancelAnimationFrame = id => {
+    const idx = frameQueue.findIndex(entry => entry.id === id);
+    if (idx >= 0) frameQueue.splice(idx, 1);
+  };
+  const sheetOps = [];
+  const origInstall = h.host.installStylesheet;
+  const origRemove = h.host.removeStylesheet;
+  h.host.installStylesheet = (name, css) => {
+    sheetOps.push({ op: "install", name });
+    return origInstall(name, css);
+  };
+  h.host.removeStylesheet = name => {
+    sheetOps.push({ op: "remove", name });
+    return origRemove(name);
+  };
+  bindHost(t, h, () => mod.mount(rootNode));
+  h.flush();
+
+  const findTestId = (node, id) => {
+    if (node.props.get("testId") === id) return node;
+    for (const child of node.children) {
+      const found = findTestId(child, id);
+      if (found) return found;
+    }
+    return null;
+  };
+  const drainExit = async () => {
+    while (frameQueue.length > 0) {
+      const batch = frameQueue.splice(0);
+      for (const { cb } of batch) h.runTurn(() => cb(16));
+    }
+    await new Promise(resolve => setTimeout(resolve, 0));
+    h.flush();
+  };
+
+  const [[nestedSheetKey]] = [...h.stylesheets.entries()].filter(([, css]) =>
+    css.includes("--zui-color-primary: #112233"),
+  );
+  const nestedScopeClass = nestedSheetKey.replace(/^zgui-ui-theme-/, "");
+  assert.match(nestedScopeClass, /^zui-theme-/);
+
+  // First open under root ThemeProvider may install static component CSS (MenuStyle) once,
+  // but must never install a per-portal theme sheet.
+  sheetOps.length = 0;
+  mod.api.setRootOpen(true);
+  h.flush();
+  assert.ok(findTestId(rootNode, "root-item"), "root menu item should mount on open");
+  assert.deepEqual(
+    sheetOps.filter(e => e.name.startsWith("zgui-ui-theme-")),
+    [],
+    "opening a root-themed menu must not install a theme sheet",
+  );
+
+  // Closing and unmounting must remove zero stylesheets.
+  sheetOps.length = 0;
+  mod.api.setRootOpen(false);
+  h.flush();
+  await drainExit();
+  assert.equal(findTestId(rootNode, "root-item"), null, "root menu should unmount after exit");
+  assert.deepEqual(
+    sheetOps,
+    [],
+    "closing a root-themed menu must neither install nor remove sheets",
+  );
+
+  // Repeat open/close cycle must incur zero stylesheet operations altogether.
+  mod.api.setRootOpen(true);
+  h.flush();
+  assert.ok(findTestId(rootNode, "root-item"));
+  mod.api.setRootOpen(false);
+  h.flush();
+  await drainExit();
+  assert.equal(findTestId(rootNode, "root-item"), null);
+  assert.deepEqual(sheetOps, [], "repeated open/close cycles must issue zero stylesheet ops");
+
+  // Nested ThemeProvider portal must reuse the nested provider's class and sheet with zero churn.
+  mod.api.setNestedOpen(true);
+  h.flush();
+  const nestedItem = findTestId(rootNode, "nested-item");
+  assert.ok(nestedItem, "nested menu item should mount on open");
+  let cur = nestedItem;
+  let scopedWrapper = null;
+  while (cur) {
+    if (cur.props.get("__zguiClass") === nestedScopeClass) {
+      scopedWrapper = cur;
+      break;
+    }
+    cur = h.host.getParentNode(cur);
+  }
+  assert.ok(
+    scopedWrapper,
+    "nested portal must inherit the enclosing nested provider's scope class",
+  );
+  assert.deepEqual(scopedWrapper.channels.get("__zguiInvariantStyle"), { display: "contents" });
+  assert.deepEqual(sheetOps, [], "opening a nested-themed menu must not install a new stylesheet");
+
+  mod.api.setNestedOpen(false);
+  h.flush();
+  await drainExit();
+  assert.equal(findTestId(rootNode, "nested-item"), null);
+  assert.deepEqual(sheetOps, [], "closing a nested-themed menu must not remove any stylesheet");
+});
+
 test("scoreCommandMatch ranks exact > prefix > substring > fuzzy and rejects non-matches", () => {
   const exact = scoreCommandMatch({ id: "1", label: "save" }, "save");
   const prefix = scoreCommandMatch({ id: "2", label: "save all changes" }, "save");

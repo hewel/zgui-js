@@ -549,8 +549,7 @@ impl Window {
         // that *kicked* decodes is owed one more frame — the tasks it spawned have never been
         // polled, and an unpolled future has no waker for its completion to fire.
         mark("f.images");
-        self.images
-            .audit_inline(&self.document, self.dom.revision());
+        self.images.audit_inline(&self.document);
         if self.images.settle(&self.document, &mut self.content) {
             self.request_frame();
         }

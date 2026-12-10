@@ -66,7 +66,7 @@ impl ImageLoader {
         self.completed = Tasks::new(policy);
         self.failures.clear();
         self.graphics_failure = None;
-        self.audited_revision = None;
+        self.audited_inline_generation = None;
         self.revision += 1;
         self.recount();
     }
@@ -147,27 +147,64 @@ impl ImageLoader {
         }
     }
 
-    pub(crate) fn audit_inline(&mut self, document: &Rc<RefCell<Document>>, revision: u64) {
-        if !self.completed.restricted() || self.audited_revision == Some(revision) { return; }
-        self.audited_revision = Some(revision);
-        let document = document.borrow();
-        let store = document.store();
-        // Sparse column has zero allocated pages when no node carries an inline `style`.
-        if store.columns().inline_style.pages() == 0 {
+    pub(crate) fn audit_inline(&mut self, document: &Rc<RefCell<Document>>) {
+        if !self.completed.restricted() {
             return;
         }
+        let (generation, empty_column) = {
+            let document = document.borrow();
+            let store = document.store();
+            let generation = store.inline_style_generation();
+            if self.audited_inline_generation == Some(generation) {
+                return;
+            }
+            (generation, store.columns().inline_style.pages() == 0)
+        };
+        let needs_full_scan = self.audited_inline_generation.is_none();
+        let dirty = document.borrow_mut().store_mut().take_dirty_inline_styles();
+        self.audited_inline_generation = Some(generation);
+        // Sparse column has zero allocated pages when no node carries an inline `style`.
+        if empty_column {
+            return;
+        }
+
+        let document = document.borrow();
+        let store = document.store();
+        let mut seen_blocks = rustc_hash::FxHashSet::default();
+        let mut css = String::new();
+        let guard = store.lock().read();
+        let mut audit_block = |block: &zgui_dom::side::inline_style::StyleBlock| {
+            let locked = block.read_with(&guard);
+            if seen_blocks.insert(std::ptr::from_ref(locked) as usize) {
+                css.clear();
+                if locked.to_css(&mut css).is_ok() {
+                    self.audit_css(&css);
+                }
+            }
+        };
+
+        if !needs_full_scan
+            && let zgui_dom::arena::DirtyInlineStyles::Nodes(keys) = dirty
+        {
+            for key in keys {
+                if store.index_of(key).is_none() {
+                    continue;
+                }
+                if let Some(block) =
+                    store.columns().inline_style.get(key).and_then(Option::as_ref)
+                {
+                    audit_block(block);
+                }
+            }
+            return;
+        }
+
         let Some(root) = document.root_index() else { return; };
         let mut stack = vec![root];
-        let mut seen_blocks = rustc_hash::FxHashSet::default();
-        let guard = store.lock().read();
         while let Some(index) = stack.pop() {
             let key = store.key_of(index);
             if let Some(block) = store.columns().inline_style.get(key).and_then(Option::as_ref) {
-                let locked = block.read_with(&guard);
-                if seen_blocks.insert(std::ptr::from_ref(locked) as usize) {
-                    let mut css = String::new();
-                    if locked.to_css(&mut css).is_ok() { self.audit_css(&css); }
-                }
+                audit_block(block);
             }
             let mut child = store.core(index).first_child();
             while let Some(index) = child {

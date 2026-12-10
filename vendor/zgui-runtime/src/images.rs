@@ -458,7 +458,7 @@ pub(crate) struct ImageLoader {
     dropped: u64,
     failures: Vec<String>,
     graphics_failure: Option<String>,
-    audited_revision: Option<u64>,
+    audited_inline_generation: Option<u64>,
 }
 
 impl ImageLoader {
@@ -490,7 +490,7 @@ impl ImageLoader {
             dropped: 0,
             failures: Vec::new(),
             graphics_failure: None,
-            audited_revision: None,
+            audited_inline_generation: None,
         }
     }
 

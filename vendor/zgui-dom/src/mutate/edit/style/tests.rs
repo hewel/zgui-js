@@ -388,3 +388,83 @@ fn strict_shared_blocks_sweep_replaced_one_shot_entries() {
         "sweeping one-shot strict blocks should keep cache bounded, got {cached}"
     );
 }
+
+#[test]
+fn inline_style_generation_and_dirty_queue_track_only_effective_inline_writes() {
+    use crate::arena::DirtyInlineStyles;
+
+    let (mut document, root) = one();
+    let child = document.append(root, NodeKind::Element, ElementName::new("box"));
+    assert_eq!(document.store().inline_style_generation(), 0);
+    assert_eq!(
+        document.store_mut().take_dirty_inline_styles(),
+        DirtyInlineStyles::Nodes(Vec::new())
+    );
+
+    // Non-inline DOM mutations must not bump inline_style_generation.
+    document
+        .edit(&EverythingMatters, |edit| {
+            edit.set_classes(child, &[zgui_interned::ClassName::new("row")]);
+        })
+        .expect("not poisoned");
+    assert_eq!(document.store().inline_style_generation(), 0);
+
+    // Inline style writes bump generation and queue the written node key.
+    let child_key = document.store().key_of(child);
+    document
+        .edit(&EverythingMatters, |edit| {
+            edit.replace_inline_style(child, [InlineStyle::Declaration("width", "50%", false)])
+                .unwrap();
+        })
+        .expect("not poisoned");
+    let gen_after_first = document.store().inline_style_generation();
+    assert_eq!(gen_after_first, 1);
+    assert_eq!(
+        document.store_mut().take_dirty_inline_styles(),
+        DirtyInlineStyles::Nodes(vec![child_key])
+    );
+
+    // Re-applying the identical shared block must not bump generation or enqueue work.
+    document
+        .edit(&EverythingMatters, |edit| {
+            edit.replace_inline_style(child, [InlineStyle::Declaration("width", "50%", false)])
+                .unwrap();
+        })
+        .expect("not poisoned");
+    assert_eq!(document.store().inline_style_generation(), gen_after_first);
+    assert_eq!(
+        document.store_mut().take_dirty_inline_styles(),
+        DirtyInlineStyles::Nodes(Vec::new())
+    );
+
+    // In-place property mutation queues the node; removing a property does not.
+    document
+        .edit(&EverythingMatters, |edit| {
+            assert!(edit.set_style_property(child, "color", Some("red")));
+            assert!(edit.set_style_property(child, "color", None));
+        })
+        .expect("not poisoned");
+    assert_eq!(document.store().inline_style_generation(), gen_after_first + 1);
+    assert_eq!(
+        document.store_mut().take_dirty_inline_styles(),
+        DirtyInlineStyles::Nodes(vec![child_key])
+    );
+
+    // Exceeding the dirty queue bound transitions to Overflow and resets cleanly on drain.
+    document
+        .edit(&EverythingMatters, |edit| {
+            for px in 0..2060 {
+                let value = format!("{px}px");
+                assert!(edit.set_style_property(child, "padding-top", Some(&value)));
+            }
+        })
+        .expect("not poisoned");
+    assert_eq!(
+        document.store_mut().take_dirty_inline_styles(),
+        DirtyInlineStyles::Overflow
+    );
+    assert_eq!(
+        document.store_mut().take_dirty_inline_styles(),
+        DirtyInlineStyles::Nodes(Vec::new())
+    );
+}

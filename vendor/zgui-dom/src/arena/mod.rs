@@ -10,4 +10,4 @@ pub use crate::arena::class_pool::ClassPool;
 pub use crate::arena::columns::Columns;
 pub use crate::arena::document::Document;
 pub use crate::arena::recycle::end_frame;
-pub use crate::arena::store::DocumentStore;
+pub use crate::arena::store::{DirtyInlineStyles, DocumentStore};

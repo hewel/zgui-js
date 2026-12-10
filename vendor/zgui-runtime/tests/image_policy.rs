@@ -458,6 +458,36 @@ fn package_and_inline_css_resource_references_fail_closed_including_escapes() {
 }
 
 #[test]
+fn incremental_inline_audit_catches_late_in_place_property_writes() {
+    // Incremental inline-style auditing must still catch in-place property writes on an
+    // already-styled node after unrelated DOM mutations have settled.
+    let mut app = window("red.png", CSS, vec![("red.png".into(), Arc::from(RED))]);
+    app.settle(8);
+    let win = &app.app().windows()[0];
+    let node = win.nodes_with_class("picture")[0];
+    let dom = DomHandle::from_rc(win.dom().clone());
+    dom.set_style_property(node, "opacity", Some("0.9"));
+    win.request_frame();
+    app.settle(8);
+    assert!(app.app().windows()[0].image_resources().failures.is_empty());
+
+    // Unrelated class mutation should not mask a subsequent inline-style violation.
+    dom.set_classes(node, &["picture".into(), "active".into()]);
+    app.app().windows()[0].request_frame();
+    app.settle(8);
+    assert!(app.app().windows()[0].image_resources().failures.is_empty());
+
+    dom.set_style_property(node, "background-image", Some("url('late.png')"));
+    app.app().windows()[0].request_frame();
+    app.settle(8);
+    assert!(
+        !app.app().windows()[0].image_resources().failures.is_empty(),
+        "incremental inline audit must reject late in-place url() property writes"
+    );
+    app.shut_down();
+}
+
+#[test]
 fn many_standalone_images_exceeding_legacy_16_texture_pool_all_upload_ready() {
     // Regression: multi-artboard overview canvases routinely show dozens of >512px standalone
     // images simultaneously; every visible image must upload rather than blanking past 16 slots.

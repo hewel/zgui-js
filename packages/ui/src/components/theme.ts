@@ -2,7 +2,7 @@ import { createContext, createMemo, createUniqueId, onCleanup, useContext } from
 import { createElement, effect, insertNode, setProp, spread } from "../renderer/index.js";
 import { getReducedMotion } from "../nodes.js";
 import { bridgeFor } from "../host.js";
-import { ThemeCssContext } from "../theme-sync.js";
+import { ThemeCssContext, ThemeScopeContext, type ThemeScope } from "../theme-sync.js";
 import type { Accessor, NativeChild, NativeNode } from "../types.js";
 import { provide, slot } from "./shared.js";
 import { themes, themeTokens } from "./generated/themes.js";
@@ -32,6 +32,10 @@ const Internal = createContext<ThemeContext | null>(null);
 
 export function useTheme(): ThemeContext | undefined {
   return useContext(Internal) ?? undefined;
+}
+
+export function useThemeScope(): ThemeScope | null {
+  return useContext(ThemeScopeContext);
 }
 
 function presetDeclarations(theme: Theme, scheme: "light" | "dark"): string {
@@ -94,11 +98,26 @@ function themeSheet(
   return css;
 }
 
-export function portalThemeScope(theme: ThemeContext, child: NativeNode): NativeNode {
+export function portalThemeScope(
+  theme: ThemeContext,
+  scope: ThemeScope | null,
+  child: NativeNode,
+): NativeNode {
+  const bridge = bridgeFor(child);
+  if (scope !== null && scope.bridge === bridge) {
+    // Root and managed-surface inherited themes already target `:root` on this bridge;
+    // nested ThemeProviders already maintain their `.${scopeClass}` sheet on this bridge.
+    // Reusing them avoids per-open/close stylesheet churn and full-document restyles.
+    if (scope.scopeClass === null) return child;
+    const wrapper: NativeNode = createElement("box");
+    setProp(wrapper, "__zguiClass", scope.scopeClass);
+    setProp(wrapper, "__zguiInvariantStyle", { display: "contents" });
+    insertNode(wrapper, child);
+    return wrapper;
+  }
   const id = `zui-theme-${createUniqueId().replace(/[^a-zA-Z0-9_-]/g, "-")}`;
   const sheetName = `${ThemeSheet}-${id}`;
   const wrapper: NativeNode = createElement("box");
-  const bridge = bridgeFor(wrapper);
   setProp(wrapper, "__zguiClass", id);
   setProp(wrapper, "__zguiInvariantStyle", { display: "contents" });
   effect(
@@ -127,6 +146,7 @@ export function ThemeProvider(props: ThemeProviderProps = {}): NativeChild {
   };
   const wrapper: NativeNode = createElement("box");
   const bridge = bridgeFor(wrapper);
+  const scope: ThemeScope = { bridge, scopeClass: parent === null ? null : id };
   spread(wrapper, { __zguiClass: id, __zguiInvariantStyle: { display: "contents" } }, true);
   const inheritedRootCss = createMemo(
     () =>
@@ -144,7 +164,9 @@ export function ThemeProvider(props: ThemeProviderProps = {}): NativeChild {
   onCleanup(() => bridge.removeStylesheet(sheetName));
   slot(
     wrapper,
-    provide(Internal, context, () => provide(ThemeCssContext, inheritedRootCss, props)),
+    provide(Internal, context, () =>
+      provide(ThemeScopeContext, scope, () => provide(ThemeCssContext, inheritedRootCss, props)),
+    ),
   );
   return wrapper;
 }

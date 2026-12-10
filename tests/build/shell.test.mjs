@@ -213,3 +213,79 @@ test("PopupSurface normalizes geometryInsets and managed surfaces inherit and cl
   h.flush();
   assert.deepEqual([h.surfaces.size, removed.sort()], [0, [...names].sort()]);
 });
+
+test("overlay portals inside managed surfaces reuse inherited :root theme without sheet churn", async t => {
+  const mod = await moduleFor(
+    t,
+    `import { LayerSurface, createSignal, renderApp } from "@hewel/zgui";
+    import {
+      DropdownMenu,
+      DropdownMenuContent,
+      DropdownMenuTrigger,
+      MenuItem,
+      ThemeProvider,
+    } from "@hewel/zgui/components";
+    import type { NativeNode } from "@hewel/zgui";
+    export const [open, setOpen] = createSignal(false);
+    export const mount = (root: NativeNode) => renderApp(() => (
+      <ThemeProvider scheme="dark">
+        <LayerSurface name="bar" output="DP-1">
+          <DropdownMenu open={open()} onOpenChange={setOpen}>
+            <DropdownMenuTrigger testId="bar-trigger">Menu</DropdownMenuTrigger>
+            <DropdownMenuContent>
+              <MenuItem testId="bar-item">Action</MenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </LayerSurface>
+      </ThemeProvider>
+    ), root);`,
+  );
+  const h = createHost({ monitors: [desk] });
+  withGlobals(t, { host: h.host, shell: h.shell });
+  const dispose = h.runTurn(() => mod.mount(h.makeNode("root")));
+  t.after(() => (h.runTurn(dispose), h.flush()));
+  h.flush();
+
+  const bar = h.surfaces.get("bar");
+  assert.match(bar.region.stylesheets.get("zui-theme-inherited"), /color-scheme: dark/);
+
+  const frameQueue = [];
+  let nextFrameId = 1;
+  bar.region.bridge.requestAnimationFrame = cb => {
+    const id = nextFrameId++;
+    frameQueue.push({ id, cb });
+    return id;
+  };
+  bar.region.bridge.cancelAnimationFrame = id => {
+    const idx = frameQueue.findIndex(entry => entry.id === id);
+    if (idx >= 0) frameQueue.splice(idx, 1);
+  };
+
+  const themeOps = [];
+  const origSet = bar.region.stylesheets.set.bind(bar.region.stylesheets);
+  const origDelete = bar.region.stylesheets.delete.bind(bar.region.stylesheets);
+  bar.region.stylesheets.set = (k, v) => {
+    if (k.startsWith("zgui-ui-theme-")) themeOps.push({ op: "install", k });
+    return origSet(k, v);
+  };
+  bar.region.stylesheets.delete = k => {
+    themeOps.push({ op: "remove", k });
+    return origDelete(k);
+  };
+
+  h.runTurn(() => mod.setOpen(true));
+  h.flush();
+  h.runTurn(() => mod.setOpen(false));
+  h.flush();
+  while (frameQueue.length > 0) {
+    const batch = frameQueue.splice(0);
+    for (const { cb } of batch) h.runTurn(() => cb(16));
+  }
+  await new Promise(resolve => setTimeout(resolve, 0));
+  h.flush();
+  assert.deepEqual(
+    themeOps,
+    [],
+    "managed-surface menu open/close must not install or remove theme sheets",
+  );
+});

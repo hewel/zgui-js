@@ -16,7 +16,8 @@ import {
   shellBridge,
   tryBridgeFor,
 } from "./host.js";
-import { ThemeCssContext } from "./theme-sync.js";
+import { ThemeCssContext, ThemeScopeContext } from "./theme-sync.js";
+import { provide } from "./components/shared.js";
 import type {
   LayerPlacement,
   NativeBlurRegion,
@@ -504,6 +505,9 @@ function mountManagedSurface(
             bindBlurRegion(props, bridge, region => {
               if (attached && id === request) shell.setBlurRegion(request, region);
             });
+          }
+          if (inheritedTheme) {
+            return provide(ThemeScopeContext, { bridge, scopeClass: null }, props);
           }
           return () => props.children;
         },
