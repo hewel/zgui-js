@@ -799,6 +799,7 @@ pub(crate) struct Session {
     checkpoint_telemetry: Cell<CheckpointTelemetry>,
     deferred_strict_rejection_slices: Cell<u8>,
     last_blob_revocations: Cell<u64>,
+    pending_cross_surface_frame: Cell<bool>,
     waker: Arc<dyn Waker>,
     notifications_after: Cell<u32>,
 }
@@ -1168,6 +1169,7 @@ impl Session {
                 checkpoint_telemetry: Cell::new(CheckpointTelemetry::default()),
                 deferred_strict_rejection_slices: Cell::new(0),
                 last_blob_revocations: Cell::new(initial_blob_revocations),
+                pending_cross_surface_frame: Cell::new(false),
                 waker,
                 notifications_after: Cell::new(0),
             }
@@ -1839,6 +1841,7 @@ impl Session {
         let notifications = self.has_queued_notifications()?;
         Ok(checkpoint_due
             || notifications
+            || self.pending_cross_surface_frame.get()
             || self.activation.has_ready()
             || self.work.has_deliverable_work()
             || (!self.staged.get() && self.work.has_pending_invocations()))
@@ -2516,13 +2519,22 @@ impl Session {
         if worked {
             self.record_dev_warnings(engine);
         }
+        let frame_streams_changed = frame_streams_changed || self.frame_streams().take_changed();
         let current_revocations = self.image_blobs().revocations();
         let blobs_revoked =
             current_revocations != self.last_blob_revocations.replace(current_revocations);
         let docs_mutated = self.bridges.work_counts().docs_mutated != before_docs_mutated;
-        let needs_frame = frame_streams_changed || docs_mutated || blobs_revoked;
+        let shared_visual_change = frame_streams_changed || blobs_revoked;
+        if in_frame && shared_visual_change && self.mounted_surface_count() > 1 {
+            // This in-frame checkpoint feeds the framing window's own paint, while sibling
+            // surfaces share `frame_streams` and `image_blobs` without a per-surface DOM edit.
+            self.pending_cross_surface_frame.set(true);
+            self.wake_owner();
+        }
+        let cross_surface_frame = !in_frame && self.pending_cross_surface_frame.replace(false);
+        let needs_frame = shared_visual_change || docs_mutated || cross_surface_frame;
         Ok(CheckpointOutcome {
-            worked,
+            worked: worked || frame_streams_changed || blobs_revoked || cross_surface_frame,
             needs_frame,
         })
     }

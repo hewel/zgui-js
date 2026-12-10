@@ -1366,3 +1366,132 @@ fn multi_raf_callbacks_settle_in_one_frame_without_spurious_redraws() {
     sh.host.stop_shell_surfaces(&mut sh.runtime, &sh.cx);
     assert!(sh.session().retire().failure.is_none());
 }
+
+#[test]
+fn in_frame_blob_revocation_requests_redraw_on_sibling_surfaces() {
+    use zgui::platform::{AppHandler, Surface};
+
+    let fx = Fixture::new(
+        r#"
+        export const hostApiVersion = 1;
+        let layerA, layerB;
+        export function mount() {
+            layerA = __zguiShell.openLayer('panel-a', { width: 64, height: 32 }, (_root, api) => {
+                api.requestAnimationFrame(() => {});
+                return () => {};
+            });
+            layerB = __zguiShell.openLayer('panel-b', { width: 64, height: 32 }, () => () => {});
+            return () => {
+                __zguiShell.closeLayer(layerB);
+                __zguiShell.closeLayer(layerA);
+            };
+        }
+        "#,
+        "",
+    )
+    .with_capabilities(Capabilities {
+        shell_surfaces: true,
+        ..Default::default()
+    });
+    let mut sh = PureShell::new(&fx, false, false);
+    // Settle initial mount frames across both surfaces.
+    for _ in 0..8 {
+        let mut progressed = false;
+        for surface in sh.cx.offscreens() {
+            if surface.take_pending_redraw() {
+                progressed = true;
+                sh.host
+                    .surface_event(
+                        &mut sh.runtime,
+                        &sh.cx,
+                        surface.id(),
+                        SurfaceEvent::RedrawRequested,
+                    )
+                    .unwrap();
+                assert!(
+                    sh.host
+                        .turn(
+                            &mut sh.runtime,
+                            &sh.cx,
+                            ImageChoice::PackageOnly,
+                            &sh.monitors,
+                            &no_retry(),
+                        )
+                        .is_ok(),
+                    "unexpected turn error"
+                );
+            }
+        }
+        let wakes = sh.cx.drain_wakes();
+        if !wakes.is_empty() {
+            progressed = true;
+            for reason in wakes {
+                sh.runtime.wake(&sh.cx, reason);
+            }
+            assert!(
+                sh.host
+                    .turn(
+                        &mut sh.runtime,
+                        &sh.cx,
+                        ImageChoice::PackageOnly,
+                        &sh.monitors,
+                        &no_retry(),
+                    )
+                    .is_ok(),
+                "unexpected turn error"
+            );
+        }
+        if !progressed {
+            break;
+        }
+    }
+    let offscreens = sh.cx.offscreens();
+    assert_eq!(offscreens.len(), 2, "expected two mounted layer surfaces");
+    let surface_a = Arc::clone(&offscreens[0]);
+    let surface_b = Arc::clone(&offscreens[1]);
+    assert!(!surface_a.has_pending_redraw());
+    assert!(!surface_b.has_pending_redraw());
+
+    // Register and revoke a shared blob right before Surface A's in-frame checkpoint runs so
+    // `frame_checkpoint()` observes `blobs_revoked` during Surface A's frame.
+    let session = sh.session();
+    let blob = session
+        .image_blobs()
+        .register_raw_rgba(1, 1, Arc::new(vec![255, 0, 0, 255]), true)
+        .unwrap();
+    assert!(session.image_blobs().release(&blob));
+    surface_a.request_redraw();
+    assert!(surface_a.take_pending_redraw());
+    sh.host
+        .surface_event(
+            &mut sh.runtime,
+            &sh.cx,
+            surface_a.id(),
+            SurfaceEvent::RedrawRequested,
+        )
+        .unwrap();
+    // Drain wakes and run owner turn: Surface B must receive a redraw request even though
+    // `frame_checkpoint()` on Surface A already observed the revocation.
+    for reason in sh.cx.drain_wakes() {
+        sh.runtime.wake(&sh.cx, reason);
+    }
+    assert!(
+        sh.host
+            .turn(
+                &mut sh.runtime,
+                &sh.cx,
+                ImageChoice::PackageOnly,
+                &sh.monitors,
+                &no_retry(),
+            )
+            .is_ok(),
+        "unexpected turn error"
+    );
+    assert!(
+        surface_b.has_pending_redraw(),
+        "sibling surface must receive a redraw when an in-frame checkpoint consumes a shared blob revocation"
+    );
+
+    sh.host.stop_shell_surfaces(&mut sh.runtime, &sh.cx);
+    assert!(sh.session().retire().failure.is_none());
+}

@@ -642,7 +642,7 @@ impl Window {
         mark("f.dispatch_scroll");
         self.dispatch_scroll(timestamp);
         mark("f.observe");
-        let observed = self.deliver_observations();
+        let mut observed = self.deliver_observations();
         mark("f.observe.done");
         self.forget_carried_scrolls();
         // A second settle, for what the scroll and observation deliveries produced: both flush
@@ -668,7 +668,8 @@ impl Window {
             self.request_frame();
         }
         mark("f.popup_auto_height");
-        let suppress_first_paint = self.settle_popup_auto_height();
+        let (suppress_first_paint, popup_observed) = self.settle_popup_auto_height();
+        observed |= popup_observed;
         // Only when something under the pointer could have changed: every fragment that moved,
         // appeared or went wrote the hit index, and any inertness change forces a stationary-
         // pointer re-hit even when geometry did not change.
@@ -817,11 +818,30 @@ impl Window {
         // this window still owes a frame for something written from over there.
         self.serviced_document();
         let owed = self.gate.end_frame();
+        let document_revision = self.dom.revision();
+        let layout_document_coherent = self.probed_layout_revision == Some(document_revision)
+            && self.consumed_style_revision == self.style_revision
+            && !self.owes_further_work();
+        // A probed window certifies frame evidence only once layout has validated the current
+        // document and style revisions with no serviced work owed. Post-layout observation
+        // delivery clears `another_frame` when no relayout is owed (e.g. a canvas update, fast-path
+        // transform override, or redundant style write), leaving `probed_layout_revision` behind
+        // `document_revision`. Request one follow-up validation frame on Presented/Undamaged
+        // outcomes whenever layout ran on a root so probed callers converge without spinning empty
+        // or occluded windows.
+        let needs_validation_frame = self.probe.is_some()
+            && self.probed_layout_revision.is_some()
+            && !layout_document_coherent
+            && matches!(
+                outcome,
+                FrameOutcome::Presented(_) | FrameOutcome::Skipped(SkipReason::Undamaged)
+            );
         let needs_another_frame = owed
             || changed_during
             || flush.needs_another_frame
             || drained
             || observed
+            || needs_validation_frame
             || self.blur.updated_since_snapshot()
             || self.engine.animations().has_pending_cancellations();
 
@@ -893,7 +913,6 @@ impl Window {
         };
         self.last_report = Some(report);
         if let Some(probe) = self.probe.clone() {
-            let document_revision = self.dom.revision();
             let total_us = report.elapsed.as_micros() as u64;
             let mut phases = self.probed_phases;
             phases.layout_us = layout_us;
@@ -921,9 +940,7 @@ impl Window {
                 style_passes: self.probed_style_passes,
                 relayouts: self.probed_relayouts,
                 layout_revision: self.probed_layout_revision,
-                layout_document_coherent: self.probed_layout_revision == Some(document_revision)
-                    && self.consumed_style_revision == self.style_revision
-                    && !self.owes_further_work(),
+                layout_document_coherent,
                 phases,
             });
             probe.frame_ended(self);
@@ -2155,7 +2172,7 @@ impl Window {
     /// Returns `true` when the initial paint of a translucent repositionable pop-up should commit
     /// an empty transparent frame so the compositor applies the measured height before the first
     /// visible pixels are shown.
-    fn settle_popup_auto_height(&mut self) -> bool {
+    fn settle_popup_auto_height(&mut self) -> (bool, bool) {
         let Some((placement, width, min_height, max_height, last_requested)) =
             self.popup_auto_height.as_ref().map(|state| {
                 (
@@ -2167,14 +2184,14 @@ impl Window {
                 )
             })
         else {
-            return false;
+            return (false, false);
         };
         let measured = {
             let layout = self.layout.borrow();
             measure_auto_height(&layout, &self.engine, self.scale)
         };
         let Some(measured) = measured else {
-            return false;
+            return (false, false);
         };
         let insets = placement
             .validated_geometry_insets()
@@ -2190,10 +2207,10 @@ impl Window {
             if let Some(state) = self.popup_auto_height.as_mut() {
                 state.last_requested = Some(target_css);
             }
-            return false;
+            return (false, false);
         }
         if last_requested.is_some_and(|prev| (prev - target_css).abs() < 1.0) {
-            return false;
+            return (false, false);
         }
         if let Some(state) = self.popup_auto_height.as_mut() {
             state.last_requested = Some(target_css);
@@ -2203,10 +2220,11 @@ impl Window {
             .reconfigure_popup(&placement, Size::new(width, zgui_geom::CssPx(target_css)))
             .is_err()
         {
-            return false;
+            return (false, false);
         }
         let configured = self.surface.size();
         if configured != previous {
+            let mut observed = false;
             // Synchronous backends (headless preview) resize immediately; re-lay out inside this
             // frame so Frame 1 paints and reports observations at the exact settled height.
             if self.resize(configured, self.scale) {
@@ -2216,7 +2234,7 @@ impl Window {
                 self.restyle();
                 self.build_boxes();
                 self.lay_out();
-                let _ = self.deliver_observations();
+                observed = self.deliver_observations();
                 if self.images.has_arrivals()
                     && self.images.settle(&self.document, &mut self.content)
                 {
@@ -2226,9 +2244,12 @@ impl Window {
                     self.request_frame();
                 }
             }
-            return false;
+            return (false, observed);
         }
-        self.first_frame && self.translucent && self.surface.supports_popup_reposition()
+        (
+            self.first_frame && self.translucent && self.surface.supports_popup_reposition(),
+            false,
+        )
     }
 
     fn paint_and_draw(&mut self, suppress_first_paint: bool) -> (FrameOutcome, bool) {

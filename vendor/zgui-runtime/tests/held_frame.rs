@@ -362,14 +362,34 @@ fn a_redundant_geometry_callback_write_requires_a_new_validation_frame() {
 
     // Re-stating the declaration created no layout obligation, so the delivery's tail did not
     // lay out again. Do not certify the newer batch revision merely because geometry looks equal.
-    harness.platform().offscreens()[0].request_redraw();
-    harness.settle(8);
+    assert!(
+        harness.platform().offscreens()[0].has_pending_redraw(),
+        "a probed window that finishes an incoherent frame must request its own validation frame"
+    );
+    let validation_frames = harness.settle(8);
+    assert_eq!(validation_frames, 1, "validation must converge in one follow-up frame");
     let validated = *gate.frames.borrow().last().expect("validation frame");
-    assert!(validated.ordinal > delivered.ordinal);
+    assert_eq!(validated.ordinal, delivered.ordinal + 1);
     assert_eq!(validated.document_revision, delivered.document_revision);
     assert_eq!(validated.layout_revision, Some(validated.document_revision));
     assert!(validated.layout_document_coherent);
     assert_eq!(deliveries.get(), 2, "unchanged geometry is not delivered again");
+}
+
+#[test]
+fn an_empty_layout_root_does_not_spin_validation_frames() {
+    let (mut harness, gate) = window(false);
+    harness.settle(8);
+    let root = harness.app().windows()[0].dom().root_node();
+    harness.app().windows()[0]
+        .dom_handle()
+        .set_style_property(root, "display", Some("none"));
+    harness.platform().offscreens()[0].request_redraw();
+    let frames = harness.settle(8);
+    assert_eq!(frames, 1, "missing layout root must not spin validation redraws");
+    let frame = *gate.frames.borrow().last().expect("display-none frame");
+    assert_eq!(frame.layout_revision, None);
+    assert!(!frame.layout_document_coherent);
 }
 
 #[test]

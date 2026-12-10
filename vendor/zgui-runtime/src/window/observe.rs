@@ -299,8 +299,8 @@ impl Window {
             .union(Dirty::REFRAGMENT)
             .union(Dirty::RESHAPE)
             .union(Dirty::REBREAK);
-        // A scroll a view asked for after the last layout pass is carried out by the next one.
-        if self.owes_scrolls() {
+        // A scroll or stylesheet change queued after the last pass is carried out by the next one.
+        if self.owes_scrolls() || self.consumed_style_revision != self.style_revision {
             return true;
         }
         let document = self.document.borrow();

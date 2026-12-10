@@ -1214,3 +1214,120 @@ test("observeGeometry delivers first-paint measurements, resize/scale updates, a
     assert.notEqual(getNode(c.remounted, id).token, tok);
   }
 });
+
+const OBSERVE_CANVAS_TRANSITION_SOURCE = `
+import { Show, createCanvasScene, createEffect, createSignal, mountStylesheet, observeGeometry, onCleanup, renderApp, setTransformOverride } from "@hewel/zgui";
+import type { NativeNode } from "@hewel/zgui";
+export const hostApiVersion = 1;
+const css = \`
+.shell { display: flex; flex-direction: column; width: 100%; height: 100%; background: #0f172a; }
+.bar { display: flex; height: 40px; padding: 6px; background: #1e293b; }
+.toggle { width: 140px; height: 28px; border: 1px solid #334155; background: #0f172a; color: #e2e8f0; transition: border-color 140ms ease; }
+.toggle.active { border-color: #38bdf8; }
+.body { display: flex; flex: 1; min-height: 0; }
+.sidebar { width: 180px; flex-shrink: 0; background: #172554; }
+.stage { position: relative; flex: 1; min-width: 0; overflow: hidden; background: #020617; }
+.overlay { position: absolute; inset: 0; pointer-events: none; }
+.pin { position: absolute; left: 0; top: 0; width: 24px; height: 24px; background: #22c55e; }
+\`;
+export function mount(root: NativeNode): () => void {
+  return renderApp(() => {
+    mountStylesheet("observe-canvas-transition", css);
+    const [sidebarOpen, setSidebarOpen] = createSignal(true);
+    const [viewport, setViewport] = createSignal<NativeNode | null>(null);
+    const [pin, setPin] = createSignal<NativeNode | null>(null);
+    const [width, setWidth] = createSignal(0);
+    const overlay = createCanvasScene();
+    onCleanup(() => overlay.dispose());
+
+    // Post-layout geometry delivery triggers paint-only canvas and fast-path transform mutations
+    // without dirtying layout while the toggle button has an active CSS border-color transition.
+    observeGeometry(viewport, "borderBox", box => {
+      setWidth(box.width);
+      overlay.update([
+        { kind: "rect", x: 8, y: 8, width: Math.max(16, box.width - 16), height: 24, fill: "#38bdf8" },
+      ]);
+      const pinNode = pin();
+      if (pinNode) {
+        setTransformOverride(pinNode, { x: Math.max(0, box.width - 40), y: 48, scale: 1 });
+      }
+    });
+    createEffect(
+      () => [pin(), width()] as const,
+      ([pinNode, w]) => {
+        if (pinNode) {
+          setTransformOverride(pinNode, { x: Math.max(0, w - 40), y: 48, scale: 1 });
+        }
+      },
+    );
+
+    return (
+      <column class="shell">
+        <row class="bar">
+          <control
+            testId="toggle-sidebar"
+            class={sidebarOpen() ? "toggle active" : "toggle"}
+            onClick={() => setSidebarOpen(open => !open)}
+          >
+            Toggle sidebar
+          </control>
+        </row>
+        <row class="body">
+          <Show when={sidebarOpen()}>
+            <box class="sidebar" testId="sidebar" />
+          </Show>
+          <box class="stage" ref={setViewport} testId="stage">
+            <vector class="overlay" testId="overlay" canvas={overlay} />
+            <box class="pin" ref={setPin} testId="pin" />
+          </box>
+        </row>
+      </column>
+    );
+  }, root);
+}
+`;
+
+test("post-layout observeGeometry non-layout writes validate coherently across back-to-back clicks with CSS transitions", async () => {
+  const bundle = await buildInline("observe-canvas-transition", OBSERVE_CANVAS_TRANSITION_SOURCE);
+  const s = makeSteps();
+  const { out } = await runScenario({
+    projectDir: temp.dir,
+    bundle,
+    name: "observe-canvas-transition",
+    assertEmptyResources: false,
+    requiredCapabilities: BASE_CAPS,
+    steps: [
+      s.capture("initial", { requiredFrameTimeUs: 0 }),
+      s.click("toggle-sidebar"),
+      s.click("toggle-sidebar"),
+      s.click("toggle-sidebar"),
+      s.capture("collapsed"),
+    ],
+  });
+
+  const steps = (await readFile(path.join(out, "steps.jsonl"), "utf8"))
+    .trim()
+    .split("\n")
+    .map(line => JSON.parse(line));
+  for (const step of steps) {
+    assert.equal(step.status, "passed", `step ${step.id} failed`);
+    assert.equal(step.readiness.frameCurrent, true, `step ${step.id} left frameCurrent=false`);
+  }
+
+  const [initial, collapsed] = await Promise.all([
+    readTree(out, "initial"),
+    readTree(out, "collapsed"),
+  ]);
+  const initialStage = getNode(initial, "stage").boundsLogical;
+  const collapsedStage = getNode(collapsed, "stage").boundsLogical;
+  assert.ok(initialStage && collapsedStage);
+  assert.ok(
+    collapsedStage.width - initialStage.width > 170,
+    `expected stage to widen after collapsing sidebar: ${initialStage.width} -> ${collapsedStage.width}`,
+  );
+  const collapsedPin = getNode(collapsed, "pin").boundsLogical;
+  assert.ok(
+    collapsedPin && Math.abs(collapsedPin.x - (collapsedStage.width - 40)) < 1,
+    `expected imperative pin transform to track widened stage: ${JSON.stringify(collapsedPin)}`,
+  );
+});
