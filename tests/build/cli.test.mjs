@@ -900,6 +900,25 @@ test("zgui-js inspect and dev forward arguments and validate --headless/--scale"
     run([cli, "dev", "--max-js-heap-bytes", "0"], { cwd: workspaceRoot }),
     /--max-js-heap-bytes requires a positive integer/,
   );
+  for (const badTurn of ["0", "49", "60001"]) {
+    await assert.rejects(
+      run([cli, "dev", "--max-js-turn-ms", badTurn], { cwd: workspaceRoot }),
+      /--max-js-turn-ms requires an integer between 50 and 60000/,
+    );
+  }
+  const turnOut = (
+    await run([...devBase, "--headless", "--max-js-turn-ms", "3000", "--exit-after-ms", "1"], {
+      cwd: dir,
+    })
+  ).stdout;
+  assert.deepEqual(JSON.parse(turnOut).args.slice(2), [
+    "--watch",
+    "--headless",
+    "--exit-after-ms",
+    "1",
+    "--max-js-turn-ms",
+    "3000",
+  ]);
 
   const headlessPkgDir = path.join(dir, "headless-packaged");
   await run(

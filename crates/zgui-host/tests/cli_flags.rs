@@ -98,7 +98,7 @@ fn help_version_and_cli_flag_validation() {
         let output = host().arg(flag).output().unwrap();
         assert!(output.status.success());
         let stdout = String::from_utf8_lossy(&output.stdout);
-        for needle in ["Usage: zgui-host", "--width", "--height", "--title", "--max-js-heap-bytes", "--max-js-stack-bytes", "--extensions-overlay", "--bytecode-cache-dir", "preflight --bundle <DIR>"] {
+        for needle in ["Usage: zgui-host", "--width", "--height", "--title", "--max-js-heap-bytes", "--max-js-stack-bytes", "--max-js-turn-ms", "--extensions-overlay", "--bytecode-cache-dir", "preflight --bundle <DIR>"] {
             assert!(stdout.contains(needle), "missing {needle} in help: {stdout}");
         }
     }
@@ -115,7 +115,7 @@ fn help_version_and_cli_flag_validation() {
 
     for args in [
         &["--width", "0"][..], &["--height", "-10"][..], &["--title", "   "][..],
-        &["--max-js-heap-bytes", "0"][..], &["--max-js-stack-bytes", "0"][..],
+        &["--max-js-heap-bytes", "0"][..], &["--max-js-stack-bytes", "0"][..], &["--max-js-turn-ms", "0"][..],
         &["--extensions-overlay", "/tmp/nonexistent-overlay.json"][..],
     ] {
         assert!(!host().args(args).output().unwrap().status.success(), "expected failure for {args:?}");
@@ -125,6 +125,8 @@ fn help_version_and_cli_flag_validation() {
         (&["--max-js-heap-bytes", "1073741825"][..], "between 16777216 and 1073741824 bytes"),
         (&["--max-js-stack-bytes", "32767"][..], "between 32768 and 16777216 bytes"),
         (&["--max-js-stack-bytes", "16777217"][..], "between 32768 and 16777216 bytes"),
+        (&["--max-js-turn-ms", "49"][..], "between 50 and 60000 ms"),
+        (&["--max-js-turn-ms", "60001"][..], "between 50 and 60000 ms"),
         (&["--bind-socket"][..], "requires name=path"),
         (&["--bind-socket", "niri"][..], "requires name=path"),
         (&["--bind-socket", "2niri=/run/niri.sock"][..], "requires a valid name"),
@@ -145,6 +147,8 @@ fn help_version_and_cli_flag_validation() {
         ["--max-js-heap-bytes", "1073741824"],
         ["--max-js-stack-bytes", "32768"],
         ["--max-js-stack-bytes", "16777216"],
+        ["--max-js-turn-ms", "50"],
+        ["--max-js-turn-ms", "60000"],
     ] {
         let output = host().args(args).arg("--help").output().unwrap();
         assert!(output.status.success(), "rejected {args:?}: {output:?}");
@@ -155,6 +159,7 @@ fn help_version_and_cli_flag_validation() {
         (&["--bundle", "unused", "--bundle", "unused"][..], "duplicate"),
         (&["--bundle", "unused", "--max-js-heap-bytes", "83886080"][..], "unknown"),
         (&["--bundle", "unused", "--max-js-stack-bytes", "2097152"][..], "unknown"),
+        (&["--bundle", "unused", "--max-js-turn-ms", "2000"][..], "unknown"),
     ] {
         fails(host().arg("preflight").args(args).output().unwrap(), expected);
     }

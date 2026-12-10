@@ -46,6 +46,7 @@ Relative file and directory flags are resolved from the current working director
   dev --title TEXT       Override initial window title
   dev --max-js-heap-bytes N   Override the V8 heap memory limit in bytes
   dev --max-js-stack-bytes N  Override the V8 stack size limit in bytes
+  dev --max-js-turn-ms N      Override the V8 turn watchdog timeout in milliseconds (50..60000)
   dev --layer-config F   Use an upstream layer-shell configuration
   dev --pure-shell       Start without a primary window (requires shellSurfaces or sessionLock)
   dev --headless         Run offscreen without a Wayland display
@@ -105,6 +106,7 @@ type Command =
       title?: string;
       maxJsHeapBytes?: string;
       maxJsStackBytes?: string;
+      maxJsTurnMs?: string;
       layerConfig?: string;
       devInspect?: string;
       scale?: string;
@@ -283,6 +285,7 @@ function parse(args: string[]): Command {
           "--title",
           "--max-js-heap-bytes",
           "--max-js-stack-bytes",
+          "--max-js-turn-ms",
           "--layer-config",
           "--dev-inspect",
           "--pure-shell",
@@ -358,6 +361,13 @@ function parse(args: string[]): Command {
   if (maxJsStackBytes !== undefined && !/^[1-9][0-9]*$/.test(maxJsStackBytes)) {
     throw new Error("--max-js-stack-bytes requires a positive integer");
   }
+  const maxJsTurnMs = value("--max-js-turn-ms");
+  if (maxJsTurnMs !== undefined) {
+    const ms = Number(maxJsTurnMs);
+    if (!/^[1-9][0-9]*$/.test(maxJsTurnMs) || ms < 50 || ms > 60000) {
+      throw new Error("--max-js-turn-ms requires an integer between 50 and 60000");
+    }
+  }
   const heapBudget = (flag: string): number | undefined => {
     const raw = value(flag);
     if (raw === undefined) return undefined;
@@ -422,6 +432,7 @@ function parse(args: string[]): Command {
         title: value("--title"),
         maxJsHeapBytes,
         maxJsStackBytes,
+        maxJsTurnMs,
         layerConfig: pathValue("--layer-config"),
         devInspect: pathValue("--dev-inspect"),
         scale,
@@ -636,6 +647,7 @@ export async function runCli(rawArgs: readonly string[]): Promise<number> {
       hostArgs.push("--max-js-heap-bytes", selected.maxJsHeapBytes);
     if (selected.maxJsStackBytes !== undefined)
       hostArgs.push("--max-js-stack-bytes", selected.maxJsStackBytes);
+    if (selected.maxJsTurnMs !== undefined) hostArgs.push("--max-js-turn-ms", selected.maxJsTurnMs);
     if (selected.layerConfig !== undefined) hostArgs.push("--layer-config", selected.layerConfig);
     if (selected.devInspect !== undefined) hostArgs.push("--dev-inspect", selected.devInspect);
     if (selected.scale !== undefined) hostArgs.push("--scale", selected.scale);

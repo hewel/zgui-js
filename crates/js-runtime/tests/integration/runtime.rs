@@ -643,6 +643,7 @@ fn owner_deadline_interrupts_running_script_checkpoint_cleanup_and_module() {
 fn entry_and_cleanup_timeouts_recover_without_termination_stacks() {
     let mut rt = JsRuntime::new(RuntimeLimits {
         entry_timeout: SHORT,
+        mount_timeout: SHORT,
         cleanup_timeout: SHORT,
         ..RuntimeLimits::default()
     })
@@ -672,6 +673,41 @@ fn entry_and_cleanup_timeouts_recover_without_termination_stacks() {
         ("module evaluation", DiagnosticKind::Interrupted)
     );
     assert_eq!(rt.evaluate_script("'recovered'").unwrap(), "recovered");
+}
+
+#[test]
+fn mount_timeout_is_independent_from_entry_timeout() {
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        entry_timeout: Duration::from_millis(15),
+        mount_timeout: Duration::from_millis(250),
+        bootstrap_timeout: Duration::from_millis(500),
+        ..RuntimeLimits::default()
+    })
+    .unwrap();
+    let spin_module = r#"
+        const start = Date.now();
+        while (Date.now() - start < 40) {}
+        export function mount() {
+            const s = Date.now();
+            while (Date.now() - s < 40) {}
+            return "mounted";
+        }
+    "#;
+    rt.load_module("slow_mount.mjs", spin_module).unwrap();
+    let mounted = rt
+        .with_mount_module(|s, root| {
+            let key = v8::String::new(s, "mount").unwrap();
+            let func = Local::<Function>::try_from(root.get(s, key.into()).unwrap()).unwrap();
+            let undef = v8::undefined(s).into();
+            let val = func.call(s, undef, &[]).unwrap();
+            Ok(val.to_rust_string_lossy(s))
+        })
+        .unwrap();
+    assert_eq!(mounted, "mounted");
+    let err = rt
+        .evaluate_script("const s = Date.now(); while (Date.now() - s < 80) {} 'done'")
+        .unwrap_err();
+    assert_eq!(err.kind, DiagnosticKind::Interrupted);
 }
 
 #[test]

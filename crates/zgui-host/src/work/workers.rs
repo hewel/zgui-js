@@ -9,9 +9,10 @@ use crate::{
     package::{Package, ResourceProfile},
 };
 use host_services::compute_worker::{
-    DeterministicWorkerEnv, LiveWorkerHandle, LockstepWorker, MAX_WORKERS_PER_SESSION,
-    MIN_WORKER_HEAP_BYTES, WorkerConfig, WorkerError, WorkerEvent, WorkerInbox, WorkerPayload,
-    WorkerSessionMemoryBudget, serialize_plain_js_payload, validate_json_payload,
+    DeterministicWorkerEnv, LiveWorkerHandle, LockstepWorker, MAX_WORKER_TURN_TIMEOUT_MS,
+    MAX_WORKERS_PER_SESSION, MIN_WORKER_HEAP_BYTES, MIN_WORKER_TURN_TIMEOUT_MS, WorkerConfig,
+    WorkerError, WorkerEvent, WorkerInbox, WorkerPayload, WorkerSessionMemoryBudget,
+    serialize_plain_js_payload, validate_json_payload,
 };
 use js_runtime::{
     JsResult, PendingException, VerifiedModulePayload, new_closure, v8,
@@ -25,6 +26,7 @@ use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 enum WorkersBackend {
@@ -395,6 +397,7 @@ impl Work {
 
         let profile = self.workers.profile;
         let mut heap_limit_bytes = profile.default_worker_heap_bytes();
+        let mut turn_timeout = profile.default_worker_turn_timeout();
         let mut initial_on_message = Vec::new();
         let mut initial_on_error = Vec::new();
 
@@ -420,6 +423,27 @@ impl Work {
                         )
                     })?;
                 heap_limit_bytes = bytes as usize;
+            }
+            let val = get_prop(s, obj, "turnTimeoutMs")?;
+            if !val.is_undefined() {
+                let ms = v8::Local::<v8::Number>::try_from(val)
+                    .ok()
+                    .map(|n| n.value())
+                    .filter(|n| {
+                        n.fract() == 0.0
+                            && (MIN_WORKER_TURN_TIMEOUT_MS as f64
+                                ..=MAX_WORKER_TURN_TIMEOUT_MS as f64)
+                                .contains(n)
+                    })
+                    .ok_or_else(|| {
+                        throw_range_error(
+                            s,
+                            &format!(
+                                "worker turnTimeoutMs must be an integer between {MIN_WORKER_TURN_TIMEOUT_MS} and {MAX_WORKER_TURN_TIMEOUT_MS}"
+                            ),
+                        )
+                    })?;
+                turn_timeout = Duration::from_millis(ms as u64);
             }
             for (prop, listeners) in [
                 ("onMessage", &mut initial_on_message),
@@ -454,6 +478,7 @@ impl Work {
             }
         };
         config.heap_limit_bytes = heap_limit_bytes;
+        config.turn_timeout = turn_timeout;
         config.max_binary_message_bytes = profile.max_worker_binary_message_bytes();
         config.mailbox_limit_bytes = profile.worker_mailbox_bytes();
 

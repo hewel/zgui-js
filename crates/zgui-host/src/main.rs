@@ -1042,6 +1042,7 @@ Options:
   --reduced-motion             Force reduced motion on for this session
   --max-js-heap-bytes <N>      Override V8 memory limit in bytes (default from resourceProfile)
   --max-js-stack-bytes <N>     Override V8 stack size limit in bytes (default from resourceProfile)
+  --max-js-turn-ms <MS>        Override V8 turn watchdog timeout in milliseconds (50..60000)
   --bind-socket <NAME=PATH>    Bind a declared named Unix socket capability
   --bind-image-prefix <NAME>=<DIR>  Bind a declared image directory prefix (repeatable)
   --control-socket <PATH>      Override control channel Unix socket path
@@ -1207,6 +1208,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut reduced_motion = false;
     let mut max_js_heap_bytes: Option<usize> = None;
     let mut max_js_stack_bytes: Option<usize> = None;
+    let mut max_js_turn_ms: Option<u64> = None;
     let mut width_override: Option<f32> = None;
     let mut height_override: Option<f32> = None;
     let mut title_override: Option<String> = None;
@@ -1377,6 +1379,18 @@ fn main() -> Result<(), Box<dyn Error>> {
                     return Err(format!("--max-js-stack-bytes must be between {min} and {max} bytes").into());
                 }
                 max_js_stack_bytes = Some(bytes);
+            }
+            "--max-js-turn-ms" => {
+                let ms: u64 = args
+                    .next()
+                    .transpose()?
+                    .ok_or("--max-js-turn-ms requires a millisecond count")?
+                    .parse()?;
+                let (min, max) = (js_runtime::MIN_TURN_TIMEOUT_MS, js_runtime::MAX_TURN_TIMEOUT_MS);
+                if !(min..=max).contains(&ms) {
+                    return Err(format!("--max-js-turn-ms must be between {min} and {max} ms").into());
+                }
+                max_js_turn_ms = Some(ms);
             }
             "--bind-socket" => {
                 let binding = args
@@ -1607,6 +1621,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     if let Some(bytes) = max_js_stack_bytes {
         application.host.set_stack_limit_bytes(bytes);
+    }
+    if let Some(ms) = max_js_turn_ms {
+        application
+            .host
+            .set_turn_timeout(Duration::from_millis(ms));
     }
     if watch {
         application.host.set_dev_state(true);

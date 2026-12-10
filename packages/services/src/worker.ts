@@ -25,6 +25,11 @@ export interface WorkerOptions {
    * Standard: 16–64 MiB (default 32 MiB). Extended: 16–128 MiB (default 64 MiB).
    */
   readonly maxHeapBytes?: number | undefined;
+  /**
+   * Per-turn JS execution timeout in milliseconds (100–300000).
+   * Standard default: 10000 ms (10 s). Extended default: 30000 ms (30 s).
+   */
+  readonly turnTimeoutMs?: number | undefined;
   /** Optional message listener registered before the worker starts executing. */
   readonly onMessage?: ((payload: unknown) => void) | undefined;
   /** Optional error listener registered before the worker starts executing. */

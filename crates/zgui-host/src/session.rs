@@ -248,13 +248,21 @@ pub(crate) struct CheckpointTelemetry {
     pub tail_overflows: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimeoutPolicy {
+    Live,
+    Fixed,
+}
+
 /// Execution and provider policy is fixed before the application module is evaluated.
 #[derive(Clone)]
 pub(crate) struct SessionPolicy {
     limits: RuntimeLimits,
+    timeout_policy: TimeoutPolicy,
     checkpoint_admission: CheckpointAdmission,
     memory_limit_override: Option<usize>,
     stack_limit_override: Option<usize>,
+    turn_timeout_override: Option<Duration>,
     deadline: Option<Rc<Cell<Instant>>>,
     environment: Option<Rc<Environment>>,
     strict_rejections: bool,
@@ -283,9 +291,11 @@ impl SessionPolicy {
     pub(crate) fn live(executor: host_services::Executor) -> Self {
         Self {
             limits: RuntimeLimits::default(),
+            timeout_policy: TimeoutPolicy::Live,
             checkpoint_admission: CheckpointAdmission::live_default(),
             memory_limit_override: None,
             stack_limit_override: None,
+            turn_timeout_override: None,
             deadline: None,
             environment: None,
             strict_rejections: false,
@@ -333,9 +343,11 @@ impl SessionPolicy {
         };
         Self {
             limits,
+            timeout_policy: TimeoutPolicy::Fixed,
             checkpoint_admission,
             memory_limit_override: None,
             stack_limit_override: None,
+            turn_timeout_override: None,
             deadline,
             environment: Some(environment),
             strict_rejections: true,
@@ -369,6 +381,7 @@ impl SessionPolicy {
         );
         Self {
             package_preflight: true,
+            timeout_policy: TimeoutPolicy::Live,
             ..Self::fixture(RuntimeLimits::default(), None, environment, fixtures)
         }
     }
@@ -407,6 +420,13 @@ impl SessionPolicy {
     pub(crate) fn with_stack_limit_bytes(mut self, stack_limit_bytes: usize) -> Self {
         self.stack_limit_override = Some(stack_limit_bytes);
         self.limits.stack_limit_bytes = stack_limit_bytes;
+        self
+    }
+
+    pub(crate) fn with_turn_timeout(mut self, turn_timeout: Duration) -> Self {
+        self.turn_timeout_override = Some(turn_timeout);
+        self.limits.entry_timeout = turn_timeout;
+        self.limits.job_timeout = turn_timeout;
         self
     }
 
@@ -777,6 +797,7 @@ pub(crate) struct Session {
     telemetry: Cell<Option<RuntimeTelemetry>>,
     dev_heap_watermark: Cell<DevHeapWatermark>,
     last_dev_heap_gc: Cell<Option<(DevHeapWatermark, Instant)>>,
+    last_dev_slow_turn: Cell<Option<Instant>>,
     dev_warning: RefCell<Option<DevWarning>>,
     pub(crate) shutdown_started: Cell<bool>,
     mount_started: Cell<bool>,
@@ -902,12 +923,41 @@ impl Session {
             let profile = package.manifest.resource_profile;
             effective_limits.memory_limit_bytes = profile.memory_limit_bytes();
             effective_limits.stack_limit_bytes = profile.stack_limit_bytes();
+            if policy.timeout_policy == TimeoutPolicy::Live {
+                effective_limits.entry_timeout = profile.turn_timeout();
+                effective_limits.job_timeout = profile.turn_timeout();
+                effective_limits.mount_timeout = profile.mount_timeout();
+                effective_limits.bootstrap_timeout = profile.mount_timeout();
+                effective_limits.cleanup_timeout = js_runtime::DEFAULT_CLEANUP_TIMEOUT;
+            }
+        }
+        if policy.timeout_policy == TimeoutPolicy::Live {
+            let shell_strict = matches!(startup, Startup::Shell { .. })
+                || active_overlay.is_some()
+                || policy.session_lock.is_some()
+                || module.declares_session_lock();
+            if shell_strict {
+                effective_limits.entry_timeout = effective_limits
+                    .entry_timeout
+                    .min(js_runtime::SHELL_TURN_TIMEOUT);
+                effective_limits.job_timeout = effective_limits
+                    .job_timeout
+                    .min(js_runtime::SHELL_TURN_TIMEOUT);
+            }
         }
         if let Some(memory_limit_bytes) = policy.memory_limit_override {
             effective_limits.memory_limit_bytes = memory_limit_bytes;
         }
         if let Some(stack_limit_bytes) = policy.stack_limit_override {
             effective_limits.stack_limit_bytes = stack_limit_bytes;
+        }
+        if let Some(turn_timeout) = policy.turn_timeout_override {
+            effective_limits.entry_timeout = turn_timeout;
+            effective_limits.job_timeout = turn_timeout;
+            effective_limits.mount_timeout = effective_limits.mount_timeout.max(turn_timeout);
+            effective_limits.bootstrap_timeout = effective_limits
+                .bootstrap_timeout
+                .max(effective_limits.mount_timeout);
         }
         let mut font_families = std::collections::BTreeSet::new();
         for sheet in &combined_styles {
@@ -1145,6 +1195,7 @@ impl Session {
                 telemetry: Cell::new(None),
                 dev_heap_watermark: Cell::default(),
                 last_dev_heap_gc: Cell::new(None),
+                last_dev_slow_turn: Cell::new(None),
                 dev_warning: RefCell::new(None),
                 shutdown_started: Cell::new(false),
                 mount_started: Cell::new(false),
@@ -1395,6 +1446,10 @@ impl Session {
         for owned in self.primary.iter().chain(self.layers.borrow().values()) {
             request(owned.region.document);
         }
+    }
+
+    fn mounted_surface_count(&self) -> usize {
+        usize::from(self.primary.is_some()) + self.layers.borrow().len()
     }
 
     /// Deliver monitor changes in one structural turn, even with no current document.
@@ -2031,8 +2086,9 @@ impl Session {
         }
         let mut engine = self.engine.borrow_mut();
         let engine = engine.as_mut().ok_or("session disposed")?;
+        let mount_started = Instant::now();
         let mounted = self.bridges.run(engine.turn(), |js| {
-            js.with_module(|s, module| {
+            js.with_mount_module(|s, module| {
                 let mount = module_function(s, module, "mount")?;
                 let receiver = v8::undefined(s).into();
                 let result = if let Some(primary) = self.primary() {
@@ -2048,6 +2104,7 @@ impl Session {
                 Ok(v8::Global::new(s, disposer))
             })
         });
+        let mount_elapsed = mount_started.elapsed();
         match mounted {
             Ok(disposer) => *self.disposer.borrow_mut() = Some(disposer),
             Err(error) => {
@@ -2076,6 +2133,7 @@ impl Session {
             }));
         }
         self.record_dev_warnings(engine);
+        self.record_dev_slow_turn("mount", mount_elapsed);
         self.work.mounted();
         self.check_contract()?;
         Ok(())
@@ -2109,9 +2167,11 @@ impl Session {
         let Some(engine) = engine.as_mut() else {
             return DispatchOutcome::Retired;
         };
-        if let Err(error) =
-            step.run_turn(engine.turn(), |js, cb| js.with_context(|s| cb.call(s)))
-        {
+        let turn_started = Instant::now();
+        let turn_result =
+            step.run_turn(engine.turn(), |js, cb| js.with_context(|s| cb.call(s)));
+        let turn_elapsed = turn_started.elapsed();
+        if let Err(error) = turn_result {
             let failure = self
                 .contract_failure()
                 .map(SessionError::from)
@@ -2119,6 +2179,9 @@ impl Session {
             self.fault.borrow_mut().get_or_insert(failure);
         }
         self.record_dev_warnings(engine);
+        if self.fault.borrow().is_none() {
+            self.record_dev_slow_turn("event", turn_elapsed);
+        }
         // Cancellation is already applied and revoked before owner work is scheduled.
         // Only wake the owner when the synchronous turn left a fault, pending JS/host
         // work, or a dev warning to surface; DOM mutations made during this frame's
@@ -2518,6 +2581,7 @@ impl Session {
         self.checkpoint_telemetry.set(telemetry);
         if worked {
             self.record_dev_warnings(engine);
+            self.record_dev_slow_turn("checkpoint", started.elapsed());
         }
         let frame_streams_changed = frame_streams_changed || self.frame_streams().take_changed();
         let current_revocations = self.image_blobs().revocations();
@@ -3625,6 +3689,41 @@ impl Session {
                     detail,
                 });
             }
+        }
+    }
+
+    fn record_dev_slow_turn(&self, phase: &'static str, elapsed: Duration) {
+        const SLOW_TURN_THRESHOLD: Duration = Duration::from_millis(100);
+        const SLOW_TURN_COOLDOWN: Duration = Duration::from_secs(2);
+        const HINT: &str = "move heavy compute to spawnWorker or virtualize large lists";
+
+        if !self.policy.dev_state_enabled() || elapsed < SLOW_TURN_THRESHOLD {
+            return;
+        }
+        let now = Instant::now();
+        if self
+            .last_dev_slow_turn
+            .get()
+            .is_some_and(|last| now.saturating_duration_since(last) < SLOW_TURN_COOLDOWN)
+        {
+            return;
+        }
+        self.last_dev_slow_turn.set(Some(now));
+        let duration_ms = elapsed.as_millis();
+        let threshold_ms = SLOW_TURN_THRESHOLD.as_millis();
+        eprintln!(
+            "dev-slow-turn: generation={} phase={phase} duration_ms={duration_ms} threshold_ms={threshold_ms} hint=\"{HINT}\"",
+            self.generation
+        );
+        let mut pending = self.dev_warning.borrow_mut();
+        if pending.is_none() {
+            *pending = Some(DevWarning {
+                severity: BannerSeverity::Warning,
+                title: "Slow JS turn",
+                detail: format!(
+                    "{phase} turn took {duration_ms} ms (>{threshold_ms} ms threshold); {HINT}."
+                ),
+            });
         }
     }
 }

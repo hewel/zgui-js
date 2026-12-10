@@ -51,12 +51,30 @@ pub const EXTENDED_STACK_LIMIT_BYTES: usize = 2 * 1024 * 1024;
 pub const MIN_STACK_LIMIT_BYTES: usize = 32 * 1024;
 /// Largest configurable JavaScript stack window (16 MiB).
 pub const MAX_STACK_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+/// Standard desktop UI hard turn watchdog timeout (2 s).
+pub const STANDARD_TURN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Extended desktop UI hard turn watchdog timeout (5 s).
+pub const EXTENDED_TURN_TIMEOUT: Duration = Duration::from_secs(5);
+/// Strict turn watchdog cap for pure Wayland shells, session locks, and extension overlays (1 s).
+pub const SHELL_TURN_TIMEOUT: Duration = Duration::from_secs(1);
+/// Standard cold mount and module evaluation timeout (2 s).
+pub const STANDARD_MOUNT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Extended cold mount and module evaluation timeout (5 s).
+pub const EXTENDED_MOUNT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Unified teardown and disposer cleanup deadline (500 ms).
+pub const DEFAULT_CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
+/// Smallest CLI-configurable live UI turn watchdog timeout (50 ms).
+pub const MIN_TURN_TIMEOUT_MS: u64 = 50;
+/// Largest CLI-configurable live UI turn watchdog timeout (60 s).
+pub const MAX_TURN_TIMEOUT_MS: u64 = 60_000;
 
 /// Resource policy for one JavaScript runtime. Durations bound JS, not native callbacks.
 #[derive(Clone, Debug)]
 pub struct RuntimeLimits {
     /// Synchronous script and callback budget.
     pub entry_timeout: Duration,
+    /// Independent budget for initial module evaluation and `mount()` tree construction.
+    pub mount_timeout: Duration,
     /// Whole bootstrap budget, including module linking and top-level await.
     pub bootstrap_timeout: Duration,
     /// Independent deadline for explicit application cleanup.
@@ -76,16 +94,15 @@ pub struct RuntimeLimits {
 }
 
 impl RuntimeLimits {
-    /// Standard application profile: 128 MiB reservation, 1 MiB stack.
+    /// Standard desktop profile: 128 MiB reservation, 1 MiB stack, 2 s turn/mount, 500 ms cleanup.
     #[must_use]
     pub fn standard() -> Self {
-        let default_turn_timeout =
-            Duration::from_millis(if cfg!(debug_assertions) { 250 } else { 100 });
         Self {
-            entry_timeout: default_turn_timeout,
-            bootstrap_timeout: Duration::from_secs(2),
-            cleanup_timeout: Duration::from_millis(if cfg!(debug_assertions) { 200 } else { 20 }),
-            job_timeout: default_turn_timeout,
+            entry_timeout: STANDARD_TURN_TIMEOUT,
+            mount_timeout: STANDARD_MOUNT_TIMEOUT,
+            bootstrap_timeout: STANDARD_MOUNT_TIMEOUT,
+            cleanup_timeout: DEFAULT_CLEANUP_TIMEOUT,
+            job_timeout: STANDARD_TURN_TIMEOUT,
             memory_limit_bytes: STANDARD_MEMORY_LIMIT_BYTES,
             stack_limit_bytes: STANDARD_STACK_LIMIT_BYTES,
             diagnostic_timeout: Duration::from_millis(5),
@@ -94,10 +111,14 @@ impl RuntimeLimits {
         }
     }
 
-    /// Extended application profile: 256 MiB reservation, 2 MiB stack.
+    /// Extended desktop profile: 256 MiB reservation, 2 MiB stack, 5 s turn/mount, 500 ms cleanup.
     #[must_use]
     pub fn extended() -> Self {
         Self {
+            entry_timeout: EXTENDED_TURN_TIMEOUT,
+            mount_timeout: EXTENDED_MOUNT_TIMEOUT,
+            bootstrap_timeout: EXTENDED_MOUNT_TIMEOUT,
+            job_timeout: EXTENDED_TURN_TIMEOUT,
             memory_limit_bytes: EXTENDED_MEMORY_LIMIT_BYTES,
             stack_limit_bytes: EXTENDED_STACK_LIMIT_BYTES,
             ..Self::standard()

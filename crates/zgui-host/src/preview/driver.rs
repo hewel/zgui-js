@@ -367,9 +367,10 @@ impl Driver {
         let entry_timeout = Duration::from_millis(profile.profile.limits.max_js_entry_wall_ms);
         let limits = js_runtime::RuntimeLimits {
             entry_timeout,
+            mount_timeout: entry_timeout,
             bootstrap_timeout: step_budget,
             cleanup_timeout: defaults.cleanup_timeout.max(entry_timeout.min(Duration::from_millis(250))),
-            job_timeout:Duration::from_millis(profile.profile.limits.max_pump_wall_ms),
+            job_timeout: Duration::from_millis(profile.profile.limits.max_pump_wall_ms),
             ..defaults
         };
         // Native surface shutdown and telemetry share the enclosing window, not the JS entry's budget.

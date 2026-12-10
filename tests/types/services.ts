@@ -208,6 +208,7 @@ authDir.writeText("note.md", 123);
 
 const worker: WorkerHandle = S.spawnWorker("compute", {
   maxHeapBytes: 4 * 1024 * 1024,
+  turnTimeoutMs: 5_000,
   onMessage: (payload: unknown) => void payload,
   onError: err => void [err.code, err.message],
 });
@@ -218,3 +219,5 @@ export const workerClosed: boolean = worker.terminated;
 worker.terminate();
 // @ts-expect-error spawnWorker name must be a string.
 S.spawnWorker(123);
+// @ts-expect-error turnTimeoutMs must be a number.
+S.spawnWorker("compute", { turnTimeoutMs: "5000" });

@@ -817,6 +817,9 @@ impl SessionHost {
             .clone()
             .with_stack_limit_bytes(stack_limit_bytes);
     }
+    pub(crate) fn set_turn_timeout(&mut self, turn_timeout: std::time::Duration) {
+        self.policy = self.policy.clone().with_turn_timeout(turn_timeout);
+    }
     pub(crate) fn set_dev_state(&mut self, enabled: bool) {
         self.policy = self.policy.clone().with_dev_state(enabled);
     }

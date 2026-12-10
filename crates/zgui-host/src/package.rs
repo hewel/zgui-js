@@ -74,10 +74,34 @@ impl ResourceProfile {
     }
 
     #[must_use]
+    pub const fn turn_timeout(self) -> std::time::Duration {
+        match self {
+            Self::Standard => js_runtime::STANDARD_TURN_TIMEOUT,
+            Self::Extended => js_runtime::EXTENDED_TURN_TIMEOUT,
+        }
+    }
+
+    #[must_use]
+    pub const fn mount_timeout(self) -> std::time::Duration {
+        match self {
+            Self::Standard => js_runtime::STANDARD_MOUNT_TIMEOUT,
+            Self::Extended => js_runtime::EXTENDED_MOUNT_TIMEOUT,
+        }
+    }
+
+    #[must_use]
     pub const fn default_worker_heap_bytes(self) -> usize {
         match self {
             Self::Standard => host_services::compute_worker::DEFAULT_WORKER_HEAP_BYTES,
             Self::Extended => host_services::compute_worker::EXTENDED_DEFAULT_WORKER_HEAP_BYTES,
+        }
+    }
+
+    #[must_use]
+    pub const fn default_worker_turn_timeout(self) -> std::time::Duration {
+        match self {
+            Self::Standard => host_services::compute_worker::STANDARD_WORKER_TURN_TIMEOUT,
+            Self::Extended => host_services::compute_worker::EXTENDED_WORKER_TURN_TIMEOUT,
         }
     }
 

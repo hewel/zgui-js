@@ -1180,6 +1180,175 @@ fn resource_profile_tiers_govern_session_heap_stack_worker_caps_reload_and_overr
 }
 
 #[test]
+fn tiered_live_turn_timeouts_shell_cap_worker_timeout_and_dev_slow_turn_warning() {
+    use crate::package::ResourceProfile;
+
+    let native = Native::new();
+    let noop = "export const hostApiVersion = 1; export function mount() { return () => {}; }";
+    let limits_of = |s: &Session| {
+        let engine = s.engine.borrow();
+        engine.as_ref().expect("live engine").limits().clone()
+    };
+
+    // Desktop Standard vs Extended profiles.
+    let std_fx = Fixture::new(noop, "");
+    let s_std = native.prepare(std_fx.package(), 1).unwrap();
+    let l_std = limits_of(&s_std);
+    assert_eq!(
+        (l_std.entry_timeout, l_std.job_timeout, l_std.mount_timeout, l_std.cleanup_timeout),
+        (
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_millis(500),
+        )
+    );
+    let _ = s_std.retire();
+
+    let ext_fx = Fixture::new(noop, "").with_resource_profile(ResourceProfile::Extended);
+    let s_ext = native.prepare(ext_fx.package(), 2).unwrap();
+    let l_ext = limits_of(&s_ext);
+    assert_eq!(
+        (l_ext.entry_timeout, l_ext.job_timeout, l_ext.mount_timeout, l_ext.cleanup_timeout),
+        (
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+        )
+    );
+    let _ = s_ext.retire();
+
+    // Pure-shell and sessionLock cap runtime turns at 1s while keeping mount independent (2s/5s).
+    let shell_caps: crate::package::Capabilities =
+        serde_json::from_value(serde_json::json!({ "shellSurfaces": true })).unwrap();
+    let shell_fx = Fixture::new(noop, "")
+        .with_capabilities(shell_caps)
+        .with_resource_profile(ResourceProfile::Extended);
+    let s_shell = Session::prepare_shell(
+        native.region.fonts.clone(),
+        AppTimers::default(),
+        SessionModule::package(shell_fx.package()),
+        3,
+        native.waker.clone(),
+        SessionPolicy::live(native.executor.clone()),
+    )
+    .unwrap();
+    let l_shell = limits_of(&s_shell);
+    assert_eq!(
+        (l_shell.entry_timeout, l_shell.job_timeout, l_shell.mount_timeout, l_shell.cleanup_timeout),
+        (
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+        )
+    );
+    let _ = s_shell.retire();
+
+    let lock_caps: crate::package::Capabilities =
+        serde_json::from_value(serde_json::json!({ "sessionLock": true })).unwrap();
+    let lock_fx = Fixture::new(noop, "").with_capabilities(lock_caps);
+    let s_lock = native.prepare(lock_fx.package(), 4).unwrap();
+    let l_lock = limits_of(&s_lock);
+    assert_eq!(
+        (l_lock.entry_timeout, l_lock.job_timeout, l_lock.mount_timeout),
+        (Duration::from_secs(1), Duration::from_secs(1), Duration::from_secs(2))
+    );
+    let _ = s_lock.retire();
+
+    // Explicit --max-js-turn-ms overrides runtime turn timeouts (and expands mount if larger).
+    let s_tight = Session::prepare(
+        native.region.clone(),
+        SessionModule::package(ext_fx.package()),
+        5,
+        native.waker.clone(),
+        SurfaceId::new(7),
+        SessionPolicy::live(native.executor.clone()).with_turn_timeout(Duration::from_millis(120)),
+    )
+    .unwrap();
+    let l_tight = limits_of(&s_tight);
+    assert_eq!(
+        (l_tight.entry_timeout, l_tight.job_timeout, l_tight.mount_timeout),
+        (Duration::from_millis(120), Duration::from_millis(120), Duration::from_secs(5))
+    );
+    let _ = s_tight.retire();
+
+    let s_wide = Session::prepare(
+        native.region.clone(),
+        SessionModule::package(std_fx.package()),
+        6,
+        native.waker.clone(),
+        SurfaceId::new(7),
+        SessionPolicy::live(native.executor.clone()).with_turn_timeout(Duration::from_secs(8)),
+    )
+    .unwrap();
+    let l_wide = limits_of(&s_wide);
+    assert_eq!(
+        (l_wide.entry_timeout, l_wide.job_timeout, l_wide.mount_timeout, l_wide.bootstrap_timeout),
+        (
+            Duration::from_secs(8),
+            Duration::from_secs(8),
+            Duration::from_secs(8),
+            Duration::from_secs(8),
+        )
+    );
+    let _ = s_wide.retire();
+
+    // spawnWorker turnTimeoutMs bounds check + live enforcement.
+    let worker_src = r#"globalThis.onmessage = () => { while (true) {} };"#;
+    let worker_js = r#"export const hostApiVersion = 1; export let out = ""; export function mount() {
+        const bad = [99, 300001, 150.5, "200"].every(turnTimeoutMs => {
+            try { __zguiServices.spawnWorker("bg", { turnTimeoutMs }); } catch (e) { return e instanceof RangeError; }
+            return false;
+        });
+        const w = __zguiServices.spawnWorker("bg", {
+            turnTimeoutMs: 100,
+            onError: e => { out = `${bad}|${e.code}`; w.terminate(); },
+        });
+        w.postMessage("spin");
+        return () => w.terminate();
+    }"#;
+    let worker_fx = Fixture::new(worker_js, "").with_worker(worker_src);
+    let s_worker = native.prepare(worker_fx.package(), 7).unwrap();
+    s_worker.mount().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let _ = s_worker.checkpoint().unwrap();
+        if !string_export(&s_worker, "out").is_empty() {
+            break;
+        }
+        let _ = native.wakes.recv_timeout(Duration::from_millis(10));
+    }
+    assert_eq!(string_export(&s_worker, "out"), "true|E_WORKER_TIMEOUT");
+    let _ = s_worker.retire();
+
+    // Dev mode logs non-fatal slow-turn warning above 100ms without terminating the session.
+    let slow_mount_js = r#"export const hostApiVersion = 1; export function mount() {
+        const start = Date.now();
+        while (Date.now() - start < 115) {}
+        return () => {};
+    }"#;
+    let slow_fx = Fixture::new(slow_mount_js, "");
+    let s_slow = Session::prepare(
+        native.region.clone(),
+        SessionModule::package(slow_fx.package()),
+        8,
+        native.waker.clone(),
+        SurfaceId::new(7),
+        SessionPolicy::live(native.executor.clone()).with_dev_state(true),
+    )
+    .unwrap();
+    s_slow.mount().unwrap();
+    let (_, warning) = s_slow
+        .take_dev_warning()
+        .expect("slow mount should emit non-fatal dev-slow-turn warning");
+    assert_eq!(warning.title, "Slow JS turn");
+    assert!(warning.detail.contains("mount turn took"), "{}", warning.detail);
+    let _ = s_slow.retire();
+}
+
+#[test]
 fn strict_session_retirement_silences_pending_requests_before_disposer_cleanup() {
     let caps: crate::package::Capabilities = serde_json::from_value(serde_json::json!({
         "sqlite": { "databases": ["app"] }, "unixSockets": ["/run/peer"], "commands": ["slow-cmd"], "controlChannel": true,

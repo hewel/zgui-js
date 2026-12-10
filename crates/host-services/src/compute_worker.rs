@@ -63,12 +63,25 @@ pub const DEFAULT_STANDARD_MAILBOX_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum queued payload bytes per mailbox direction under Extended.
 pub const DEFAULT_EXTENDED_MAILBOX_BYTES: usize = 64 * 1024 * 1024;
 
+/// Default worker turn timeout under the Standard profile (10 s).
+pub const STANDARD_WORKER_TURN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default worker turn timeout under the Extended profile (30 s).
+pub const EXTENDED_WORKER_TURN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Smallest configurable worker turn timeout in milliseconds (100 ms).
+pub const MIN_WORKER_TURN_TIMEOUT_MS: u64 = 100;
+/// Largest configurable worker turn timeout in milliseconds (300 s).
+pub const MAX_WORKER_TURN_TIMEOUT_MS: u64 = 300_000;
+/// Worker module initialization timeout (2 s).
+pub const WORKER_INIT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Worker teardown cleanup deadline (500 ms).
+pub const WORKER_CLEANUP_TIMEOUT: Duration = Duration::from_millis(500);
+
 pub fn default_turn_timeout() -> Duration {
-    Duration::from_millis(if cfg!(debug_assertions) { 250 } else { 100 })
+    STANDARD_WORKER_TURN_TIMEOUT
 }
 
 pub fn default_init_timeout() -> Duration {
-    Duration::from_millis(if cfg!(debug_assertions) { 1000 } else { 500 })
+    WORKER_INIT_TIMEOUT
 }
 
 /// Owned error reported by an isolated compute worker.
@@ -912,8 +925,9 @@ impl WorkerEngine {
         let heap = config.effective_heap_bytes();
         let limits = RuntimeLimits {
             entry_timeout: config.turn_timeout,
+            mount_timeout: config.init_timeout,
             bootstrap_timeout: config.init_timeout,
-            cleanup_timeout: Duration::from_millis(20),
+            cleanup_timeout: WORKER_CLEANUP_TIMEOUT,
             job_timeout: config.turn_timeout,
             memory_limit_bytes: heap,
             stack_limit_bytes: WORKER_STACK_BYTES,

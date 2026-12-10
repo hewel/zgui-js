@@ -89,6 +89,12 @@ impl JsTurn<'_> {
     ) -> Result<T, Diagnostic> {
         self.0.with_module(f)
     }
+    pub fn with_mount_module<T>(
+        &mut self,
+        f: impl for<'s, 'i> FnOnce(&mut PinScope<'s, 'i>, Local<'s, Object>) -> JsResult<T>,
+    ) -> Result<T, Diagnostic> {
+        self.0.with_mount_module(f)
+    }
     pub fn run_microtasks(&mut self, budget: Duration) -> Result<bool, Diagnostic> {
         self.0.run_microtasks(budget)
     }
@@ -263,6 +269,7 @@ impl JsRuntime {
         let now = Instant::now();
         if [
             limits.entry_timeout,
+            limits.mount_timeout,
             limits.bootstrap_timeout,
             limits.cleanup_timeout,
             limits.job_timeout,
@@ -513,30 +520,41 @@ impl JsRuntime {
         )
     }
 
-    /// Operate on the namespace of the last successfully loaded application module.
+    /// Operate on the namespace of the last successfully loaded application module under `entry_timeout`.
     pub fn with_module<T>(
         &mut self,
         f: impl for<'s, 'i> FnOnce(&mut PinScope<'s, 'i>, Local<'s, Object>) -> JsResult<T>,
     ) -> Result<T, Diagnostic> {
-        self.enter(
-            "module export",
-            self.limits().entry_timeout,
-            Entry::Dirty,
-            |s, _, _| {
-                let registry = s
-                    .get_slot::<ModuleRegistry>()
-                    .expect("module registry installed");
-                let Some(root) = registry.root.as_ref() else {
-                    return Ok(Err(Diagnostic::new(
-                        DiagnosticKind::Engine,
-                        "module",
-                        "no application module loaded",
-                    )));
-                };
-                let root = Local::new(s, root);
-                f(s, root).map(Ok)
-            },
-        )?
+        self.with_module_budget(self.limits().entry_timeout, f)
+    }
+
+    /// Operate on the loaded application module under `mount_timeout` for initial mounting.
+    pub fn with_mount_module<T>(
+        &mut self,
+        f: impl for<'s, 'i> FnOnce(&mut PinScope<'s, 'i>, Local<'s, Object>) -> JsResult<T>,
+    ) -> Result<T, Diagnostic> {
+        self.with_module_budget(self.limits().mount_timeout, f)
+    }
+
+    fn with_module_budget<T>(
+        &mut self,
+        budget: Duration,
+        f: impl for<'s, 'i> FnOnce(&mut PinScope<'s, 'i>, Local<'s, Object>) -> JsResult<T>,
+    ) -> Result<T, Diagnostic> {
+        self.enter("module export", budget, Entry::Dirty, |s, _, _| {
+            let registry = s
+                .get_slot::<ModuleRegistry>()
+                .expect("module registry installed");
+            let Some(root) = registry.root.as_ref() else {
+                return Ok(Err(Diagnostic::new(
+                    DiagnosticKind::Engine,
+                    "module",
+                    "no application module loaded",
+                )));
+            };
+            let root = Local::new(s, root);
+            f(s, root).map(Ok)
+        })?
     }
 
     /// Evaluate a script whose completion value must be a JS string.
@@ -622,13 +640,14 @@ impl JsRuntime {
         smoke: bool,
     ) -> Result<Option<String>, Diagnostic> {
         let entry_timeout = self.limits().entry_timeout;
+        let mount_timeout = self.limits().mount_timeout;
         let diagnostic_timeout = self.limits().diagnostic_timeout;
         let max = self.limits().max_diagnostic_bytes;
         let running_smoke = Cell::new(false);
         self.enter("module evaluation", self.limits().bootstrap_timeout, Entry::Module, |s, arm, dirty| {
             let module = modules::prepare(s, name, input)?;
             let evaluation = {
-                let _budget = arm.limit_execution(entry_timeout);
+                let _budget = arm.limit_execution(mount_timeout);
                 modules::evaluate(s, module)?
             };
             if evaluation.state() == PromiseState::Pending {
