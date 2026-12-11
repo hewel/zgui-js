@@ -107,6 +107,7 @@ fn run_fixture(scenario: Scenario) {
         .env(CLIENT, scenario.name())
         .env("WAYLAND_DISPLAY", path)
         .env_remove("WAYLAND_SOCKET")
+        .env("DBUS_SESSION_BUS_ADDRESS", "")
         .spawn()
         .expect("launch the Wayland backend");
     let start = Instant::now();

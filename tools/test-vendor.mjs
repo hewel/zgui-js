@@ -247,6 +247,24 @@ const SUITES = [
       "filters",
     ],
   },
+  {
+    crate: "cephal",
+    args: [
+      "--lib",
+      "--test",
+      "incremental",
+      "--test",
+      "fast_paths",
+      "--test",
+      "measure_count",
+      "--test",
+      "observe",
+    ],
+  },
+  {
+    crate: "parley",
+    args: ["--lib", "--test", "breaks", "--test", "newline_mark", "--test", "parley_twin"],
+  },
 ];
 
 const argv = process.argv.slice(2);
@@ -332,9 +350,16 @@ const steps = fetchOnly
       return planned;
     })();
 
+// Hermetic Wayland protocol suites run against private sockets and must not attach to a live
+// host desktop portal over DBUS_SESSION_BUS_ADDRESS (which emits async appearance wakes).
+const testEnv = { ...process.env, DBUS_SESSION_BUS_ADDRESS: "" };
+
 for (const step of steps) {
   console.log(`\n==> cargo ${step.args.join(" ")}`);
-  const status = await runBounded("cargo", step.args, { phase: step.phase });
+  const status = await runBounded("cargo", step.args, {
+    phase: step.phase,
+    ...(step.phase === "test" ? { env: testEnv } : {}),
+  });
   if (status !== 0) {
     process.exitCode = status;
     break;

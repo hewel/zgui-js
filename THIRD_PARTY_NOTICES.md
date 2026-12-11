@@ -35,3 +35,8 @@ deterministic headless preview rendering are redistributed under the **SIL Open 
 - `NotoSansCJKsc-Regular.otf` — Copyright 2014–2021 Adobe (`preview/fonts/NotoSansCJK-LICENSE.txt`)
 
 See `preview/fonts/PROVENANCE.md` for exact upstream revisions and SHA-256 digests.
+
+## 4. Vendored Layout and Text Shaping Forks (`Apache-2.0 OR MIT`)
+
+- **`vendor/cephal` (`cephal 0.2.0`):** Dual-licensed under **MIT OR Apache-2.0** (`vendor/cephal/{LICENSE,LICENSE-APACHE,LICENSE-MIT}`). Includes incremental overflow contribution pruning (`LayoutOutput::same_contribution`).
+- **`vendor/parley` (`parley 0.11.1`):** Copyright the Parley Authors (https://github.com/linebender/parley), dual-licensed under **Apache-2.0 OR MIT** (`vendor/parley/{LICENSE,LICENSE-APACHE,LICENSE-MIT}`), incorporating `bough` table-shaping and line-breaking fast-path grafts under **Apache-2.0 OR MIT**.

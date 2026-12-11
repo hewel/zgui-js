@@ -2,16 +2,16 @@
   "application": {
     "artifactDigests": {
       "app.css": "sha256:b05068e6e801f30ac62bb436535f8dec95897b1f9a44016227a384cff0b0f425",
-      "app.mjs": "sha256:68d8766af9157ac910882ffdb1963f949f71af5c5aa98ef4c66d702b7fb69ce5",
-      "app.mjs.map": "sha256:6d6f9af460675a7d38a15f3a15590e88eb4a9db40ec59225a5321c3e765cc377",
-      "build-info.json": "sha256:68961ee9c060e0b9d387e741be4f3bc13f4d91b7fc5031c77ea3f06e0a7afb2b"
+      "app.mjs": "sha256:28fee7d881c06612af7e022dc46d83f1f62acedad6655cb93e6612b0001c2e78",
+      "app.mjs.map": "sha256:70456319d9e3d84c0fbb4d570662da4b7e46682d3b411ccf704f7703b3908616",
+      "build-info.json": "sha256:33afcea902b10090a27abc72e327adf8905ded3d4347cb5760c07dc237d4aeb9"
     },
-    "buildId": "sha256:e3aada437a557ba78bde0d4e84fde7ad202d021557b1f6ff96edac055b082966",
-    "entryDigest": "sha256:68d8766af9157ac910882ffdb1963f949f71af5c5aa98ef4c66d702b7fb69ce5",
+    "buildId": "sha256:02a2804b1d9ab6816a843645e7f16176fcd1ef8cedda10139158707e8d8ce645",
+    "entryDigest": "sha256:28fee7d881c06612af7e022dc46d83f1f62acedad6655cb93e6612b0001c2e78",
     "fonts": [],
     "id": "dev.example.counter",
     "sourceMap": "app.mjs.map",
-    "sourceMapDigest": "sha256:6d6f9af460675a7d38a15f3a15590e88eb4a9db40ec59225a5321c3e765cc377",
+    "sourceMapDigest": "sha256:70456319d9e3d84c0fbb4d570662da4b7e46682d3b411ccf704f7703b3908616",
     "styleSystem": {
       "configDigest": "sha256:864ab49f77e8240f0abc9c85c23764f2eb766d29c61091c83c908d47e69f1ee1",
       "name": "lightningcss",
@@ -63,8 +63,8 @@
     "source": "splitmix64-v1"
   },
   "dependencies": {
-    "bunLockDigest": "sha256:80bdb9a59995f0ea9d5003496b65d07878012eabdca564b2fcb13fdd725a51b3",
-    "cargoLockDigest": "sha256:ac12a4c6ab1bc3ba909fabe516064af70e05397ad82198bf96e7b0a8d6486298",
+    "bunLockDigest": "sha256:cf39971205e25e8807eb3ed6743af78ac56aad6b9bdc2ec5406635f58d1d5080",
+    "cargoLockDigest": "sha256:a84d9950798310a92434f63ab08c546ab1909cc1b247097f5bd7bff22c885433",
     "javascriptIdentityKind": "exact bun lockfile v2 package resolution keys",
     "jsEngine": "V8",
     "jsEngineAbi": "v8-codecache-v1:15.8.62.23-rusty:1b861362:x86_64:linux:le:64:ptrcomp",
@@ -461,9 +461,7 @@
         "version": "1.11.2"
       },
       {
-        "checksum": "7e5a13dfbd5a30b3a70dd76465339854bc8fe5ec22b5bb8548e1ec564b9412bd",
         "name": "cephal",
-        "source": "registry+https://github.com/rust-lang/crates.io-index",
         "version": "0.2.0"
       },
       {
@@ -1163,7 +1161,7 @@
       },
       {
         "name": "host-services",
-        "version": "0.1.8"
+        "version": "0.2.3"
       },
       {
         "checksum": "918d3568bebf352712bc2ef3d46a8bcf1a75b373be6539de198e9105cbbf9ce0",
@@ -1509,7 +1507,7 @@
       },
       {
         "name": "js-runtime",
-        "version": "0.1.8"
+        "version": "0.2.3"
       },
       {
         "checksum": "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a",
@@ -2010,9 +2008,7 @@
         "version": "0.1.1"
       },
       {
-        "checksum": "22d2ff88bd3f7d68d1d9b09c7e6209f9a8e8c05088295140a2bcf2e9b17038c5",
         "name": "parley",
-        "source": "registry+https://github.com/rust-lang/crates.io-index",
         "version": "0.11.1"
       },
       {
@@ -3049,7 +3045,7 @@
       },
       {
         "name": "ui-bridge",
-        "version": "0.1.8"
+        "version": "0.2.3"
       },
       {
         "checksum": "7c8a2469e56e6e5095c82ccd3afb98dad95f7af7929aab6d8ba8d6e0f73657da",
@@ -3881,7 +3877,7 @@
       },
       {
         "name": "zgui-host",
-        "version": "0.1.8"
+        "version": "0.2.3"
       },
       {
         "name": "zgui-image",
@@ -3978,11 +3974,11 @@
       },
       {
         "name": "zgui-static-core",
-        "version": "0.1.8"
+        "version": "0.2.3"
       },
       {
         "name": "zgui-static-render",
-        "version": "0.1.8"
+        "version": "0.2.3"
       },
       {
         "name": "zgui-style",
@@ -4445,10 +4441,10 @@
   "host": {
     "profile": "debug",
     "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
-    "sourceTreeDigest": "sha256:e22954bed7a05c9704804d57b4e11afc7b3be4a6f6280a84d05025fdd657317a",
+    "sourceTreeDigest": "sha256:6ea8a75de0ebc884737ef5c2e2cc7788102e2709e55eeed037a1bebb1ebba5be",
     "sourceTreeScope": "workspace Rust sources, manifests, lockfiles and local native patches; includes test sources",
     "target": "x86_64-unknown-linux-gnu",
-    "version": "0.1.8"
+    "version": "0.2.3"
   },
   "hostRootStyleDigest": "sha256:f9f310698f42981f41770f1f9a3bd8ab899ea21ef94f64e5b8c14b9a3b31322e",
   "inputPolicy": {

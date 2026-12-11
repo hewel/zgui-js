@@ -31,6 +31,8 @@ exclude = [
   "vendor/zgui-scene",
   "vendor/zgui-testkit-scene",
   "vendor/zgui-vocab",
+  "vendor/cephal",
+  "vendor/parley",
 ]
 
 [workspace.package]
@@ -110,6 +112,8 @@ codegen-units = 1
 
 [patch.crates-io]
 fontique = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
+cephal = { path = "vendor/cephal" }
+parley = { path = "vendor/parley" }
 
 [patch."https://github.com/zortax/zgui"]
 zgui-dom = { path = "vendor/zgui-dom" }

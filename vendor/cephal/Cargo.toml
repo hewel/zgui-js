@@ -1,0 +1,36 @@
+[package]
+name = "cephal"
+version = "0.2.0"
+edition = "2024"
+authors = ["Leonard Seibold <git@zrtx.de>"]
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+description = "Retained, incremental CSS layout (block, flexbox, grid) with spineless invalidation"
+repository = "https://github.com/zortax/cephal"
+readme = "README.md"
+keywords = ["layout", "css", "flexbox", "grid", "incremental"]
+categories = ["gui", "graphics"]
+include = ["/src", "/tests", "/README.md", "/LICENSE", "/LICENSE-APACHE", "/LICENSE-MIT"]
+
+[workspace]
+
+[features]
+default = ["block", "flex", "grid"]
+block = []
+flex = []
+grid = []
+serde = ["dep:serde"]
+stats = []
+verify-cache = []
+mutant-overflow-cut = []
+mutant-boundary = []
+
+[dependencies]
+serde = { version = "1", features = ["derive", "rc"], optional = true }
+
+[lib]
+bench = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("taffy-compat"))'] }
+

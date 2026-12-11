@@ -52,12 +52,21 @@ test("tools/test-vendor.mjs stays in parity with Cargo.toml excludes and vendor/
     registeredTests.has("zgui-render-wgpu:dmabuf_import"),
     "register zgui-render-wgpu:dmabuf_import in tools/test-vendor.mjs",
   );
+  assert.ok(
+    registeredTests.has("cephal:incremental"),
+    "register cephal:incremental twin gate in tools/test-vendor.mjs",
+  );
+  assert.ok(
+    registeredTests.has("parley:parley_twin"),
+    "register parley:parley_twin twin gate in tools/test-vendor.mjs",
+  );
 });
 
 test("tools/check-vendor-drift.mjs enforces multi-root patch parity, license pins, and src/ext/ drift ceilings", async () => {
   const result = await checkVendorDrift({ root: workspaceRoot });
   assert.equal(result.ok, true, `vendor drift gate failed:\n${result.errors.join("\n")}`);
   assert.equal(result.stats.vendorCrates, 22);
+  assert.equal(result.stats.cratesIoForks, 2);
   assert.ok(
     result.stats.extFilesCount >= 6,
     "expected src/ext/ modules in zgui-layout and zgui-render-wgpu",

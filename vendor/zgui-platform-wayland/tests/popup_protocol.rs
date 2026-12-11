@@ -51,6 +51,7 @@ fn layer_and_nested_popup_lifecycle_on_the_wire() {
         .env(CLIENT, "1")
         .env("WAYLAND_DISPLAY", &socket.0)
         .env_remove("WAYLAND_SOCKET")
+        .env("DBUS_SESSION_BUS_ADDRESS", "")
         .spawn()
         .expect("launch the actual Wayland backend");
     let start = Instant::now();
@@ -583,6 +584,7 @@ fn spawn_client(test_name: &str, suffix: &str) -> (SocketFile, std::process::Chi
         .env(CLIENT, "1")
         .env("WAYLAND_DISPLAY", &socket.0)
         .env_remove("WAYLAND_SOCKET")
+        .env("DBUS_SESSION_BUS_ADDRESS", "")
         .spawn()
         .expect("launch the actual Wayland backend");
     let start = Instant::now();

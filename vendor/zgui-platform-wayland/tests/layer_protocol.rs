@@ -53,6 +53,7 @@ fn live_layer_changes_input_regions_and_output_hotplug() {
         .env(CLIENT, "1")
         .env("WAYLAND_DISPLAY", path)
         .env_remove("WAYLAND_SOCKET")
+        .env("DBUS_SESSION_BUS_ADDRESS", "")
         .spawn()
         .expect("launch the actual Wayland backend as a client");
     let start = Instant::now();

@@ -31,6 +31,7 @@ pub(crate) fn run_client(marker: &str, args: &[&str], outbound_action: Option<u3
         .env(marker, outbound_action.unwrap_or(0).to_string())
         .env("WAYLAND_DISPLAY", &socket.0)
         .env_remove("WAYLAND_SOCKET")
+        .env("DBUS_SESSION_BUS_ADDRESS", "")
         .spawn()
         .expect("launch Wayland client");
     let start = Instant::now();

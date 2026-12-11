@@ -34,7 +34,7 @@ function resolveTimeoutMs(phase) {
   return { envName: "ZGUI_CARGO_TIMEOUT_MS", timeoutMs: DEFAULT_TEST_TIMEOUT_MS };
 }
 
-export async function runBounded(command, args, { phase = "test" } = {}) {
+export async function runBounded(command, args, { phase = "test", env } = {}) {
   const label = [command, ...args].join(" ");
   const { envName, timeoutMs } = resolveTimeoutMs(phase);
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
@@ -43,7 +43,11 @@ export async function runBounded(command, args, { phase = "test" } = {}) {
   }
 
   const started = performance.now();
-  const child = spawn(command, args, { detached: true, stdio: "inherit" });
+  const child = spawn(command, args, {
+    detached: true,
+    stdio: "inherit",
+    ...(env ? { env } : {}),
+  });
   const pid = child.pid;
   const stopped = Promise.withResolvers();
   let stopping = false;

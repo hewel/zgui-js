@@ -77,6 +77,7 @@ fn spawn_client(test_name: &str, mode: &str) -> (SocketFile, std::process::Child
         .env(CLIENT_ENV, mode)
         .env("WAYLAND_DISPLAY", &socket.0)
         .env_remove("WAYLAND_SOCKET")
+        .env("DBUS_SESSION_BUS_ADDRESS", "")
         .spawn()
         .expect("launch Wayland client");
     let start = Instant::now();

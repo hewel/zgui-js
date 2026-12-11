@@ -1,6 +1,6 @@
 # Vendored `zgui` patches
 
-All twenty-two vendored crates under `vendor/` come from `zortax/zgui` revision `e5ee44fb3c2bdeaf78364330ff24e8ed62677a18`, keeping their original Apache-2.0 `LICENSE` and `NOTICE` files (plus file-scoped MPL-2.0 in `vendor/zgui-style/src/driver/recalc.rs` and GPL-3.0-or-later in `vendor/zgui-platform-wayland/src/driver/niri-blur-shape-v1.xml`). Each crate keeps a standalone manifest excluded from the root Cargo workspace and selected via `[patch."https://github.com/zortax/zgui"]` in `Cargo.toml`.
+All twenty-two vendored `zgui*` crates under `vendor/` come from `zortax/zgui` revision `e5ee44fb3c2bdeaf78364330ff24e8ed62677a18`, keeping their original Apache-2.0 `LICENSE` and `NOTICE` files (plus file-scoped MPL-2.0 in `vendor/zgui-style/src/driver/recalc.rs` and GPL-3.0-or-later in `vendor/zgui-platform-wayland/src/driver/niri-blur-shape-v1.xml`). Two additional standalone crates under `vendor/` (`vendor/cephal` `0.2.0` and `vendor/parley` `0.11.1`, both dual-licensed `Apache-2.0 OR MIT`) carry twin-gated layout and text-shaping fast paths selected via `[patch.crates-io]`. Each crate keeps a standalone manifest excluded from the root Cargo workspace and selected via `[patch."https://github.com/zortax/zgui"]` or `[patch.crates-io]` in `Cargo.toml`.
 
 See [`docs/specs/architecture.md`](../docs/specs/architecture.md) for the crate ownership table. Run all registered vendored suites with `bun run test:vendor` or scope to one crate with `bun run test:vendor <crate>`, and enforce multi-root `[patch]` parity and `src/ext/` upstream drift ceilings with `bun tools/check-vendor-drift.mjs`. Remove a local patch only when an upgraded upstream revision implements its contract and passes its regression gate.
 
@@ -166,4 +166,16 @@ Regression gates:
 
 ```sh
 bun run test:vendor zgui-layout zgui-scene zgui-render zgui-render-wgpu zgui-paint zgui-runtime
+```
+
+## Twin-gated layout and text shaping forks (`cephal` and `parley`)
+
+- **`vendor/cephal` (`0.2.0`, `[patch.crates-io]`).** Adds `LayoutOutput::same_contribution(prev, next)` in `src/schedule/mod.rs` so incremental layout stops walking ancestors when a recomputed node's border-box size, baselines, collapsed margins, and parent-boundary-crossing ink overflow remain unchanged, while still propagating whenever ink overflow crosses or stops crossing the node's own `[0..width, 0..height]` box. Guarded by `tests/incremental.rs` (`incremental_matches_cold_layout`, `overflow_edits_match_cold_layout`, `same_contribution_prunes_contained_overflow_and_propagates_boundary_crossing`, and the `--features mutant-overflow-cut` negative control).
+- **`vendor/parley` (`0.11.1`, `[patch.crates-io]`).** Grafts `bough` text-shaping and line-breaking fast paths (`Grafts 1/2/3/3b/5/6`: ASCII/Latin-1 16-state UAX #14/#29 break table, `SimpleScript` pairwise GSUB/GPOS table shaper, single-style resolve bypass, `retext` fast path, direct `SlotRun` greedy breaker, `MetricsCache`, and the `\n` + combining-mark line-break fix, falling back transparently to `harfrust` and `icu_segmenter` for complex scripts, bidi, variations, ligatures >= 3 glyphs, or fonts without simple tables). Replaces filesystem/environment disk caching with a bounded 64-entry process-wide in-memory `Arc<Shaper>` cache so sealed `zgui-host preview` runs touch zero external paths or environment variables, and accepts an optional single leading `U+200E` (`LEFT-TO-RIGHT MARK`) across fast analysis, break tables, and `SlotRun` emission so `zgui-text-parley`'s default `Controls::Mark` paragraphs take the fast path with zero edits to `vendor/zgui-text-parley`. Guarded against unmodified `parley_upstream = "=0.11.1"` and `icu_segmenter` in `tests/parley_twin.rs`, `tests/breaks.rs`, and `tests/newline_mark.rs`.
+
+Regression gates:
+
+```sh
+bun run test:vendor cephal parley
+bun tools/check-vendor-drift.mjs
 ```

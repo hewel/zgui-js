@@ -1,7 +1,7 @@
 {
   "bun": "1.4.4",
   "cargoLock": {
-    "digest": "sha256:ac12a4c6ab1bc3ba909fabe516064af70e05397ad82198bf96e7b0a8d6486298",
+    "digest": "sha256:a84d9950798310a92434f63ab08c546ab1909cc1b247097f5bd7bff22c885433",
     "path": "Cargo.lock"
   },
   "conditions": [
@@ -27,22 +27,10 @@
         "modules": [
           "app/src/main.tsx",
           "packages/@hewel/zgui/dist/button.js",
-          "packages/@hewel/zgui/dist/components/shared.js",
           "packages/@hewel/zgui/dist/host.js",
-          "packages/@hewel/zgui/dist/image.js",
-          "packages/@hewel/zgui/dist/index.js",
-          "packages/@hewel/zgui/dist/nodes.js",
-          "packages/@hewel/zgui/dist/portal.js",
           "packages/@hewel/zgui/dist/render-app.js",
           "packages/@hewel/zgui/dist/renderer/index.js",
-          "packages/@hewel/zgui/dist/shell.js",
-          "packages/@hewel/zgui/dist/spring.js",
-          "packages/@hewel/zgui/dist/text-control.js",
-          "packages/@hewel/zgui/dist/theme-sync.js",
-          "packages/@hewel/zgui/dist/timers.js",
           "packages/@hewel/zgui/dist/tree-order.js",
-          "packages/@hewel/zgui/dist/virtual-list.js",
-          "packages/@hewel/zgui/dist/window.js",
           "packages/@solidjs/signals/dist/prod/core/async.js",
           "packages/@solidjs/signals/dist/prod/core/constants.js",
           "packages/@solidjs/signals/dist/prod/core/context.js",
@@ -138,7 +126,7 @@
   },
   "hostApiVersion": 1,
   "lockfile": {
-    "digest": "sha256:80bdb9a59995f0ea9d5003496b65d07878012eabdca564b2fcb13fdd725a51b3",
+    "digest": "sha256:cf39971205e25e8807eb3ed6743af78ac56aad6b9bdc2ec5406635f58d1d5080",
     "path": "bun.lock"
   },
   "packageManager": "bun@1.4.4",

@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
   "run": "run",
-  "artifactsDigest": "sha256:498da17213e818559b5ff480d8f867f751f960909ae1168ac6bab46f32315ec5",
+  "artifactsDigest": "sha256:be564f9208bd6546d8a244f088ce6e7121752528d8014a88c94c005326bd4196",
   "policyDigest": "sha256:618dc201dcc2cc976d3b0ff41d440eca02b71b68c79b01d10814734b044bbeb9",
   "review": {
     "by": "coding-assistant",
-    "at": "2026-12-06T03:22:00Z",
-    "summary": "Reseal counter baseline after upgrading upstream zgui to e5ee44fb (PRs #101, #102, #65; Cargo.lock digest update). Verified initial.png (51a9fcdd04...) and after-increment.png (420d80053e...) remain byte-for-byte identical.",
-    "buildId": "sha256:e3aada437a557ba78bde0d4e84fde7ad202d021557b1f6ff96edac055b082966",
+    "at": "2026-12-11T06:01:00Z",
+    "summary": "Reseal counter baseline after SDK tree-shaking (P0), static template slot batching (P1.2), and twin-gated cephal 0.2.0 / parley 0.11.1 Cargo.lock unlock (P2). Verified initial.png (51a9fcdd04...) and after-increment.png (420d80053e...) remain byte-for-byte identical.",
+    "buildId": "sha256:02a2804b1d9ab6816a843645e7f16176fcd1ef8cedda10139158707e8d8ce645",
     "captures": [
       {
         "captureId": "initial",

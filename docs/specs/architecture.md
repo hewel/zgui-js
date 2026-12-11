@@ -14,7 +14,7 @@ packages/ui (TSX, Solid 2.0, styles.d.ts, primitives, components)
   crates/js-runtime (V8 158 runtime, verified module and .v8bc code-cache loader, watchdog and turn guards)
   crates/ui-bridge (JS to DOM operations, properties.rs, canvas.rs, events.rs)
   crates/host-services (network, SQLite, files, sockets, commands, clipboard, workers)
-  vendor/zgui-* (DOM arena, Stylo cascade, Taffy layout, Parley text, Vello and wgpu paint)
+  vendor/zgui-*, vendor/cephal, vendor/parley (DOM arena, Stylo cascade, Cephal layout, Parley text, Vello and wgpu paint)
 ```
 
 Live desktop windows, multi-surface Wayland shells, and headless offscreen previews run the exact same package loader, V8 engine, `ui-bridge`, layout, and GPU renderer. Preview replaces only the platform backend (`zgui-platform-headless`) and external I/O providers (`Fixture runtime`).
@@ -32,27 +32,27 @@ Each boundary below reflects an explicit engineering tradeoff.
 
 ## Workspace packages, apps, and crates
 
-| Path                        | Owns                                                                                                                                                                                                      |
-| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `packages/ui`               | `@hewel/zgui` renderer, intrinsic elements, shell APIs, `@hewel/zgui/router`, `@hewel/zgui/primitives`, `@hewel/zgui/components`, `@hewel/zgui/icons`, `@hewel/zgui/shell-host`, and `@hewel/zgui/oxlint` |
-| `packages/services`         | `@hewel/zgui-services` typed host-service client APIs                                                                                                                                                     |
-| `packages/build`            | `@hewel/zgui-build` programmatic compiler, validator, `tsrs` runner, host resolver, and app packager                                                                                                      |
-| `packages/cli`              | `@hewel/zgui-cli` npm CLI (`zgui-js`) and bundled Inspector UI                                                                                                                                            |
-| `packages/create-zgui-js`   | `create-zgui-js` project scaffolder (`bun create zgui-js`)                                                                                                                                                |
-| `packages/host-linux-x64`   | Prebuilt Linux `x86_64` glibc `zgui-host` and `zgui-static-render` binaries                                                                                                                               |
-| `packages/host-linux-arm64` | Reserved private Linux `aarch64` host package                                                                                                                                                             |
-| `apps/devtools/inspector`   | Self-hosted `zgui-js` visual Inspector window (`zgui-js inspect --ui`)                                                                                                                                    |
-| `apps/examples/*`           | Runnable example applications, including `counter`, `css-modules`, `md-editor`, `md-preview`, `gallery`, `motion-lab`, `sysmon`, and `workspace`                                                          |
-| `crates/zgui-host`          | Package and code-cache loader, Wayland and headless host, atomic and CSS-only reload, dev banner, visual inspector, memory ledger, and preview runner                                                     |
-| `crates/js-runtime`         | Embedded V8 158 engine (pointer compression), verified module and `ZGV8` code-cache loader, watchdog and turn guards, and Web globals                                                                     |
-| `crates/ui-bridge`          | V8 to native DOM bridge (`properties.rs`, compiled templates, lazy turns, `canvas.rs`, `events.rs`, `dismiss.rs`, `editing.rs`, topology epochs, and work counts)                                         |
-| `crates/host-services`      | Async network, SQLite, workspace files, system files, grants, clipboard, Unix sockets, commands, control channel, and compute workers                                                                     |
-| `crates/zgui-static-core`   | Shared static resource validation, confined image reads, SVG decode, and pixel capture helpers                                                                                                            |
-| `crates/zgui-static-render` | Headless layout, text selection, and GPU rasterization library and v1 socket daemon                                                                                                                       |
+| Path                        | Owns                                                                                                                                                                                                                  |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/ui`               | `@hewel/zgui` renderer, intrinsic elements, shell APIs, `@hewel/zgui/router`, `@hewel/zgui/primitives`, `@hewel/zgui/components`, `@hewel/zgui/icons`, `@hewel/zgui/shell-host`, and `@hewel/zgui/oxlint`             |
+| `packages/services`         | `@hewel/zgui-services` typed host-service client APIs                                                                                                                                                                 |
+| `packages/build`            | `@hewel/zgui-build` programmatic compiler, validator, `tsrs` runner, host resolver, and app packager                                                                                                                  |
+| `packages/cli`              | `@hewel/zgui-cli` npm CLI (`zgui-js`) and bundled Inspector UI                                                                                                                                                        |
+| `packages/create-zgui-js`   | `create-zgui-js` project scaffolder (`bun create zgui-js`)                                                                                                                                                            |
+| `packages/host-linux-x64`   | Prebuilt Linux `x86_64` glibc `zgui-host` and `zgui-static-render` binaries                                                                                                                                           |
+| `packages/host-linux-arm64` | Reserved private Linux `aarch64` host package                                                                                                                                                                         |
+| `apps/devtools/inspector`   | Self-hosted `zgui-js` visual Inspector window (`zgui-js inspect --ui`)                                                                                                                                                |
+| `apps/examples/*`           | Runnable example applications, including `counter`, `css-modules`, `md-editor`, `md-preview`, `gallery`, `motion-lab`, `sysmon`, and `workspace`                                                                      |
+| `crates/zgui-host`          | Package and code-cache loader, Wayland and headless host, atomic and CSS-only reload, dev banner, visual inspector, memory ledger, and preview runner                                                                 |
+| `crates/js-runtime`         | Embedded V8 158 engine (pointer compression), verified module and `ZGV8` code-cache loader, watchdog and turn guards, and Web globals                                                                                 |
+| `crates/ui-bridge`          | V8 to native DOM bridge (`properties.rs`, compiled templates and initial slot hydration, generational node arena, lazy turns, `canvas.rs`, `events.rs`, `dismiss.rs`, `editing.rs`, topology epochs, and work counts) |
+| `crates/host-services`      | Async network, SQLite, workspace files, system files, grants, clipboard, Unix sockets, commands, control channel, and compute workers                                                                                 |
+| `crates/zgui-static-core`   | Shared static resource validation, confined image reads, SVG decode, and pixel capture helpers                                                                                                                        |
+| `crates/zgui-static-render` | Headless layout, text selection, and GPU rasterization library and v1 socket daemon                                                                                                                                   |
 
 ## Vendored and upstream `zgui` crates
 
-Twenty-two upstream `zortax/zgui` crates live under `vendor/`, excluded from the root Cargo workspace and wired through `[patch."https://github.com/zortax/zgui"]` in `Cargo.toml`. Run their tests with `bun run test:vendor` or `bun run test:vendor <crate>`. Patch root causes and regression gates live in [`vendor/README.md`](../../vendor/README.md).
+Twenty-two upstream `zortax/zgui` crates and two twin-gated `crates.io` forks (`vendor/cephal` and `vendor/parley`) live under `vendor/`, excluded from the root Cargo workspace and wired through `[patch."https://github.com/zortax/zgui"]` and `[patch.crates-io]` in `Cargo.toml`. Run their tests with `bun run test:vendor` or `bun run test:vendor <crate>`. Patch root causes and regression gates live in [`vendor/README.md`](../../vendor/README.md).
 
 | Crate                           | Owns                                                                                | Key files                                                                          |
 | ------------------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
@@ -78,6 +78,8 @@ Twenty-two upstream `zortax/zgui` crates live under `vendor/`, excluded from the
 | `vendor/zgui-platform-headless` | Deterministic offscreen backend for tests and preview                               | `src/platform.rs`, `src/surface.rs`                                                |
 | `vendor/zgui-platform-wayland`  | Wayland SCTK backend for layers, popups, locks, blur, pinch, clipboard, and DnD     | `src/surface/mod.rs`, `src/driver/gestures.rs`, `src/input/dnd.rs`                 |
 | `vendor/zgui`                   | Top-level re-export facade                                                          | `src/lib.rs`                                                                       |
+| `vendor/cephal`                 | Incremental CSS block, flex, and grid layout solver (`same_contribution` pruning)   | `src/schedule/mod.rs`, `tests/incremental.rs`                                      |
+| `vendor/parley`                 | Rich-text layout and `bough` table-shaping / ASCII break fast paths                 | `src/bough/`, `src/shape/mod.rs`, `tests/parley_twin.rs`                           |
 
 The remaining upstream crates live in the Cargo git checkout rather than `vendor/`: `zgui-wgpu`, `zgui-geom`, `zgui-css`, `zgui-color`, `zgui-bits`, `zgui-edit`, `zgui-anim`, `zgui-elements`, and `zgui-reactive`. Locate their exact checkout paths offline with:
 
@@ -91,15 +93,15 @@ When a feature changes rendering, prefer CPU or atlas-cached work in `vendor/zgu
 
 Keep `Cargo.lock` and `bun.lock` pinned when working in this repository.
 
-| Component             | Pinned identity                                                                             |
-| --------------------- | ------------------------------------------------------------------------------------------- |
-| Rust                  | `1.100.0` (`rust-toolchain.toml`)                                                           |
-| `zortax/zgui`         | `e5ee44fb3c2bdeaf78364330ff24e8ed62677a18` (plus patched `fontique` from the same revision) |
-| `v8`                  | `158.0.0` (`v8_enable_pointer_compression`)                                                 |
-| `tikv-jemallocator`   | `0.6` (`unprefixed_malloc_on_supported_platforms`, Linux glibc host global allocator)       |
-| Bun                   | `>= 1.4.4` (`bunfig.toml` uses `linker = "isolated"`)                                       |
-| Solid 2.0             | `solid-js`, `@solidjs/universal`, `@solidjs/signals`, and `@solidjs/compiler` at `2.0.1`    |
-| CSS Modules           | `lightningcss` `1.33.0` (`lightningcss-v1` profile)                                         |
-| Bundler and typecheck | `rolldown` `1.3.2` and `tsrs` `7.1.0-beta.tsrs2`                                            |
-| Lint and format       | `oxlint` `1.94.0` (`typeAware: true`, `eslint-plugin-solid` `0.20.1`) and `oxfmt` `0.79.0`  |
-| Text and time         | `parley` `0.11.1` (`complex-scripts`), `jiff` `1.0`, and `icu4x` `2.4`                      |
+| Component             | Pinned identity                                                                                                             |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Rust                  | `1.100.0` (`rust-toolchain.toml`)                                                                                           |
+| `zortax/zgui`         | `e5ee44fb3c2bdeaf78364330ff24e8ed62677a18` (plus patched `fontique` from the same revision)                                 |
+| `v8`                  | `158.0.0` (`v8_enable_pointer_compression`)                                                                                 |
+| `tikv-jemallocator`   | `0.6` (`unprefixed_malloc_on_supported_platforms`, Linux glibc host global allocator)                                       |
+| Bun                   | `>= 1.4.4` (`bunfig.toml` uses `linker = "isolated"`)                                                                       |
+| Solid 2.0             | `solid-js`, `@solidjs/universal`, `@solidjs/signals`, and `@solidjs/compiler` at `2.0.1`                                    |
+| CSS Modules           | `lightningcss` `1.33.0` (`lightningcss-v1` profile)                                                                         |
+| Bundler and typecheck | `rolldown` `1.3.2` and `tsrs` `7.1.0-beta.tsrs2`                                                                            |
+| Lint and format       | `oxlint` `1.94.0` (`typeAware: true`, `eslint-plugin-solid` `0.20.1`) and `oxfmt` `0.79.0`                                  |
+| Layout and text       | `cephal` `0.2.0` (`vendor/cephal`), `parley` `0.11.1` (`complex-scripts`, `vendor/parley`), `jiff` `1.0`, and `icu4x` `2.4` |
