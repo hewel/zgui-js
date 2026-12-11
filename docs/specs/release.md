@@ -64,6 +64,22 @@ Pushing a `v*` tag triggers `.github/workflows/release.yml`:
 
 Prerelease tags such as `v0.2.0-rc.1` publish under their prerelease dist-tag (`rc`, `beta`, `alpha`, or `next`) and cannot publish to `latest`.
 
+## Publish a canary prerelease from `main`
+
+To give downstream consumers (such as `z-shell` and its CI) fresh prebuilt packages and `zgui-host` binaries without editing `CHANGELOG.md`, committing a version bump, or cutting a formal `vX.Y.Z` tag:
+
+```sh
+gh workflow run release.yml --ref main -f mode=canary
+```
+
+What `mode=canary` does:
+
+1. Runs strictly on `refs/heads/main`, skips the redundant `verify-rust-and-vendor` job (already covered by `ci.yml`), and keeps the full `build-and-verify-linux-x64` and `verify-installed-release` verification gates.
+2. Temporarily stamps all workspace packages, `Cargo.toml`, and `Cargo.lock` inside the runner with `bun tools/release.ts version --canary --sha "$GITHUB_SHA"` (producing `<nextPatch>-canary.<UTC_YYYYMMDDHHMMSS>.g<shortsha>`, valid in both Cargo and npm SemVer) and refreshes `bun.lock` offline.
+3. Publishes the verified tarballs via OIDC `--provenance` with `--expect-channel canary --tag canary`, leaving `latest` untouched.
+
+> **One-time GitHub Environment setup:** The `npm-release` environment must allow branch `main` alongside tag pattern `v*` under **Settings > Environments > `npm-release` > Deployment branches and tags** so `publish-oidc` is permitted to run on `main`. `publish-oidc` still rejects stable releases on `main` (`--expect-channel canary`) and `tools/release.ts publish` always refuses prereleases on `latest`.
+
 ## Resume a partial publish failure
 
 If `publish-oidc` stops partway through publishing:

@@ -84,11 +84,11 @@ export interface ReleaseManifest {
 }
 
 const usage = `Usage:
-  bun tools/release.ts version --set <SEMVER>
+  bun tools/release.ts version (--set <SEMVER> | --canary [--sha <SHA>] [--timestamp <YYYYMMDDHHMMSS>] [--channel <NAME>])
   bun tools/release.ts check [--tag <vSEMVER>]
   bun tools/release.ts pack --out <DIR> --host-binary <PATH> [--glibc-baseline <STR>] [--skip-host-probe] [--keep-staged-host]
     The host binary must be next to the compiled zgui-static-render executable.
-  bun tools/release.ts publish --manifest <PATH> [--tag <DIST_TAG>] [--registry <URL>] [--provenance | --no-provenance] [--dry-run]`;
+  bun tools/release.ts publish --manifest <PATH> [--tag <DIST_TAG>] [--expect-channel <CHANNEL>] [--registry <URL>] [--provenance | --no-provenance] [--dry-run]`;
 
 function readJson<T>(filePath: string): T {
   return JSON.parse(readFileSync(filePath, "utf8")) as T;
@@ -156,6 +156,63 @@ function runCommandSync(cmd: string[], cwd: string): { stdout: string; stderr: s
     );
   }
   return { stdout, stderr };
+}
+
+function formatUtcTimestamp(date: Date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return (
+    `${date.getUTCFullYear()}` +
+    `${pad(date.getUTCMonth() + 1)}` +
+    `${pad(date.getUTCDate())}` +
+    `${pad(date.getUTCHours())}` +
+    `${pad(date.getUTCMinutes())}` +
+    `${pad(date.getUTCSeconds())}`
+  );
+}
+
+export function computeCanaryVersion(
+  baseVersion: string,
+  options?: {
+    readonly sha?: string;
+    readonly timestamp?: string;
+    readonly channel?: string;
+  },
+): string {
+  const match = baseVersion.match(SEMVER_RE);
+  if (!match) {
+    throw new Error(`Invalid base SemVer version: ${baseVersion}`);
+  }
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const patch = Number(match[3]);
+  const existingPrerelease = match[4];
+  const nextPatch = existingPrerelease ? patch : patch + 1;
+
+  const channel = options?.channel?.trim() || "canary";
+  if (!/^[A-Za-z][0-9A-Za-z-]*$/.test(channel) || channel === "latest") {
+    throw new Error(`Invalid prerelease channel for canary version: ${channel}`);
+  }
+
+  const timestamp = options?.timestamp?.trim() || formatUtcTimestamp();
+  if (!/^[1-9]\d{13}$/.test(timestamp)) {
+    throw new Error(`Invalid UTC timestamp (expected YYYYMMDDHHMMSS): ${timestamp}`);
+  }
+
+  const rawSha = (
+    options?.sha ?? runCommandSync(["git", "rev-parse", "--short=7", "HEAD"], repoRoot).stdout
+  )
+    .trim()
+    .toLowerCase();
+  if (!/^[0-9a-f]{7,40}$/.test(rawSha)) {
+    throw new Error(`Invalid git commit SHA for canary version: ${rawSha}`);
+  }
+  // Prefix with "g" so all-digit SHAs with leading zeros remain valid SemVer in Cargo and npm.
+  const shortSha = `g${rawSha.slice(0, 7)}`;
+  const version = `${major}.${minor}.${nextPatch}-${channel}.${timestamp}.${shortSha}`;
+  if (!SEMVER_RE.test(version)) {
+    throw new Error(`Computed invalid canary SemVer: ${version}`);
+  }
+  return version;
 }
 
 async function cmdVersion(newVersion: string): Promise<void> {
@@ -560,7 +617,7 @@ async function cmdPack({
   return manifest;
 }
 
-function resolveDistTag(version: string, explicitTag?: string): string {
+export function resolveDistTag(version: string, explicitTag?: string): string {
   const match = version.match(SEMVER_RE);
   if (!match) throw new Error(`Invalid manifest version: ${version}`);
   const prerelease = match[4];
@@ -575,6 +632,23 @@ function resolveDistTag(version: string, explicitTag?: string): string {
     return channel && /^[A-Za-z][0-9A-Za-z-]*$/.test(channel) ? channel : "next";
   }
   return explicitTag ?? "latest";
+}
+
+export function assertExpectedChannel(version: string, expectedChannel: string): void {
+  const match = version.match(SEMVER_RE);
+  if (!match) throw new Error(`Invalid manifest version: ${version}`);
+  const prerelease = match[4];
+  if (!prerelease) {
+    throw new Error(
+      `Expected prerelease channel "${expectedChannel}", got stable version ${version}`,
+    );
+  }
+  const actualChannel = prerelease.split(".")[0];
+  if (actualChannel !== expectedChannel) {
+    throw new Error(
+      `Expected prerelease channel "${expectedChannel}", got "${actualChannel}" in ${version}`,
+    );
+  }
 }
 
 type RegistryLookup =
@@ -622,6 +696,7 @@ async function lookupRegistryIntegrity(
 async function cmdPublish({
   manifestPath,
   explicitTag,
+  expectChannel,
   registry = "https://registry.npmjs.org",
   explicitRegistry = false,
   provenance = true,
@@ -629,6 +704,7 @@ async function cmdPublish({
 }: {
   manifestPath: string;
   explicitTag?: string;
+  expectChannel?: string;
   registry?: string;
   explicitRegistry?: boolean;
   provenance?: boolean;
@@ -649,6 +725,9 @@ async function cmdPublish({
     );
   }
 
+  if (expectChannel !== undefined) {
+    assertExpectedChannel(manifest.version, expectChannel);
+  }
   const distTag = resolveDistTag(manifest.version, explicitTag);
 
   // Verify every local tarball matches manifest size, sha256, and SRI sha512 before publishing anything.
@@ -726,26 +805,55 @@ async function cmdPublish({
   }
 }
 
-const args = process.argv.slice(2);
-const subcommand = args.shift();
+async function runCli(argv: string[]): Promise<void> {
+  const args = [...argv];
+  const subcommand = args.shift();
 
-if (!subcommand || subcommand === "-h" || subcommand === "--help") {
-  console.log(usage);
-  process.exit(0);
-}
+  if (!subcommand || subcommand === "-h" || subcommand === "--help") {
+    console.log(usage);
+    return;
+  }
 
-try {
   if (subcommand === "version") {
     let setVersion: string | undefined;
+    let canary = false;
+    let sha: string | undefined;
+    let timestamp: string | undefined;
+    let channel: string | undefined;
     while (args.length > 0) {
       const arg = args.shift()!;
       if (arg === "--set") {
         setVersion = args.shift();
+      } else if (arg === "--canary") {
+        canary = true;
+      } else if (arg === "--sha") {
+        sha = args.shift();
+        if (!sha) throw new Error("--sha requires a commit hash");
+      } else if (arg === "--timestamp") {
+        timestamp = args.shift();
+        if (!timestamp) throw new Error("--timestamp requires YYYYMMDDHHMMSS");
+      } else if (arg === "--channel") {
+        channel = args.shift();
+        if (!channel) throw new Error("--channel requires a prerelease channel name");
       } else {
         throw new Error(`Unknown option for version: ${arg}\n${usage}`);
       }
     }
-    if (!setVersion) throw new Error(`version requires --set <SEMVER>\n${usage}`);
+    if (canary && setVersion !== undefined) {
+      throw new Error(`version accepts either --set or --canary, not both\n${usage}`);
+    }
+    if (canary) {
+      const rootPkg = readJson<PackageJsonShape>(path.join(repoRoot, "package.json"));
+      if (!rootPkg.version) {
+        throw new Error("Root package.json is missing version");
+      }
+      setVersion = computeCanaryVersion(rootPkg.version, {
+        ...(sha !== undefined ? { sha } : {}),
+        ...(timestamp !== undefined ? { timestamp } : {}),
+        ...(channel !== undefined ? { channel } : {}),
+      });
+    }
+    if (!setVersion) throw new Error(`version requires --set <SEMVER> or --canary\n${usage}`);
     await cmdVersion(setVersion);
   } else if (subcommand === "check") {
     let tag: string | undefined;
@@ -794,6 +902,7 @@ try {
   } else if (subcommand === "publish") {
     let manifestPath: string | undefined;
     let explicitTag: string | undefined;
+    let expectChannel: string | undefined;
     let registry = "https://registry.npmjs.org";
     let explicitRegistry = false;
     let provenance = true;
@@ -806,6 +915,10 @@ try {
           break;
         case "--tag":
           explicitTag = args.shift();
+          break;
+        case "--expect-channel":
+          expectChannel = args.shift();
+          if (!expectChannel) throw new Error("--expect-channel requires a value");
           break;
         case "--registry":
           registry = args.shift() ?? "";
@@ -830,6 +943,7 @@ try {
     await cmdPublish({
       manifestPath,
       explicitTag,
+      expectChannel,
       registry,
       explicitRegistry,
       provenance,
@@ -838,7 +952,13 @@ try {
   } else {
     throw new Error(`Unknown subcommand: ${subcommand}\n${usage}`);
   }
-} catch (error) {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
+}
+
+if (import.meta.main) {
+  try {
+    await runCli(process.argv.slice(2));
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
 }

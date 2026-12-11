@@ -7,11 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Release execution mode (non-tag refs only permit dry-run)"
+        description: "Release execution mode (dry-run on any ref; canary on main; publish/bootstrap on v* tags)"
         type: choice
         default: dry-run
         options:
           - dry-run
+          - canary
           - publish
           - bootstrap
       dist_tag:
@@ -28,6 +29,7 @@ concurrency:
 
 jobs:
   verify-rust-and-vendor:
+    if: github.event_name != 'workflow_dispatch' || inputs.mode != 'canary'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -99,7 +101,17 @@ jobs:
 
       - name: Install JS workspace dependencies and build SDK packages
         run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.mode }}" = "canary" ]; then
+            if [ "${{ github.ref }}" != "refs/heads/main" ]; then
+              echo "ERROR: canary mode may only run on refs/heads/main (got ${{ github.ref }})" >&2
+              exit 1
+            fi
+          fi
           bun install --frozen-lockfile
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.mode }}" = "canary" ]; then
+            bun tools/release.ts version --canary --sha "${{ github.sha }}"
+            bun install --offline
+          fi
           bun run build:packages
 
       - name: Validate release version lockstep, tag, and package metadata
@@ -234,9 +246,22 @@ jobs:
   publish-oidc:
     needs: [verify-rust-and-vendor, build-and-verify-linux-x64, verify-installed-release]
     if: >-
-      github.ref_type == 'tag' &&
-      startsWith(github.ref_name, 'v') &&
-      (github.event_name == 'push' || inputs.mode == 'publish')
+      !cancelled() &&
+      needs.build-and-verify-linux-x64.result == 'success' &&
+      needs.verify-installed-release.result == 'success' &&
+      (
+        (
+          needs.verify-rust-and-vendor.result == 'success' &&
+          github.ref_type == 'tag' &&
+          startsWith(github.ref_name, 'v') &&
+          (github.event_name == 'push' || inputs.mode == 'publish')
+        ) ||
+        (
+          github.event_name == 'workflow_dispatch' &&
+          inputs.mode == 'canary' &&
+          github.ref == 'refs/heads/main'
+        )
+      )
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: npm-release
@@ -258,14 +283,25 @@ jobs:
           path: release-artifacts
       - name: Publish verified tarballs via strict npm Trusted Publishing OIDC (--provenance)
         run: |
-          bun tools/release.ts check --tag "${{ github.ref_name }}"
           TAG_ARGS=()
-          if [ -n "${{ inputs.dist_tag }}" ]; then
-            TAG_ARGS=(--tag "${{ inputs.dist_tag }}")
+          EXPECT_ARGS=()
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.mode }}" = "canary" ]; then
+            EXPECT_ARGS=(--expect-channel canary)
+            if [ -n "${{ inputs.dist_tag }}" ]; then
+              TAG_ARGS=(--tag "${{ inputs.dist_tag }}")
+            else
+              TAG_ARGS=(--tag canary)
+            fi
+          else
+            bun tools/release.ts check --tag "${{ github.ref_name }}"
+            if [ -n "${{ inputs.dist_tag }}" ]; then
+              TAG_ARGS=(--tag "${{ inputs.dist_tag }}")
+            fi
           fi
           bun tools/release.ts publish \
             --manifest release-artifacts/release-manifest.json \
             --provenance \
+            "${EXPECT_ARGS[@]}" \
             "${TAG_ARGS[@]}"
 
   publish-bootstrap:
