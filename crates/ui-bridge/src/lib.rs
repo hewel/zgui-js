@@ -802,15 +802,34 @@ enum BlurSubscriptionKind {
 const MAX_COMPILED_TEMPLATES: usize = 4096;
 const MAX_TEMPLATE_NODES: usize = 1024;
 const MAX_TEMPLATE_PROPS_PER_NODE: usize = 64;
+const MAX_TEMPLATE_SLOTS: usize = 2048;
 
 enum CompiledProp {
     Mutation(properties::Mutation),
     InvalidStyle(StyleDiagnostic),
 }
 
+enum CompiledSlotProp {
+    Class,
+    InternalClass,
+    Named(Box<str>),
+}
+
+enum TemplateSlotSpec {
+    Child {
+        parent_idx: usize,
+    },
+    Prop {
+        node_idx: usize,
+        prop: CompiledSlotProp,
+    },
+}
+
 struct CompiledTemplate {
     nodes: Vec<registry::TemplateNodeSpec>,
     props: Vec<(usize, CompiledProp)>,
+    slots: Vec<TemplateSlotSpec>,
+    slot_nodes: Box<[usize]>,
     exposed: Vec<ExposedNode>,
     strict_style_error: Option<StyleDiagnostic>,
 }
@@ -865,6 +884,7 @@ pub struct UiBridge {
     retirement_tracking: RefCell<Option<RetirementTracker>>,
     properties: RefCell<properties::Properties>,
     templates: RefCell<Vec<Rc<CompiledTemplate>>>,
+    template_slots: RefCell<FxHashMap<u64, Box<[u64]>>>,
     options: BridgeOptions,
     reduced_motion: Cell<bool>,
     reduced_motion_subscribers: Subscribers,
@@ -965,6 +985,7 @@ impl UiBridge {
                 retirement_tracking: RefCell::new(None),
                 properties: RefCell::new(properties::Properties::default()),
                 templates: RefCell::new(Vec::new()),
+                template_slots: RefCell::default(),
                 options,
                 reduced_motion: Cell::new(options.reduced_motion),
                 reduced_motion_subscribers: Subscribers::default(),
@@ -1203,10 +1224,15 @@ impl UiBridge {
             let mut properties = self.properties.borrow_mut();
             let mut events = self.events.borrow_mut();
             let mut dnd = self.dnd.borrow_mut();
+            let mut template_slots = self.template_slots.borrow_mut();
+            let has_template_slots = !template_slots.is_empty();
             let mut added_retired = false;
             let mut overflowed = false;
             for handle in invalid {
                 let token = handle.token();
+                if has_template_slots {
+                    template_slots.remove(&token);
+                }
                 if let Some(wrapper) = wrappers.remove(&token)
                     && let Some(tracker) = tracking.as_mut()
                 {
@@ -1785,6 +1811,7 @@ impl UiBridge {
         self.grant_stack.borrow_mut().clear();
         self.properties.borrow_mut().clear();
         self.templates.borrow_mut().clear();
+        self.template_slots.borrow_mut().clear();
     }
 
     /// Sets the initial reduced-motion preference before JS mounts (no subscriber dispatch).
@@ -2432,6 +2459,111 @@ impl UiBridge {
             });
         }
 
+        let mut slots = Vec::new();
+        let raw_slots = get_prop(ctx, spec, "s")?;
+        if !raw_slots.is_null_or_undefined() {
+            let slot_arr = Array::try_from(raw_slots)
+                .map_err(|_| throw_type_error(ctx, "template slots s must be an array"))?;
+            let slot_len = slot_arr.length() as usize;
+            if slot_len > MAX_TEMPLATE_SLOTS {
+                return Err(throw_range_error(ctx, "template slot count out of bounds"));
+            }
+            let mut has_static_children = vec![false; node_len];
+            for node in &nodes {
+                if let Some(p) = node.parent {
+                    has_static_children[p] = true;
+                }
+            }
+            let mut child_slot_parents = FxHashSet::default();
+            slots.reserve(slot_len);
+            for s_idx in 0..slot_len {
+                let slot_obj = js::index(ctx, slot_arr, s_idx as u32)?;
+                let slot_obj = js::object(ctx, slot_obj, "template slot must be an object")?;
+                let target_idx = L::<v8::Uint32>::try_from(get_prop(ctx, slot_obj, "i")?)
+                    .map_err(|_| throw_type_error(ctx, "template slot requires integer index i"))?
+                    .value() as usize;
+                if target_idx >= node_len {
+                    return Err(throw_range_error(ctx, "template slot index out of bounds"));
+                }
+                let elem_kind = match nodes[target_idx].kind {
+                    registry::TemplateNodeKind::Element { kind, .. } => kind,
+                    registry::TemplateNodeKind::Text(_) => {
+                        return Err(throw_type_error(
+                            ctx,
+                            "template slot target cannot be a raw text node",
+                        ));
+                    }
+                };
+                let raw_key = get_prop(ctx, slot_obj, "k")?;
+                if raw_key.is_null_or_undefined() {
+                    elem_kind
+                        .check_can_contain_children()
+                        .map_err(|e| host_error(ctx, e))?;
+                    if has_static_children[target_idx] || !child_slot_parents.insert(target_idx) {
+                        return Err(throw_type_error(
+                            ctx,
+                            "template child slot requires an otherwise empty container",
+                        ));
+                    }
+                    slots.push(TemplateSlotSpec::Child {
+                        parent_idx: target_idx,
+                    });
+                } else {
+                    let key = js::string(ctx, raw_key, "template slot key k must be a string")?;
+                    if key == "children" || key == "ref" {
+                        return Err(throw_type_error(
+                            ctx,
+                            &format!("unsupported template slot property: {key}"),
+                        ));
+                    }
+                    let prop = match key.as_str() {
+                        "class" => CompiledSlotProp::Class,
+                        "__zguiClass" => CompiledSlotProp::InternalClass,
+                        _ => CompiledSlotProp::Named(key.into_boxed_str()),
+                    };
+                    slots.push(TemplateSlotSpec::Prop {
+                        node_idx: target_idx,
+                        prop,
+                    });
+                }
+            }
+        }
+
+        let mut slot_nodes_vec = Vec::new();
+        let raw_slot_nodes = get_prop(ctx, spec, "u")?;
+        if !raw_slot_nodes.is_null_or_undefined() {
+            let u_arr = Array::try_from(raw_slot_nodes)
+                .map_err(|_| throw_type_error(ctx, "template slot nodes u must be an array"))?;
+            let u_len = u_arr.length() as usize;
+            if u_len > node_len {
+                return Err(throw_range_error(
+                    ctx,
+                    "template slot node count out of bounds",
+                ));
+            }
+            slot_nodes_vec.reserve(u_len);
+            for i in 0..u_len {
+                let idx = L::<v8::Uint32>::try_from(js::index(ctx, u_arr, i as u32)?)
+                    .map_err(|_| {
+                        throw_type_error(ctx, "template slot node index must be an integer")
+                    })?
+                    .value() as usize;
+                if idx >= node_len {
+                    return Err(throw_range_error(
+                        ctx,
+                        "template slot node index out of bounds",
+                    ));
+                }
+                slot_nodes_vec.push(idx);
+            }
+        }
+        if !slot_nodes_vec.is_empty() && !matches!(exposed.first(), Some(ExposedNode::Fresh(0))) {
+            return Err(throw_type_error(
+                ctx,
+                "template with slot nodes u must expose root index 0 first",
+            ));
+        }
+
         self.require_turn(ctx)?;
         let mut templates = self.templates.borrow_mut();
         if templates.len() >= MAX_COMPILED_TEMPLATES {
@@ -2441,6 +2573,8 @@ impl UiBridge {
         templates.push(Rc::new(CompiledTemplate {
             nodes,
             props,
+            slots,
+            slot_nodes: slot_nodes_vec.into_boxed_slice(),
             exposed,
             strict_style_error,
         }));
@@ -2451,6 +2585,16 @@ impl UiBridge {
         &self,
         ctx: &mut S<'js, '_>,
         template_id: u32,
+    ) -> JsResult<Value<'js>> {
+        self.instantiate_template_slots(ctx, template_id, None, false)
+    }
+
+    fn instantiate_template_slots<'js>(
+        &self,
+        ctx: &mut S<'js, '_>,
+        template_id: u32,
+        values: Option<Array<'js>>,
+        retain_slots: bool,
     ) -> JsResult<Value<'js>> {
         self.require_creation(ctx)?;
         let template = self
@@ -2463,15 +2607,68 @@ impl UiBridge {
             self.style_result::<()>(ctx, Err(diagnostic.clone()))?;
         }
 
+        let mut slot_vals: Vec<Value<'js>> = Vec::new();
+        let mut child_text_owned: Vec<(usize, String)> = Vec::new();
+        if let Some(raw_values) = values {
+            let val_len = raw_values.length() as usize;
+            if val_len != template.slots.len() {
+                return Err(throw_range_error(
+                    ctx,
+                    "template slot value count does not match compiled template",
+                ));
+            }
+            slot_vals.reserve(val_len);
+            for (idx, slot) in template.slots.iter().enumerate() {
+                let val = js::index(ctx, raw_values, idx as u32)?;
+                if let TemplateSlotSpec::Child { parent_idx } = *slot {
+                    if val.is_string() {
+                        let s = L::<v8::String>::try_from(val).expect("checked is_string");
+                        if s.length() > 0 {
+                            api::with_utf8(ctx, s, |utf8| {
+                                child_text_owned.push((parent_idx, utf8.to_owned()));
+                            });
+                        }
+                    } else if val.is_number() {
+                        let s = val.to_string(ctx).ok_or(PendingException)?;
+                        api::with_utf8(ctx, s, |utf8| {
+                            child_text_owned.push((parent_idx, utf8.to_owned()));
+                        });
+                    }
+                }
+                slot_vals.push(val);
+            }
+            self.require_creation(ctx)?;
+        }
+
+        let child_text_refs: Vec<(usize, &str)> = child_text_owned
+            .iter()
+            .map(|(parent_idx, text)| (*parent_idx, text.as_str()))
+            .collect();
+
         let mut created = Vec::with_capacity(template.nodes.len());
         let (dom, allocation) = {
             let mut registry = self.registry.borrow_mut();
-            let allocation = registry.instantiate_template(&template.nodes, &mut created);
+            let allocation = registry.instantiate_template_with_texts(
+                &template.nodes,
+                &child_text_refs,
+                &mut created,
+            );
             (registry.dom_handle(), allocation)
         };
-        let result = allocation
-            .map_err(|e| host_error(ctx, e))
-            .and_then(|()| self.finish_template(ctx, &template, &created, &dom));
+        let result = allocation.map_err(|e| host_error(ctx, e)).and_then(|()| {
+            self.finish_template(
+                ctx,
+                &template,
+                &created,
+                &dom,
+                if values.is_some() {
+                    Some(slot_vals.as_slice())
+                } else {
+                    None
+                },
+                retain_slots,
+            )
+        });
         if result.is_err() {
             for ((handle, _), node) in created.into_iter().zip(&template.nodes) {
                 if node.parent.is_none() {
@@ -2482,12 +2679,46 @@ impl UiBridge {
         result
     }
 
+    fn take_template_slots<'js>(&self, ctx: &mut S<'js, '_>, root: Handle) -> JsResult<Value<'js>> {
+        self.require_turn(ctx)?;
+        self.registry
+            .borrow()
+            .native(root)
+            .map_err(|e| host_error(ctx, e))?;
+        let tokens = self
+            .template_slots
+            .borrow_mut()
+            .remove(&root.token())
+            .ok_or_else(|| {
+                throw_reference_error(ctx, "template slots unavailable or already claimed")
+            })?;
+        let handles: Vec<Handle> = {
+            let registry = self.registry.borrow();
+            let mut out = Vec::with_capacity(tokens.len());
+            for &token in &tokens {
+                out.push(
+                    registry
+                        .handle_for_token(token)
+                        .map_err(|e| host_error(ctx, e))?,
+                );
+            }
+            out
+        };
+        let mut out = Vec::with_capacity(handles.len());
+        for handle in handles {
+            out.push(self.wrap(ctx, handle)?.into());
+        }
+        Ok(v8::Array::new_with_elements(ctx, &out).into())
+    }
+
     fn finish_template<'js>(
         &self,
         ctx: &mut S<'js, '_>,
         template: &CompiledTemplate,
         created: &[(Handle, zgui::view::NodeId)],
         dom: &DomHandle,
+        slot_vals: Option<&[Value<'js>]>,
+        retain_slots: bool,
     ) -> JsResult<Value<'js>> {
         let mut pending_values: Vec<(zgui::view::NodeId, String)> = Vec::new();
         if !template.props.is_empty() {
@@ -2529,6 +2760,44 @@ impl UiBridge {
         }
         for (native, value) in pending_values {
             self.host.set_value(native, &value);
+        }
+
+        if let Some(vals) = slot_vals {
+            for (slot, &val) in template.slots.iter().zip(vals) {
+                let TemplateSlotSpec::Prop { node_idx, prop } = slot else {
+                    continue;
+                };
+                let handle = created[*node_idx].0;
+                match prop {
+                    CompiledSlotProp::Class | CompiledSlotProp::InternalClass => {
+                        self.require_turn(ctx)?;
+                        let is_internal = matches!(prop, CompiledSlotProp::InternalClass);
+                        let class = js::optional(ctx, val, api::v8_string)?;
+                        let mut properties = self.properties.borrow_mut();
+                        if let Some(class) = class {
+                            api::with_utf8(ctx, class, |c| {
+                                properties.set_class_text(handle.token(), is_internal, Some(c));
+                            });
+                        } else {
+                            properties.set_class_text(handle.token(), is_internal, None);
+                        }
+                    }
+                    CompiledSlotProp::Named(name) => {
+                        self.apply_named_property(ctx, handle, name, val)?;
+                    }
+                }
+            }
+        }
+
+        if retain_slots && !template.slot_nodes.is_empty() {
+            let tokens: Box<[u64]> = template
+                .slot_nodes
+                .iter()
+                .map(|&idx| created[idx].0.token())
+                .collect();
+            self.template_slots
+                .borrow_mut()
+                .insert(created[0].0.token(), tokens);
         }
 
         if let [ExposedNode::Fresh(index)] = template.exposed.as_slice() {

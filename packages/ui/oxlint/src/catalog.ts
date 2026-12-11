@@ -371,7 +371,9 @@ export const EXPORT_CATALOG: Readonly<
     flush: PURE,
     insert: RAW_INSERT,
     insertNode: PURE,
-    instantiateTemplate: PURE,
+    instantiateTemplate: makeContract({ callbacks: { 2: "owned", 3: "ownerless" } }),
+    isStaticObj: PURE,
+    isStaticPrim: PURE,
     memo: OWNED_ARG0,
     mergeProps: PURE,
     mountOwned: OWNED_ARG0,
@@ -379,6 +381,7 @@ export const EXPORT_CATALOG: Readonly<
     render: OWNED_ARG0,
     renderRegion: OWNED_ARG0,
     setProp: PURE,
+    setTemplateSlot: PURE,
     spread: PURE,
   }),
   "@hewel/zgui/canvas-buffer": sealMap({

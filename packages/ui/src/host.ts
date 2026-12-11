@@ -80,6 +80,12 @@ export interface UniversalRendererBridge {
   ) => NativeNode;
   readonly compileTemplate?: (spec: unknown) => number;
   readonly instantiateTemplate?: (templateId: number) => NativeNode | NativeNode[];
+  readonly instantiateTemplateSlots?: (
+    templateId: number,
+    values: readonly unknown[] | null | undefined,
+    retainSlots?: boolean,
+  ) => NativeNode | NativeNode[];
+  readonly takeTemplateSlots?: (root: NativeNode) => readonly NativeNode[];
   readonly setEventInvoker?: (
     invoker: ((callback: (event: unknown) => unknown, event: unknown) => unknown) | null,
   ) => void;
@@ -88,6 +94,7 @@ export interface UniversalRendererBridge {
   readonly createTextNode: (text: string) => NativeNode;
   readonly replaceText: (node: NativeNode, text: string) => void;
   readonly isTextNode: (node: NativeNode) => boolean;
+  readonly isProxy?: (value: unknown) => boolean;
   readonly insertNode: (parent: NativeNode, node: NativeNode, anchor?: NativeNode | null) => void;
   readonly removeNode: (parent: NativeNode, node: NativeNode) => void;
   readonly getParentNode: (node: NativeNode) => NativeNode | null | undefined;

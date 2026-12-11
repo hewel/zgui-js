@@ -1,7 +1,6 @@
 //! Opaque node identity, synchronous topology, and turn-boundary reclamation.
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -113,7 +112,7 @@ impl fmt::Display for BridgeError {
 
 impl std::error::Error for BridgeError {}
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Kind {
     Root,
     Box,
@@ -196,7 +195,11 @@ impl Kind {
     }
 }
 
-const LARGE_CHILD_COUNT: usize = 501;
+const LARGE_CHILD_COUNT: u32 = 501;
+
+/// Maximum native arena index stored in the dense reverse lookup vector before falling back to
+/// `native_overflow` for synthetic/sparse handles.
+const MAX_DENSE_NATIVE_SLOTS: usize = 1 << 22;
 
 /// An attached element with more than 500 direct children in a settled bridge turn.
 #[derive(Debug)]
@@ -225,40 +228,91 @@ pub(crate) struct TemplateNodeSpec {
 }
 
 struct PortalRecord {
+    slot: u32,
     marker: NodeId,
     layer: OverlayLayer,
 }
 
-struct Record {
-    native: NodeId,
-    kind: Kind,
-    parent: Option<u64>,
-    first: Option<u64>,
-    last: Option<u64>,
-    child_count: usize,
-    portal_count: u32,
-    attachment_count: u32,
-    previous: Option<u64>,
-    next: Option<u64>,
-    pending_detach: bool,
-    test_id: Option<String>,
+/// Optional 32-bit slot index (`u32::MAX` denotes `None`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(transparent)]
+struct OptSlot(u32);
+
+impl OptSlot {
+    const NONE: Self = Self(u32::MAX);
+
+    #[inline]
+    const fn some(slot: u32) -> Self {
+        debug_assert!(slot != u32::MAX);
+        Self(slot)
+    }
+
+    #[inline]
+    const fn get(self) -> Option<u32> {
+        if self.0 == u32::MAX {
+            None
+        } else {
+            Some(self.0)
+        }
+    }
+
+    #[inline]
+    const fn is_none(self) -> bool {
+        self.0 == u32::MAX
+    }
+
+    #[inline]
+    const fn is_some(self) -> bool {
+        self.0 != u32::MAX
+    }
 }
 
-impl Record {
-    fn new(native: NodeId, kind: Kind) -> Self {
+#[inline]
+const fn pack_token(slot: u32, generation: u32) -> u64 {
+    ((generation as u64) << 32) | (slot as u64)
+}
+
+#[inline]
+const fn unpack_token(token: u64) -> (u32, u32) {
+    (token as u32, (token >> 32) as u32)
+}
+
+/// Compact 48-byte generational node slot.
+///
+/// `native` uses `NonZeroU64`'s niche so `None` represents a vacant slot without extra tag bytes.
+struct Slot {
+    native: Option<NodeId>,
+    generation: u32,
+    kind: Kind,
+    pending_detach: bool,
+    has_test_id: bool,
+    parent: OptSlot,
+    first: OptSlot,
+    last: OptSlot,
+    previous: OptSlot,
+    next: OptSlot,
+    child_count: u32,
+    portal_count: u32,
+    attachment_count: u32,
+}
+
+impl Slot {
+    #[inline]
+    const fn occupied(native: NodeId, generation: u32, kind: Kind) -> Self {
         Self {
-            native,
+            native: Some(native),
+            generation,
             kind,
-            parent: None,
-            first: None,
-            last: None,
+            pending_detach: false,
+            has_test_id: false,
+            parent: OptSlot::NONE,
+            first: OptSlot::NONE,
+            last: OptSlot::NONE,
+            previous: OptSlot::NONE,
+            next: OptSlot::NONE,
             child_count: 0,
             portal_count: 0,
             attachment_count: 0,
-            previous: None,
-            next: None,
-            pending_detach: false,
-            test_id: None,
         }
     }
 }
@@ -272,9 +326,15 @@ impl Record {
 pub struct NodeRegistry {
     dom: DomHandle,
     root: Handle,
-    records: FxHashMap<u64, Record>,
-    native_tokens: FxHashMap<NodeId, u64>,
-    next_token: u64,
+    slots: Vec<Slot>,
+    free: Vec<u32>,
+    live_owned: usize,
+    /// Dense reverse table mapping `native.as_u64() as u32` -> registry slot (`u32::MAX` = empty).
+    native_slots: Vec<u32>,
+    /// Cold overflow reverse map for sparse synthetic `NodeId`s or colliding low-32-bit indices.
+    native_overflow: FxHashMap<NodeId, u32>,
+    /// Sparse diagnostic `testId` storage so production nodes pay zero inline `String` bytes.
+    test_ids: FxHashMap<u32, String>,
     max_nodes: usize,
     pending: Vec<u64>,
     turn_active: bool,
@@ -282,7 +342,8 @@ pub struct NodeRegistry {
     metadata_revision: u64,
     nodes_created: u64,
     nodes_removed: u64,
-    portals: BTreeMap<u64, PortalRecord>,
+    /// Live portals kept in monotonic creation order so overlay re-sync preserves stacking order.
+    portals: Vec<PortalRecord>,
     portal_parking: Option<NodeId>,
     large_children: Option<Box<LargeChildrenWatch>>,
 }
@@ -303,14 +364,15 @@ impl NodeRegistry {
             document: root.document(),
             token: 0,
         };
-        let mut records = FxHashMap::default();
-        records.insert(0, Record::new(root, Kind::Root));
-        Self {
+        let mut registry = Self {
             dom,
             root: handle,
-            records,
-            native_tokens: [(root, 0)].into_iter().collect(),
-            next_token: 1,
+            slots: vec![Slot::occupied(root, 0, Kind::Root)],
+            free: Vec::new(),
+            live_owned: 0,
+            native_slots: Vec::new(),
+            native_overflow: FxHashMap::default(),
+            test_ids: FxHashMap::default(),
             max_nodes,
             pending: Vec::new(),
             turn_active: false,
@@ -318,10 +380,12 @@ impl NodeRegistry {
             metadata_revision: 0,
             nodes_created: 0,
             nodes_removed: 0,
-            portals: BTreeMap::new(),
+            portals: Vec::new(),
             portal_parking: None,
             large_children: None,
-        }
+        };
+        registry.insert_native_lookup(root, 0);
+        registry
     }
 
     /// Returns the boundary handle, which never exposes its native parent/siblings.
@@ -344,39 +408,49 @@ impl NodeRegistry {
             truncated: false,
             metadata_revision: self.metadata_revision,
         };
-        if self.disposed {
+        if self.disposed || self.slots.is_empty() {
             return snapshot;
         }
-        let mut current = Some(0);
-        while let Some(token) = current {
-            let record = &self.records[&token];
-            if self.dom.is_live(record.native) {
+        let mut current = OptSlot::some(0);
+        while let Some(slot_idx) = current.get() {
+            let slot = &self.slots[slot_idx as usize];
+            let Some(native) = slot.native else {
+                break;
+            };
+            if self.dom.is_live(native) {
                 if snapshot.nodes.len() == max_nodes {
                     snapshot.truncated = true;
                     break;
                 }
+                let token = pack_token(slot_idx, slot.generation);
+                let parent = slot.parent.get().map(|p| self.slot_token(p));
+                let test_id = if slot.has_test_id {
+                    self.test_ids.get(&slot_idx).cloned()
+                } else {
+                    None
+                };
                 snapshot.nodes.push(SnapshotNode {
                     token,
-                    parent: record.parent,
-                    native: record.native,
-                    test_id: record.test_id.clone(),
-                    kind: record.kind.category(),
+                    parent,
+                    native,
+                    test_id,
+                    kind: slot.kind.category(),
                 });
-                if let Some(child) = record.first {
-                    current = Some(child);
+                if slot.first.is_some() {
+                    current = slot.first;
                     continue;
                 }
             }
             // Ascend through completed subtrees without recursion or a work stack.
-            let mut completed = token;
+            let mut completed = slot_idx;
             current = loop {
-                let record = &self.records[&completed];
-                if record.next.is_some() {
-                    break record.next;
+                let slot = &self.slots[completed as usize];
+                if slot.next.is_some() {
+                    break slot.next;
                 }
-                match record.parent {
+                match slot.parent.get() {
                     Some(parent) => completed = parent,
-                    None => break None,
+                    None => break OptSlot::NONE,
                 }
             };
         }
@@ -395,11 +469,23 @@ impl NodeRegistry {
         value: Option<String>,
     ) -> Result<(), BridgeError> {
         self.check_turn()?;
-        if self.validate(handle)?.test_id != value {
-            self.records
-                .get_mut(&handle.token)
-                .expect("validated record")
-                .test_id = value;
+        let (slot_idx, slot) = self.validate_slot(handle)?;
+        let current = if slot.has_test_id {
+            self.test_ids.get(&slot_idx).map(String::as_str)
+        } else {
+            None
+        };
+        if current != value.as_deref() {
+            match value {
+                Some(text) => {
+                    self.test_ids.insert(slot_idx, text);
+                    self.slots[slot_idx as usize].has_test_id = true;
+                }
+                None => {
+                    self.test_ids.remove(&slot_idx);
+                    self.slots[slot_idx as usize].has_test_id = false;
+                }
+            }
             self.metadata_revision += 1;
         }
         Ok(())
@@ -435,27 +521,34 @@ impl NodeRegistry {
         // A subtree can be built detached and attached later without another
         // insertion at the large parent. Only inspect threshold candidates.
         let watch = self.large_children.as_ref()?;
-        let parent = watch
+        let parent_token = watch
             .parents
             .iter()
             .copied()
             .filter(|&token| self.attached(token))
             .min()?;
-        let record = &self.records[&parent];
+        let (parent_slot, _) = self.live_slot(parent_token)?;
+        let parent_tag = self.slots[parent_slot as usize].kind.tag();
+        let child_count = self.slots[parent_slot as usize].child_count as usize;
+        let first_child = self.slots[parent_slot as usize].first;
+        let mut child_tokens = Vec::new();
+        let mut cursor = first_child;
+        while let Some(child_slot) = cursor.get() {
+            child_tokens.push(self.slot_token(child_slot));
+            cursor = self.slots[child_slot as usize].next;
+        }
         let sources = &mut self.large_children.as_mut()?.sources;
-        let source = sources.remove(&parent).or_else(|| {
-            let mut child = record.first;
-            while let Some(token) = child {
-                if let Some(source) = sources.remove(&token) {
+        let source = sources.remove(&parent_token).or_else(|| {
+            for child_token in child_tokens {
+                if let Some(source) = sources.remove(&child_token) {
                     return Some(source);
                 }
-                child = self.records[&token].next;
             }
             None
         });
         Some(LargeChildrenWarning {
-            parent_tag: record.kind.tag(),
-            child_count: record.child_count,
+            parent_tag,
+            child_count,
             source,
         })
     }
@@ -474,9 +567,9 @@ impl NodeRegistry {
             return None;
         }
         loop {
-            if let Some(&token) = self.native_tokens.get(&native) {
-                let handle = self.handle(token);
-                return self.validate(handle).ok().map(|_| handle);
+            if let Some(slot_idx) = self.lookup_native_slot(native) {
+                let handle = self.handle(self.slot_token(slot_idx));
+                return self.validate_slot(handle).ok().map(|_| handle);
             }
             native = self.dom.parent(native)?;
         }
@@ -487,9 +580,16 @@ impl NodeRegistry {
         if self.disposed || native.document() != self.root.document {
             return None;
         }
-        let &token = self.native_tokens.get(&native)?;
+        let slot_idx = self.lookup_native_slot(native)?;
+        let handle = self.handle(self.slot_token(slot_idx));
+        self.validate_slot(handle).ok().map(|_| handle)
+    }
+
+    /// Validates a bridge-local token and reconstructs its live [`Handle`].
+    pub(crate) fn handle_for_token(&self, token: u64) -> Result<Handle, BridgeError> {
         let handle = self.handle(token);
-        self.validate(handle).ok().map(|_| handle)
+        self.validate_slot(handle)?;
+        Ok(handle)
     }
 
     /// Starts an outermost synchronous update. Nested turns are a host error.
@@ -500,7 +600,7 @@ impl NodeRegistry {
     }
 
     pub fn create_element(&mut self, tag: &str) -> Result<Handle, BridgeError> {
-        self.check_allocation()?;
+        self.check_allocation(1)?;
         let kind = match tag {
             "field" => Kind::Field,
             "editor" => Kind::Editor,
@@ -517,15 +617,15 @@ impl NodeRegistry {
             _ => return Err(BridgeError::UnsupportedTag(tag.to_owned())),
         };
         let native = self.dom.create_element(ElementName::new(tag));
-        Ok(self.register(native, kind))
+        Ok(self.register(native, kind).1)
     }
 
     /// Integer tag-ID fast path avoiding per-call JS-to-Rust tag string allocation.
     pub fn create_element_by_id(&mut self, tag_id: u8) -> Result<Handle, BridgeError> {
-        self.check_allocation()?;
+        self.check_allocation(1)?;
         let (kind, tag) = Kind::from_tag_id(tag_id)?;
         let native = self.dom.create_element(ElementName::new(tag));
-        Ok(self.register(native, kind))
+        Ok(self.register(native, kind).1)
     }
 
     /// Creates an element and attaches one real raw text child in a single registry operation.
@@ -534,34 +634,34 @@ impl NodeRegistry {
         tag_id: u8,
         text: &str,
     ) -> Result<(Handle, NodeId), BridgeError> {
-        self.check_turn()?;
         let (kind, tag) = Kind::from_tag_id(tag_id)?;
         kind.check_can_contain_children()?;
-        if self.live_count().saturating_add(2) > self.max_nodes
-            || self.next_token.checked_add(2).is_none()
-        {
-            return Err(BridgeError::NodeLimit);
-        }
+        self.check_allocation(2)?;
         let el_native = self.dom.create_element(ElementName::new(tag));
-        let el_handle = self.register(el_native, kind);
+        let (el_slot, el_handle) = self.register(el_native, kind);
         let text_native = self.dom.create_text(text);
-        let text_handle = self.register(text_native, Kind::Text);
+        let (text_slot, _) = self.register(text_native, Kind::Text);
         self.dom.insert(el_native, text_native, None);
-        self.link_fresh_child(el_handle.token, text_handle.token);
+        self.link_fresh_child(el_slot, text_slot);
         Ok((el_handle, el_native))
     }
 
-    /// Instantiates a validated pre-order static node tree in a single registry pass.
-    pub(crate) fn instantiate_template(
+    /// Instantiates a validated pre-order static node tree plus initial dynamic text children in
+    /// one atomic registry pass.
+    pub(crate) fn instantiate_template_with_texts(
         &mut self,
         nodes: &[TemplateNodeSpec],
+        child_texts: &[(usize, &str)],
         out: &mut Vec<(Handle, NodeId)>,
     ) -> Result<(), BridgeError> {
-        self.check_turn()?;
-        if self.live_count().saturating_add(nodes.len()) > self.max_nodes
-            || self.next_token.checked_add(nodes.len() as u64).is_none()
-        {
-            return Err(BridgeError::NodeLimit);
+        let total = nodes
+            .len()
+            .checked_add(child_texts.len())
+            .ok_or(BridgeError::NodeLimit)?;
+        self.check_allocation(total)?;
+        let need_grow = total.saturating_sub(self.free.len());
+        if need_grow > 0 {
+            self.slots.reserve(need_grow);
         }
         out.clear();
         out.reserve(nodes.len());
@@ -572,40 +672,49 @@ impl NodeRegistry {
                 }
                 TemplateNodeKind::Text(text) => (self.dom.create_text(text), Kind::Text),
             };
-            let handle = self.register(native, kind);
+            let (slot, handle) = self.register(native, kind);
             if let Some(parent_idx) = node.parent {
                 let (parent_handle, parent_native) = out[parent_idx];
                 self.dom.insert(parent_native, native, None);
-                self.link_fresh_child(parent_handle.token, handle.token);
+                self.link_fresh_child(unpack_token(parent_handle.token).0, slot);
             }
             out.push((handle, native));
+        }
+        for &(parent_idx, text) in child_texts {
+            let (parent_handle, parent_native) = out[parent_idx];
+            let text_native = self.dom.create_text(text);
+            let (text_slot, _) = self.register(text_native, Kind::Text);
+            self.dom.insert(parent_native, text_native, None);
+            self.link_fresh_child(unpack_token(parent_handle.token).0, text_slot);
         }
         Ok(())
     }
 
-    fn link_fresh_child(&mut self, parent_token: u64, child_token: u64) {
-        let previous = self.records[&parent_token].last;
-        if let Some(previous) = previous {
-            self.records.get_mut(&previous).unwrap().next = Some(child_token);
+    #[inline]
+    fn link_fresh_child(&mut self, parent_slot: u32, child_slot: u32) {
+        let previous = self.slots[parent_slot as usize].last;
+        if let Some(prev_slot) = previous.get() {
+            self.slots[prev_slot as usize].next = OptSlot::some(child_slot);
         } else {
-            self.records.get_mut(&parent_token).unwrap().first = Some(child_token);
+            self.slots[parent_slot as usize].first = OptSlot::some(child_slot);
         }
-        let parent_rec = self.records.get_mut(&parent_token).unwrap();
-        parent_rec.last = Some(child_token);
+        self.slots[parent_slot as usize].last = OptSlot::some(child_slot);
         if let Some(watch) = &mut self.large_children {
-            parent_rec.child_count += 1;
-            if parent_rec.child_count == LARGE_CHILD_COUNT {
+            let parent_entry = &mut self.slots[parent_slot as usize];
+            let parent_token = pack_token(parent_slot, parent_entry.generation);
+            parent_entry.child_count += 1;
+            if parent_entry.child_count == LARGE_CHILD_COUNT {
                 watch.parents.insert(parent_token);
             }
             watch.topology_changed = true;
         }
-        let child_rec = self.records.get_mut(&child_token).unwrap();
-        child_rec.parent = Some(parent_token);
-        child_rec.previous = previous;
+        let child = &mut self.slots[child_slot as usize];
+        child.parent = OptSlot::some(parent_slot);
+        child.previous = previous;
     }
 
     pub fn create_portal(&mut self, layer: OverlayLayer) -> Result<Handle, BridgeError> {
-        self.check_allocation()?;
+        self.check_allocation(1)?;
         let parking = match self.portal_parking {
             Some(node) => node,
             None => {
@@ -619,37 +728,41 @@ impl NodeRegistry {
         self.dom.set_style_text(native, Some("display: contents"));
         self.dom.insert(parking, native, None);
         let marker = self.dom.create_marker();
-        let handle = self.register(native, Kind::Portal);
-        self.records.get_mut(&handle.token).unwrap().portal_count = 1;
-        self.portals
-            .insert(handle.token, PortalRecord { marker, layer });
+        let (slot, handle) = self.register(native, Kind::Portal);
+        self.slots[slot as usize].portal_count = 1;
+        self.portals.push(PortalRecord {
+            slot,
+            marker,
+            layer,
+        });
         Ok(handle)
     }
 
     pub fn create_text(&mut self, text: &str) -> Result<Handle, BridgeError> {
-        self.check_allocation()?;
+        self.check_allocation(1)?;
         let native = self.dom.create_text(text);
-        Ok(self.register(native, Kind::Text))
+        Ok(self.register(native, Kind::Text).1)
     }
 
     pub fn replace_text(&mut self, node: Handle, text: &str) -> Result<(), BridgeError> {
         self.check_turn()?;
-        let record = self.validate(node)?;
-        if record.kind != Kind::Text {
+        let (_, slot) = self.validate_slot(node)?;
+        if slot.kind != Kind::Text {
             return Err(BridgeError::NotText);
         }
-        if !self.dom.text_is(record.native, text) {
-            self.dom.set_text(record.native, text);
+        let native = slot.native.expect("validated live slot");
+        if !self.dom.text_is(native, text) {
+            self.dom.set_text(native, text);
         }
         Ok(())
     }
 
     pub fn is_text(&self, node: Handle) -> Result<bool, BridgeError> {
-        Ok(self.validate(node)?.kind == Kind::Text)
+        Ok(self.validate_slot(node)?.1.kind == Kind::Text)
     }
 
     pub(crate) fn require_editable(&self, node: Handle) -> Result<(), BridgeError> {
-        if matches!(self.validate(node)?.kind, Kind::Field | Kind::Editor) {
+        if matches!(self.validate_slot(node)?.1.kind, Kind::Field | Kind::Editor) {
             Ok(())
         } else {
             Err(BridgeError::NotEditable)
@@ -657,7 +770,7 @@ impl NodeRegistry {
     }
 
     pub(crate) fn require_field(&self, node: Handle) -> Result<(), BridgeError> {
-        if self.validate(node)?.kind == Kind::Field {
+        if self.validate_slot(node)?.1.kind == Kind::Field {
             Ok(())
         } else {
             Err(BridgeError::NotField)
@@ -665,7 +778,7 @@ impl NodeRegistry {
     }
 
     pub(crate) fn require_image(&self, node: Handle) -> Result<(), BridgeError> {
-        if self.validate(node)?.kind == Kind::Image {
+        if self.validate_slot(node)?.1.kind == Kind::Image {
             Ok(())
         } else {
             Err(BridgeError::NotImage)
@@ -673,7 +786,7 @@ impl NodeRegistry {
     }
 
     pub(crate) fn require_vector(&self, node: Handle) -> Result<(), BridgeError> {
-        if self.validate(node)?.kind == Kind::Vector {
+        if self.validate_slot(node)?.1.kind == Kind::Vector {
             Ok(())
         } else {
             Err(BridgeError::NotVector)
@@ -697,65 +810,59 @@ impl NodeRegistry {
         anchor: Option<Handle>,
     ) -> Result<bool, BridgeError> {
         self.check_turn()?;
-        let parent_native = self.validate(parent)?.native;
-        self.validate(node)?;
-        let node_native = self.placement_native(node.token);
+        let (parent_slot, parent_rec) = self.validate_slot(parent)?;
+        let parent_native = parent_rec.native.expect("validated live slot");
+        let parent_kind = parent_rec.kind;
+        let (node_slot, _) = self.validate_slot(node)?;
+        let node_native = self.placement_native(node_slot);
         if node == self.root {
             return Err(BridgeError::RootBoundary);
         }
-        if self.records[&parent.token].kind == Kind::Text {
-            return Err(BridgeError::TextParent);
-        }
-        if matches!(self.records[&parent.token].kind, Kind::Field | Kind::Editor) {
-            return Err(BridgeError::EditableParent);
-        }
-        if self.records[&parent.token].kind == Kind::Image {
-            return Err(BridgeError::ImageParent);
-        }
-        if self.records[&parent.token].kind == Kind::Vector {
-            return Err(BridgeError::VectorParent);
-        }
-        let anchor_native = if let Some(anchor) = anchor {
-            let record = self.validate(anchor)?;
-            if record.parent != Some(parent.token) {
+        parent_kind.check_can_contain_children()?;
+        let anchor_slot_and_native = if let Some(anchor) = anchor {
+            let (anchor_slot, anchor_rec) = self.validate_slot(anchor)?;
+            if anchor_rec.parent != OptSlot::some(parent_slot) {
                 return Err(BridgeError::InvalidAnchor);
             }
-            Some(self.placement_native(anchor.token))
+            Some((anchor_slot, self.placement_native(anchor_slot)))
         } else {
             None
         };
-        if self.records[&node.token].first.is_none() {
-            if parent.token == node.token {
+        let anchor_opt = anchor_slot_and_native.map_or(OptSlot::NONE, |(s, _)| OptSlot::some(s));
+        let anchor_native = anchor_slot_and_native.map(|(_, n)| n);
+
+        if self.slots[node_slot as usize].first.is_none() {
+            if parent_slot == node_slot {
                 return Err(BridgeError::Cycle);
             }
         } else {
-            let mut ancestor = Some(parent.token);
-            while let Some(token) = ancestor {
-                if token == node.token {
+            let mut ancestor = OptSlot::some(parent_slot);
+            while let Some(cur) = ancestor.get() {
+                if cur == node_slot {
                     return Err(BridgeError::Cycle);
                 }
-                ancestor = self.records[&token].parent;
+                ancestor = self.slots[cur as usize].parent;
             }
         }
-        let record = &self.records[&node.token];
-        if record.parent == Some(parent.token)
-            && (anchor == Some(node) || record.next == anchor.map(|handle| handle.token))
+        let slot = &self.slots[node_slot as usize];
+        if slot.parent == OptSlot::some(parent_slot)
+            && (anchor == Some(node) || slot.next == anchor_opt)
         {
             return Ok(false);
         }
-        let old_parent = record.parent;
-        let node_portals = record.portal_count;
-        let node_watches = record.attachment_count;
-        let is_portal = record.kind == Kind::Portal;
-        let same_parent = old_parent == Some(parent.token);
+        let old_parent = slot.parent;
+        let node_portals = slot.portal_count;
+        let node_watches = slot.attachment_count;
+        let is_portal = slot.kind == Kind::Portal;
+        let same_parent = old_parent == OptSlot::some(parent_slot);
         let tracked = node_portals > 0 || node_watches > 0;
-        let was_attached = tracked && old_parent.is_some_and(|p| self.attached(p));
+        let was_attached = tracked && old_parent.get().is_some_and(|p| self.attached_slot(p));
         let now_attached = if !tracked {
             false
         } else if same_parent {
             was_attached
         } else {
-            self.attached(parent.token)
+            self.attached_slot(parent_slot)
         };
         self.dom.insert(parent_native, node_native, anchor_native);
         if tracked && !same_parent {
@@ -765,51 +872,47 @@ impl NodeRegistry {
                 -i64::from(node_watches),
             );
         }
-        self.unlink(node.token);
-        let previous = anchor
-            .and_then(|handle| self.records[&handle.token].previous)
-            .or_else(|| {
-                if anchor.is_none() {
-                    self.records[&parent.token].last
-                } else {
-                    None
-                }
-            });
-        if let Some(previous) = previous {
-            self.records.get_mut(&previous).unwrap().next = Some(node.token);
+        self.unlink(node_slot);
+        let previous = match anchor_opt.get() {
+            Some(a_slot) => self.slots[a_slot as usize].previous,
+            None => self.slots[parent_slot as usize].last,
+        };
+        if let Some(prev_slot) = previous.get() {
+            self.slots[prev_slot as usize].next = OptSlot::some(node_slot);
         } else {
-            self.records.get_mut(&parent.token).unwrap().first = Some(node.token);
+            self.slots[parent_slot as usize].first = OptSlot::some(node_slot);
         }
-        if let Some(anchor) = anchor {
-            self.records.get_mut(&anchor.token).unwrap().previous = Some(node.token);
+        if let Some(a_slot) = anchor_opt.get() {
+            self.slots[a_slot as usize].previous = OptSlot::some(node_slot);
         } else {
-            self.records.get_mut(&parent.token).unwrap().last = Some(node.token);
+            self.slots[parent_slot as usize].last = OptSlot::some(node_slot);
         }
         if let Some(watch) = &mut self.large_children {
-            let count = &mut self.records.get_mut(&parent.token).unwrap().child_count;
-            *count += 1;
-            if *count == LARGE_CHILD_COUNT {
-                watch.parents.insert(parent.token);
+            let parent_entry = &mut self.slots[parent_slot as usize];
+            let parent_token = pack_token(parent_slot, parent_entry.generation);
+            parent_entry.child_count += 1;
+            if parent_entry.child_count == LARGE_CHILD_COUNT {
+                watch.parents.insert(parent_token);
             }
             watch.topology_changed = true;
         }
-        let record = self.records.get_mut(&node.token).unwrap();
-        record.parent = Some(parent.token);
-        record.previous = previous;
-        record.next = anchor.map(|handle| handle.token);
-        record.pending_detach = false;
+        let slot = &mut self.slots[node_slot as usize];
+        slot.parent = OptSlot::some(parent_slot);
+        slot.previous = previous;
+        slot.next = anchor_opt;
+        slot.pending_detach = false;
         if tracked && !same_parent {
             self.adjust_ancestor_counts(
-                Some(parent.token),
+                OptSlot::some(parent_slot),
                 i64::from(node_portals),
                 i64::from(node_watches),
             );
         }
         debug_assert_eq!(self.dom.parent(node_native), Some(parent_native));
         if node_portals == 1 && is_portal {
-            self.sync_single_portal(node.token, now_attached, true);
+            self.sync_single_portal(node_slot, now_attached, true);
         } else if node_portals > 0 && (was_attached != now_attached || is_portal) {
-            self.sync_portals(Some(node.token));
+            self.sync_portals(Some(node_slot));
         }
         Ok(node_watches > 0 && was_attached != now_attached)
     }
@@ -824,35 +927,34 @@ impl NodeRegistry {
         node: Handle,
     ) -> Result<bool, BridgeError> {
         self.check_turn()?;
-        self.validate(parent)?;
-        let record = self.validate(node)?;
+        let (parent_slot, _) = self.validate_slot(parent)?;
+        let (node_slot, slot) = self.validate_slot(node)?;
         if node == self.root {
             return Err(BridgeError::RootBoundary);
         }
-        if record.parent != Some(parent.token) {
+        if slot.parent != OptSlot::some(parent_slot) {
             return Err(BridgeError::WrongParent);
         }
-        let node_portals = record.portal_count;
-        let node_watches = record.attachment_count;
-        let is_portal = record.kind == Kind::Portal;
+        let node_portals = slot.portal_count;
+        let node_watches = slot.attachment_count;
+        let is_portal = slot.kind == Kind::Portal;
         let tracked = node_portals > 0 || node_watches > 0;
-        let was_attached = tracked && self.attached(parent.token);
-        let native = self.placement_native(node.token);
+        let was_attached = tracked && self.attached_slot(parent_slot);
+        let native = self.placement_native(node_slot);
         self.dom.detach(native);
         if tracked {
             self.adjust_ancestor_counts(
-                Some(parent.token),
+                OptSlot::some(parent_slot),
                 -i64::from(node_portals),
                 -i64::from(node_watches),
             );
         }
-        self.unlink(node.token);
-        let record = self.records.get_mut(&node.token).unwrap();
-        record.pending_detach = true;
+        self.unlink(node_slot);
+        self.slots[node_slot as usize].pending_detach = true;
         self.pending.push(node.token);
         debug_assert_eq!(self.dom.parent(native), None);
         if node_portals == 1 && is_portal && was_attached {
-            self.sync_single_portal(node.token, false, false);
+            self.sync_single_portal(node_slot, false, false);
         } else if node_portals > 0 && was_attached {
             self.sync_portals(None);
         }
@@ -860,57 +962,66 @@ impl NodeRegistry {
     }
 
     pub(crate) fn add_attachment_watch(&mut self, token: u64) {
-        self.adjust_ancestor_counts(Some(token), 0, 1);
+        if let Some((slot_idx, _)) = self.live_slot(token) {
+            self.adjust_ancestor_counts(OptSlot::some(slot_idx), 0, 1);
+        }
     }
 
     pub(crate) fn remove_attachment_watch(&mut self, token: u64) {
-        if self.records.contains_key(&token) {
-            self.adjust_ancestor_counts(Some(token), 0, -1);
+        if let Some((slot_idx, _)) = self.live_slot(token) {
+            self.adjust_ancestor_counts(OptSlot::some(slot_idx), 0, -1);
         }
     }
 
     fn adjust_ancestor_counts(
         &mut self,
-        mut cursor: Option<u64>,
+        mut cursor: OptSlot,
         portal_delta: i64,
         attachment_delta: i64,
     ) {
         if portal_delta == 0 && attachment_delta == 0 {
             return;
         }
-        while let Some(token) = cursor {
-            let Some(record) = self.records.get_mut(&token) else {
+        while let Some(slot_idx) = cursor.get() {
+            let Some(slot) = self.slots.get_mut(slot_idx as usize) else {
                 break;
             };
+            if slot.native.is_none() {
+                break;
+            }
             if portal_delta != 0 {
-                let next = i64::from(record.portal_count) + portal_delta;
+                let next = i64::from(slot.portal_count) + portal_delta;
                 debug_assert!(next >= 0, "portal subtree count underflow");
-                record.portal_count = next as u32;
+                slot.portal_count = next as u32;
             }
             if attachment_delta != 0 {
-                let next = i64::from(record.attachment_count) + attachment_delta;
+                let next = i64::from(slot.attachment_count) + attachment_delta;
                 debug_assert!(next >= 0, "attachment watch subtree count underflow");
-                record.attachment_count = next as u32;
+                slot.attachment_count = next as u32;
             }
-            cursor = record.parent;
+            cursor = slot.parent;
         }
     }
 
     pub fn parent(&self, node: Handle) -> Result<Option<Handle>, BridgeError> {
-        self.related(self.validate(node)?.parent)
+        self.related(self.validate_slot(node)?.1.parent)
     }
 
     pub fn first_child(&self, node: Handle) -> Result<Option<Handle>, BridgeError> {
-        self.related(self.validate(node)?.first)
+        self.related(self.validate_slot(node)?.1.first)
     }
 
     pub fn next_sibling(&self, node: Handle) -> Result<Option<Handle>, BridgeError> {
-        self.related(self.validate(node)?.next)
+        self.related(self.validate_slot(node)?.1.next)
     }
 
     /// Validates identity and native liveness before exposing a native ID to Rust.
     pub fn native(&self, node: Handle) -> Result<NodeId, BridgeError> {
-        Ok(self.validate(node)?.native)
+        Ok(self
+            .validate_slot(node)?
+            .1
+            .native
+            .expect("validated live slot"))
     }
 
     /// Returns `(native, kind, test_id, attached)` for a validated handle.
@@ -918,12 +1029,17 @@ impl NodeRegistry {
         &self,
         node: Handle,
     ) -> Result<(NodeId, &'static str, Option<String>, bool), BridgeError> {
-        let record = self.validate(node)?;
+        let (slot_idx, slot) = self.validate_slot(node)?;
+        let test_id = if slot.has_test_id {
+            self.test_ids.get(&slot_idx).cloned()
+        } else {
+            None
+        };
         Ok((
-            record.native,
-            record.kind.category(),
-            record.test_id.clone(),
-            self.attached(node.token),
+            slot.native.expect("validated live slot"),
+            slot.kind.category(),
+            test_id,
+            self.attached_slot(slot_idx),
         ))
     }
 
@@ -933,37 +1049,44 @@ impl NodeRegistry {
         node: Handle,
         mut predicate: impl FnMut(u64, NodeId) -> bool,
     ) -> Result<bool, BridgeError> {
-        let start = self.validate(node)?;
-        if predicate(node.token, start.native) {
+        let (_, start) = self.validate_slot(node)?;
+        let start_native = start.native.expect("validated live slot");
+        let mut parent = start.parent;
+        let first = start.first;
+        if predicate(node.token, start_native) {
             return Ok(true);
         }
-        let mut parent = start.parent;
-        while let Some(token) = parent {
-            if let Some(rec) = self.records.get(&token) {
-                if predicate(token, rec.native) {
-                    return Ok(true);
-                }
-                parent = rec.parent;
-            } else {
+        while let Some(slot_idx) = parent.get() {
+            let Some(slot) = self.slots.get(slot_idx as usize) else {
                 break;
-            }
-        }
-        let mut stack = Vec::new();
-        if let Some(first) = start.first {
-            stack.push(first);
-        }
-        while let Some(token) = stack.pop() {
-            let Some(rec) = self.records.get(&token) else {
-                continue;
             };
-            if predicate(token, rec.native) {
+            let Some(native) = slot.native else {
+                break;
+            };
+            if predicate(pack_token(slot_idx, slot.generation), native) {
                 return Ok(true);
             }
-            if let Some(next) = rec.next {
-                stack.push(next);
+            parent = slot.parent;
+        }
+        let mut stack = Vec::new();
+        if let Some(first_slot) = first.get() {
+            stack.push(first_slot);
+        }
+        while let Some(slot_idx) = stack.pop() {
+            let Some(slot) = self.slots.get(slot_idx as usize) else {
+                continue;
+            };
+            let Some(native) = slot.native else {
+                continue;
+            };
+            if predicate(pack_token(slot_idx, slot.generation), native) {
+                return Ok(true);
             }
-            if let Some(first) = rec.first {
-                stack.push(first);
+            if let Some(next_slot) = slot.next.get() {
+                stack.push(next_slot);
+            }
+            if let Some(first_slot) = slot.first.get() {
+                stack.push(first_slot);
             }
         }
         Ok(false)
@@ -981,12 +1104,11 @@ impl NodeRegistry {
         let mut invalidated = Vec::new();
         for index in 0..self.pending.len() {
             let token = self.pending[index];
-            if self
-                .records
-                .get(&token)
-                .is_some_and(|record| record.pending_detach && record.parent.is_none())
+            if let Some((slot_idx, slot)) = self.live_slot(token)
+                && slot.pending_detach
+                && slot.parent.is_none()
             {
-                self.invalidate_tree(token, &mut invalidated);
+                self.invalidate_tree(slot_idx, &mut invalidated);
             }
         }
         self.pending.clear();
@@ -996,14 +1118,14 @@ impl NodeRegistry {
 
     /// Reclaims a detached allocation that was never published to JavaScript.
     pub(crate) fn discard_unpublished(&mut self, root: Handle) -> Vec<Handle> {
-        let Some(record) = self.records.get(&root.token) else {
+        let Some((slot_idx, slot)) = self.live_slot(root.token) else {
             return Vec::new();
         };
-        if root.token == self.root.token || record.parent.is_some() {
+        if slot_idx == 0 || slot.parent.is_some() {
             return Vec::new();
         }
-        let native = record.native;
-        let mount = self.records[&self.root.token].native;
+        let native = slot.native.expect("live slot");
+        let mount = self.slots[0].native.expect("root slot is live");
         if self.dom.is_live(native) && self.dom.is_live(mount) {
             // Detaching a never-linked node alone won't schedule native frame collection.
             let anchor = self.retirement_anchor(mount);
@@ -1011,7 +1133,7 @@ impl NodeRegistry {
             self.dom.detach(native);
         }
         let mut invalidated = Vec::new();
-        self.invalidate_tree(root.token, &mut invalidated);
+        self.invalidate_tree(slot_idx, &mut invalidated);
         invalidated
     }
 
@@ -1030,39 +1152,56 @@ impl NodeRegistry {
         self.turn_active = false;
         self.disable_large_children_warnings();
 
-        let records = std::mem::take(&mut self.records);
-        self.native_tokens.clear();
+        let slots = std::mem::take(&mut self.slots);
+        self.free.clear();
+        self.live_owned = 0;
+        self.native_slots.clear();
+        self.native_overflow.clear();
+        self.test_ids.clear();
         let portals = std::mem::take(&mut self.portals);
         self.pending.clear();
         let portal_parking = self.portal_parking.take();
-        let handles: Vec<Handle> = records.keys().map(|&token| self.handle(token)).collect();
+        let mut handles = Vec::with_capacity(slots.len());
+        for (idx, slot) in slots.iter().enumerate() {
+            if slot.native.is_some() {
+                handles.push(self.handle(pack_token(idx as u32, slot.generation)));
+            }
+        }
 
         // Native DOM cleanup is best-effort: a poisoned document (after a touched turn unwind)
         // or a conflicting external borrow can panic in `create_element`/`insert`. Registry
         // ownership above is already unconditionally revoked and cleared.
         let dom = self.dom.clone();
         crate::js::catch_cleanup(|| {
-            let Some(root_record) = records.get(&0) else {
+            let Some(root_native) = slots.first().and_then(|s| s.native) else {
                 return;
             };
-            let root_native = root_record.native;
+            let mut portal_markers = FxHashMap::default();
+            for portal in &portals {
+                portal_markers.insert(portal.slot, portal.marker);
+            }
             let mut unlinked = Vec::new();
-            for (&token, record) in &records {
-                let native = portals
-                    .get(&token)
-                    .map_or(record.native, |portal| portal.marker);
-                if token == 0 || !dom.is_live(native) {
+            for (idx, slot) in slots.iter().enumerate() {
+                let Some(record_native) = slot.native else {
+                    continue;
+                };
+                let slot_u32 = idx as u32;
+                let native = portal_markers
+                    .get(&slot_u32)
+                    .copied()
+                    .unwrap_or(record_native);
+                if slot_u32 == 0 || !dom.is_live(native) {
                     continue;
                 }
-                if record.parent == Some(0) {
+                if slot.parent == OptSlot::some(0) {
                     dom.detach(native);
-                } else if record.parent.is_none() {
+                } else if slot.parent.is_none() {
                     unlinked.push(native);
                 }
             }
-            for &token in portals.keys() {
-                if let Some(record) = records.get(&token) {
-                    dom.detach(record.native);
+            for portal in &portals {
+                if let Some(native) = slots.get(portal.slot as usize).and_then(|s| s.native) {
+                    dom.detach(native);
                 }
             }
             if !unlinked.is_empty() && dom.is_live(root_native) {
@@ -1089,7 +1228,7 @@ impl NodeRegistry {
 
     /// Number of owned live records, excluding the borrowed host root.
     pub fn live_count(&self) -> usize {
-        self.records.len().saturating_sub(1)
+        self.live_owned
     }
 
     /// Cumulative count of JS-created nodes registered in this registry.
@@ -1106,11 +1245,28 @@ impl NodeRegistry {
         self.nodes_removed
     }
 
+    #[inline]
     fn handle(&self, token: u64) -> Handle {
         Handle { token, ..self.root }
     }
 
-    fn validate(&self, handle: Handle) -> Result<&Record, BridgeError> {
+    #[inline]
+    fn slot_token(&self, slot_idx: u32) -> u64 {
+        pack_token(slot_idx, self.slots[slot_idx as usize].generation)
+    }
+
+    #[inline]
+    fn live_slot(&self, token: u64) -> Option<(u32, &Slot)> {
+        let (slot_idx, generation) = unpack_token(token);
+        let slot = self.slots.get(slot_idx as usize)?;
+        if slot.native.is_some() && slot.generation == generation {
+            Some((slot_idx, slot))
+        } else {
+            None
+        }
+    }
+
+    fn validate_slot(&self, handle: Handle) -> Result<(u32, &Slot), BridgeError> {
         if handle.session != self.root.session {
             return Err(BridgeError::WrongSession);
         }
@@ -1123,21 +1279,22 @@ impl NodeRegistry {
         if self.disposed {
             return Err(BridgeError::Disposed);
         }
-        let record = self
-            .records
-            .get(&handle.token)
+        let (slot_idx, slot) = self
+            .live_slot(handle.token)
             .ok_or(BridgeError::StaleHandle)?;
-        if record.native.document() != handle.document || !self.dom.is_live(record.native) {
+        let native = slot.native.expect("live slot");
+        if native.document() != handle.document || !self.dom.is_live(native) {
             return Err(BridgeError::StaleHandle);
         }
-        Ok(record)
+        Ok((slot_idx, slot))
     }
 
-    fn related(&self, token: Option<u64>) -> Result<Option<Handle>, BridgeError> {
-        token
-            .map(|token| {
-                let handle = self.handle(token);
-                self.validate(handle)?;
+    fn related(&self, opt_slot: OptSlot) -> Result<Option<Handle>, BridgeError> {
+        opt_slot
+            .get()
+            .map(|slot_idx| {
+                let handle = self.handle(self.slot_token(slot_idx));
+                self.validate_slot(handle)?;
                 Ok(handle)
             })
             .transpose()
@@ -1149,82 +1306,174 @@ impl NodeRegistry {
         } else if !self.turn_active {
             Err(BridgeError::TurnNotActive)
         } else {
-            self.validate(self.root).map(|_| ())
+            self.validate_slot(self.root).map(|_| ())
         }
     }
 
-    fn check_allocation(&self) -> Result<(), BridgeError> {
+    fn check_allocation(&self, count: usize) -> Result<(), BridgeError> {
         self.check_turn()?;
-        if self.live_count() >= self.max_nodes || self.next_token == u64::MAX {
+        let Some(next_live) = self.live_owned.checked_add(count) else {
+            return Err(BridgeError::NodeLimit);
+        };
+        if next_live > self.max_nodes {
+            return Err(BridgeError::NodeLimit);
+        }
+        let need_grow = count.saturating_sub(self.free.len());
+        let Some(next_slots) = self.slots.len().checked_add(need_grow) else {
+            return Err(BridgeError::NodeLimit);
+        };
+        // Reserve `u32::MAX` strictly for `OptSlot::NONE`.
+        if next_slots >= u32::MAX as usize {
             return Err(BridgeError::NodeLimit);
         }
         Ok(())
     }
 
-    fn register(&mut self, native: NodeId, kind: Kind) -> Handle {
-        let token = self.next_token;
-        self.next_token += 1;
-        self.nodes_created = self.nodes_created.saturating_add(1);
-        self.records.insert(token, Record::new(native, kind));
-        self.native_tokens.insert(native, token);
-        self.handle(token)
+    fn dense_native_cap(&self) -> usize {
+        self.max_nodes
+            .saturating_mul(4)
+            .clamp(1024, MAX_DENSE_NATIVE_SLOTS)
     }
 
-    fn unlink(&mut self, token: u64) {
-        let record = &self.records[&token];
-        let (parent, previous, next) = (record.parent, record.previous, record.next);
-        if let Some(parent) = parent {
-            if let Some(previous) = previous {
-                self.records.get_mut(&previous).unwrap().next = next;
-            } else {
-                self.records.get_mut(&parent).unwrap().first = next;
+    fn insert_native_lookup(&mut self, native: NodeId, slot: u32) {
+        let idx = (native.as_u64() as u32) as usize;
+        if idx < self.dense_native_cap() {
+            if idx >= self.native_slots.len() {
+                let target_len = (idx + 1).next_power_of_two().min(MAX_DENSE_NATIVE_SLOTS);
+                self.native_slots.resize(target_len, u32::MAX);
             }
-            if let Some(next) = next {
-                self.records.get_mut(&next).unwrap().previous = previous;
-            } else {
-                self.records.get_mut(&parent).unwrap().last = previous;
-            }
-            if let Some(watch) = &mut self.large_children {
-                let count = &mut self.records.get_mut(&parent).unwrap().child_count;
-                if *count == LARGE_CHILD_COUNT {
-                    watch.parents.remove(&parent);
-                }
-                *count -= 1;
+            if self.native_slots[idx] == u32::MAX {
+                self.native_slots[idx] = slot;
+                return;
             }
         }
-        let record = self.records.get_mut(&token).unwrap();
-        record.parent = None;
-        record.previous = None;
-        record.next = None;
+        self.native_overflow.insert(native, slot);
     }
 
-    fn placement_native(&self, token: u64) -> NodeId {
-        self.portals
-            .get(&token)
-            .map_or(self.records[&token].native, |portal| portal.marker)
+    fn remove_native_lookup(&mut self, native: NodeId, slot: u32) {
+        let idx = (native.as_u64() as u32) as usize;
+        if let Some(entry) = self.native_slots.get_mut(idx)
+            && *entry == slot
+        {
+            *entry = u32::MAX;
+            return;
+        }
+        if !self.native_overflow.is_empty() {
+            self.native_overflow.remove(&native);
+        }
+    }
+
+    fn lookup_native_slot(&self, native: NodeId) -> Option<u32> {
+        let idx = (native.as_u64() as u32) as usize;
+        if let Some(&slot) = self.native_slots.get(idx)
+            && slot != u32::MAX
+            && self
+                .slots
+                .get(slot as usize)
+                .is_some_and(|s| s.native == Some(native))
+        {
+            return Some(slot);
+        }
+        if !self.native_overflow.is_empty()
+            && let Some(&slot) = self.native_overflow.get(&native)
+            && self
+                .slots
+                .get(slot as usize)
+                .is_some_and(|s| s.native == Some(native))
+        {
+            return Some(slot);
+        }
+        None
+    }
+
+    fn register(&mut self, native: NodeId, kind: Kind) -> (u32, Handle) {
+        let (slot_idx, generation) = if let Some(reused) = self.free.pop() {
+            let entry = &mut self.slots[reused as usize];
+            let generation = entry.generation;
+            *entry = Slot::occupied(native, generation, kind);
+            (reused, generation)
+        } else {
+            let idx = self.slots.len() as u32;
+            self.slots.push(Slot::occupied(native, 0, kind));
+            (idx, 0)
+        };
+        self.live_owned += 1;
+        self.nodes_created = self.nodes_created.saturating_add(1);
+        self.insert_native_lookup(native, slot_idx);
+        (slot_idx, self.handle(pack_token(slot_idx, generation)))
+    }
+
+    fn unlink(&mut self, slot_idx: u32) {
+        let slot = &self.slots[slot_idx as usize];
+        let (parent, previous, next) = (slot.parent, slot.previous, slot.next);
+        if let Some(parent_slot) = parent.get() {
+            if let Some(prev_slot) = previous.get() {
+                self.slots[prev_slot as usize].next = next;
+            } else {
+                self.slots[parent_slot as usize].first = next;
+            }
+            if let Some(next_slot) = next.get() {
+                self.slots[next_slot as usize].previous = previous;
+            } else {
+                self.slots[parent_slot as usize].last = previous;
+            }
+            if let Some(watch) = &mut self.large_children {
+                let parent_entry = &mut self.slots[parent_slot as usize];
+                let parent_token = pack_token(parent_slot, parent_entry.generation);
+                let prev_count = parent_entry.child_count;
+                parent_entry.child_count = prev_count - 1;
+                if prev_count == LARGE_CHILD_COUNT {
+                    watch.parents.remove(&parent_token);
+                }
+            }
+        }
+        let slot = &mut self.slots[slot_idx as usize];
+        slot.parent = OptSlot::NONE;
+        slot.previous = OptSlot::NONE;
+        slot.next = OptSlot::NONE;
+    }
+
+    fn placement_native(&self, slot_idx: u32) -> NodeId {
+        let slot = &self.slots[slot_idx as usize];
+        let native = slot.native.expect("live slot");
+        if slot.kind == Kind::Portal
+            && let Some(portal) = self.portals.iter().find(|p| p.slot == slot_idx)
+        {
+            return portal.marker;
+        }
+        native
     }
 
     pub(crate) fn attached(&self, token: u64) -> bool {
-        let mut current = Some(token);
-        while let Some(token) = current {
-            if token == 0 {
+        let Some((slot_idx, _)) = self.live_slot(token) else {
+            return false;
+        };
+        self.attached_slot(slot_idx)
+    }
+
+    fn attached_slot(&self, start_slot: u32) -> bool {
+        let mut current = OptSlot::some(start_slot);
+        while let Some(slot_idx) = current.get() {
+            if slot_idx == 0 {
                 return true;
             }
-            current = self.records[&token].parent;
+            current = self.slots[slot_idx as usize].parent;
         }
         false
     }
 
-    fn sync_single_portal(&self, token: u64, attached: bool, moved: bool) {
-        let Some(portal) = self.portals.get(&token) else {
+    fn sync_single_portal(&self, slot_idx: u32, attached: bool, moved: bool) {
+        let Some(portal) = self.portals.iter().find(|p| p.slot == slot_idx) else {
             return;
         };
-        let native = self.records[&token].native;
+        let Some(native) = self.slots[slot_idx as usize].native else {
+            return;
+        };
         if !self.dom.is_live(native) {
             return;
         }
         let parking = self.portal_parking.expect("portals have a parking root");
-        let root = self.records[&0].native;
+        let root = self.slots[0].native.expect("root slot is live");
         let parent = if attached {
             self.dom.overlay_root(root, portal.layer)
         } else {
@@ -1235,24 +1484,26 @@ impl NodeRegistry {
         }
     }
 
-    fn sync_portals(&self, moved: Option<u64>) {
+    fn sync_portals(&self, moved: Option<u32>) {
         if self.portals.is_empty() {
             return;
         }
         let parking = self.portal_parking.expect("portals have a parking root");
-        let root = self.records[&0].native;
-        for (&token, portal) in &self.portals {
-            let native = self.records[&token].native;
+        let root = self.slots[0].native.expect("root slot is live");
+        for portal in &self.portals {
+            let Some(native) = self.slots[portal.slot as usize].native else {
+                continue;
+            };
             if !self.dom.is_live(native) {
                 continue;
             }
-            let attached = self.attached(token);
+            let attached = self.attached_slot(portal.slot);
             let parent = if attached {
                 self.dom.overlay_root(root, portal.layer)
             } else {
                 parking
             };
-            if self.dom.parent(native) != Some(parent) || (attached && moved == Some(token)) {
+            if self.dom.parent(native) != Some(parent) || (attached && moved == Some(portal.slot)) {
                 self.dom.insert(parent, native, None);
             }
         }
@@ -1274,7 +1525,7 @@ impl NodeRegistry {
             return;
         }
         if let Some(parking) = self.portal_parking.take() {
-            let root = self.records[&0].native;
+            let root = self.slots[0].native.expect("root slot is live");
             if self.dom.is_live(parking) && self.dom.is_live(root) {
                 let anchor = self.retirement_anchor(root);
                 self.dom.insert(anchor, parking, None);
@@ -1283,32 +1534,62 @@ impl NodeRegistry {
         }
     }
 
-    fn invalidate_tree(&mut self, token: u64, invalidated: &mut Vec<Handle>) {
+    fn invalidate_tree(&mut self, root_slot: u32, invalidated: &mut Vec<Handle>) {
         let start = invalidated.len();
-        invalidated.push(self.handle(token));
+        invalidated.push(self.handle(self.slot_token(root_slot)));
         let mut index = start;
         // The output doubles as a work queue, avoiding recursion on deep trees.
         while index < invalidated.len() {
-            let record = self.records.remove(&invalidated[index].token).unwrap();
+            let token = invalidated[index].token;
+            let (slot_idx, _) = unpack_token(token);
+            let first_child = self.slots[slot_idx as usize].first;
+            let mut cursor = first_child;
+            while let Some(child_slot) = cursor.get() {
+                invalidated.push(self.handle(self.slot_token(child_slot)));
+                cursor = self.slots[child_slot as usize].next;
+            }
+
+            let entry = &mut self.slots[slot_idx as usize];
+            let native = entry.native.take().expect("queued slot is live");
+            let kind = entry.kind;
+            let child_count = entry.child_count;
+            let has_test_id = entry.has_test_id;
+            entry.has_test_id = false;
+            entry.pending_detach = false;
+            entry.parent = OptSlot::NONE;
+            entry.first = OptSlot::NONE;
+            entry.last = OptSlot::NONE;
+            entry.previous = OptSlot::NONE;
+            entry.next = OptSlot::NONE;
+            entry.child_count = 0;
+            entry.portal_count = 0;
+            entry.attachment_count = 0;
+            // Never wrap generation: retired tokens must remain invalid for the registry lifetime.
+            if slot_idx != 0 && entry.generation < u32::MAX {
+                entry.generation += 1;
+                self.free.push(slot_idx);
+            }
+
+            self.live_owned = self.live_owned.saturating_sub(1);
             // Count only reclaimed nodes here (not in `remove_tracking_attachments` or `dispose`)
             // so same-turn reinsertions count 0 and session teardown preserves final totals.
             self.nodes_removed = self.nodes_removed.saturating_add(1);
+            if has_test_id {
+                self.test_ids.remove(&slot_idx);
+            }
             if let Some(watch) = &mut self.large_children {
-                let token = invalidated[index].token;
-                if record.child_count >= LARGE_CHILD_COUNT {
+                if child_count >= LARGE_CHILD_COUNT {
                     watch.parents.remove(&token);
                 }
                 watch.sources.remove(&token);
             }
-            if self.portals.remove(&invalidated[index].token).is_some() {
-                self.dom.detach(record.native);
+            if kind == Kind::Portal
+                && let Some(pos) = self.portals.iter().position(|p| p.slot == slot_idx)
+            {
+                self.portals.remove(pos);
+                self.dom.detach(native);
             }
-            self.native_tokens.remove(&record.native);
-            let mut child = record.first;
-            while let Some(token) = child {
-                invalidated.push(self.handle(token));
-                child = self.records[&token].next;
-            }
+            self.remove_native_lookup(native, slot_idx);
             index += 1;
         }
     }
@@ -1319,6 +1600,12 @@ mod tests {
     use super::*;
     use std::rc::Rc;
     use zgui::view::{Dom, stub::StubDom};
+
+    #[test]
+    fn slot_layout_remains_compact() {
+        assert_eq!(size_of::<OptSlot>(), 4);
+        assert_eq!(size_of::<Slot>(), 48);
+    }
 
     #[test]
     fn node_counters_track_reclamation_not_same_turn_reinsertion_or_dispose() {
@@ -1373,5 +1660,111 @@ mod tests {
         assert_eq!(registry.nodes_created(), 6);
         assert_eq!(registry.nodes_removed(), 4);
         assert_eq!(registry.live_count(), 0);
+    }
+
+    #[test]
+    fn generational_slot_reuse_rejects_stale_handles_and_clears_test_ids() {
+        let dom = Rc::new(StubDom::new(DocumentId::new(1).expect("doc id")));
+        let root = dom.create_element(ElementName::new("box"));
+        let mut registry = NodeRegistry::new(DomHandle::from_rc(dom), root, 1, 1, 4);
+
+        registry.begin_turn();
+        let first = registry.create_element("row").unwrap();
+        registry
+            .set_test_id(first, Some("first-id".into()))
+            .unwrap();
+        registry.insert(registry.root(), first, None).unwrap();
+        registry.finish_turn();
+
+        let (first_slot, first_gen) = unpack_token(first.token());
+        assert_eq!(first_slot, 1);
+        assert_eq!(first_gen, 0);
+
+        // Remove `first` so slot 1 enters the free list with generation 1.
+        registry.begin_turn();
+        registry.remove(registry.root(), first).unwrap();
+        let invalidated = registry.finish_turn();
+        assert_eq!(invalidated, vec![first]);
+        assert_eq!(registry.native(first), Err(BridgeError::StaleHandle));
+
+        // Allocate a replacement in slot 1: old handle must still fail with StaleHandle
+        // and must not inherit `first`'s testId.
+        registry.begin_turn();
+        let second = registry.create_element("text").unwrap();
+        let (second_slot, second_gen) = unpack_token(second.token());
+        assert_eq!(second_slot, first_slot, "expected slot reuse");
+        assert_eq!(second_gen, 1, "expected generation bump");
+        assert_ne!(first.token(), second.token());
+        assert_eq!(registry.native(first), Err(BridgeError::StaleHandle));
+        assert_eq!(
+            registry.node_metadata(second).unwrap().2,
+            None,
+            "reused slot must not retain stale testId"
+        );
+        registry.insert(registry.root(), second, None).unwrap();
+        registry.finish_turn();
+        assert_eq!(
+            registry.slots.len(),
+            2,
+            "slot vector must not grow on reuse"
+        );
+    }
+
+    #[test]
+    fn sparse_native_ids_and_reused_portal_slots_preserve_reverse_lookup_and_order() {
+        let doc_id = DocumentId::new(1).expect("doc id");
+        let dom = Rc::new(StubDom::new(doc_id));
+        let root = dom.create_element(ElementName::new("box"));
+        let mut registry = NodeRegistry::new(DomHandle::from_rc(dom.clone()), root, 1, 1, 16);
+
+        // 1. Exercise sparse overflow reverse lookup beyond MAX_DENSE_NATIVE_SLOTS.
+        let sparse_native =
+            NodeId::new(doc_id, (MAX_DENSE_NATIVE_SLOTS as u64) + 77).expect("valid NodeId");
+        registry.insert_native_lookup(sparse_native, 0);
+        assert_eq!(registry.lookup_native_slot(sparse_native), None);
+        registry.remove_native_lookup(sparse_native, 0);
+        assert!(registry.native_overflow.is_empty());
+
+        // 2. Reusing an earlier freed slot for a newer portal must keep monotonic creation order.
+        registry.begin_turn();
+        let transient = registry.create_element("box").unwrap();
+        let older_portal = registry.create_portal(OverlayLayer::Modal).unwrap();
+        registry.insert(registry.root(), transient, None).unwrap();
+        registry
+            .insert(registry.root(), older_portal, None)
+            .unwrap();
+        registry.finish_turn();
+
+        registry.begin_turn();
+        registry.remove(registry.root(), transient).unwrap();
+        registry.finish_turn();
+
+        // `newer_portal` reuses `transient`'s lower slot index (1 < 2), while `third_portal`
+        // allocates fresh slot 3 with generation 0. Overlay order must remain older -> newer -> third.
+        registry.begin_turn();
+        let newer_portal = registry.create_portal(OverlayLayer::Modal).unwrap();
+        let third_portal = registry.create_portal(OverlayLayer::Modal).unwrap();
+        registry
+            .insert(registry.root(), newer_portal, None)
+            .unwrap();
+        registry
+            .insert(registry.root(), third_portal, None)
+            .unwrap();
+        registry.finish_turn();
+
+        assert_eq!(unpack_token(older_portal.token()).0, 2);
+        assert_eq!(unpack_token(newer_portal.token()), (1, 1));
+        assert_eq!(unpack_token(third_portal.token()), (3, 0));
+
+        let overlay = dom.overlay_root(root, OverlayLayer::Modal);
+        assert_eq!(
+            dom.children(overlay),
+            vec![
+                registry.native(older_portal).unwrap(),
+                registry.native(newer_portal).unwrap(),
+                registry.native(third_portal).unwrap(),
+            ],
+            "portals must stack in creation order even when slot indices wrap via free-list reuse"
+        );
     }
 }

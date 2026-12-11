@@ -13,9 +13,18 @@ export interface StaticTemplateNode {
   readonly a?: readonly unknown[];
 }
 
+export interface StaticTemplateSlot {
+  /** Target element index in `n` (`0 <= i < n.length`, must be an element `t >= 0`). */
+  readonly i: number;
+  /** Property name for a dynamic prop slot; omitted for a single-child content slot. */
+  readonly k?: string;
+}
+
 export interface StaticTemplateSpec {
   readonly n: readonly StaticTemplateNode[];
   readonly e: readonly number[];
+  readonly s?: readonly StaticTemplateSlot[];
+  readonly u?: readonly number[];
 }
 
 export interface StaticTemplateTransformResult {
@@ -103,6 +112,21 @@ function isAstNode(value: unknown): value is AstNode {
 function unwrapParens(node: unknown): AstNode | null {
   let current = node;
   while (isAstNode(current) && current.type === "ParenthesizedExpression") {
+    current = current.expression;
+  }
+  return isAstNode(current) ? current : null;
+}
+
+function unwrapTsAndParens(node: unknown): AstNode | null {
+  let current = node;
+  while (
+    isAstNode(current) &&
+    (current.type === "ParenthesizedExpression" ||
+      current.type === "TSNonNullExpression" ||
+      current.type === "TSAsExpression" ||
+      current.type === "TSSatisfiesExpression" ||
+      current.type === "TSTypeAssertion")
+  ) {
     current = current.expression;
   }
   return isAstNode(current) ? current : null;
@@ -277,6 +301,16 @@ function propConflictGroup(key: string): "class" | "style" | null {
     return "style";
   }
   return null;
+}
+
+function propsMayConflict(a: string, b: string): boolean {
+  if (a === b) return true;
+  const ga = propConflictGroup(a);
+  if (ga !== null && ga === propConflictGroup(b)) return true;
+  if ((a === "value" || a === "defaultValue") && (b === "value" || b === "defaultValue")) {
+    return true;
+  }
+  return false;
 }
 
 function splitElementProps(
@@ -534,6 +568,9 @@ interface RendererImports {
   readonly effect: Set<string>;
   readonly existingInstantiateTemplate: string | null;
   readonly existingCreateElementWithText: string | null;
+  readonly existingIsStaticObj: string | null;
+  readonly existingIsStaticPrim: string | null;
+  readonly existingSetTemplateSlot: string | null;
 }
 
 function findRendererImports(program: AstNode): RendererImports {
@@ -546,6 +583,9 @@ function findRendererImports(program: AstNode): RendererImports {
   const effect = new Set<string>();
   let existingInstantiateTemplate: string | null = null;
   let existingCreateElementWithText: string | null = null;
+  let existingIsStaticObj: string | null = null;
+  let existingIsStaticPrim: string | null = null;
+  let existingSetTemplateSlot: string | null = null;
 
   const body = Array.isArray(program.body) ? (program.body as AstNode[]) : [];
   for (const stmt of body) {
@@ -586,6 +626,9 @@ function findRendererImports(program: AstNode): RendererImports {
       else if (imported === "effect") effect.add(local);
       else if (imported === "instantiateTemplate") existingInstantiateTemplate = local;
       else if (imported === "createElementWithText") existingCreateElementWithText = local;
+      else if (imported === "isStaticObj") existingIsStaticObj = local;
+      else if (imported === "isStaticPrim") existingIsStaticPrim = local;
+      else if (imported === "setTemplateSlot") existingSetTemplateSlot = local;
     }
   }
   return {
@@ -598,6 +641,9 @@ function findRendererImports(program: AstNode): RendererImports {
     effect,
     existingInstantiateTemplate,
     existingCreateElementWithText,
+    existingIsStaticObj,
+    existingIsStaticPrim,
+    existingSetTemplateSlot,
   };
 }
 
@@ -617,6 +663,551 @@ interface CandidateDecl {
 type AbsorbedChild =
   | { readonly kind: "var"; readonly varName: string; readonly stmtIndex: number }
   | { readonly kind: "inlineText"; readonly text: string; readonly stmtIndex: number };
+
+interface DynamicChildSlot {
+  readonly kind: "child";
+  readonly stmtIndex: number;
+  readonly targetVar: string;
+  readonly exprNode: AstNode;
+}
+
+interface DynamicPropSlot {
+  readonly kind: "prop";
+  readonly stmtIndex: number;
+  readonly targetVar: string;
+  readonly propKey: string;
+  readonly exprNode: AstNode;
+}
+
+type DynamicSlot = DynamicChildSlot | DynamicPropSlot;
+
+interface EligiblePropEffect {
+  readonly stmtIndex: number;
+  readonly slots: readonly DynamicPropSlot[];
+}
+
+function collectProgramWideMutatedNames(root: AstNode): Set<string> {
+  const mutated = new Set<string>();
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current || typeof current !== "object") continue;
+    if (Array.isArray(current)) {
+      for (const item of current) stack.push(item);
+      continue;
+    }
+    const node = current as AstNode;
+    if (node.type === "AssignmentExpression") {
+      collectBindingNames(node.left, mutated);
+    } else if (node.type === "UpdateExpression") {
+      collectBindingNames(node.argument, mutated);
+    } else if (
+      (node.type === "ForInStatement" || node.type === "ForOfStatement") &&
+      isAstNode(node.left) &&
+      node.left.type !== "VariableDeclaration"
+    ) {
+      collectBindingNames(node.left, mutated);
+    }
+    for (const [key, value] of Object.entries(node)) {
+      if (key === "type" || key === "start" || key === "end") continue;
+      if (value && typeof value === "object") stack.push(value);
+    }
+  }
+  return mutated;
+}
+
+function extractReturnedExprFromZeroArgFn(node: unknown): AstNode | null {
+  const fn = unwrapParens(node);
+  if (
+    !fn ||
+    (fn.type !== "ArrowFunctionExpression" && fn.type !== "FunctionExpression") ||
+    fn.async === true ||
+    fn.generator === true ||
+    !Array.isArray(fn.params) ||
+    fn.params.length !== 0 ||
+    !isAstNode(fn.body)
+  ) {
+    return null;
+  }
+  if (fn.body.type !== "BlockStatement") {
+    return typeof fn.body.start === "number" && typeof fn.body.end === "number" ? fn.body : null;
+  }
+  if (!Array.isArray(fn.body.body) || fn.body.body.length !== 1) return null;
+  const only = fn.body.body[0] as AstNode;
+  if (only.type !== "ReturnStatement" || !isAstNode(only.argument)) return null;
+  return typeof only.argument.start === "number" && typeof only.argument.end === "number"
+    ? only.argument
+    : null;
+}
+
+function extractComputeReturnExpr(
+  node: unknown,
+): { expr: AstNode; paramNames: Set<string> } | null {
+  const fn = unwrapParens(node);
+  if (
+    !fn ||
+    (fn.type !== "ArrowFunctionExpression" && fn.type !== "FunctionExpression") ||
+    fn.async === true ||
+    fn.generator === true ||
+    !Array.isArray(fn.params) ||
+    fn.params.length > 1 ||
+    !isAstNode(fn.body)
+  ) {
+    return null;
+  }
+  const paramNames = new Set<string>();
+  for (const p of fn.params) collectBindingNames(p, paramNames);
+  if (fn.body.type !== "BlockStatement") {
+    return typeof fn.body.start === "number" && typeof fn.body.end === "number"
+      ? { expr: fn.body, paramNames }
+      : null;
+  }
+  if (!Array.isArray(fn.body.body) || fn.body.body.length !== 1) return null;
+  const only = fn.body.body[0] as AstNode;
+  if (only.type !== "ReturnStatement" || !isAstNode(only.argument)) return null;
+  return typeof only.argument.start === "number" && typeof only.argument.end === "number"
+    ? { expr: only.argument, paramNames }
+    : null;
+}
+
+function isOptionalPrevFieldRead(node: unknown, prevIdent: string, fieldKey: string): boolean {
+  let inner = unwrapParens(node);
+  if (!inner) return false;
+  if (inner.type === "ChainExpression" && isAstNode(inner.expression)) {
+    inner = inner.expression;
+  }
+  return (
+    inner.type === "MemberExpression" &&
+    inner.computed === false &&
+    isAstNode(inner.object) &&
+    inner.object.type === "Identifier" &&
+    inner.object.name === prevIdent &&
+    isAstNode(inner.property) &&
+    inner.property.type === "Identifier" &&
+    inner.property.name === fieldKey
+  );
+}
+
+function parseEligiblePropEffect(
+  effectCall: AstNode,
+  stmtIndex: number,
+  candidates: ReadonlyMap<string, CandidateDecl>,
+  candidateNames: ReadonlySet<string>,
+  setPropNames: ReadonlySet<string>,
+): EligiblePropEffect | null {
+  if (!Array.isArray(effectCall.arguments) || effectCall.arguments.length !== 2) return null;
+  const compute = extractComputeReturnExpr(effectCall.arguments[0]);
+  if (!compute) return null;
+  const applyFn = unwrapParens(effectCall.arguments[1]);
+  if (
+    !applyFn ||
+    (applyFn.type !== "ArrowFunctionExpression" && applyFn.type !== "FunctionExpression") ||
+    applyFn.async === true ||
+    applyFn.generator === true ||
+    !Array.isArray(applyFn.params) ||
+    applyFn.params.length < 1 ||
+    applyFn.params.length > 2 ||
+    !isAstNode(applyFn.body)
+  ) {
+    return null;
+  }
+
+  // Shape 1: `_$effect(() => expr, (_v$, _$p) => { _$setProp(el, "key", _v$, _$p); })`
+  const firstParam = applyFn.params[0] as AstNode;
+  const secondParam = applyFn.params[1] as AstNode | undefined;
+  if (
+    firstParam.type === "Identifier" &&
+    typeof firstParam.name === "string" &&
+    (secondParam === undefined ||
+      (secondParam.type === "Identifier" && typeof secondParam.name === "string"))
+  ) {
+    const valIdent = firstParam.name;
+    const prevIdent = secondParam ? (secondParam.name as string) : null;
+    let callAst: AstNode | null = null;
+    if (applyFn.body.type === "BlockStatement") {
+      if (!Array.isArray(applyFn.body.body) || applyFn.body.body.length !== 1) return null;
+      const only = applyFn.body.body[0] as AstNode;
+      if (only.type !== "ExpressionStatement") return null;
+      callAst = isCallTo(only.expression, setPropNames);
+    } else {
+      callAst = isCallTo(applyFn.body, setPropNames);
+    }
+    if (!callAst || !Array.isArray(callAst.arguments)) return null;
+    if (callAst.arguments.length !== 3 && callAst.arguments.length !== 4) return null;
+    const targetNode = unwrapParens(callAst.arguments[0]);
+    const propName = asStringLiteral(callAst.arguments[1]);
+    const valArg = unwrapParens(callAst.arguments[2]);
+    if (
+      !targetNode ||
+      targetNode.type !== "Identifier" ||
+      typeof targetNode.name !== "string" ||
+      propName === null ||
+      propName === "children" ||
+      propName === "ref" ||
+      !valArg ||
+      valArg.type !== "Identifier" ||
+      valArg.name !== valIdent
+    ) {
+      return null;
+    }
+    if (callAst.arguments.length === 4) {
+      const prevArg = unwrapParens(callAst.arguments[3]);
+      if (!prevIdent || !prevArg || prevArg.type !== "Identifier" || prevArg.name !== prevIdent) {
+        return null;
+      }
+    }
+    const decl = candidates.get(targetNode.name);
+    if (!decl || decl.kind !== "templateElement") return null;
+    const badRefs = new Set<string>();
+    const forbidden = new Set<string>([...candidateNames, ...compute.paramNames]);
+    collectCandidateRefs(compute.expr, forbidden, badRefs);
+    if (badRefs.size > 0) return null;
+    return {
+      stmtIndex,
+      slots: [
+        {
+          kind: "prop",
+          stmtIndex,
+          targetVar: targetNode.name,
+          propKey: propName,
+          exprNode: compute.expr,
+        },
+      ],
+    };
+  }
+
+  // Shape 2: `_$effect(() => ({ e: expr1, ... }), ({ e, ... }, _p$) => { e !== _p$?.e && _$setProp(...); ... })`
+  const objExpr = unwrapParens(compute.expr);
+  if (
+    firstParam.type !== "ObjectPattern" ||
+    !Array.isArray(firstParam.properties) ||
+    !secondParam ||
+    secondParam.type !== "Identifier" ||
+    typeof secondParam.name !== "string" ||
+    !objExpr ||
+    objExpr.type !== "ObjectExpression" ||
+    !Array.isArray(objExpr.properties) ||
+    applyFn.body.type !== "BlockStatement" ||
+    !Array.isArray(applyFn.body.body)
+  ) {
+    return null;
+  }
+  const prevIdent = secondParam.name;
+  const objProps = objExpr.properties as AstNode[];
+  const patProps = firstParam.properties as AstNode[];
+  const bodyStmts = applyFn.body.body as AstNode[];
+  if (
+    objProps.length === 0 ||
+    objProps.length !== patProps.length ||
+    objProps.length !== bodyStmts.length
+  ) {
+    return null;
+  }
+
+  const forbidden = new Set<string>([...candidateNames, ...compute.paramNames]);
+  const slots: DynamicPropSlot[] = [];
+  for (let idx = 0; idx < objProps.length; idx++) {
+    const oProp = objProps[idx]!;
+    const pProp = patProps[idx]!;
+    const bStmt = bodyStmts[idx]!;
+    if (
+      oProp.type !== "Property" ||
+      oProp.kind !== "init" ||
+      oProp.computed === true ||
+      oProp.method === true ||
+      !isAstNode(oProp.value) ||
+      typeof oProp.value.start !== "number" ||
+      typeof oProp.value.end !== "number" ||
+      pProp.type !== "Property" ||
+      pProp.computed === true ||
+      !isAstNode(pProp.value) ||
+      pProp.value.type !== "Identifier" ||
+      typeof pProp.value.name !== "string" ||
+      bStmt.type !== "ExpressionStatement" ||
+      !isAstNode(bStmt.expression) ||
+      bStmt.expression.type !== "LogicalExpression" ||
+      bStmt.expression.operator !== "&&"
+    ) {
+      return null;
+    }
+    const fieldKey = propertyKeyName(oProp.key);
+    const patKey = propertyKeyName(pProp.key);
+    const localVar = pProp.value.name;
+    if (!fieldKey || fieldKey !== patKey) return null;
+
+    const testExpr = unwrapParens(bStmt.expression.left);
+    if (
+      !testExpr ||
+      testExpr.type !== "BinaryExpression" ||
+      testExpr.operator !== "!==" ||
+      !isAstNode(testExpr.left) ||
+      testExpr.left.type !== "Identifier" ||
+      testExpr.left.name !== localVar ||
+      !isOptionalPrevFieldRead(testExpr.right, prevIdent, fieldKey)
+    ) {
+      return null;
+    }
+
+    const setCall = isCallTo(bStmt.expression.right, setPropNames);
+    if (
+      !setCall ||
+      !Array.isArray(setCall.arguments) ||
+      (setCall.arguments.length !== 3 && setCall.arguments.length !== 4)
+    ) {
+      return null;
+    }
+    const targetNode = unwrapParens(setCall.arguments[0]);
+    const propName = asStringLiteral(setCall.arguments[1]);
+    const valArg = unwrapParens(setCall.arguments[2]);
+    if (
+      !targetNode ||
+      targetNode.type !== "Identifier" ||
+      typeof targetNode.name !== "string" ||
+      propName === null ||
+      propName === "children" ||
+      propName === "ref" ||
+      !valArg ||
+      valArg.type !== "Identifier" ||
+      valArg.name !== localVar
+    ) {
+      return null;
+    }
+    if (
+      setCall.arguments.length === 4 &&
+      !isOptionalPrevFieldRead(setCall.arguments[3], prevIdent, fieldKey)
+    ) {
+      return null;
+    }
+    const decl = candidates.get(targetNode.name);
+    if (!decl || decl.kind !== "templateElement") return null;
+    const badRefs = new Set<string>();
+    collectCandidateRefs(oProp.value, forbidden, badRefs);
+    if (badRefs.size > 0) return null;
+
+    slots.push({
+      kind: "prop",
+      stmtIndex,
+      targetVar: targetNode.name,
+      propKey: propName,
+      exprNode: oProp.value,
+    });
+  }
+  return { stmtIndex, slots };
+}
+
+const ALLOWED_STATIC_UNARY_OPS = new Set(["!", "+", "-", "~", "typeof", "void"]);
+const ALLOWED_STATIC_BINARY_OPS = new Set([
+  "+",
+  "-",
+  "*",
+  "/",
+  "%",
+  "**",
+  "===",
+  "!==",
+  "==",
+  "!=",
+  "<",
+  "<=",
+  ">",
+  ">=",
+  "|",
+  "&",
+  "^",
+  "<<",
+  ">>",
+  ">>>",
+]);
+
+interface PropAccessTree {
+  readonly exprCode: string;
+  readonly leafKeys: Set<string>;
+  readonly childObjects: Map<string, PropAccessTree>;
+}
+
+function extractStaticMemberChain(
+  node: AstNode,
+  allowedRoots: ReadonlySet<string>,
+): { root: string; path: string[] } | null {
+  const path: string[] = [];
+  let cur: AstNode | null = node;
+  while (cur && cur.type === "MemberExpression") {
+    if (
+      cur.computed === true ||
+      cur.optional === true ||
+      !isAstNode(cur.property) ||
+      cur.property.type !== "Identifier" ||
+      typeof cur.property.name !== "string" ||
+      cur.property.name === "__proto__"
+    ) {
+      return null;
+    }
+    path.push(cur.property.name);
+    cur = unwrapTsAndParens(cur.object);
+  }
+  if (
+    !cur ||
+    cur.type !== "Identifier" ||
+    typeof cur.name !== "string" ||
+    !allowedRoots.has(cur.name)
+  ) {
+    return null;
+  }
+  path.reverse();
+  return path.length > 0 ? { root: cur.name, path } : null;
+}
+
+function buildStaticSlotGuard(
+  slots: readonly DynamicSlot[],
+  allowedRoots: ReadonlySet<string>,
+  ensureIsStaticObj: () => string,
+  ensureIsStaticPrim: () => string,
+  registerKeyList: (keys: readonly string[]) => string,
+): string | null {
+  const objectTrees = new Map<string, PropAccessTree>();
+  const barePrims = new Set<string>();
+
+  const check = (raw: unknown, allowComposite: boolean): boolean => {
+    const node = unwrapTsAndParens(raw);
+    if (!node) return false;
+    switch (node.type) {
+      case "Literal": {
+        const val = node.value;
+        if (val === null) return true;
+        const t = typeof val;
+        return t === "string" || t === "number" || t === "boolean";
+      }
+      case "Identifier": {
+        const name = node.name;
+        if (typeof name !== "string") return false;
+        if (name === "undefined") return true;
+        if (!allowedRoots.has(name) || objectTrees.has(name)) return false;
+        barePrims.add(name);
+        return true;
+      }
+      case "MemberExpression": {
+        const chain = extractStaticMemberChain(node, allowedRoots);
+        if (!chain || barePrims.has(chain.root)) return false;
+        let tree = objectTrees.get(chain.root);
+        if (!tree) {
+          tree = { exprCode: chain.root, leafKeys: new Set(), childObjects: new Map() };
+          objectTrees.set(chain.root, tree);
+        }
+        for (let i = 0; i < chain.path.length - 1; i++) {
+          const seg = chain.path[i]!;
+          if (tree.leafKeys.has(seg)) return false;
+          let child = tree.childObjects.get(seg);
+          if (!child) {
+            child = {
+              exprCode: `${tree.exprCode}.${seg}`,
+              leafKeys: new Set(),
+              childObjects: new Map(),
+            };
+            tree.childObjects.set(seg, child);
+          }
+          tree = child;
+        }
+        const leaf = chain.path[chain.path.length - 1]!;
+        if (tree.childObjects.has(leaf)) return false;
+        tree.leafKeys.add(leaf);
+        return true;
+      }
+      case "TemplateLiteral":
+        return Array.isArray(node.expressions) && node.expressions.every(e => check(e, false));
+      case "ObjectExpression": {
+        if (!allowComposite || !Array.isArray(node.properties)) return false;
+        for (const prop of node.properties) {
+          if (
+            !isAstNode(prop) ||
+            prop.type !== "Property" ||
+            prop.kind !== "init" ||
+            prop.computed === true ||
+            prop.method === true
+          ) {
+            return false;
+          }
+          const key = propertyKeyName(prop.key);
+          if (key === null || key === "__proto__" || !check(prop.value, true)) return false;
+        }
+        return true;
+      }
+      case "ArrayExpression": {
+        if (!allowComposite || !Array.isArray(node.elements)) return false;
+        for (const el of node.elements) {
+          if (!isAstNode(el) || el.type === "SpreadElement" || !check(el, true)) return false;
+        }
+        return true;
+      }
+      case "UnaryExpression":
+        return (
+          typeof node.operator === "string" &&
+          ALLOWED_STATIC_UNARY_OPS.has(node.operator) &&
+          check(node.argument, false)
+        );
+      case "BinaryExpression":
+        return (
+          typeof node.operator === "string" &&
+          ALLOWED_STATIC_BINARY_OPS.has(node.operator) &&
+          check(node.left, false) &&
+          check(node.right, false)
+        );
+      case "LogicalExpression":
+        return (
+          (node.operator === "&&" || node.operator === "||" || node.operator === "??") &&
+          check(node.left, allowComposite) &&
+          check(node.right, allowComposite)
+        );
+      case "ConditionalExpression":
+        return (
+          check(node.test, false) &&
+          check(node.consequent, allowComposite) &&
+          check(node.alternate, allowComposite)
+        );
+      default:
+        return false;
+    }
+  };
+
+  for (const slot of slots) {
+    if (!check(slot.exprNode, slot.kind === "prop")) return null;
+  }
+
+  const guards: string[] = [];
+  for (const prim of barePrims) {
+    guards.push(`${ensureIsStaticPrim()}(${prim})`);
+  }
+  const emitTree = (tree: PropAccessTree) => {
+    const objKeys = [...tree.childObjects.keys()];
+    const leafKeys = [...tree.leafKeys];
+    if (objKeys.length > 0 || leafKeys.length > 0) {
+      const leafArg = leafKeys.length > 0 ? registerKeyList(leafKeys) : "null";
+      if (objKeys.length > 0) {
+        const objArg = registerKeyList(objKeys);
+        guards.push(`${ensureIsStaticObj()}(${tree.exprCode}, ${leafArg}, ${objArg})`);
+      } else {
+        guards.push(`${ensureIsStaticObj()}(${tree.exprCode}, ${leafArg})`);
+      }
+    }
+    for (const child of tree.childObjects.values()) {
+      emitTree(child);
+    }
+  };
+  for (const tree of objectTrees.values()) {
+    emitTree(tree);
+  }
+  return guards.length > 0 ? guards.join(" && ") : "true";
+}
+
+function isPureDeferredPropValue(node: AstNode): boolean {
+  const inner = unwrapTsAndParens(node);
+  if (!inner) return false;
+  return (
+    inner.type === "Identifier" ||
+    inner.type === "Literal" ||
+    inner.type === "ArrowFunctionExpression" ||
+    inner.type === "FunctionExpression"
+  );
+}
 
 interface TextEdit {
   readonly start: number;
@@ -819,6 +1410,7 @@ export function lowerStaticTemplates(
   if (imports.createElement.size === 0) return null;
 
   const usedNames = collectAllIdentifiers(program);
+  const mutatedNames = collectProgramWideMutatedNames(program);
   const protectedHelpers = new Set<string>([
     ...imports.createElement,
     ...imports.createTextNode,
@@ -832,9 +1424,15 @@ export function lowerStaticTemplates(
   let instantiateName = imports.existingInstantiateTemplate;
   let createElementWithTextName = imports.existingCreateElementWithText;
   let setPropName: string | null = imports.setProp.values().next().value ?? null;
+  let isStaticObjName = imports.existingIsStaticObj;
+  let isStaticPrimName = imports.existingIsStaticPrim;
+  let setTemplateSlotName = imports.existingSetTemplateSlot;
   let needImportInstantiate = false;
   let needImportTextLeaf = false;
   let needImportSetProp = false;
+  let needImportIsStaticObj = false;
+  let needImportIsStaticPrim = false;
+  let needImportSetTemplateSlot = false;
 
   const ensureInstantiateName = (): string => {
     if (instantiateName === null) {
@@ -860,6 +1458,42 @@ export function lowerStaticTemplates(
     return setPropName;
   };
 
+  const ensureIsStaticObjName = (): string => {
+    if (isStaticObjName === null) {
+      isStaticObjName = pickUniqueName("_$isStaticObj", usedNames);
+      needImportIsStaticObj = true;
+    }
+    return isStaticObjName;
+  };
+
+  const ensureIsStaticPrimName = (): string => {
+    if (isStaticPrimName === null) {
+      isStaticPrimName = pickUniqueName("_$isStaticPrim", usedNames);
+      needImportIsStaticPrim = true;
+    }
+    return isStaticPrimName;
+  };
+
+  const ensureSetTemplateSlotName = (): string => {
+    if (setTemplateSlotName === null) {
+      setTemplateSlotName = pickUniqueName("_$setTemplateSlot", usedNames);
+      needImportSetTemplateSlot = true;
+    }
+    return setTemplateSlotName;
+  };
+
+  const staticKeyVars = new Map<string, string>();
+  const staticKeyDecls: string[] = [];
+  const registerStaticKeyList = (keys: readonly string[]): string => {
+    const serialized = JSON.stringify(keys);
+    const existing = staticKeyVars.get(serialized);
+    if (existing !== undefined) return existing;
+    const varName = pickUniqueName(`_$sk${staticKeyDecls.length}`, usedNames);
+    staticKeyVars.set(serialized, varName);
+    staticKeyDecls.push(`const ${varName} = /*#__PURE__*/ Object.freeze(${serialized});`);
+    return varName;
+  };
+
   const templateVars = new Map<string, string>();
   const templateDecls: string[] = [];
   const registerTemplate = (spec: StaticTemplateSpec): string => {
@@ -871,6 +1505,32 @@ export function lowerStaticTemplates(
     templateDecls.push(`const ${varName} = /*#__PURE__*/ Object.freeze(${serialized});`);
     return varName;
   };
+
+  const topConstBindings = new Set<string>();
+  if (Array.isArray(program.body)) {
+    for (const stmt of program.body as AstNode[]) {
+      if (
+        stmt.type === "VariableDeclaration" &&
+        stmt.kind === "const" &&
+        Array.isArray(stmt.declarations)
+      ) {
+        for (const decl of stmt.declarations) {
+          if (isAstNode(decl)) collectBindingNames(decl.id, topConstBindings);
+        }
+      } else if (
+        stmt.type === "ExportNamedDeclaration" &&
+        isAstNode(stmt.declaration) &&
+        stmt.declaration.type === "VariableDeclaration" &&
+        stmt.declaration.kind === "const" &&
+        Array.isArray(stmt.declaration.declarations)
+      ) {
+        for (const decl of stmt.declaration.declarations) {
+          if (isAstNode(decl)) collectBindingNames(decl.id, topConstBindings);
+        }
+      }
+    }
+  }
+  for (const m of mutatedNames) topConstBindings.delete(m);
 
   const edits: TextEdit[] = [];
   const foldedRanges: { start: number; end: number }[] = [];
@@ -884,6 +1544,7 @@ export function lowerStaticTemplates(
     stmts: readonly AstNode[],
     iifeCallNode: AstNode | null,
     scopeOwner: AstNode | null,
+    enclosingSafeBindings: ReadonlySet<string>,
   ): boolean => {
     if (stmts.length === 0) return false;
 
@@ -995,6 +1656,7 @@ export function lowerStaticTemplates(
     if (candidates.size === 0 || declStart === -1) return false;
 
     // Verify no parameter of the enclosing function shadows a renderer helper or candidate var.
+    const blockSafeBindings = new Set<string>(enclosingSafeBindings);
     if (scopeOwner && Array.isArray(scopeOwner.params)) {
       const paramNames = new Set<string>();
       for (const p of scopeOwner.params) collectBindingNames(p, paramNames);
@@ -1003,6 +1665,22 @@ export function lowerStaticTemplates(
         if (candidates.has(name)) {
           candidates.delete(name);
           candidateDeclStmt.delete(name);
+        } else if (!mutatedNames.has(name)) {
+          blockSafeBindings.add(name);
+        }
+      }
+    }
+    for (let i = 0; i < declStart; i++) {
+      const preStmt = stmts[i]!;
+      if (preStmt.type === "VariableDeclaration" && Array.isArray(preStmt.declarations)) {
+        const localNames = new Set<string>();
+        for (const d of preStmt.declarations) {
+          if (isAstNode(d)) collectBindingNames(d.id, localNames);
+        }
+        for (const name of localNames) {
+          if (!mutatedNames.has(name) && !candidates.has(name)) {
+            blockSafeBindings.add(name);
+          }
         }
       }
     }
@@ -1056,12 +1734,16 @@ export function lowerStaticTemplates(
       }
     }
 
-    // 2. Scan remaining statements to absorb safe static `insertNode` wiring.
+    // 2. Scan remaining statements to absorb safe static `insertNode` wiring and identify
+    // eligible single-child `insert` and `effect` slot bindings.
     const parentOf = new Map<string, string>();
     const childrenOf = new Map<string, AbsorbedChild[]>();
     const absorbedStmts = new Set<number>();
     const childrenLocked = new Set<string>();
     const escaped = new Set<string>();
+    const eligibleChildSlotByTarget = new Map<string, DynamicChildSlot>();
+    const multiInsertTargets = new Set<string>();
+    const eligibleEffects: EligiblePropEffect[] = [];
 
     const isAncestor = (maybeAncestor: string, nodeName: string): boolean => {
       let cur: string | undefined = nodeName;
@@ -1078,6 +1760,7 @@ export function lowerStaticTemplates(
         const cur = queue.pop()!;
         escaped.add(cur);
         childrenLocked.add(cur);
+        eligibleChildSlotByTarget.delete(cur);
         const kids = childrenOf.get(cur);
         if (kids) {
           for (const kid of kids) {
@@ -1128,6 +1811,7 @@ export function lowerStaticTemplates(
                     childrenOf.set(parentName, kids);
                   }
                   kids.push({ kind: "var", varName: childName, stmtIndex: i });
+                  eligibleChildSlotByTarget.delete(parentName);
                   absorbedStmts.add(i);
                   continue;
                 }
@@ -1147,6 +1831,7 @@ export function lowerStaticTemplates(
                       childrenOf.set(parentName, kids);
                     }
                     kids.push({ kind: "inlineText", text, stmtIndex: i });
+                    eligibleChildSlotByTarget.delete(parentName);
                     absorbedStmts.add(i);
                     continue;
                   }
@@ -1165,13 +1850,6 @@ export function lowerStaticTemplates(
         const insertCall = isCallTo(stmt.expression, imports.insert);
         if (insertCall && Array.isArray(insertCall.arguments) && insertCall.arguments.length >= 2) {
           const target = unwrapParens(insertCall.arguments[0]);
-          if (
-            target?.type === "Identifier" &&
-            typeof target.name === "string" &&
-            candidateNames.has(target.name)
-          ) {
-            childrenLocked.add(target.name);
-          }
           const refsInValue = new Set<string>();
           collectCandidateRefs(insertCall.arguments[1], candidateNames, refsInValue);
           for (const ref of refsInValue) lockSubtree(ref);
@@ -1179,6 +1857,41 @@ export function lowerStaticTemplates(
             const refs = new Set<string>();
             collectCandidateRefs(insertCall.arguments[a], candidateNames, refs);
             for (const ref of refs) lockSubtree(ref);
+          }
+          if (
+            target?.type === "Identifier" &&
+            typeof target.name === "string" &&
+            candidateNames.has(target.name)
+          ) {
+            const targetName = target.name;
+            const targetDecl = candidates.get(targetName);
+            const alreadyLocked = childrenLocked.has(targetName);
+            childrenLocked.add(targetName);
+            if (
+              !alreadyLocked &&
+              !multiInsertTargets.has(targetName) &&
+              insertCall.arguments.length === 2 &&
+              refsInValue.size === 0 &&
+              targetDecl &&
+              targetDecl.kind === "templateElement" &&
+              targetDecl.tagId !== undefined &&
+              !CHILDLESS_TAG_IDS.has(targetDecl.tagId) &&
+              !escaped.has(targetName) &&
+              (childrenOf.get(targetName)?.length ?? 0) === 0
+            ) {
+              const exprNode = extractReturnedExprFromZeroArgFn(insertCall.arguments[1]);
+              if (exprNode) {
+                eligibleChildSlotByTarget.set(targetName, {
+                  kind: "child",
+                  stmtIndex: i,
+                  targetVar: targetName,
+                  exprNode,
+                });
+              }
+            } else {
+              multiInsertTargets.add(targetName);
+              eligibleChildSlotByTarget.delete(targetName);
+            }
           }
           continue;
         }
@@ -1210,6 +1923,8 @@ export function lowerStaticTemplates(
             candidateNames.has(target.name)
           ) {
             childrenLocked.add(target.name);
+            multiInsertTargets.add(target.name);
+            eligibleChildSlotByTarget.delete(target.name);
           }
           const refs = new Set<string>();
           collectCandidateRefs(spreadCall.arguments[1], candidateNames, refs);
@@ -1222,8 +1937,32 @@ export function lowerStaticTemplates(
           const refs = new Set<string>();
           collectEscapesOutsideSetProp(effectCall, candidateNames, imports.setProp, refs);
           for (const ref of refs) lockSubtree(ref);
+          if (refs.size === 0) {
+            const parsedEffect = parseEligiblePropEffect(
+              effectCall,
+              i,
+              candidates,
+              candidateNames,
+              imports.setProp,
+            );
+            if (parsedEffect && parsedEffect.slots.every(s => !escaped.has(s.targetVar))) {
+              eligibleEffects.push(parsedEffect);
+            }
+          }
           continue;
         }
+      }
+
+      if (
+        stmt.type === "ReturnStatement" &&
+        isAstNode(stmt.argument) &&
+        stmt.argument.type === "Identifier" &&
+        typeof stmt.argument.name === "string" &&
+        candidateNames.has(stmt.argument.name) &&
+        !parentOf.has(stmt.argument.name)
+      ) {
+        childrenLocked.add(stmt.argument.name);
+        continue;
       }
 
       const refs = new Set<string>();
@@ -1231,20 +1970,134 @@ export function lowerStaticTemplates(
       for (const ref of refs) lockSubtree(ref);
     }
 
-    // 3. Identify variables still referenced by non-absorbed statements.
-    const referencedVars = new Set<string>();
-    for (let i = declStart; i < stmts.length; i++) {
-      if (absorbedStmts.has(i)) continue;
-      let isCandidateDeclStmt = false;
-      for (const decl of candidates.values()) {
-        if (decl.stmtIndex === i) {
-          isCandidateDeclStmt = true;
-          break;
+    const findRootVar = (varName: string): string => {
+      let cur = varName;
+      let p = parentOf.get(cur);
+      while (p !== undefined) {
+        cur = p;
+        p = parentOf.get(cur);
+      }
+      return cur;
+    };
+
+    const candidateDeclByStmtIdx = new Map<number, CandidateDecl>();
+    for (const decl of candidates.values()) {
+      candidateDeclByStmtIdx.set(decl.stmtIndex, decl);
+    }
+
+    // Decide per-root dynamic slot absorption before finalizing `referencedVars`.
+    const dynamicSlotsByRoot = new Map<string, DynamicSlot[]>();
+    const absorbedDynamicStmts = new Set<number>();
+
+    for (const candidate of candidates.values()) {
+      if (parentOf.has(candidate.varName) || candidate.kind !== "templateElement") continue;
+      const rootName = candidate.varName;
+
+      const rootChildSlots: DynamicChildSlot[] = [];
+      for (const slot of eligibleChildSlotByTarget.values()) {
+        if (
+          !escaped.has(slot.targetVar) &&
+          !multiInsertTargets.has(slot.targetVar) &&
+          (childrenOf.get(slot.targetVar)?.length ?? 0) === 0 &&
+          findRootVar(slot.targetVar) === rootName
+        ) {
+          rootChildSlots.push(slot);
         }
       }
-      if (isCandidateDeclStmt) continue;
-      collectCandidateRefs(stmts[i]!, candidateNames, referencedVars);
+
+      const rootPropEffects: EligiblePropEffect[] = [];
+      for (const eff of eligibleEffects) {
+        const allBelong = eff.slots.every(s => {
+          const d = candidates.get(s.targetVar);
+          return (
+            d !== undefined &&
+            d.kind === "templateElement" &&
+            !escaped.has(s.targetVar) &&
+            findRootVar(s.targetVar) === rootName &&
+            !(d.deferredProps?.some(dp => propsMayConflict(dp.key, s.propKey)) ?? false)
+          );
+        });
+        if (allBelong) rootPropEffects.push(eff);
+      }
+
+      if (rootChildSlots.length === 0 && rootPropEffects.length === 0) continue;
+
+      // Collect static member statements and earliest declaration index for this root.
+      let minDeclIdx = candidate.stmtIndex;
+      const staticStmts = new Set<number>();
+      const collectStaticStmts = (v: string) => {
+        const d = candidates.get(v)!;
+        staticStmts.add(d.stmtIndex);
+        if (d.stmtIndex < minDeclIdx) minDeclIdx = d.stmtIndex;
+        const kids = childrenOf.get(v);
+        if (kids) {
+          for (const kid of kids) {
+            staticStmts.add(kid.stmtIndex);
+            if (kid.kind === "var") collectStaticStmts(kid.varName);
+          }
+        }
+      };
+      collectStaticStmts(rootName);
+
+      const dynStmtSet = new Set<number>();
+      let maxDynIdx = minDeclIdx;
+      for (const s of rootChildSlots) {
+        dynStmtSet.add(s.stmtIndex);
+        if (s.stmtIndex > maxDynIdx) maxDynIdx = s.stmtIndex;
+      }
+      for (const e of rootPropEffects) {
+        dynStmtSet.add(e.stmtIndex);
+        if (e.stmtIndex > maxDynIdx) maxDynIdx = e.stmtIndex;
+      }
+
+      // Ensure hoisting dynamic slot reads to `minDeclIdx` does not cross any intervening side effects.
+      let safeOrder = true;
+      for (let sIdx = minDeclIdx; sIdx <= maxDynIdx; sIdx++) {
+        if (staticStmts.has(sIdx) || dynStmtSet.has(sIdx) || absorbedStmts.has(sIdx)) {
+          const decl = candidateDeclByStmtIdx.get(sIdx);
+          if (
+            decl?.deferredProps &&
+            decl.deferredProps.some(dp => !isPureDeferredPropValue(dp.valueNode))
+          ) {
+            safeOrder = false;
+            break;
+          }
+          continue;
+        }
+        const otherDecl = candidateDeclByStmtIdx.get(sIdx);
+        if (
+          otherDecl &&
+          (otherDecl.kind === "templateElement" || otherDecl.kind === "templateText") &&
+          (!otherDecl.deferredProps ||
+            otherDecl.deferredProps.every(dp => isPureDeferredPropValue(dp.valueNode)))
+        ) {
+          continue;
+        }
+        safeOrder = false;
+        break;
+      }
+      if (!safeOrder) continue;
+
+      const combined: DynamicSlot[] = [...rootChildSlots];
+      for (const e of rootPropEffects) combined.push(...e.slots);
+      combined.sort((a, b) => a.stmtIndex - b.stmtIndex);
+
+      dynamicSlotsByRoot.set(rootName, combined);
+      for (const sIdx of dynStmtSet) absorbedDynamicStmts.add(sIdx);
     }
+
+    // 3. Identify variables still referenced by non-absorbed statements.
+    const computeReferencedVars = (ignoredDynamicStmts: ReadonlySet<number>): Set<string> => {
+      const refs = new Set<string>();
+      for (let i = declStart; i < stmts.length; i++) {
+        if (absorbedStmts.has(i) || ignoredDynamicStmts.has(i)) continue;
+        if (candidateDeclByStmtIdx.has(i)) continue;
+        collectCandidateRefs(stmts[i]!, candidateNames, refs);
+      }
+      return refs;
+    };
+
+    let referencedVars = computeReferencedVars(absorbedDynamicStmts);
 
     // 4. Plan folds for each tree root & textLeafOnly candidate.
     const stmtEdits: TextEdit[] = [];
@@ -1292,62 +2145,105 @@ export function lowerStaticTemplates(
 
       if (candidate.kind !== "templateElement") continue;
 
-      // Build flat pre-order tree for this root.
-      const nodes: StaticTemplateNode[] = [];
-      const exposedIndices: number[] = [];
-      const exposedVars: string[] = [];
-      const treeMemberStmts: number[] = [];
-      const declByStmt = new Map<number, CandidateDecl>();
-      let totalDeferredProps = 0;
-      let emitDeclIndex = candidate.stmtIndex;
-      let allVarDecls = true;
+      let dynSlots = dynamicSlotsByRoot.get(candidate.varName);
 
-      const visitVar = (varName: string, parentIdx: number) => {
-        const decl = candidates.get(varName)!;
-        const myIdx = nodes.length;
-        treeMemberStmts.push(decl.stmtIndex);
-        declByStmt.set(decl.stmtIndex, decl);
-        if (decl.stmtIndex < emitDeclIndex) emitDeclIndex = decl.stmtIndex;
-        if (decl.stmt.kind !== "var") allVarDecls = false;
-        const deferredCount = decl.deferredProps?.length ?? 0;
-        totalDeferredProps += deferredCount;
-        if (decl.kind === "templateElement") {
-          const node: StaticTemplateNode =
-            decl.staticProps && decl.staticProps.length > 0
-              ? { t: decl.tagId!, p: parentIdx, a: decl.staticProps }
-              : { t: decl.tagId!, p: parentIdx };
-          nodes.push(node);
-        } else {
-          nodes.push({ t: -1, p: parentIdx, x: decl.text! });
-        }
-        if (referencedVars.has(varName) || deferredCount > 0) {
-          exposedIndices.push(myIdx);
-          exposedVars.push(varName);
-        }
-        const kids = childrenOf.get(varName);
-        if (kids) {
-          for (const kid of kids) {
-            treeMemberStmts.push(kid.stmtIndex);
-            if (kid.kind === "var") {
-              visitVar(kid.varName, myIdx);
-            } else {
-              nodes.push({ t: -1, p: myIdx, x: kid.text });
+      const buildTreePlan = (activeReferenced: ReadonlySet<string>) => {
+        const nodes: StaticTemplateNode[] = [];
+        const nodeIdxByVar = new Map<string, number>();
+        const exposedIndices: number[] = [];
+        const exposedVars: string[] = [];
+        const treeMemberStmts: number[] = [];
+        const declByStmt = new Map<number, CandidateDecl>();
+        let totalDeferredProps = 0;
+        let emitDeclIndex = candidate.stmtIndex;
+        let allVarDecls = true;
+
+        const visitVar = (varName: string, parentIdx: number) => {
+          const decl = candidates.get(varName)!;
+          const myIdx = nodes.length;
+          nodeIdxByVar.set(varName, myIdx);
+          treeMemberStmts.push(decl.stmtIndex);
+          declByStmt.set(decl.stmtIndex, decl);
+          if (decl.stmtIndex < emitDeclIndex) emitDeclIndex = decl.stmtIndex;
+          if (decl.stmt.kind !== "var") allVarDecls = false;
+          const deferredCount = decl.deferredProps?.length ?? 0;
+          totalDeferredProps += deferredCount;
+          if (decl.kind === "templateElement") {
+            const node: StaticTemplateNode =
+              decl.staticProps && decl.staticProps.length > 0
+                ? { t: decl.tagId!, p: parentIdx, a: decl.staticProps }
+                : { t: decl.tagId!, p: parentIdx };
+            nodes.push(node);
+          } else {
+            nodes.push({ t: -1, p: parentIdx, x: decl.text! });
+          }
+          if (activeReferenced.has(varName) || deferredCount > 0) {
+            exposedIndices.push(myIdx);
+            exposedVars.push(varName);
+          }
+          const kids = childrenOf.get(varName);
+          if (kids) {
+            for (const kid of kids) {
+              treeMemberStmts.push(kid.stmtIndex);
+              if (kid.kind === "var") {
+                visitVar(kid.varName, myIdx);
+              } else {
+                nodes.push({ t: -1, p: myIdx, x: kid.text });
+              }
             }
           }
-        }
+        };
+
+        visitVar(candidate.varName, -1);
+        return {
+          nodes,
+          nodeIdxByVar,
+          exposedIndices,
+          exposedVars,
+          treeMemberStmts,
+          declByStmt,
+          totalDeferredProps,
+          emitDeclIndex,
+          allVarDecls,
+        };
       };
 
-      visitVar(candidate.varName, -1);
+      let plan = buildTreePlan(referencedVars);
 
+      // `takeTemplateSlots` keys by root node 0 (`exposed[0]`). If root 0 is omitted when non-empty
+      // exposures start at a descendant, fall back to static-only lowering for this root.
+      if (
+        dynSlots &&
+        dynSlots.length > 0 &&
+        plan.exposedIndices.length > 0 &&
+        plan.exposedIndices[0] !== 0
+      ) {
+        for (const s of dynSlots) absorbedDynamicStmts.delete(s.stmtIndex);
+        dynamicSlotsByRoot.delete(candidate.varName);
+        dynSlots = undefined;
+        referencedVars = computeReferencedVars(absorbedDynamicStmts);
+        plan = buildTreePlan(referencedVars);
+      }
+
+      const hasChildSlot = dynSlots?.some(s => s.kind === "child") ?? false;
+      const effectiveNodeCount =
+        plan.nodes.length + (dynSlots ? dynSlots.filter(s => s.kind === "child").length : 0);
       const worthFolding =
-        nodes.length >= 2
-          ? 1 + totalDeferredProps <= 2 * nodes.length - 1
-          : totalDeferredProps === 0 && nodes[0]!.a !== undefined && nodes[0]!.a.length > 0;
+        effectiveNodeCount >= 2
+          ? 1 + plan.totalDeferredProps <= 2 * effectiveNodeCount - 1
+          : plan.totalDeferredProps === 0 &&
+            (hasChildSlot || (plan.nodes[0]!.a !== undefined && plan.nodes[0]!.a.length > 0));
+
       if (!worthFolding) {
+        if (dynSlots && dynSlots.length > 0) {
+          for (const s of dynSlots) absorbedDynamicStmts.delete(s.stmtIndex);
+          dynamicSlotsByRoot.delete(candidate.varName);
+          referencedVars = computeReferencedVars(absorbedDynamicStmts);
+        }
         // Fall back to `createElementWithText` for a single element + inline static text with many dynamic props.
         const kids = childrenOf.get(candidate.varName);
         if (
-          nodes.length === 2 &&
+          plan.nodes.length === 2 &&
           kids &&
           kids.length === 1 &&
           kids[0]!.kind === "inlineText" &&
@@ -1380,23 +2276,106 @@ export function lowerStaticTemplates(
         continue;
       }
 
-      if (exposedIndices.length === 0) {
-        exposedIndices.push(0);
-        exposedVars.push(candidate.varName);
+      if (plan.exposedIndices.length === 0) {
+        plan.exposedIndices.push(0);
+        plan.exposedVars.push(candidate.varName);
       }
 
-      const emitStmt = stmts[emitDeclIndex]!;
+      const emitStmt = stmts[plan.emitDeclIndex]!;
       if (typeof emitStmt.start !== "number" || typeof emitStmt.end !== "number") continue;
 
-      const tplVar = registerTemplate({ n: nodes, e: exposedIndices });
       const instFn = ensureInstantiateName();
-      const declKeyword = allVarDecls ? "var" : "const";
+      const declKeyword = plan.allVarDecls ? "var" : "const";
+      let callExpr: string;
 
-      const callExpr = `${instFn}(${tplVar})`;
+      if (dynSlots && dynSlots.length > 0) {
+        const specSlots: StaticTemplateSlot[] = [];
+        const slotNodes: number[] = [];
+        const uPosByNodeIdx = new Map<number, number>();
+        for (const s of dynSlots) {
+          const nodeIdx = plan.nodeIdxByVar.get(s.targetVar)!;
+          if (!uPosByNodeIdx.has(nodeIdx)) {
+            uPosByNodeIdx.set(nodeIdx, slotNodes.length);
+            slotNodes.push(nodeIdx);
+          }
+          if (s.kind === "child") {
+            specSlots.push({ i: nodeIdx });
+          } else {
+            specSlots.push({ i: nodeIdx, k: s.propKey });
+          }
+        }
+        const tplVar = registerTemplate({
+          n: plan.nodes,
+          e: plan.exposedIndices,
+          s: specSlots,
+          u: slotNodes,
+        });
+        const exprNodes = dynSlots.map(s => s.exprNode);
+        const exprTexts = exprNodes.map(e => source.slice(e.start!, e.end!));
+        const exprIds = new Set<string>();
+        for (const e of exprNodes) {
+          for (const id of collectAllIdentifiers(e)) exprIds.add(id);
+        }
+        const nParam = pickUniqueName("_n$", exprIds);
+        const vParam = pickUniqueName("_v$", exprIds);
+        const pParam = pickUniqueName("_p$", exprIds);
+        const bParam = pickUniqueName("_b$", exprIds);
+
+        const staticGuard = buildStaticSlotGuard(
+          dynSlots,
+          blockSafeBindings,
+          ensureIsStaticObjName,
+          ensureIsStaticPrimName,
+          registerStaticKeyList,
+        );
+        const arrayExpr = `[${exprTexts.join(", ")}]`;
+        const initialArg =
+          staticGuard === null
+            ? "null"
+            : staticGuard === "true"
+              ? arrayExpr
+              : `${staticGuard} ? ${arrayExpr} : null`;
+
+        const applyStmts: string[] = [];
+        let childOrdinal = 0;
+        for (let m = 0; m < dynSlots.length; m++) {
+          const s = dynSlots[m]!;
+          const nodeIdx = plan.nodeIdxByVar.get(s.targetVar)!;
+          const uPos = uPosByNodeIdx.get(nodeIdx)!;
+          if (s.kind === "child") {
+            const ord = childOrdinal++;
+            const slotFn = ensureSetTemplateSlotName();
+            applyStmts.push(
+              `${vParam}[${m}] !== ${pParam}[${m}] && ${slotFn}(${nParam}[${uPos}], ${vParam}[${m}], ${pParam}[${m}], ${bParam}, ${ord});`,
+            );
+          } else {
+            const propFn = ensureSetPropName();
+            applyStmts.push(
+              `${vParam}[${m}] !== ${pParam}[${m}] && ${propFn}(${nParam}[${uPos}], ${JSON.stringify(s.propKey)}, ${vParam}[${m}], ${pParam}[${m}]);`,
+            );
+          }
+        }
+        callExpr = `${instFn}(${tplVar}, ${initialArg}, () => ${arrayExpr}, (${nParam}, ${vParam}, ${pParam}, ${bParam}) => { ${applyStmts.join(" ")} })`;
+
+        const seenDynStmts = new Set<number>();
+        for (const s of dynSlots) {
+          if (seenDynStmts.has(s.stmtIndex)) continue;
+          seenDynStmts.add(s.stmtIndex);
+          foldedStmtIndices.add(s.stmtIndex);
+          const dynStmt = stmts[s.stmtIndex]!;
+          if (typeof dynStmt.start === "number" && typeof dynStmt.end === "number") {
+            stmtEdits.push({ start: dynStmt.start, end: dynStmt.end, replacement: "" });
+          }
+        }
+      } else {
+        const tplVar = registerTemplate({ n: plan.nodes, e: plan.exposedIndices });
+        callExpr = `${instFn}(${tplVar})`;
+      }
+
       const declReplacement =
-        exposedVars.length === 1
-          ? `${declKeyword} ${exposedVars[0]} = ${callExpr};`
-          : `${declKeyword} [${exposedVars.join(", ")}] = ${callExpr};`;
+        plan.exposedVars.length === 1
+          ? `${declKeyword} ${plan.exposedVars[0]} = ${callExpr};`
+          : `${declKeyword} [${plan.exposedVars.join(", ")}] = ${callExpr};`;
 
       const renderDeferred = (decl: CandidateDecl | undefined): string => {
         if (!decl?.deferredProps || decl.deferredProps.length === 0) return "";
@@ -1409,12 +2388,12 @@ export function lowerStaticTemplates(
           .join(" ");
       };
 
-      for (const stmtIdx of treeMemberStmts) {
+      for (const stmtIdx of plan.treeMemberStmts) {
         foldedStmtIndices.add(stmtIdx);
         const memberStmt = stmts[stmtIdx]!;
         if (typeof memberStmt.start !== "number" || typeof memberStmt.end !== "number") continue;
-        const deferred = renderDeferred(declByStmt.get(stmtIdx));
-        if (stmtIdx === emitDeclIndex) {
+        const deferred = renderDeferred(plan.declByStmt.get(stmtIdx));
+        if (stmtIdx === plan.emitDeclIndex) {
           stmtEdits.push({
             start: memberStmt.start,
             end: memberStmt.end,
@@ -1429,9 +2408,9 @@ export function lowerStaticTemplates(
         }
       }
       if (
-        totalDeferredProps === 0 &&
-        exposedVars.length === 1 &&
-        exposedVars[0] === candidate.varName
+        plan.totalDeferredProps === 0 &&
+        plan.exposedVars.length === 1 &&
+        plan.exposedVars[0] === candidate.varName
       ) {
         singlePureTemplateCall = callExpr;
         singlePureRootVar = candidate.varName;
@@ -1480,7 +2459,7 @@ export function lowerStaticTemplates(
     return true;
   };
 
-  const tryFoldIife = (callNode: AstNode): boolean => {
+  const tryFoldIife = (callNode: AstNode, enclosingBindings: ReadonlySet<string>): boolean => {
     if (
       typeof callNode.start !== "number" ||
       typeof callNode.end !== "number" ||
@@ -1503,14 +2482,18 @@ export function lowerStaticTemplates(
     ) {
       return false;
     }
-    return tryFoldBlock(fn.body.body as AstNode[], callNode, fn);
+    return tryFoldBlock(fn.body.body as AstNode[], callNode, fn, enclosingBindings);
   };
 
   // Walk AST top-down so outer IIFEs and function/block bodies fold before checking standalone calls.
-  const walk = (node: unknown, parentFn: AstNode | null = null) => {
+  const walk = (
+    node: unknown,
+    parentFn: AstNode | null = null,
+    enclosingBindings: ReadonlySet<string> = topConstBindings,
+  ) => {
     if (!node || typeof node !== "object") return;
     if (Array.isArray(node)) {
-      for (const item of node) walk(item, null);
+      for (const item of node) walk(item, null, enclosingBindings);
       return;
     }
     const ast = node as AstNode;
@@ -1519,15 +2502,37 @@ export function lowerStaticTemplates(
       ast.type === "FunctionExpression" ||
       ast.type === "ArrowFunctionExpression"
     ) {
+      const nextBindings = new Set<string>(enclosingBindings);
+      if (Array.isArray(ast.params)) {
+        const paramNames = new Set<string>();
+        for (const p of ast.params) collectBindingNames(p, paramNames);
+        for (const name of paramNames) {
+          if (!mutatedNames.has(name)) nextBindings.add(name);
+        }
+      }
       if (isAstNode(ast.body) && ast.body.type === "BlockStatement") {
-        walk(ast.body, ast);
+        walk(ast.body, ast, nextBindings);
         return;
       }
+      if (ast.body && typeof ast.body === "object") {
+        walk(ast.body, null, nextBindings);
+      }
+      return;
     }
     if (ast.type === "BlockStatement" && Array.isArray(ast.body)) {
       const stmts = ast.body as AstNode[];
-      tryFoldBlock(stmts, null, parentFn);
+      tryFoldBlock(stmts, null, parentFn, enclosingBindings);
+      const nextBindings = new Set<string>(enclosingBindings);
       for (const stmt of stmts) {
+        if (stmt.type === "VariableDeclaration" && Array.isArray(stmt.declarations)) {
+          const bound = new Set<string>();
+          for (const d of stmt.declarations) {
+            if (isAstNode(d)) collectBindingNames(d.id, bound);
+          }
+          for (const name of bound) {
+            if (!mutatedNames.has(name)) nextBindings.add(name);
+          }
+        }
         if (
           typeof stmt.start === "number" &&
           typeof stmt.end === "number" &&
@@ -1535,12 +2540,12 @@ export function lowerStaticTemplates(
         ) {
           continue;
         }
-        walk(stmt, null);
+        walk(stmt, null, nextBindings);
       }
       return;
     }
     if (ast.type === "CallExpression") {
-      if (tryFoldIife(ast)) {
+      if (tryFoldIife(ast, enclosingBindings)) {
         const fn = unwrapParens(ast.callee);
         if (fn && isAstNode(fn.body) && Array.isArray(fn.body.body)) {
           for (const stmt of fn.body.body as AstNode[]) {
@@ -1551,7 +2556,7 @@ export function lowerStaticTemplates(
             ) {
               continue;
             }
-            walk(stmt, null);
+            walk(stmt, null, enclosingBindings);
           }
         }
         return;
@@ -1590,7 +2595,7 @@ export function lowerStaticTemplates(
     }
     for (const [key, value] of Object.entries(ast)) {
       if (key === "type" || key === "start" || key === "end") continue;
-      if (value && typeof value === "object") walk(value, null);
+      if (value && typeof value === "object") walk(value, null, enclosingBindings);
     }
   };
 
@@ -1608,8 +2613,20 @@ export function lowerStaticTemplates(
   if (needImportSetProp && setPropName !== null) {
     importParts.push(`setProp as ${setPropName}`);
   }
+  if (needImportIsStaticObj && isStaticObjName !== null) {
+    importParts.push(`isStaticObj as ${isStaticObjName}`);
+  }
+  if (needImportIsStaticPrim && isStaticPrimName !== null) {
+    importParts.push(`isStaticPrim as ${isStaticPrimName}`);
+  }
+  if (needImportSetTemplateSlot && setTemplateSlotName !== null) {
+    importParts.push(`setTemplateSlot as ${setTemplateSlotName}`);
+  }
   if (importParts.length > 0) {
     headerLines.push(`import { ${importParts.join(", ")} } from "${RENDERER_MODULE}";`);
+  }
+  for (const decl of staticKeyDecls) {
+    headerLines.push(decl);
   }
   for (const decl of templateDecls) {
     headerLines.push(decl);

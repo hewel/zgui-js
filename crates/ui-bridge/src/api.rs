@@ -339,6 +339,18 @@ api_methods! {
         let id = uint(s, a.get(0))?;
         b.instantiate_template(s, id)
     }
+    "instantiateTemplateSlots" => fn instantiate_template_slots(b, s, a) -> Value<'s> {
+        require_args(s, &a, 2)?;
+        let id = uint(s, a.get(0))?;
+        let values = js::optional(s, a.get(1), array)?;
+        let retain_slots = a.get(2).boolean_value(s);
+        b.instantiate_template_slots(s, id, values, retain_slots)
+    }
+    "takeTemplateSlots" => fn take_template_slots(b, s, a) -> Value<'s> {
+        require_args(s, &a, 1)?;
+        let root = node(s, a.get(0))?;
+        b.take_template_slots(s, root)
+    }
     "createCanvasScene" => fn create_canvas_scene(b, s, _a) -> Object<'s> { canvas::create(b, s) }
     "createPortal" => fn create_portal(b, s, a) -> Object<'s> {
         let layer = string(s, a.get(0))?;
@@ -363,6 +375,9 @@ api_methods! {
     "isTextNode" => fn is_text_node(b, s, a) -> bool {
         let handle = node(s, a.get(0))?;
         b.registry.borrow().is_text(handle).map_err(|e| host_error(s, e))
+    }
+    "isProxy" => fn is_proxy(_b, _s, a) -> bool {
+        Ok(a.get(0).is_proxy())
     }
     "insertNode" => fn insert_node(b, s, a) -> () {
         require_args(s, &a, 3)?;
@@ -812,6 +827,10 @@ fn object<'s>(s: &mut S<'_, '_>, value: Value<'s>) -> JsResult<Object<'s>> {
     js::object(s, value, "expected an object")
 }
 
+fn array<'s>(s: &mut S<'_, '_>, value: Value<'s>) -> JsResult<L<'s, v8::Array>> {
+    L::<v8::Array>::try_from(value).map_err(|_| throw_type_error(s, "expected an array"))
+}
+
 fn function<'s>(s: &mut S<'_, '_>, value: Value<'s>) -> JsResult<Function<'s>> {
     Function::try_from(value).map_err(|_| throw_type_error(s, "expected a function"))
 }
@@ -820,11 +839,11 @@ fn string(s: &mut S<'_, '_>, value: Value<'_>) -> JsResult<String> {
     js::string(s, value, "expected a string")
 }
 
-fn v8_string<'s>(s: &mut S<'_, '_>, value: Value<'s>) -> JsResult<L<'s, v8::String>> {
+pub(super) fn v8_string<'s>(s: &mut S<'_, '_>, value: Value<'s>) -> JsResult<L<'s, v8::String>> {
     L::<v8::String>::try_from(value).map_err(|_| throw_type_error(s, "expected a string"))
 }
 
-fn with_utf8<R>(s: &S<'_, '_>, text: L<'_, v8::String>, f: impl FnOnce(&str) -> R) -> R {
+pub(super) fn with_utf8<R>(s: &S<'_, '_>, text: L<'_, v8::String>, f: impl FnOnce(&str) -> R) -> R {
     let mut bytes = [0; 256];
     let len = text.length();
     if len <= bytes.len() {

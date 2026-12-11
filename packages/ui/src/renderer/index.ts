@@ -1,5 +1,15 @@
 import { createRenderer } from "@solidjs/universal";
-import { $PROXY, createRoot, flush as solidFlush, resetErrorHalt, untrack } from "#solid";
+import {
+  $PROXY,
+  createRoot,
+  createSignal,
+  flush as solidFlush,
+  getOwner,
+  resetErrorHalt,
+  runWithOwner,
+  untrack,
+  type Owner,
+} from "#solid";
 import type {
   Accessor,
   Component,
@@ -187,8 +197,17 @@ interface ParentCacheState {
   expectedTopology: number;
 }
 
+interface CompiledTemplateEntry {
+  readonly id: number;
+  /**
+   * Precomputed parent slot mapping for `spec.e` (`null` when `spec.e.length <= 1`):
+   * `-1` for root (`p === -1`), `>= 0` index in `spec.e` when parent is also exposed, `-2` when unexposed.
+   */
+  readonly exposedParentSlot: Int32Array | null;
+}
+
 const wiredEventInvokers = new WeakSet<UiBridge>();
-const compiledTemplates = new WeakMap<UiBridge, WeakMap<object, number>>();
+const compiledTemplates = new WeakMap<UiBridge, WeakMap<object, CompiledTemplateEntry>>();
 const knownParents = new WeakMap<UiBridge, ParentCacheState>();
 
 function getOrCreateParentCache(bridge: UiBridge): ParentCacheState {
@@ -495,9 +514,16 @@ export interface StaticTemplateNode {
   readonly a?: readonly unknown[];
 }
 
+export interface StaticTemplateSlot {
+  readonly i: number;
+  readonly k?: string;
+}
+
 export interface StaticTemplateSpec {
   readonly n: readonly StaticTemplateNode[];
   readonly e: readonly number[];
+  readonly s?: readonly StaticTemplateSlot[];
+  readonly u?: readonly number[];
 }
 
 /** Compiler-private helper fusing one intrinsic element and a static raw text child. */
@@ -542,49 +568,235 @@ export function createElementWithText(
   return node;
 }
 
-/** Compiler-private helper instantiating an immutable static subtree descriptor on the active bridge. */
-export function instantiateTemplate(spec: StaticTemplateSpec): NativeNode | NativeNode[] {
-  const bridge = bridgeFor();
-  if (bridge.compileTemplate !== undefined && bridge.instantiateTemplate !== undefined) {
-    let bySpec = compiledTemplates.get(bridge);
-    if (bySpec === undefined) {
-      bySpec = new WeakMap();
-      compiledTemplates.set(bridge, bySpec);
+/** Compiler-private guard verifying a value is a plain JS primitive (`string`, `number`, `boolean`, `null`, or `undefined`). */
+export function isStaticPrim(value: unknown): boolean {
+  if (value === null || value === undefined) return true;
+  const t = typeof value;
+  return t === "string" || t === "number" || t === "boolean";
+}
+
+/**
+ * Compiler-private guard verifying `obj` is a plain non-Proxy data object whose `leafKeys` are
+ * own non-getter primitive properties (or genuinely absent) and whose `objectKeys` are own
+ * non-getter object properties. Never invokes getters or Proxy traps.
+ */
+export function isStaticObj(
+  obj: unknown,
+  leafKeys: readonly string[] | null,
+  objectKeys?: readonly string[] | null,
+): boolean {
+  if (obj === null || typeof obj !== "object") return false;
+  const isProxy = tryBridgeFor()?.isProxy;
+  if (isProxy !== undefined ? isProxy(obj) : $PROXY in obj) return false;
+  const proto = Object.getPrototypeOf(obj);
+  if (proto !== Object.prototype && proto !== null) return false;
+  if (objectKeys !== null && objectKeys !== undefined) {
+    for (let i = 0; i < objectKeys.length; i++) {
+      const key = objectKeys[i]!;
+      const desc = Object.getOwnPropertyDescriptor(obj, key);
+      if (desc === undefined || desc.get !== undefined || desc.set !== undefined) return false;
+      const val = desc.value;
+      if (val === null || typeof val !== "object") return false;
     }
-    let templateId = bySpec.get(spec);
-    if (templateId === undefined) {
-      templateId = bridge.compileTemplate(spec);
-      bySpec.set(spec, templateId);
-    }
-    const result = bridge.instantiateTemplate(templateId);
-    if (Array.isArray(result)) {
-      const exposedByIndex = new Map<number, NativeNode>();
-      for (let i = 0; i < result.length; i++) {
-        const exposedNode = rememberBridge(result[i]!, bridge);
-        exposedByIndex.set(spec.e[i]!, exposedNode);
+  }
+  if (leafKeys !== null) {
+    for (let i = 0; i < leafKeys.length; i++) {
+      const key = leafKeys[i]!;
+      const desc = Object.getOwnPropertyDescriptor(obj, key);
+      if (desc === undefined) {
+        if (key in obj) return false;
+        continue;
       }
-      for (let i = 0; i < result.length; i++) {
-        const nodeIdx = spec.e[i]!;
-        const parentIdx = spec.n[nodeIdx]!.p;
+      if (desc.get !== undefined || desc.set !== undefined) return false;
+      if (!isStaticPrim(desc.value)) return false;
+    }
+  }
+  return true;
+}
+
+interface ComplexSlotBox {
+  readonly value: NativeChild;
+}
+
+interface ComplexSlotHandle {
+  readonly kind: "complex";
+  readonly set: (value: NativeChild) => void;
+}
+
+export interface TemplateSlotBag {
+  readonly entries: (NativeNode | ComplexSlotHandle | null | undefined)[];
+  readonly owner: Owner | null;
+}
+
+const UNSET_SLOT: unique symbol = Symbol("zgui.unset-slot");
+const EMPTY_PREV_SLOTS: readonly unknown[] = [];
+
+function isComplexSlotHandle(value: unknown): value is ComplexSlotHandle {
+  return (
+    value !== null && typeof value === "object" && (value as { kind?: unknown }).kind === "complex"
+  );
+}
+
+function isRenderedTextSlot(value: unknown): value is string | number {
+  return (typeof value === "string" && value.length > 0) || typeof value === "number";
+}
+
+function isEmptySlot(value: unknown): boolean {
+  return value == null || typeof value === "boolean" || value === "";
+}
+
+function slotAccessor(box: Accessor<ComplexSlotBox>): Accessor<NativeChild> {
+  return () => box().value;
+}
+function getFirstChildNode(parent: NativeNode): NativeNode | null {
+  const bridge = bridgeFor(parent);
+  const child = bridge.getFirstChild(parent);
+  return child ? rememberBridge(child, bridge) : null;
+}
+
+/** Compiler-private helper updating a single-child template slot across reactive passes. */
+export function setTemplateSlot(
+  parentNode: NativeNode,
+  next: unknown,
+  prev: unknown,
+  bag: TemplateSlotBag,
+  slotIndex: number,
+): void {
+  const entry = bag.entries[slotIndex];
+  if (isComplexSlotHandle(entry)) {
+    entry.set(next as NativeChild);
+    return;
+  }
+
+  if (isRenderedTextSlot(next)) {
+    if (isRenderedTextSlot(prev)) {
+      let textNode = (entry as NativeNode | null | undefined) ?? null;
+      if (textNode === null) {
+        textNode = getFirstChildNode(parentNode);
+        bag.entries[slotIndex] = textNode;
+      }
+      if (textNode !== null) {
+        bridgeFor(textNode).replaceText(textNode, typeof next === "number" ? `${next}` : next);
+        return;
+      }
+    }
+    const bridge = bridgeFor(parentNode);
+    const textNode = rememberBridge(
+      bridge.createTextNode(typeof next === "number" ? `${next}` : next),
+      bridge,
+    );
+    rememberParent(bridge, textNode, null);
+    const token = beginParentMutation(bridge, textNode);
+    bridge.insertNode(parentNode, textNode, null);
+    finishParentMutation(bridge, token, textNode, parentNode);
+    invalidateTreeOrder();
+    bag.entries[slotIndex] = textNode;
+    return;
+  }
+
+  if (isEmptySlot(next)) {
+    if (isRenderedTextSlot(prev)) {
+      const bridge = bridgeFor(parentNode);
+      const textNode =
+        (entry as NativeNode | null | undefined) ?? null ?? getFirstChildNode(parentNode);
+      if (textNode !== null) {
+        const token = beginParentMutation(bridge, textNode);
+        bridge.removeNode(parentNode, textNode);
+        finishParentMutation(bridge, token, textNode, null);
+        invalidateTreeOrder();
+      }
+    }
+    bag.entries[slotIndex] = null;
+    return;
+  }
+
+  const initial: NativeChild = isRenderedTextSlot(prev)
+    ? typeof prev === "number"
+      ? `${prev}`
+      : prev
+    : undefined;
+  const [slotSig, setSlotSig] = createSignal<ComplexSlotBox>({ value: next as NativeChild });
+  bag.entries[slotIndex] = {
+    kind: "complex",
+    set: value => {
+      setSlotSig({ value });
+    },
+  };
+  runWithOwner(bag.owner, () => {
+    renderer.insert(parentNode, slotAccessor(slotSig), undefined, initial);
+  });
+}
+
+function getOrCompileTemplate(bridge: UiBridge, spec: StaticTemplateSpec): CompiledTemplateEntry {
+  let bySpec = compiledTemplates.get(bridge);
+  if (bySpec === undefined) {
+    bySpec = new WeakMap();
+    compiledTemplates.set(bridge, bySpec);
+  }
+  let entry = bySpec.get(spec);
+  if (entry === undefined) {
+    const id = bridge.compileTemplate!(spec);
+    let exposedParentSlot: Int32Array | null = null;
+    if (spec.e.length > 1) {
+      exposedParentSlot = new Int32Array(spec.e.length);
+      for (let i = 0; i < spec.e.length; i++) {
+        const parentIdx = spec.n[spec.e[i]!]!.p;
         if (parentIdx === -1) {
-          rememberParent(bridge, result[i]!, null);
+          exposedParentSlot[i] = -1;
         } else {
-          const parentNode = exposedByIndex.get(parentIdx);
-          if (parentNode !== undefined) {
-            rememberParent(bridge, result[i]!, parentNode);
+          let found = -2;
+          for (let j = 0; j < spec.e.length; j++) {
+            if (spec.e[j] === parentIdx) {
+              found = j;
+              break;
+            }
           }
+          exposedParentSlot[i] = found;
         }
       }
-    } else {
-      rememberBridge(result, bridge);
-      const nodeIdx = spec.e[0];
-      if (nodeIdx !== undefined && spec.n[nodeIdx]!.p === -1) {
-        rememberParent(bridge, result, null);
+    }
+    entry = { id, exposedParentSlot };
+    bySpec.set(spec, entry);
+  }
+  return entry;
+}
+
+function registerExposedTemplateResult(
+  bridge: UiBridge,
+  spec: StaticTemplateSpec,
+  entry: CompiledTemplateEntry,
+  result: NativeNode | NativeNode[],
+): NativeNode | NativeNode[] {
+  if (Array.isArray(result)) {
+    for (let i = 0; i < result.length; i++) {
+      rememberBridge(result[i]!, bridge);
+    }
+    const parentSlots = entry.exposedParentSlot!;
+    for (let i = 0; i < result.length; i++) {
+      const ps = parentSlots[i]!;
+      if (ps === -1) {
+        rememberParent(bridge, result[i]!, null);
+      } else if (ps >= 0) {
+        rememberParent(bridge, result[i]!, result[ps]!);
       }
     }
-    invalidateTreeOrder();
-    return result;
+  } else {
+    rememberBridge(result, bridge);
+    const nodeIdx = spec.e[0];
+    if (nodeIdx !== undefined && spec.n[nodeIdx]!.p === -1) {
+      rememberParent(bridge, result, null);
+    }
   }
+  invalidateTreeOrder();
+  return result;
+}
+
+function instantiateTemplateFallbackJs(
+  bridge: UiBridge,
+  spec: StaticTemplateSpec,
+  initialValues: readonly unknown[] | null,
+  wantSlotTargets: boolean,
+): { exposed: NativeNode | NativeNode[]; slotTargets: NativeNode[] | undefined } {
   const created: NativeNode[] = new Array(spec.n.length);
   for (let i = 0; i < spec.n.length; i++) {
     const item = spec.n[i]!;
@@ -612,15 +824,190 @@ export function instantiateTemplate(spec: StaticTemplateSpec): NativeNode | Nati
     }
     created[i] = node;
   }
+  if (initialValues !== null && spec.s !== undefined) {
+    for (let s = 0; s < spec.s.length; s++) {
+      const slot = spec.s[s]!;
+      const target = created[slot.i]!;
+      const val = initialValues[s];
+      if (slot.k !== undefined) {
+        setNativePropertyOn(bridge, target, slot.k, val);
+      } else if (isRenderedTextSlot(val)) {
+        const textNode = rememberBridge(
+          bridge.createTextNode(typeof val === "number" ? `${val}` : val),
+          bridge,
+        );
+        rememberParent(bridge, textNode, null);
+        const token = beginParentMutation(bridge, textNode);
+        bridge.insertNode(target, textNode, null);
+        finishParentMutation(bridge, token, textNode, target);
+      }
+    }
+  }
   invalidateTreeOrder();
+  let exposed: NativeNode | NativeNode[];
   if (spec.e.length === 1) {
-    return created[spec.e[0]!]!;
+    exposed = created[spec.e[0]!]!;
+  } else {
+    const arr: NativeNode[] = new Array(spec.e.length);
+    for (let i = 0; i < spec.e.length; i++) {
+      arr[i] = created[spec.e[i]!]!;
+    }
+    exposed = arr;
   }
-  const exposed: NativeNode[] = new Array(spec.e.length);
-  for (let i = 0; i < spec.e.length; i++) {
-    exposed[i] = created[spec.e[i]!]!;
+  let slotTargets: NativeNode[] | undefined;
+  if (wantSlotTargets && spec.u !== undefined) {
+    slotTargets = new Array(spec.u.length);
+    for (let i = 0; i < spec.u.length; i++) {
+      slotTargets[i] = created[spec.u[i]!]!;
+    }
   }
-  return exposed;
+  return { exposed, slotTargets };
+}
+
+function findSlotTargetIndex(spec: StaticTemplateSpec, nodeIdx: number): number {
+  const u = spec.u!;
+  for (let i = 0; i < u.length; i++) {
+    if (u[i] === nodeIdx) return i;
+  }
+  return -1;
+}
+
+/** Compiler-private helper instantiating an immutable static subtree descriptor on the active bridge. */
+export function instantiateTemplate(
+  spec: StaticTemplateSpec,
+  staticInitialValues?: readonly unknown[] | null,
+  compute?: () => readonly unknown[],
+  apply?: (
+    nodes: readonly NativeNode[],
+    values: readonly unknown[],
+    prev: readonly unknown[],
+    bag: TemplateSlotBag,
+  ) => void,
+): NativeNode | NativeNode[] {
+  const bridge = bridgeFor();
+
+  // 1. Pure static template (no dynamic slots).
+  if (spec.s === undefined || (staticInitialValues === undefined && compute === undefined)) {
+    if (bridge.compileTemplate !== undefined && bridge.instantiateTemplate !== undefined) {
+      const entry = getOrCompileTemplate(bridge, spec);
+      const result = bridge.instantiateTemplate(entry.id);
+      return registerExposedTemplateResult(bridge, spec, entry, result);
+    }
+    return instantiateTemplateFallbackJs(bridge, spec, null, false).exposed;
+  }
+
+  const canNativeSlots =
+    bridge.compileTemplate !== undefined &&
+    bridge.instantiateTemplateSlots !== undefined &&
+    bridge.takeTemplateSlots !== undefined &&
+    ensureEventInvoker(bridge);
+
+  // 2. Static 0-Effect fast path: single cross-bridge batch injection, zero RenderEffects.
+  // Only primitive/empty child slots (`string`, `number`, `boolean`, `null`, `undefined`) can be
+  // materialized without retaining slot handles; composite child values fall through to Path 3.
+  if (staticInitialValues !== null && staticInitialValues !== undefined) {
+    let hasComplexChild = false;
+    const slots = spec.s;
+    for (let s = 0; s < slots.length; s++) {
+      if (slots[s]!.k === undefined) {
+        const val = staticInitialValues[s];
+        if (!isRenderedTextSlot(val) && !isEmptySlot(val)) {
+          hasComplexChild = true;
+          break;
+        }
+      }
+    }
+    if (!hasComplexChild) {
+      if (canNativeSlots) {
+        const entry = getOrCompileTemplate(bridge, spec);
+        const result = bridge.instantiateTemplateSlots!(entry.id, staticInitialValues, false);
+        return registerExposedTemplateResult(bridge, spec, entry, result);
+      }
+      return instantiateTemplateFallbackJs(bridge, spec, staticInitialValues, false).exposed;
+    }
+    if (compute === undefined) {
+      const fixedValues = staticInitialValues;
+      compute = () => fixedValues;
+    }
+  }
+
+  // 3. Merged 1-Effect reactive path: single EffectNode + single-call initial batch mount + lazy slot targets.
+  const owner = getOwner();
+  const entry = canNativeSlots ? getOrCompileTemplate(bridge, spec) : undefined;
+  const needRetainSlots = (spec.u?.length ?? 0) > 0;
+  let instance: NativeNode | NativeNode[] | undefined;
+  let slotTargets: NativeNode[] | undefined;
+  let bag: TemplateSlotBag | undefined;
+  let skeletonOnly = false;
+
+  const ensureSlotTargets = (): NativeNode[] => {
+    if (slotTargets === undefined) {
+      const rootNode = Array.isArray(instance!) ? instance![0]! : instance!;
+      const raw = bridge.takeTemplateSlots!(rootNode);
+      const targets: NativeNode[] = new Array(raw.length);
+      for (let i = 0; i < raw.length; i++) {
+        targets[i] = rememberBridge(raw[i]!, bridge);
+      }
+      slotTargets = targets;
+    }
+    return slotTargets;
+  };
+
+  const ensureBag = (): TemplateSlotBag => {
+    if (bag === undefined) {
+      bag = { entries: [], owner };
+    }
+    return bag;
+  };
+
+  renderer.effect(compute!, (values, prev) => {
+    if (instance === undefined) {
+      if (canNativeSlots) {
+        const result = bridge.instantiateTemplateSlots!(entry!.id, values, needRetainSlots);
+        instance = registerExposedTemplateResult(bridge, spec, entry!, result);
+      } else {
+        const fb = instantiateTemplateFallbackJs(bridge, spec, values, needRetainSlots);
+        instance = fb.exposed;
+        slotTargets = fb.slotTargets;
+      }
+      // Mount any non-primitive initial child slot values (NativeNode, Array, or dynamic Function).
+      const slots = spec.s!;
+      let childSlotIdx = 0;
+      for (let s = 0; s < slots.length; s++) {
+        const slot = slots[s]!;
+        if (slot.k === undefined) {
+          const val = values[s];
+          if (!isRenderedTextSlot(val) && !isEmptySlot(val)) {
+            const targets = ensureSlotTargets();
+            const targetPos = findSlotTargetIndex(spec, slot.i);
+            setTemplateSlot(targets[targetPos]!, val, UNSET_SLOT, ensureBag(), childSlotIdx);
+          }
+          childSlotIdx += 1;
+        }
+      }
+      return;
+    }
+
+    const targets = needRetainSlots ? ensureSlotTargets() : [];
+    const effectivePrev = skeletonOnly ? EMPTY_PREV_SLOTS : (prev ?? EMPTY_PREV_SLOTS);
+    skeletonOnly = false;
+    apply!(targets, values, effectivePrev, ensureBag());
+  });
+
+  if (instance === undefined) {
+    // Compute was pending (<Loading>) or staged in a held lane: materialize skeleton now.
+    skeletonOnly = true;
+    if (canNativeSlots) {
+      const result = bridge.instantiateTemplateSlots!(entry!.id, null, needRetainSlots);
+      instance = registerExposedTemplateResult(bridge, spec, entry!, result);
+    } else {
+      const fb = instantiateTemplateFallbackJs(bridge, spec, null, needRetainSlots);
+      instance = fb.exposed;
+      slotTargets = fb.slotTargets;
+    }
+  }
+
+  return instance;
 }
 
 export const {

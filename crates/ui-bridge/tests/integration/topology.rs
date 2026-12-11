@@ -624,7 +624,9 @@ fn node_retirement_tracking_reports_subtrees_rescues_overflows_and_disposal() {
     fx.bridge.dispose();
     assert_eq!(
         fx.engine
-            .evaluate_script("epoch[2] === 1 && epoch[1] === 2 ? 'disposed' : Array.from(epoch).join(',')")
+            .evaluate_script(
+                "epoch[2] === 1 && epoch[1] === 2 ? 'disposed' : Array.from(epoch).join(',')"
+            )
             .unwrap(),
         "disposed"
     );
@@ -696,4 +698,221 @@ fn topology_epoch_tracks_reentrant_geometry_attachment_and_post_commit_throws() 
         'ok'
     "#,
     );
+}
+
+#[test]
+fn template_slots_batch_initial_values_defer_internal_wrappers_and_roll_back_atomically() {
+    let mut fx = super::common::BridgeFixture::strict(98, 64);
+    let baseline = fx.document.borrow().len();
+
+    // 1. Reject malformed slot descriptors at compileTemplate time.
+    fx.script(
+        r#"
+        for (const bad of [
+            // Slot index out of bounds
+            () => __zgui.compileTemplate({ n: [{ t: 0, p: -1 }], e: [0], s: [{ i: 1 }] }),
+            // Slot target is a raw text node
+            () => __zgui.compileTemplate({ n: [{ t: 0, p: -1 }, { t: -1, p: 0, x: 'hi' }], e: [0], s: [{ i: 1, k: 'class' }] }),
+            // Child slot on childless element (image t=10)
+            () => __zgui.compileTemplate({ n: [{ t: 10, p: -1 }], e: [0], s: [{ i: 0 }] }),
+            // Child slot on container that already has a static child
+            () => __zgui.compileTemplate({ n: [{ t: 0, p: -1 }, { t: -1, p: 0, x: 'x' }], e: [0], s: [{ i: 0 }] }),
+            // Two child slots targeting the same container
+            () => __zgui.compileTemplate({ n: [{ t: 0, p: -1 }], e: [0], s: [{ i: 0 }, { i: 0 }] }),
+            // Forbidden slot prop names
+            () => __zgui.compileTemplate({ n: [{ t: 0, p: -1 }], e: [0], s: [{ i: 0, k: 'children' }] }),
+            () => __zgui.compileTemplate({ n: [{ t: 0, p: -1 }], e: [0], s: [{ i: 0, k: 'ref' }] }),
+            // Out-of-bounds u entry
+            () => __zgui.compileTemplate({ n: [{ t: 0, p: -1 }], e: [0], s: [{ i: 0 }], u: [2] }),
+            // Non-empty u when exposed array e does not start with root index 0
+            () => __zgui.compileTemplate({ n: [{ t: 0, p: -1 }, { t: 4, p: 0 }], e: [1], s: [{ i: 1 }], u: [1] }),
+        ]) {
+            let threw = false;
+            try { bad(); } catch (e) { threw = e instanceof TypeError || e instanceof RangeError; }
+            if (!threw) throw Error('malformed template slot spec accepted');
+        }
+        // Engine-level isProxy identifies ES6 Proxies without invoking any Proxy traps.
+        const hostileProxy = new Proxy({}, {
+            has() { throw Error('has trap must not run'); },
+            get() { throw Error('get trap must not run'); },
+            getPrototypeOf() { throw Error('getPrototypeOf trap must not run'); },
+            getOwnPropertyDescriptor() { throw Error('getOwnPropertyDescriptor trap must not run'); },
+        });
+        if (__zgui.isProxy({}) !== false || __zgui.isProxy(null) !== false || __zgui.isProxy(42) !== false) {
+            throw Error('plain values must not be classified as Proxy');
+        }
+        if (__zgui.isProxy(hostileProxy) !== true) {
+            throw Error('ES6 Proxy must be classified as Proxy without firing traps');
+        }
+        'validated'
+    "#,
+    );
+
+    // 2. Single-call batch injection with retainSlots=false creates zero internal V8 wrappers.
+    fx.script(
+        r#"
+        globalThis.rowTpl = __zgui.compileTemplate({
+            n: [
+                { t: 1, p: -1, a: ['class', 'order'] },
+                { t: 4, p: 0, a: ['class', 'num'] },
+                { t: 4, p: 0 },
+                { t: 0, p: 0, a: ['class', 'empty'] },
+            ],
+            e: [0],
+            s: [
+                { i: 1 },
+                { i: 2 },
+                { i: 3 },
+                { i: 2, k: 'class' },
+                { i: 2, k: 'style' },
+            ],
+            u: [1, 2, 3],
+        });
+        // Static mount (retainSlots = false): 4 elements + 2 text nodes ('#1001', '42') = 6 live nodes,
+        // while slot 2 (null) emits 0 text nodes, and ONLY root (1 wrapper + host root = 2) is wrapped!
+        globalThis.staticRow = __zgui.instantiateTemplateSlots(
+            rowTpl,
+            ['#1001', 42, null, 'pill paid', { opacity: 0.75 }],
+            false,
+        );
+        __zgui.insertNode(root, staticRow, null);
+
+        let noRetained = false;
+        try { __zgui.takeTemplateSlots(staticRow); }
+        catch (e) { noRetained = e instanceof ReferenceError; }
+        if (!noRetained) throw Error('retainSlots=false should not retain slot tokens');
+        'static-mounted'
+    "#,
+    );
+    assert_eq!(fx.bridge.live_count(), 6);
+    assert_eq!(
+        fx.bridge.wrapper_count(),
+        2,
+        "only mount root + staticRow root should have V8 wrappers"
+    );
+    assert_eq!(fx.backend.text_content(fx.root), "#100142");
+
+    // 3. Reactive mount (retainSlots = true) defers internal wrappers until takeTemplateSlots(root),
+    // and unmounted unclaimed reactive rows release retained slot records on turn end.
+    fx.script(
+        r#"
+        globalThis.reactiveRow = __zgui.instantiateTemplateSlots(
+            rowTpl,
+            ['#2002', 0, false, 'pill pending', { width: '50%' }],
+            true,
+        );
+        globalThis.unclaimedRow = __zgui.instantiateTemplateSlots(
+            rowTpl,
+            ['#3003', 99, undefined, 'pill draft', null],
+            true,
+        );
+        __zgui.insertNode(root, reactiveRow, null);
+        __zgui.insertNode(root, unclaimedRow, null);
+        'reactive-mounted'
+    "#,
+    );
+    // 6 + 6 + 6 = 18 live nodes; only 2 more root wrappers (total 4 wrappers).
+    assert_eq!(fx.bridge.live_count(), 18);
+    assert_eq!(fx.bridge.wrapper_count(), 4);
+    assert_eq!(fx.backend.text_content(fx.root), "#100142#20020#300399");
+
+    fx.script(
+        r#"
+        const slots = __zgui.takeTemplateSlots(reactiveRow);
+        if (!Array.isArray(slots) || slots.length !== 3) {
+            throw Error('expected 3 claimed slot targets');
+        }
+        let doubleClaim = false;
+        try { __zgui.takeTemplateSlots(reactiveRow); }
+        catch (e) { doubleClaim = e instanceof ReferenceError; }
+        if (!doubleClaim) throw Error('second takeTemplateSlots must fail');
+
+        __zgui.replaceText(__zgui.getFirstChild(slots[0]), '#2002-updated');
+        // Remove unclaimedRow and staticRow in this turn so their slots recycle cleanly.
+        __zgui.removeNode(root, unclaimedRow);
+        __zgui.removeNode(root, staticRow);
+        globalThis.unclaimedRow = null;
+        globalThis.staticRow = null;
+        'updated-and-pruned'
+    "#,
+    );
+    assert_eq!(fx.bridge.live_count(), 6);
+    assert_eq!(fx.backend.text_content(fx.root), "#2002-updated0");
+
+    // 4. Atomic rollback on value-count mismatch, throwing value getter, strict invalid style, and NodeLimit.
+    fx.script(
+        r#"
+        const boom = new Error('slot array getter boom');
+        const badArr = ['#9', 1, null, 'ok', null];
+        Object.defineProperty(badArr, '2', { get() { throw boom; } });
+
+        for (const attempt of [
+            () => __zgui.instantiateTemplateSlots(rowTpl, ['too-short'], false),
+            () => __zgui.instantiateTemplateSlots(rowTpl, badArr, true),
+            () => __zgui.instantiateTemplateSlots(rowTpl, ['a', 'b', null, 'cls', 'width: definitely-invalid'], true),
+        ]) {
+            let caught = false;
+            try { attempt(); } catch (_) { caught = true; }
+            if (!caught) throw Error('expected instantiateTemplateSlots error');
+        }
+        // Empty string '' child slot skips text-node allocation just like null/false/undefined,
+        // and a mid-instantiation style getter throw after an earlier onClick slot cleans up listeners.
+        const listenerTpl = __zgui.compileTemplate({
+            n: [{ t: 1, p: -1 }, { t: 7, p: 0 }, { t: 4, p: 0 }],
+            e: [0],
+            s: [{ i: 2 }, { i: 1, k: 'onClick' }, { i: 1, k: 'style' }],
+            u: [2, 1],
+        });
+        const emptyStrRow = __zgui.instantiateTemplateSlots(
+            listenerTpl,
+            ['', () => {}, { opacity: 1 }],
+            true,
+        );
+        const emptyStrSlots = __zgui.takeTemplateSlots(emptyStrRow);
+        if (__zgui.getFirstChild(emptyStrSlots[0]) != null) {
+            throw Error('empty-string child slot must allocate zero text nodes');
+        }
+        __zgui.insertNode(root, emptyStrRow, null);
+        __zgui.removeNode(root, emptyStrRow);
+
+        const badStyleObj = {};
+        Object.defineProperty(badStyleObj, 'width', {
+            enumerable: true,
+            get() { throw new Error('style getter boom'); },
+        });
+        let midThrowCaught = false;
+        try {
+            __zgui.instantiateTemplateSlots(listenerTpl, ['x', () => {}, badStyleObj], true);
+        } catch (_) {
+            midThrowCaught = true;
+        }
+        if (!midThrowCaught) throw Error('expected throwing style getter to abort instantiateTemplateSlots');
+
+        __zgui.removeNode(root, reactiveRow);
+        globalThis.reactiveRow = null;
+        'cleaned'
+    "#,
+    );
+    assert_eq!(fx.bridge.live_count(), 0);
+    fx.backend.end_frame();
+    assert_eq!(fx.document.borrow().len(), baseline);
+
+    // 5. Atomic NodeLimit accounting includes dynamic text child slots (4 elements + 2 texts = 6 > limit 5).
+    let mut bounded = super::common::BridgeFixture::strict(99, 5);
+    bounded.script(
+        r#"
+        const tpl = __zgui.compileTemplate({
+            n: [{ t: 1, p: -1 }, { t: 4, p: 0 }, { t: 4, p: 0 }, { t: 0, p: 0 }],
+            e: [0],
+            s: [{ i: 1 }, { i: 2 }],
+            u: [1, 2],
+        });
+        let hitLimit = false;
+        try { __zgui.instantiateTemplateSlots(tpl, ['one', 'two'], false); }
+        catch (e) { hitLimit = e instanceof TypeError && String(e.message).includes('limit'); }
+        if (!hitLimit) throw Error('expected atomic NodeLimit including text child slots');
+        'limit-ok'
+    "#,
+    );
+    assert_eq!(bounded.bridge.live_count(), 0);
 }

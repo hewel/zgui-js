@@ -1645,3 +1645,137 @@ export function mount(root: NativeNode) {
     "unused calendar and sqlite modules must be absent from app.mjs.map sources",
   );
 });
+
+test("static template slot batching fuses single-child inserts and prop effects with root-only exposure", async t => {
+  const dir = await fixture(t);
+  await writeFile(
+    path.join(dir, "src/main.tsx"),
+    `import { renderApp } from "@hewel/zgui";
+import type { NativeNode } from "@hewel/zgui";
+export const hostApiVersion = 1;
+const STATUSES = [{ pillClass: "pill paid", label: "Paid" }] as const;
+export function OrderRow(props: {
+  readonly order: {
+    readonly status: number;
+    readonly numberText: string;
+    readonly avatar: string;
+    readonly initials: string;
+    readonly customer: string;
+    readonly progress: number;
+    readonly amount: string;
+  };
+}) {
+  const status = STATUSES[props.order.status]!;
+  return (
+    <row class="order">
+      <row class="col col-order">{props.order.numberText}</row>
+      <row class="col col-customer">
+        <row class="avatar" style={{ backgroundColor: props.order.avatar }}>
+          {props.order.initials}
+        </row>
+        <text class="customer">{props.order.customer}</text>
+      </row>
+      <row class="col col-status">
+        <row class={status.pillClass}>{status.label}</row>
+      </row>
+      <row class="col col-progress">
+        <box class="progress">
+          <box class="progress__fill" style={{ width: \`\${props.order.progress}%\` }} />
+        </box>
+      </row>
+      <row class="col col-amount">{props.order.amount}</row>
+    </row>
+  );
+}
+export function mount(root: NativeNode) {
+  return renderApp(
+    () => (
+      <OrderRow
+        order={{
+          status: 0,
+          numberText: "#1001",
+          avatar: "#2563eb",
+          initials: "AL",
+          customer: "Ada Lovelace",
+          progress: 80,
+          amount: "$420.00",
+        }}
+      />
+    ),
+    root,
+  );
+}
+`,
+  );
+  const { dist, manifest } = await buildApplication("fixture", { appDirectory: dir });
+  const code = await readFile(path.join(dist, manifest.entry), "utf8");
+  const start = code.indexOf("function OrderRow(");
+  const end = code.indexOf("function mount(");
+  const body = code.slice(start, end);
+  assert.equal((body.match(/instantiateTemplate\(/g) ?? []).length, 1);
+  assert.equal((body.match(/\binsert\(/g) ?? []).length, 0);
+  assert.equal((body.match(/\beffect\(/g) ?? []).length, 0);
+  assert.match(body, /isStaticObj\(/);
+  assert.match(code, /"e":\s*\[0\]/);
+  assert.match(code, /"s":\s*\[/);
+});
+
+test("static template slot batching preserves property precedence on deferredProp conflicts and mixed 3-arg inserts", async t => {
+  const { lowerStaticTemplates } = await import("../../packages/build/src/static-templates.ts");
+
+  // 1. Direct lowering check for style/__zguiStyle conflict group: deferred `__zguiStyle` must not
+  // run after a hoisted reactive `style` effect on the same element.
+  const styleConflict = lowerStaticTemplates(
+    `import { createElement as _$createElement, insertNode as _$insertNode, insert as _$insert, effect as _$effect, setProp as _$setProp } from "@hewel/zgui/renderer";
+const BASE_STYLE = { width: "40px" };
+export function StyleConflict(props) {
+  var _el$ = _$createElement("row", { __zguiStyle: BASE_STYLE });
+  var _el$2 = _$createElement("text");
+  _$insertNode(_el$, _el$2);
+  _$insert(_el$2, () => props.label);
+  _$effect(() => props.overrideStyle(), (_v$, _$p) => {
+    _$setProp(_el$, "style", _v$, _$p);
+  });
+  return _el$;
+}
+`,
+    "conflict.tsx",
+    "ts",
+  );
+  assert.ok(styleConflict);
+  const baseIdx = styleConflict.code.indexOf("BASE_STYLE");
+  const styleEffIdx = styleConflict.code.indexOf("_$effect(");
+  assert.ok(baseIdx !== -1 && styleEffIdx !== -1 && baseIdx < styleEffIdx, styleConflict.code);
+
+  // 2. End-to-end TSX build check for `defaultValue`/`value` conflict + mixed 3-arg `insert`.
+  const dir = await fixture(t);
+  await writeFile(
+    path.join(dir, "src/main.tsx"),
+    `import { createSignal, renderApp } from "@hewel/zgui";
+import type { NativeNode } from "@hewel/zgui";
+export const hostApiVersion = 1;
+const INIT_DEFAULT = String("seed");
+export function ConflictRow(props: { readonly label: string }) {
+  const [val, setVal] = createSignal("live");
+  void setVal;
+  return (
+    <row>
+      <field defaultValue={INIT_DEFAULT} value={val()} />
+      <text>Prefix: {props.label}</text>
+    </row>
+  );
+}
+export function mount(root: NativeNode) {
+  return renderApp(() => <ConflictRow label="ok" />, root);
+}
+`,
+  );
+  const { dist, manifest } = await buildApplication("fixture", { appDirectory: dir });
+  const code = await readFile(path.join(dist, manifest.entry), "utf8");
+  const start = code.indexOf("function ConflictRow(");
+  const end = code.indexOf("function mount(");
+  const body = code.slice(start, end);
+  const setPropIdx = body.indexOf("INIT_DEFAULT");
+  const effectIdx = body.indexOf("effect(");
+  assert.ok(setPropIdx !== -1 && effectIdx !== -1 && setPropIdx < effectIdx, body);
+});

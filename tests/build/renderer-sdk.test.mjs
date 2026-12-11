@@ -1131,3 +1131,434 @@ test("render() mode knownParent cache hits keep root registered in nodeBridges f
     delete globalThis.__zgui;
   }
 });
+
+function wireTemplateSlotsFastPath(h) {
+  const templates = wireTemplateFastPath(h);
+  const retained = new Map();
+  const stats = { instantiateSlots: 0, staticFastMounts: 0, reactiveMounts: 0, takeSlots: 0 };
+  const tags = [
+    "box",
+    "row",
+    "column",
+    "stack",
+    "text",
+    "label",
+    "scroll",
+    "control",
+    "field",
+    "editor",
+    "image",
+    "vector",
+  ];
+  h.host.instantiateTemplateSlots = (id, values, retainSlots = false) => {
+    stats.instantiateSlots += 1;
+    if (retainSlots) stats.reactiveMounts += 1;
+    else stats.staticFastMounts += 1;
+    const spec = templates[id];
+    const nodes = spec.n.map(item => {
+      const node =
+        item.t === -1 ? h.host.createTextNode(item.x ?? "") : h.host.createElement(tags[item.t]);
+      if (item.a) {
+        for (let i = 0; i < item.a.length; i += 2) {
+          h.host.setProperty(node, item.a[i], item.a[i + 1]);
+        }
+      }
+      return node;
+    });
+    for (let i = 0; i < spec.n.length; i++) {
+      if (spec.n[i].p >= 0) h.host.insertNode(nodes[spec.n[i].p], nodes[i], null);
+    }
+    if (values != null && spec.s) {
+      for (let s = 0; s < spec.s.length; s++) {
+        const slot = spec.s[s];
+        const val = values[s];
+        const target = nodes[slot.i];
+        if (slot.k !== undefined) {
+          h.host.setProperty(target, slot.k, val);
+        } else if ((typeof val === "string" && val.length > 0) || typeof val === "number") {
+          h.host.insertNode(target, h.host.createTextNode(String(val)), null);
+        }
+      }
+    }
+    if (retainSlots && spec.u && spec.u.length > 0) {
+      retained.set(
+        nodes[0],
+        spec.u.map(idx => nodes[idx]),
+      );
+    }
+    return spec.e.length === 1 ? nodes[spec.e[0]] : spec.e.map(i => nodes[i]);
+  };
+  h.host.takeTemplateSlots = root => {
+    stats.takeSlots += 1;
+    const list = retained.get(root);
+    if (!list) throw new ReferenceError("template slots unavailable");
+    retained.delete(root);
+    return list;
+  };
+  return { templates, stats, retained };
+}
+
+test("batched template slots take 0-effect static path for plain data and 1-effect reactive path for signals, stores, and dynamic slot types", async t => {
+  const mod = await moduleFor(
+    t,
+    `
+    import { createSignal, createStore, renderApp } from "@hewel/zgui";
+    import type { NativeChild, NativeNode } from "@hewel/zgui";
+
+    interface Order {
+      readonly num: string;
+      readonly customer: string;
+      readonly pillClass: string;
+      readonly progress: number;
+    }
+
+    function OrderRow(props: { readonly testId: string; readonly order: Order }) {
+      return (
+        <row testId={props.testId} class="order">
+          <text class="num">{props.order.num}</text>
+          <text class="cust">{props.order.customer}</text>
+          <box class={props.order.pillClass} style={{ width: \`\${props.order.progress}%\` }} />
+        </row>
+      );
+    }
+
+    function FlexSlot(props: { readonly content: () => NativeChild }) {
+      return (
+        <row testId="flex-slot">
+          <box testId="flex-inner">{props.content()}</box>
+        </row>
+      );
+    }
+
+    function ArraySlot(props: { readonly items: () => NativeChild }) {
+      return (
+        <row testId="array-slot-host">
+          <box testId="array-slot">{props.items()}</box>
+        </row>
+      );
+    }
+
+    export function mount(root: NativeNode) {
+      const plainOrder: Order = {
+        num: "#100",
+        customer: "Static Ada",
+        pillClass: "pill ok",
+        progress: 40,
+      };
+      const [sigOrder, setSigOrder] = createSignal<Order>({
+        num: "#200",
+        customer: "Signal Grace",
+        pillClass: "pill warn",
+        progress: 60,
+      });
+      const [store, setStore] = createStore<{ order: Order }>({
+        order: {
+          num: "#300",
+          customer: "Store Linus",
+          pillClass: "pill info",
+          progress: 75,
+        },
+      });
+      const [innerText, setInnerText] = createSignal("inner-0");
+      const [slotVal, setSlotVal] = createSignal<NativeChild>("init-str");
+      const [proxyName, setProxyName] = createSignal("Proxy Turing");
+      const [showExtra, setShowExtra] = createSignal(false);
+      const storeOrder = store.order;
+      // Custom non-Solid ES6 Proxy with only a get trap (plain backing target, no $PROXY symbol):
+      // must NOT be misclassified as static data.
+      const customProxyOrder: Order = new Proxy(
+        {
+          num: "#400",
+          customer: "stale-backing",
+          pillClass: "pill proxy",
+          progress: 25,
+        },
+        {
+          get(target, prop, receiver) {
+            if (prop === "customer") return proxyName();
+            return Reflect.get(target, prop, receiver);
+          },
+        },
+      );
+      const keptField = <field testId="kept-field" defaultValue="keep-focus" />;
+      const extraBadge = <text testId="extra-badge">+1</text>;
+
+      const dispose = renderApp(
+        () => (
+          <column>
+            <OrderRow testId="plain-row" order={plainOrder} />
+            <OrderRow testId="signal-row" order={sigOrder()} />
+            <OrderRow testId="store-row" order={storeOrder} />
+            <OrderRow testId="proxy-row" order={customProxyOrder} />
+            <FlexSlot content={slotVal} />
+            <ArraySlot items={() => [keptField, showExtra() ? extraBadge : null]} />
+          </column>
+        ),
+        root,
+      );
+
+      return {
+        dispose,
+        setSigOrder,
+        setStore,
+        setProxyName,
+        setShowExtra,
+        setSlotVal,
+        setInnerText,
+        innerAccessor: () => innerText(),
+        makeBadge: (txt: string) => <text testId="dyn-badge">{txt}</text>,
+      };
+    }
+  `,
+  );
+
+  const h = createHost();
+  const { stats } = wireTemplateSlotsFastPath(h);
+  let keptFieldRemovals = 0;
+  const origRemoveNode = h.host.removeNode;
+  h.host.removeNode = (parent, node) => {
+    if (node?.props?.get("testId") === "kept-field") keptFieldRemovals += 1;
+    return origRemoveNode(parent, node);
+  };
+  globalThis.__zgui = h.host;
+  let api;
+  try {
+    api = mod.mount(h.makeNode("root"));
+
+    // Plain data row takes 0-effect static path (retainSlots=false); signal, store, custom Proxy, FlexSlot, and array-slot take reactive path.
+    assert.equal(stats.staticFastMounts, 1, "only plainOrder must use 0-effect static fast path");
+    assert.equal(
+      stats.reactiveMounts,
+      5,
+      "signal getter, store proxy, custom ES6 Proxy, FlexSlot, and array-slot must use reactive path",
+    );
+    assert.equal(
+      stats.takeSlots,
+      1,
+      "only initial complex array-slot claims slot targets at mount; primitive reactive rows defer until first update",
+    );
+
+    assert.equal(textOf(h.byTestId("plain-row")), "#100Static Ada");
+    assert.equal(textOf(h.byTestId("signal-row")), "#200Signal Grace");
+    assert.equal(textOf(h.byTestId("store-row")), "#300Store Linus");
+    assert.equal(textOf(h.byTestId("proxy-row")), "#400Proxy Turing");
+    assert.equal(textOf(h.byTestId("flex-inner")), "init-str");
+
+    // 1. Signal getter prop updates text, class, and style slots and claims slot targets once.
+    api.setSigOrder({
+      num: "#201",
+      customer: "Signal Hopper",
+      pillClass: "pill done",
+      progress: 100,
+    });
+    h.flush();
+    assert.equal(stats.takeSlots, 2);
+    const sigRow = h.byTestId("signal-row");
+    assert.equal(textOf(sigRow), "#201Signal Hopper");
+    assert.equal(sigRow.children[2].props.get("class"), "pill done");
+    assert.deepEqual(sigRow.children[2].props.get("style"), { width: "100%" });
+
+    // 2. Solid store proxy passed as plain data prop (`order={storeOrder}`) tracks field mutations.
+    api.setStore(draft => {
+      draft.order.customer = "Store Torvalds";
+      draft.order.progress = 90;
+    });
+    h.flush();
+    assert.equal(stats.takeSlots, 3);
+    const storeRow = h.byTestId("store-row");
+    assert.equal(textOf(storeRow), "#300Store Torvalds");
+    assert.deepEqual(storeRow.children[2].props.get("style"), { width: "90%" });
+
+    // 2b. Custom non-Solid ES6 Proxy updates reactively when signal read in its `get` trap changes.
+    api.setProxyName("Proxy Knuth");
+    h.flush();
+    assert.equal(stats.takeSlots, 4);
+    assert.equal(textOf(h.byTestId("proxy-row")), "#400Proxy Knuth");
+
+    // 2c. Reactive array child slot reconciles surviving nodes in place without detaching them.
+    assert.equal(h.byTestId("array-slot").children.length, 1);
+    api.setShowExtra(true);
+    h.flush();
+    assert.equal(h.byTestId("array-slot").children.length, 2);
+    assert.equal(textOf(h.byTestId("extra-badge")), "+1");
+    api.setShowExtra(false);
+    h.flush();
+    assert.equal(h.byTestId("array-slot").children.length, 1);
+    assert.equal(
+      keptFieldRemovals,
+      0,
+      "surviving sibling in array child slot must never be detached during array reconciliation",
+    );
+
+    // 3. Dynamic child slot transitions across string -> 0 -> "" -> false -> null -> NativeNode -> Array -> Function -> string.
+    const flexInner = h.byTestId("flex-inner");
+    for (const [val, expectedText, expectedChildren] of [
+      [0, "0", 1],
+      ["", "", 0],
+      [false, "", 0],
+      [null, "", 0],
+      ["restored", "restored", 1],
+    ]) {
+      api.setSlotVal(val);
+      h.flush();
+      assert.equal(textOf(flexInner), expectedText);
+      assert.equal(flexInner.children.length, expectedChildren);
+    }
+
+    api.setSlotVal(api.makeBadge("badge-node"));
+    h.flush();
+    assert.equal(textOf(flexInner), "badge-node");
+    assert.equal(h.byTestId("dyn-badge").tag, "text");
+
+    api.setSlotVal(["[", api.makeBadge("arr"), null, false, "]"]);
+    h.flush();
+    assert.equal(textOf(flexInner), "[arr]");
+
+    // Nested function accessor slot reacts to inner signal and cleans up when replaced.
+    api.setSlotVal(() => api.innerAccessor);
+    h.flush();
+    assert.equal(textOf(flexInner), "inner-0");
+    api.setInnerText("inner-1");
+    h.flush();
+    assert.equal(textOf(flexInner), "inner-1");
+
+    api.setSlotVal("final-plain");
+    h.flush();
+    api.setInnerText("disposed-inner-ignored");
+    h.flush();
+    assert.equal(textOf(flexInner), "final-plain");
+  } finally {
+    api?.dispose();
+    delete globalThis.__zgui;
+  }
+});
+
+test("batched template slots support <Loading> async skeleton settlement and reject mutated local bindings from static fast path", async t => {
+  const mod = await moduleFor(
+    t,
+    `
+    import { Loading, createSignal, renderApp } from "@hewel/zgui";
+    import type { NativeNode } from "@hewel/zgui";
+
+    export function mount(root: NativeNode) {
+      let resolveAsync!: (value: { label: string; cls: string }) => void;
+      const [asyncItem] = createSignal(
+        () =>
+          new Promise<{ label: string; cls: string }>(resolve => {
+            resolveAsync = resolve;
+          }),
+      );
+      const [tick, setTick] = createSignal(0);
+      let mutablePrefix = "v1";
+
+      function MutatedLocalRow() {
+        // Touch tick() outside the slot expression while reading reassigned mutablePrefix inside the slot.
+        void tick();
+        return (
+          <row testId="mut-row">
+            <text>{mutablePrefix}</text>
+          </row>
+        );
+      }
+
+      const dispose = renderApp(
+        () => (
+          <column>
+            <Loading fallback={<text testId="loading-fb">waiting</text>}>
+              <row testId="async-row">
+                <text class={asyncItem().cls}>{asyncItem().label}</text>
+              </row>
+            </Loading>
+            <MutatedLocalRow />
+          </column>
+        ),
+        root,
+      );
+
+      return {
+        dispose,
+        resolveAsync: (label: string, cls: string) => resolveAsync({ label, cls }),
+        mutatePrefix: (next: string) => {
+          mutablePrefix = next;
+          setTick(n => n + 1);
+        },
+      };
+    }
+  `,
+  );
+
+  const h = createHost();
+  const { stats } = wireTemplateSlotsFastPath(h);
+  globalThis.__zgui = h.host;
+  let api;
+  try {
+    api = mod.mount(h.makeNode("root"));
+    assert.equal(stats.staticFastMounts, 0, "mutated local binding must not take static fast path");
+    assert.equal(textOf(h.byTestId("loading-fb")), "waiting");
+    assert.equal(textOf(h.byTestId("mut-row")), "v1");
+
+    api.resolveAsync("settled-ok", "ready-cls");
+    await new Promise(resolve => setTimeout(resolve, 10));
+    h.flush();
+
+    const asyncRow = h.byTestId("async-row");
+    assert.equal(textOf(asyncRow), "settled-ok");
+    assert.equal(asyncRow.children[0].props.get("class"), "ready-cls");
+  } finally {
+    api?.dispose();
+    delete globalThis.__zgui;
+  }
+});
+
+test("composite array/conditional child slots on static plain props mount all children instead of dropping on 0-effect path", async t => {
+  const mod = await moduleFor(
+    t,
+    `
+    import { renderApp } from "@hewel/zgui";
+    import type { NativeNode } from "@hewel/zgui";
+
+    function ArrayChildBadge(props: { readonly order: { readonly customer: string; readonly vip: boolean } }) {
+      return (
+        <row testId="arr-badge" style={{ opacity: props.order.vip ? 1 : 0.8 }}>
+          <text testId="arr-direct">{["Tag: ", props.order.customer]}</text>
+          <text testId="arr-cond">{props.order.vip ? ["VIP ", props.order.customer] : "Standard"}</text>
+        </row>
+      );
+    }
+
+    export function mount(root: NativeNode) {
+      const plainOrder = { customer: "Ada", vip: true };
+      return renderApp(() => <ArrayChildBadge order={plainOrder} />, root);
+    }
+  `,
+  );
+
+  const h = createHost();
+  wireTemplateSlotsFastPath(h);
+  globalThis.__zgui = h.host;
+  let dispose;
+  try {
+    const rootNode = h.makeNode("root");
+    dispose = mod.mount(rootNode);
+    assert.equal(textOf(h.byTestId("arr-direct")), "Tag: Ada");
+    assert.equal(textOf(h.byTestId("arr-cond")), "VIP Ada");
+    assert.deepEqual(h.byTestId("arr-badge").props.get("style"), { opacity: "1" });
+
+    // Direct programmatic call passing composite child values in staticInitialValues also mounts them safely.
+    const directSpec = {
+      n: [
+        { t: 1, p: -1 },
+        { t: 4, p: 0 },
+      ],
+      e: [0],
+      s: [{ i: 1 }],
+      u: [1],
+    };
+    const directRoot = h.runTurn(() => instantiateTemplate(directSpec, [["Direct: ", "Grace"]]));
+    h.runTurn(() => h.host.insertNode(rootNode, directRoot, null));
+    assert.equal(textOf(directRoot), "Direct: Grace");
+  } finally {
+    dispose?.();
+    delete globalThis.__zgui;
+  }
+});

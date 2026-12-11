@@ -2,6 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { types as utilTypes } from "node:util";
 import { bundle } from "../../packages/build/src/build.ts";
 
 const nativeQueueMicrotask = globalThis.queueMicrotask.bind(globalThis);
@@ -134,6 +135,7 @@ export function createHost({ monitors = [], reducedMotion = false } = {}) {
       createTextNode: text => makeNode("#text", { text: String(text) }),
       createPortal: kind => makeNode("portal", { kind }),
       isTextNode: n => n?.tag === "#text",
+      isProxy: value => utilTypes.isProxy(value),
       replaceText: (n, text) => n.props.set("text", String(text)),
       setProperty(node, name, value) {
         if (name.startsWith("on")) {
