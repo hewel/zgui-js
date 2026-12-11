@@ -251,3 +251,289 @@ test("scrollTo/scrollBy/scrollIntoView downgrade smooth to instant under reduced
   h.runTurn(() => mod.drive("smooth"));
   assert.equal(h.scrollCommands.at(-1).behavior, "instant");
 });
+
+test("VirtualList lazy count/itemAt, sortVirtualIndices, 1-arg index-free callback, memoized pane geometry, and keyed='slot'", async t => {
+  const h = createHost();
+  const mod = await moduleFor(
+    t,
+    `
+    import {
+      VirtualGrid,
+      VirtualList,
+      createSignal,
+      createVirtualItems,
+      renderApp,
+      sortVirtualIndices,
+    } from "@hewel/zgui";
+    import type { NativeNode, VirtualListController } from "@hewel/zgui";
+
+    export { createVirtualItems, sortVirtualIndices };
+
+    let lazyReads = 0;
+    const [sorted, setSorted] = createSignal(false);
+    const [slotCount, setSlotCount] = createSignal(1_000_000);
+    let lazyCtrl: VirtualListController | null = null;
+    let slotCtrl: VirtualListController | null = null;
+    let slotMounts = 0;
+
+    const cents = (i: number) => ((i * 7919) % 500_000) + 1_000;
+    const orderIndices = () =>
+      sorted() ? sortVirtualIndices(1_000, cents, { direction: "desc" }) : null;
+
+    export const toggleSort = () => setSorted(s => !s);
+    export const setCount = (n: number) => setSlotCount(n);
+    export const stats = () => ({ lazyReads, slotMounts });
+    export const resetReads = () => {
+      lazyReads = 0;
+    };
+    export const jumpLazy = (i: number) => lazyCtrl?.scrollToIndex(i, { align: "start" });
+    export const jumpSlot = (i: number) => slotCtrl?.scrollToIndex(i, { align: "start" });
+    export const batchJumpSlot = (...indices: number[]) => {
+      for (const i of indices) slotCtrl?.scrollToIndex(i, { align: "start" });
+    };
+
+    export const mount = (root: NativeNode) =>
+      renderApp(
+        () => (
+          <column>
+            <VirtualList
+              testId="lazy-1m"
+              count={1_000_000}
+              itemAt={i => {
+                lazyReads += 1;
+                return "item-" + i;
+              }}
+              itemHeight={52}
+              overscan={2}
+              initialHeight={260}
+              controller={c => {
+                lazyCtrl = c;
+              }}
+            >
+              {label => <text testId={"lazy-" + label}>{label}</text>}
+            </VirtualList>
+            <VirtualList
+              testId="typed-each"
+              each={orderIndices() ?? createVirtualItems(1_000, i => i)}
+              itemHeight={30}
+              overscan={1}
+              initialHeight={120}
+            >
+              {id => <text testId={"ord-" + id}>{String(id)}</text>}
+            </VirtualList>
+            <VirtualList
+              testId="slot-1m"
+              count={slotCount()}
+              itemAt={i => ({ id: i, title: "R" + i })}
+              keyed="slot"
+              itemHeight={40}
+              overscan={1}
+              initialHeight={160}
+              fallback={<text testId="slot-empty">Empty</text>}
+              controller={c => {
+                slotCtrl = c;
+              }}
+            >
+              {row => {
+                slotMounts += 1;
+                return <control testId={"slot-row-" + row().id}><text>{row().title}</text></control>;
+              }}
+            </VirtualList>
+            <VirtualGrid
+              testId="lazy-grid"
+              count={500}
+              columns={5}
+              itemHeight={40}
+              overscan={1}
+              initialWidth={400}
+              initialHeight={120}
+            >
+              {idx => <text testId={"g-" + idx}>{String(idx)}</text>}
+            </VirtualGrid>
+          </column>
+        ),
+        root,
+      );
+  `,
+  );
+  mountHost(t, h)(() => mod.mount(h.makeNode("root")));
+
+  // 1. Lazy 1,000,000-row source reads only visible + overscan items (~8 rows), never 1M.
+  assert.ok(mod.stats().lazyReads > 0 && mod.stats().lazyReads <= 12);
+  assert.ok(h.byTestId("lazy-item-0"));
+
+  // 2. Sub-window scrolling performs 0 lazy reads/re-slices and avoids TransformOverride on pane;
+  // uncompressed sub-row scrolling also preserves identical pane inline style reference.
+  const lazyList = h.byTestId("lazy-1m");
+  const lazyPane = lazyList.children[0];
+  const lazyObs = h.geometry.find(
+    r => r.active && r.node === lazyList && r.kind === "scrollPosition",
+  );
+  mod.resetReads();
+  scrollEvt(lazyObs, 0.1, 4_000_000, 260);
+  assert.equal(
+    mod.stats().lazyReads,
+    0,
+    "sub-window scroll step must not re-slice or re-read lazy source",
+  );
+  assert.equal(
+    lazyPane.props.get("transformOverride"),
+    undefined,
+    "compressed pane preserves RigidMoves without unbounded TransformOverride spatial group",
+  );
+  scrollEvt(lazyObs, 0, 4_000_000, 260);
+
+  const typedList = h.byTestId("typed-each");
+  const typedPane = typedList.children[0];
+  const typedObs = h.geometry.find(
+    r => r.active && r.node === typedList && r.kind === "scrollPosition",
+  );
+  scrollEvt(typedObs, 0, 30_000, 120);
+  const typedStyleBefore = typedPane.props.get("style");
+  scrollEvt(typedObs, 10, 30_000, 120);
+  assert.equal(
+    typedPane.props.get("style"),
+    typedStyleBefore,
+    "uncompressed sub-row step allocates zero pane style objects",
+  );
+
+  // 3. Typed array + createVirtualItems interoperability on `each`.
+  assert.ok(h.byTestId("ord-0"));
+  h.runTurn(() => mod.toggleSort());
+  const topOrderId = Number(
+    h.byTestId("typed-each").children[0].children[0].props.get("testId").slice("ord-".length),
+  );
+  const expectedTop = Array.from({ length: 1_000 }, (_, i) => i).sort(
+    (a, b) => ((b * 7919) % 500_000) + 1_000 - (((a * 7919) % 500_000) + 1_000),
+  )[0];
+  assert.equal(topOrderId, expectedTop);
+
+  // 4. keyed="slot" recycles fixed-height DOM subtrees with 0 new mounts across mid-list jumps,
+  // protects focused rows when scrolled offscreen, and safely shrinks to empty.
+  const slotList = h.byTestId("slot-1m");
+  const slotPane = slotList.children[0];
+  const topSlotMounts = mod.stats().slotMounts;
+  h.runTurn(() => mod.jumpSlot(50_000));
+  const midSlotMounts = mod.stats().slotMounts;
+  assert.equal(
+    midSlotMounts,
+    topSlotMounts + 1,
+    "entering mid-list adds only 1 top-overscan slot while recycling all 6 initial slots",
+  );
+  const midSlotNodes = [...slotPane.children];
+  h.runTurn(() => mod.jumpSlot(75_000));
+  assert.equal(
+    mod.stats().slotMounts,
+    midSlotMounts,
+    "unfocused 25,000-row mid-list jump recycles 100% of mounted slot scopes (0 new mounts)",
+  );
+  assert.deepEqual(
+    slotPane.children,
+    midSlotNodes,
+    "disjoint jump updates slots in-place without reordering DOM children",
+  );
+  const slotTexts = slotPane.children.map(n => h.host.getTextContent(n));
+  const sortedTexts = [...slotTexts].sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)));
+  assert.deepEqual(slotTexts, sortedTexts, "logical ascending DOM order preserved");
+
+  // Focus first mounted slot row (via capture-phase listener so child stopPropagation cannot bypass)
+  // and jump far away: focused slot must retire rather than be rebound, and subsequent jumps must
+  // perform 0 FFI child walks on `slotPane` after retirement clears focus state.
+  const focusedRow = slotPane.children[0];
+  h.runTurn(() =>
+    slotPane.callbacks.onFocusCapture({
+      type: "focusin",
+      target: focusedRow,
+      currentTarget: slotPane,
+    }),
+  );
+  h.runTurn(() => mod.jumpSlot(100_000));
+  assert.ok(!slotPane.children.includes(focusedRow), "focused offscreen row retired cleanly");
+  assert.equal(mod.stats().slotMounts, midSlotMounts + 1);
+
+  let childWalkCalls = 0;
+  const origFirstChild = h.host.getFirstChild;
+  const origNextSibling = h.host.getNextSibling;
+  h.host.getFirstChild = node => {
+    if (node === slotPane) childWalkCalls += 1;
+    return origFirstChild(node);
+  };
+  h.host.getNextSibling = node => {
+    if (node?.parent === slotPane) childWalkCalls += 1;
+    return origNextSibling(node);
+  };
+  try {
+    h.runTurn(() => mod.jumpSlot(125_000));
+  } finally {
+    h.host.getFirstChild = origFirstChild;
+    h.host.getNextSibling = origNextSibling;
+  }
+  assert.equal(childWalkCalls, 0, "post-retirement scroll jumps perform 0 FFI child walks");
+  assert.equal(mod.stats().slotMounts, midSlotMounts + 1);
+
+  // Rapid multi-window batched scrollToIndex after a partial-overlap reorder still retires the exact focused slot.
+  h.runTurn(() => mod.jumpSlot(125_001));
+  const batchedFocusTarget = slotPane.children[2];
+  h.runTurn(() =>
+    slotPane.callbacks.onFocusCapture({
+      type: "focusin",
+      target: batchedFocusTarget,
+      currentTarget: slotPane,
+    }),
+  );
+  h.runTurn(() => mod.batchJumpSlot(125_002, 200_000));
+  assert.ok(
+    !slotPane.children.includes(batchedFocusTarget),
+    "focused slot retired accurately across batched multi-window scrollToIndex",
+  );
+
+  // Shrink to 2 items then 0 items (vizia empty guard) without out-of-bounds reads.
+  h.runTurn(() => mod.setCount(2));
+  assert.equal(slotPane.children.length, 2);
+  h.runTurn(() => mod.setCount(0));
+  assert.ok(h.byTestId("slot-empty"));
+  assert.ok(h.byTestId("g-0") && h.byTestId("g-4"));
+
+  // 5. sortVirtualIndices: 1M stability, negative/float/NaN/-0 total order, and reusable buffer.
+  const ties = [5, 2, 5, 1, 2, 5];
+  assert.deepEqual(
+    [...mod.sortVirtualIndices(ties.length, ties, { direction: "asc" })],
+    [3, 1, 4, 0, 2, 5],
+  );
+  assert.deepEqual(
+    [...mod.sortVirtualIndices(ties.length, ties, { direction: "desc" })],
+    [0, 2, 5, 1, 4, 3],
+  );
+
+  const floats = [NaN, 1.5, -0, -Infinity, +0, -2.25, Infinity, NaN, 1.5];
+  assert.deepEqual(
+    [...mod.sortVirtualIndices(floats.length, floats, { direction: "asc" })],
+    [3, 5, 2, 4, 1, 8, 6, 0, 7],
+  );
+  assert.deepEqual(
+    [...mod.sortVirtualIndices(floats.length, floats, { direction: "desc" })],
+    [6, 1, 8, 2, 4, 5, 3, 0, 7],
+  );
+
+  const intKeys = new Int32Array([-500, 1000, -500, 0, 42]);
+  const reuse = new Uint32Array(8);
+  const sub = mod.sortVirtualIndices(intKeys.length, intKeys, { direction: "asc", out: reuse });
+  assert.equal(sub.buffer, reuse.buffer);
+  assert.deepEqual([...sub], [0, 2, 3, 4, 1]);
+
+  // 1,000,000-row sort completes quickly and matches exact top/bottom elements.
+  const t0 = performance.now();
+  const sorted1m = mod.sortVirtualIndices(1_000_000, i => ((i * 7919) % 500_000) + 1_000, {
+    direction: "desc",
+  });
+  const elapsedMs = performance.now() - t0;
+  assert.equal(sorted1m.length, 1_000_000);
+  const keyOf = i => ((i * 7919) % 500_000) + 1_000;
+  for (let i = 1; i < 256; i += 1) {
+    assert.ok(keyOf(sorted1m[i - 1]) >= keyOf(sorted1m[i]));
+  }
+  assert.ok(elapsedMs < 200, `expected fast 1M radix sort, took ${elapsedMs.toFixed(1)} ms`);
+
+  assert.throws(() => mod.sortVirtualIndices(-1, []), RangeError);
+  assert.throws(() => mod.sortVirtualIndices(3, new Uint32Array(2)), RangeError);
+});

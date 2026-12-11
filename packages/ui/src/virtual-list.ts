@@ -2,12 +2,14 @@ import { For, createMemo, createSignal, omit, untrack } from "#solid";
 import { createElement, mergeProps, setProp, spread } from "./renderer/index.js";
 import { append, slot, withDefaults } from "./components/shared.js";
 import { callHandler } from "./components/state.js";
+import { bridgeFor } from "./host.js";
 import { getReducedMotion, observeGeometry, scrollTo } from "./nodes.js";
 import { createDelay } from "./timers.js";
 import type {
   Accessor,
   NativeChild,
   NativeElementProps,
+  NativeFocusEvent,
   NativeNode,
   NativePointerDownEvent,
   NativeStyle,
@@ -23,6 +25,17 @@ import type {
  */
 const MAX_EXTENT = 4_000_000;
 
+const RADIX_BITS = 11;
+const RADIX_BUCKETS = 1 << RADIX_BITS;
+const RADIX_MASK = RADIX_BUCKETS - 1;
+const MAX_SORT_COUNT = 0xffff_ffff;
+
+const LITTLE_ENDIAN = /*#__PURE__*/ (() => {
+  const probe = new Uint16Array(1);
+  probe[0] = 1;
+  return new Uint8Array(probe.buffer)[0] === 1;
+})();
+
 export type VirtualScrollAlign = "auto" | "start" | "center" | "end";
 
 export interface VirtualScrollToIndexOptions {
@@ -35,14 +48,364 @@ export interface VirtualListController {
   scrollToIndex(index: number, options?: VirtualScrollToIndexOptions): void;
 }
 
+/** Lazy random-access data source avoiding million-element JS array materialization. */
+export interface VirtualItemSource<T> {
+  readonly length: number;
+  readonly itemAt: (index: number) => T;
+}
+
+/** Numeric typed arrays directly virtualizable without boxing into a JS `number[]`. */
+export type VirtualTypedArray =
+  | Int8Array
+  | Uint8Array
+  | Uint8ClampedArray
+  | Int16Array
+  | Uint16Array
+  | Int32Array
+  | Uint32Array
+  | Float32Array
+  | Float64Array;
+
+/** Supported eager or lazy data collections for `VirtualList` and `VirtualGrid`. */
+export type VirtualCollection<T> =
+  | readonly T[]
+  | VirtualItemSource<T>
+  | ([T] extends [number] ? VirtualTypedArray : never);
+
+/** Data-source props: pass `each` (array, typed array, or lazy source) or `count` (+ optional `itemAt`). */
+export type VirtualSourceProps<T> =
+  | {
+      /** Array, typed array, or lazy `{ length, itemAt(index) }` collection to virtualize. */
+      readonly each: VirtualCollection<T>;
+      readonly count?: never;
+      readonly itemAt?: never;
+    }
+  | {
+      /** Total item count for lazy virtualization without materializing an array. */
+      readonly count: number;
+      /** Lazy item reader for `0 <= index < count`. */
+      readonly itemAt: (index: number) => T;
+      readonly each?: never;
+    }
+  | ([T] extends [number]
+      ? {
+          /** Total item count for lazy index-only virtualization (`0 .. count - 1`). */
+          readonly count: number;
+          readonly itemAt?: ((index: number) => T) | undefined;
+          readonly each?: never;
+        }
+      : never);
+
+export type VirtualSortDirection = "asc" | "desc";
+
+export interface VirtualSortOptions {
+  /** Sort order: `"asc"` (default) or `"desc"`. Tie order is always stable by original index. */
+  readonly direction?: VirtualSortDirection | undefined;
+  /** Optional reusable output buffer (`length >= count`) to avoid allocation across re-sorts. */
+  readonly out?: Uint32Array | undefined;
+}
+
+/** Construct a validated lazy `{ length, itemAt }` data source for `VirtualList` or `VirtualGrid`. */
+export function createVirtualItems<T>(
+  length: number,
+  itemAt: (index: number) => T,
+): VirtualItemSource<T> {
+  validateCount(length, "createVirtualItems length");
+  if (typeof itemAt !== "function") {
+    throw new TypeError("createVirtualItems itemAt must be a function");
+  }
+  return { length, itemAt };
+}
+
+/**
+ * Stably sort row indices `[0, count)` by numeric key without comparator callbacks.
+ */
+export function sortVirtualIndices(
+  count: number,
+  keys: ArrayLike<number> | ((index: number) => number),
+  options?: VirtualSortOptions,
+): Uint32Array {
+  if (!Number.isInteger(count) || count < 0 || count > MAX_SORT_COUNT) {
+    throw new RangeError("sortVirtualIndices count must be an integer in [0, 4294967295]");
+  }
+  const direction = options?.direction ?? "asc";
+  if (direction !== "asc" && direction !== "desc") {
+    throw new TypeError(`unsupported sortVirtualIndices direction: ${String(direction)}`);
+  }
+  let out: Uint32Array;
+  if (options?.out !== undefined) {
+    if (!(options.out instanceof Uint32Array) || options.out.length < count) {
+      throw new RangeError("sortVirtualIndices out must be a Uint32Array with length >= count");
+    }
+    out = options.out.length === count ? options.out : options.out.subarray(0, count);
+  } else {
+    out = new Uint32Array(count);
+  }
+
+  if (count <= 1) {
+    if (count === 1) out[0] = 0;
+    return out;
+  }
+
+  const descending = direction === "desc";
+  if (keys instanceof Int32Array || keys instanceof Uint32Array) {
+    if (keys.length < count) {
+      throw new RangeError("sortVirtualIndices keys length must be >= count");
+    }
+    let min = keys[0]!;
+    let max = min;
+    for (let i = 1; i < count; i += 1) {
+      const v = keys[i]!;
+      if (v < min) min = v;
+      else if (v > max) max = v;
+    }
+    if (min === max) {
+      fillIdentity(out, count);
+      return out;
+    }
+    const uKeys = new Uint32Array(count);
+    if (descending) {
+      for (let i = 0; i < count; i += 1) uKeys[i] = (max - keys[i]!) >>> 0;
+    } else {
+      for (let i = 0; i < count; i += 1) uKeys[i] = (keys[i]! - min) >>> 0;
+    }
+    radixSortU32(count, uKeys, out);
+    return out;
+  }
+
+  const rawKeys = new Float64Array(count);
+  let allIntegers = true;
+  let min = Infinity;
+  let max = -Infinity;
+  if (typeof keys === "function") {
+    for (let i = 0; i < count; i += 1) {
+      const v = keys(i);
+      rawKeys[i] = v;
+      if (allIntegers) {
+        if (Number.isInteger(v)) {
+          if (v < min) min = v;
+          if (v > max) max = v;
+        } else {
+          allIntegers = false;
+        }
+      }
+    }
+  } else if (keys !== null && typeof keys === "object" && typeof keys.length === "number") {
+    if (keys.length < count) {
+      throw new RangeError("sortVirtualIndices keys length must be >= count");
+    }
+    for (let i = 0; i < count; i += 1) {
+      const v = keys[i]!;
+      rawKeys[i] = v;
+      if (allIntegers) {
+        if (Number.isInteger(v)) {
+          if (v < min) min = v;
+          if (v > max) max = v;
+        } else {
+          allIntegers = false;
+        }
+      }
+    }
+  } else {
+    throw new TypeError("sortVirtualIndices keys must be a function or ArrayLike<number>");
+  }
+
+  if (allIntegers && max - min <= MAX_SORT_COUNT) {
+    if (min === max) {
+      fillIdentity(out, count);
+      return out;
+    }
+    const uKeys = new Uint32Array(count);
+    if (descending) {
+      for (let i = 0; i < count; i += 1) uKeys[i] = (max - rawKeys[i]!) >>> 0;
+    } else {
+      for (let i = 0; i < count; i += 1) uKeys[i] = (rawKeys[i]! - min) >>> 0;
+    }
+    radixSortU32(count, uKeys, out);
+    return out;
+  }
+
+  radixSortF64(count, rawKeys, descending, out);
+  return out;
+}
+
+function fillIdentity(out: Uint32Array, count: number): void {
+  for (let i = 0; i < count; i += 1) out[i] = i;
+}
+
+function radixSortU32(count: number, uKeys: Uint32Array, out: Uint32Array): void {
+  const hist0 = new Uint32Array(RADIX_BUCKETS);
+  const hist1 = new Uint32Array(RADIX_BUCKETS);
+  const hist2 = new Uint32Array(RADIX_BUCKETS);
+  for (let i = 0; i < count; i += 1) {
+    const k = uKeys[i]!;
+    hist0[k & RADIX_MASK]! += 1;
+    hist1[(k >>> 11) & RADIX_MASK]! += 1;
+    hist2[k >>> 22]! += 1;
+  }
+
+  const passes: { readonly shift: number; readonly hist: Uint32Array }[] = [];
+  if (!isSingleBucket(hist0, count)) passes.push({ shift: 0, hist: hist0 });
+  if (!isSingleBucket(hist1, count)) passes.push({ shift: 11, hist: hist1 });
+  if (!isSingleBucket(hist2, count)) passes.push({ shift: 22, hist: hist2 });
+
+  if (passes.length === 0) {
+    fillIdentity(out, count);
+    return;
+  }
+
+  const tmp = passes.length > 1 ? new Uint32Array(count) : null;
+  let src: Uint32Array | null = null;
+  for (let p = 0; p < passes.length; p += 1) {
+    const remainingAfter = passes.length - 1 - p;
+    const dst = remainingAfter % 2 === 0 ? out : tmp!;
+    const { shift, hist } = passes[p]!;
+    prefixOffsets(hist);
+    if (src === null) {
+      for (let i = 0; i < count; i += 1) {
+        const b = (uKeys[i]! >>> shift) & RADIX_MASK;
+        const pos = hist[b]!;
+        hist[b] = pos + 1;
+        dst[pos] = i;
+      }
+    } else {
+      for (let i = 0; i < count; i += 1) {
+        const id = src[i]!;
+        const b = (uKeys[id]! >>> shift) & RADIX_MASK;
+        const pos = hist[b]!;
+        hist[b] = pos + 1;
+        dst[pos] = id;
+      }
+    }
+    src = dst;
+  }
+}
+
+function radixSortF64(
+  count: number,
+  rawKeys: Float64Array,
+  descending: boolean,
+  out: Uint32Array,
+): void {
+  const loKeys = new Uint32Array(count);
+  const hiKeys = new Uint32Array(count);
+  const words = new Uint32Array(rawKeys.buffer, rawKeys.byteOffset, count * 2);
+  const loOffset = LITTLE_ENDIAN ? 0 : 1;
+  const hiOffset = LITTLE_ENDIAN ? 1 : 0;
+
+  const h0 = new Uint32Array(RADIX_BUCKETS);
+  const h1 = new Uint32Array(RADIX_BUCKETS);
+  const h2 = new Uint32Array(RADIX_BUCKETS);
+  const h3 = new Uint32Array(RADIX_BUCKETS);
+  const h4 = new Uint32Array(RADIX_BUCKETS);
+  const h5 = new Uint32Array(RADIX_BUCKETS);
+
+  for (let i = 0; i < count; i += 1) {
+    const v = rawKeys[i]!;
+    let lo: number;
+    let hi: number;
+    if (Number.isNaN(v)) {
+      lo = 0xffff_ffff;
+      hi = 0xffff_ffff;
+    } else {
+      if (v === 0) rawKeys[i] = 0;
+      const loWord = words[i * 2 + loOffset]!;
+      const hiWord = words[i * 2 + hiOffset]!;
+      if ((hiWord & 0x8000_0000) !== 0) {
+        lo = ~loWord >>> 0;
+        hi = ~hiWord >>> 0;
+      } else {
+        lo = loWord >>> 0;
+        hi = (hiWord ^ 0x8000_0000) >>> 0;
+      }
+      if (descending) {
+        lo = ~lo >>> 0;
+        hi = ~hi >>> 0;
+      }
+    }
+    loKeys[i] = lo;
+    hiKeys[i] = hi;
+    h0[lo & RADIX_MASK]! += 1;
+    h1[(lo >>> 11) & RADIX_MASK]! += 1;
+    h2[lo >>> 22]! += 1;
+    h3[hi & RADIX_MASK]! += 1;
+    h4[(hi >>> 11) & RADIX_MASK]! += 1;
+    h5[hi >>> 22]! += 1;
+  }
+
+  const allPasses: {
+    readonly words: Uint32Array;
+    readonly shift: number;
+    readonly hist: Uint32Array;
+  }[] = [
+    { words: loKeys, shift: 0, hist: h0 },
+    { words: loKeys, shift: 11, hist: h1 },
+    { words: loKeys, shift: 22, hist: h2 },
+    { words: hiKeys, shift: 0, hist: h3 },
+    { words: hiKeys, shift: 11, hist: h4 },
+    { words: hiKeys, shift: 22, hist: h5 },
+  ];
+  const passes = allPasses.filter(p => !isSingleBucket(p.hist, count));
+  if (passes.length === 0) {
+    fillIdentity(out, count);
+    return;
+  }
+
+  const tmp = passes.length > 1 ? new Uint32Array(count) : null;
+  let src: Uint32Array | null = null;
+  for (let p = 0; p < passes.length; p += 1) {
+    const remainingAfter = passes.length - 1 - p;
+    const dst = remainingAfter % 2 === 0 ? out : tmp!;
+    const { words: keyWords, shift, hist } = passes[p]!;
+    prefixOffsets(hist);
+    if (src === null) {
+      for (let i = 0; i < count; i += 1) {
+        const b = (keyWords[i]! >>> shift) & RADIX_MASK;
+        const pos = hist[b]!;
+        hist[b] = pos + 1;
+        dst[pos] = i;
+      }
+    } else {
+      for (let i = 0; i < count; i += 1) {
+        const id = src[i]!;
+        const b = (keyWords[id]! >>> shift) & RADIX_MASK;
+        const pos = hist[b]!;
+        hist[b] = pos + 1;
+        dst[pos] = id;
+      }
+    }
+    src = dst;
+  }
+}
+
+function isSingleBucket(hist: Uint32Array, count: number): boolean {
+  for (let i = 0; i < hist.length; i += 1) {
+    const c = hist[i]!;
+    if (c !== 0) return c === count;
+  }
+  return true;
+}
+
+function prefixOffsets(hist: Uint32Array): void {
+  let sum = 0;
+  for (let i = 0; i < hist.length; i += 1) {
+    const c = hist[i]!;
+    hist[i] = sum;
+    sum += c;
+  }
+}
+
 /** Use a fixed stride, or measure mounted rows starting from an estimated height. */
 export type VirtualListRowSizing =
   | { readonly itemHeight: number; readonly estimatedItemHeight?: never }
   | { readonly itemHeight?: never; readonly estimatedItemHeight: number };
 
-export interface VirtualListBaseProps<T> extends Omit<NativeElementProps, "children"> {
-  /** Data array to virtualize. */
-  readonly each: readonly T[];
+export interface VirtualListFixedRowSizing {
+  readonly itemHeight: number;
+  readonly estimatedItemHeight?: never;
+}
+
+export interface VirtualListCommonProps extends Omit<NativeElementProps, "children"> {
   /** Vertical gap between rows in logical pixels (default 0). */
   readonly gap?: number | undefined;
   /** Extra rows mounted above and below the visible scrollport (default 3). */
@@ -51,31 +414,51 @@ export interface VirtualListBaseProps<T> extends Omit<NativeElementProps, "child
   readonly initialHeight?: number | undefined;
   /** Optional imperative handle callback receiving `{ scrollToIndex }`. */
   readonly controller?: ((handle: VirtualListController) => void) | undefined;
-  /** Optional fallback rendered when `each` is empty. */
+  /** Optional fallback rendered when the data source is empty. */
   readonly fallback?: NativeChild | undefined;
 }
 
-interface VirtualListIdentity<T> extends VirtualListBaseProps<T> {
+export type VirtualListBaseProps<T> = VirtualListCommonProps & VirtualSourceProps<T>;
+
+interface VirtualListIdentity<T> extends VirtualListCommonProps {
   readonly keyed?: true | undefined;
-  /** Row renderer receiving the item and its 0-based index in `each`. */
+  /** Row renderer receiving the item and its 0-based index. */
   readonly children: (item: T, index: Accessor<number>) => NativeChild;
 }
 
-interface VirtualListKeyed<T> extends VirtualListBaseProps<T> {
+interface VirtualListKeyed<T> extends VirtualListCommonProps {
   /** Stable key extractor; matches Solid `<For keyed={...}>` and passes an item accessor to `children`. */
   readonly keyed: (item: T) => unknown;
-  /** Row renderer receiving a reactive item accessor and its 0-based index in `each`. */
+  /** Row renderer receiving a reactive item accessor and its 0-based index. */
   readonly children: (item: Accessor<T>, index: Accessor<number>) => NativeChild;
 }
 
-export type VirtualListIdentityProps<T> = VirtualListIdentity<T> & VirtualListRowSizing;
-export type VirtualListKeyedProps<T> = VirtualListKeyed<T> & VirtualListRowSizing;
+interface VirtualListSlot<T> extends VirtualListCommonProps {
+  /**
+   * Recycle fixed-height row subtrees by modulo window slot across large scroll jumps,
+   * preserving logical DOM order, active focus safety, and empty-list shrink safety.
+   */
+  readonly keyed: "slot";
+  /** Row renderer receiving a reactive item accessor and its 0-based index. */
+  readonly children: (item: Accessor<T>, index: Accessor<number>) => NativeChild;
+}
 
-export type VirtualListProps<T> = VirtualListIdentityProps<T> | VirtualListKeyedProps<T>;
+export type VirtualListIdentityProps<T> = VirtualListIdentity<T> &
+  VirtualSourceProps<T> &
+  VirtualListRowSizing;
+export type VirtualListKeyedProps<T> = VirtualListKeyed<T> &
+  VirtualSourceProps<T> &
+  VirtualListRowSizing;
+export type VirtualListSlotProps<T> = VirtualListSlot<T> &
+  VirtualSourceProps<T> &
+  VirtualListFixedRowSizing;
 
-export interface VirtualGridBaseProps<T> extends Omit<NativeElementProps, "children"> {
-  /** Data array to virtualize across rows of columns. */
-  readonly each: readonly T[];
+export type VirtualListProps<T> =
+  | VirtualListIdentityProps<T>
+  | VirtualListKeyedProps<T>
+  | VirtualListSlotProps<T>;
+
+export interface VirtualGridCommonProps extends Omit<NativeElementProps, "children"> {
   /** Fixed row height in logical pixels (must be finite and positive). */
   readonly itemHeight: number;
   /** Fixed number of columns per row (takes precedence over `minColumnWidth`). */
@@ -92,24 +475,34 @@ export interface VirtualGridBaseProps<T> extends Omit<NativeElementProps, "child
   readonly initialHeight?: number | undefined;
   /** Optional imperative handle callback receiving `{ scrollToIndex }`. */
   readonly controller?: ((handle: VirtualListController) => void) | undefined;
-  /** Optional fallback rendered when `each` is empty. */
+  /** Optional fallback rendered when the data source is empty. */
   readonly fallback?: NativeChild | undefined;
 }
 
-export interface VirtualGridIdentityProps<T> extends VirtualGridBaseProps<T> {
-  readonly keyed?: true | undefined;
-  /** Cell renderer receiving the item and its 0-based index in `each`. */
-  readonly children: (item: T, index: Accessor<number>) => NativeChild;
-}
+export type VirtualGridBaseProps<T> = VirtualGridCommonProps & VirtualSourceProps<T>;
 
-export interface VirtualGridKeyedProps<T> extends VirtualGridBaseProps<T> {
-  /** Stable key extractor; matches Solid `<For keyed={...}>` and passes an item accessor to `children`. */
-  readonly keyed: (item: T) => unknown;
-  /** Cell renderer receiving a reactive item accessor and its 0-based index in `each`. */
-  readonly children: (item: Accessor<T>, index: Accessor<number>) => NativeChild;
-}
+export type VirtualGridIdentityProps<T> = VirtualGridCommonProps &
+  VirtualSourceProps<T> & {
+    readonly keyed?: true | undefined;
+    /** Cell renderer receiving the item and its 0-based index. */
+    readonly children: (item: T, index: Accessor<number>) => NativeChild;
+  };
+
+export type VirtualGridKeyedProps<T> = VirtualGridCommonProps &
+  VirtualSourceProps<T> & {
+    /** Stable key extractor; matches Solid `<For keyed={...}>` and passes an item accessor to `children`. */
+    readonly keyed: (item: T) => unknown;
+    /** Cell renderer receiving a reactive item accessor and its 0-based index. */
+    readonly children: (item: Accessor<T>, index: Accessor<number>) => NativeChild;
+  };
 
 export type VirtualGridProps<T> = VirtualGridIdentityProps<T> | VirtualGridKeyedProps<T>;
+
+interface ResolvedSource<T> {
+  readonly length: number;
+  at(index: number): T;
+  slice(start: number, end: number): readonly T[];
+}
 
 function validatePositive(value: number, name: string): number {
   if (!Number.isFinite(value) || value <= 0) {
@@ -125,11 +518,104 @@ function validateNonNegative(value: number, name: string): number {
   return value;
 }
 
+function validateCount(value: number, name: string): number {
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(`${name} must be a non-negative safe integer`);
+  }
+  return value;
+}
+
 function validateOverscan(value: number): number {
   if (!Number.isInteger(value) || value < 0) {
     throw new RangeError("VirtualList overscan must be a non-negative integer");
   }
   return value;
+}
+
+function sliceViaAt<T>(
+  length: number,
+  at: (index: number) => T,
+  start: number,
+  end: number,
+): readonly T[] {
+  const from = Math.max(0, Math.min(length, start));
+  const to = Math.max(from, Math.min(length, end));
+  const size = to - from;
+  const out = new Array<T>(size);
+  for (let i = 0; i < size; i += 1) {
+    out[i] = at(from + i);
+  }
+  return out;
+}
+
+function resolveSource<T>(
+  props: {
+    readonly each?: VirtualCollection<T> | undefined;
+    readonly count?: number | undefined;
+    readonly itemAt?: ((index: number) => T) | undefined;
+  },
+  ownerName: string,
+): ResolvedSource<T> {
+  const each = props.each;
+  const count = props.count;
+  const hasEach = each !== undefined;
+  const hasCount = count !== undefined;
+  if (hasEach === hasCount) {
+    throw new TypeError(`${ownerName} requires exactly one of each or count`);
+  }
+  if (hasCount) {
+    const length = validateCount(count, `${ownerName} count`);
+    const itemAt = props.itemAt;
+    if (itemAt !== undefined && typeof itemAt !== "function") {
+      throw new TypeError(`${ownerName} itemAt must be a function`);
+    }
+    const at = itemAt ?? ((index: number) => index as unknown as T);
+    return {
+      length,
+      at,
+      slice: (start, end) => sliceViaAt(length, at, start, end),
+    };
+  }
+
+  if (Array.isArray(each)) {
+    const arr = each as readonly T[];
+    return {
+      length: arr.length,
+      at: index => arr[index]!,
+      slice: (start, end) => arr.slice(start, end),
+    };
+  }
+  if (
+    each !== null &&
+    typeof each === "object" &&
+    !ArrayBuffer.isView(each) &&
+    "itemAt" in each &&
+    typeof (each as VirtualItemSource<T>).itemAt === "function"
+  ) {
+    const lazy = each as VirtualItemSource<T>;
+    const length = validateCount(lazy.length, `${ownerName} each.length`);
+    const at = (index: number): T => lazy.itemAt(index);
+    return {
+      length,
+      at,
+      slice: (start, end) => sliceViaAt(length, at, start, end),
+    };
+  }
+  if (
+    each !== null &&
+    typeof each === "object" &&
+    typeof (each as ArrayLike<T>).length === "number"
+  ) {
+    const like = each as ArrayLike<T>;
+    const length = validateCount(like.length, `${ownerName} each.length`);
+    const at = (index: number): T => like[index]!;
+    return {
+      length,
+      at,
+      slice: (start, end) => sliceViaAt(length, at, start, end),
+    };
+  }
+  throw new TypeError(`${ownerName} each must be an array, ArrayLike, or VirtualItemSource`);
 }
 
 function compressedSpans(
@@ -202,6 +688,15 @@ function alignPhysicalScrollTop(
   return logicalToPhysical(logicalTarget, fullHeight, viewportHeight);
 }
 
+interface WindowGeometry {
+  readonly start: number;
+  readonly end: number;
+  readonly lead: number;
+  readonly trail: number;
+  readonly bodyHeight: number;
+  readonly compressed: boolean;
+}
+
 function computeWindow(
   totalRows: number,
   rowHeight: number,
@@ -209,8 +704,17 @@ function computeWindow(
   overscan: number,
   scrollTop: number,
   viewportHeight: number,
-): { start: number; end: number; lead: number; trail: number } {
-  if (totalRows <= 0) return { start: 0, end: 0, lead: 0, trail: 0 };
+): WindowGeometry {
+  if (totalRows <= 0) {
+    return {
+      start: 0,
+      end: 0,
+      lead: 0,
+      trail: 0,
+      bodyHeight: 0,
+      compressed: false,
+    };
+  }
   const stride = rowHeight + gap;
   const fullHeight = Math.max(0, totalRows * stride - gap);
   const visibleRows = Math.max(1, Math.ceil(viewportHeight / stride)) + 1;
@@ -230,7 +734,7 @@ function computeWindow(
       Math.max(0, position - anchor * stride),
       bodyHeight,
     );
-    return { start, end, lead, trail };
+    return { start, end, lead, trail, bodyHeight, compressed: true };
   }
 
   const maxScroll = Math.max(0, fullHeight - viewportHeight);
@@ -238,9 +742,11 @@ function computeWindow(
   const anchor = Math.min(totalRows - 1, Math.floor(clampedScroll / stride));
   const start = Math.max(0, anchor - overscan);
   const end = Math.min(totalRows, anchor + visibleRows + overscan);
+  const count = end - start;
+  const bodyHeight = count > 0 ? count * stride - gap : 0;
   const lead = start * stride;
   const trail = (totalRows - end) * stride;
-  return { start, end, lead, trail };
+  return { start, end, lead, trail, bodyHeight, compressed: false };
 }
 
 function computeTargetScrollTop(
@@ -303,6 +809,37 @@ function paneStyle(lead: number, trail: number, gap: number): NativeStyle {
   };
 }
 
+/**
+ * Memoizes `body`'s CSS box spacer dimensions so sub-row scroll frames with identical `(lead, trail, gap)`
+ * allocate zero style objects and cross the native bridge zero times, while preserving `zgui-layout`'s
+ * `RigidMoves` fragment translation (avoiding `TransformOverride`'s `Travel::unbounded()` spatial group).
+ */
+function bindPaneGeometry(
+  body: NativeNode,
+  geometry: Accessor<WindowGeometry>,
+  gap: Accessor<number>,
+  extraProps?: NativeElementProps,
+): void {
+  const boxDims = createMemo(
+    () => {
+      const g = geometry();
+      return { lead: g.lead, trail: g.trail, gap: gap() };
+    },
+    {
+      equals: (prev, next) =>
+        prev.lead === next.lead && prev.trail === next.trail && prev.gap === next.gap,
+    },
+  );
+
+  const styleProp = {
+    get style() {
+      const d = boxDims();
+      return paneStyle(d.lead, d.trail, d.gap);
+    },
+  };
+  spread(body, extraProps ? mergeProps(extraProps, styleProp) : styleProp, true);
+}
+
 function renderMappedItems<T>(
   items: Accessor<readonly T[]>,
   startIndex: Accessor<number>,
@@ -311,22 +848,195 @@ function renderMappedItems<T>(
     | ((item: T, index: Accessor<number>) => NativeChild)
     | ((item: Accessor<T>, index: Accessor<number>) => NativeChild),
 ): NativeChild {
+  // `@solidjs/signals` `mapArray` checks `fn.length > 1` before allocating per-row index signals
+  // and updating every surviving row's index signal on each 1-row window scroll.
+  const usesIndex = renderItem.length > 1;
   if (typeof keyed === "function") {
     const renderKeyed = renderItem as (item: Accessor<T>, index: Accessor<number>) => NativeChild;
+    const renderKeyedSingle = renderItem as unknown as (item: Accessor<T>) => NativeChild;
     return For<T>({
       get each() {
         return items();
       },
       keyed,
-      children: (item, localIndex) => renderKeyed(item, () => startIndex() + localIndex()),
+      children: usesIndex
+        ? (item, localIndex) => renderKeyed(item, () => startIndex() + localIndex())
+        : item => renderKeyedSingle(item),
     });
   }
   const renderIdentity = renderItem as (item: T, index: Accessor<number>) => NativeChild;
+  const renderIdentitySingle = renderItem as unknown as (item: T) => NativeChild;
   return For<T>({
     get each() {
       return items();
     },
-    children: (item, localIndex) => renderIdentity(item, () => startIndex() + localIndex()),
+    children: usesIndex
+      ? (item, localIndex) => renderIdentity(item, () => startIndex() + localIndex())
+      : item => renderIdentitySingle(item),
+  });
+}
+
+interface PooledSlot<T> {
+  readonly slotId: number;
+  rowIndex: number;
+  readonly index: Accessor<number>;
+  readonly setIndex: (next: number) => void;
+  readonly item: Accessor<T>;
+  readonly setItem: (next: T) => void;
+}
+
+interface SlotFocusTracker {
+  currentSlotId: number | null;
+  readonly nodeToSlotId: WeakMap<NativeNode, number>;
+}
+
+function tagSlotNodes(
+  child: NativeChild,
+  slotId: number,
+  nodeToSlotId: WeakMap<NativeNode, number>,
+): NativeChild {
+  if (
+    child === null ||
+    child === undefined ||
+    typeof child === "boolean" ||
+    typeof child === "string" ||
+    typeof child === "number"
+  ) {
+    return child;
+  }
+  if (typeof child === "function") {
+    return () => tagSlotNodes(child(), slotId, nodeToSlotId);
+  }
+  if (Array.isArray(child)) {
+    const out = new Array<NativeChild>(child.length);
+    for (let i = 0; i < child.length; i += 1) {
+      out[i] = tagSlotNodes(child[i], slotId, nodeToSlotId);
+    }
+    return out;
+  }
+  nodeToSlotId.set(child as NativeNode, slotId);
+  return child;
+}
+
+function renderSlotPooledItems<T>(
+  source: Accessor<ResolvedSource<T>>,
+  startIndex: Accessor<number>,
+  endIndex: Accessor<number>,
+  renderSlot: (item: Accessor<T>, index: Accessor<number>) => NativeChild,
+  focusTracker: SlotFocusTracker,
+): NativeChild {
+  const pool = new Map<number, PooledSlot<T>>();
+  let prevSlots: PooledSlot<T>[] = [];
+  let nextSlotId = 0;
+  const usesIndex = renderSlot.length > 1;
+  const renderSingle = renderSlot as unknown as (item: Accessor<T>) => NativeChild;
+
+  const acquireSlot = (slotId: number, rowIndex: number, value: T): PooledSlot<T> => {
+    const existing = pool.get(slotId);
+    if (existing !== undefined) {
+      existing.rowIndex = rowIndex;
+      existing.setItem(value);
+      if (usesIndex) existing.setIndex(rowIndex);
+      return existing;
+    }
+    const [itemBox, setItemBox] = createSignal<{ readonly current: T }>({ current: value });
+    const [index, setIndex] = createSignal(rowIndex);
+    const created: PooledSlot<T> = {
+      slotId,
+      rowIndex,
+      index,
+      setIndex,
+      item: () => itemBox().current,
+      setItem: next => {
+        if (!Object.is(untrack(itemBox).current, next)) {
+          setItemBox({ current: next });
+        }
+      },
+    };
+    pool.set(slotId, created);
+    return created;
+  };
+
+  const activeSlots = createMemo<readonly PooledSlot<T>[]>(() => {
+    const src = source();
+    const first = startIndex();
+    const last = Math.min(src.length, endIndex());
+    const windowLen = Math.max(0, last - first);
+    // Shrink-to-empty guard (vizia pattern): clear stale slots without reading out-of-bounds indices.
+    if (src.length === 0 || windowLen === 0) {
+      pool.clear();
+      prevSlots = [];
+      focusTracker.currentSlotId = null;
+      return [];
+    }
+
+    // Focus-safe slot protection (FerroUI pattern): if a leaving row currently holds focus,
+    // retire its slot cleanly instead of rebinding a live focused subtree to an unrelated row,
+    // and clear `currentSlotId` immediately so subsequent scroll steps stay O(1) with 0 FFI calls.
+    let retiredFocusedSlotId: number | null = null;
+    if (focusTracker.currentSlotId !== null) {
+      const focusedSlot = pool.get(focusTracker.currentSlotId);
+      if (focusedSlot === undefined) {
+        focusTracker.currentSlotId = null;
+      } else if (focusedSlot.rowIndex < first || focusedSlot.rowIndex >= last) {
+        retiredFocusedSlotId = focusedSlot.slotId;
+        pool.delete(retiredFocusedSlotId);
+        focusTracker.currentSlotId = null;
+      }
+    }
+
+    const keptByRow = new Map<number, PooledSlot<T>>();
+    const freeSlots: PooledSlot<T>[] = [];
+    for (let i = 0; i < prevSlots.length; i += 1) {
+      const prev = prevSlots[i]!;
+      if (prev.slotId === retiredFocusedSlotId) continue;
+      if (prev.rowIndex >= first && prev.rowIndex < last && !keptByRow.has(prev.rowIndex)) {
+        keptByRow.set(prev.rowIndex, prev);
+      } else {
+        freeSlots.push(prev);
+      }
+    }
+
+    let freeIndex = 0;
+    const claimed = new Set<number>();
+    const next = new Array<PooledSlot<T>>(windowLen);
+    for (let offset = 0; offset < windowLen; offset += 1) {
+      const rowIndex = first + offset;
+      const kept = keptByRow.get(rowIndex);
+      let slotId: number;
+      if (kept !== undefined) {
+        slotId = kept.slotId;
+      } else if (freeIndex < freeSlots.length) {
+        slotId = freeSlots[freeIndex]!.slotId;
+        freeIndex += 1;
+      } else {
+        slotId = nextSlotId;
+        nextSlotId += 1;
+      }
+      claimed.add(slotId);
+      next[offset] = acquireSlot(slotId, rowIndex, src.at(rowIndex));
+    }
+
+    // Drop any slot `<For>` is unmounting so disposed slots never retain stale item references.
+    if (pool.size !== claimed.size) {
+      for (const id of pool.keys()) {
+        if (!claimed.has(id)) pool.delete(id);
+      }
+    }
+    prevSlots = next;
+    return next;
+  });
+
+  return For<PooledSlot<T>>({
+    get each() {
+      return activeSlots();
+    },
+    keyed: record => record.slotId,
+    children: record => {
+      const s = untrack(record);
+      const rendered = usesIndex ? renderSlot(s.item, s.index) : renderSingle(s.item);
+      return tagSlotNodes(rendered, s.slotId, focusTracker.nodeToSlotId);
+    },
   });
 }
 
@@ -375,7 +1085,7 @@ class RowOffsets {
 }
 
 interface MeasuredListModel<T> {
-  readonly items: readonly T[];
+  readonly source: ResolvedSource<T>;
   readonly gap: number;
   readonly estimate: number;
   readonly offsets: RowOffsets;
@@ -400,10 +1110,14 @@ function mountMeasuredList<T>(
   const realign = createDelay();
   let heights = new Map<unknown, number>();
   const keyedProp = untrack(() => props.keyed);
+  if (keyedProp === "slot") {
+    throw new TypeError('VirtualList keyed="slot" requires fixed itemHeight');
+  }
   const keyed = typeof keyedProp === "function" ? keyedProp : undefined;
-  const keyAt = (items: readonly T[], index: number) => (keyed ? keyed(items[index]!) : index);
+  const keyAt = (source: ResolvedSource<T>, index: number) =>
+    keyed ? keyed(source.at(index)) : index;
   const model = createMemo<MeasuredListModel<T>>(() => {
-    const items = props.each;
+    const source = resolveSource(props, "VirtualList");
     const gap = validateNonNegative(props.gap ?? 0, "VirtualList gap");
     const estimate = validatePositive(
       props.estimatedItemHeight!,
@@ -411,18 +1125,18 @@ function mountMeasuredList<T>(
     );
     const stride = estimate + gap;
     if (heights.size === 0) {
-      return { items, gap, estimate, offsets: new RowOffsets(items.length, stride) };
+      return { source, gap, estimate, offsets: new RowOffsets(source.length, stride) };
     }
     const retained = new Map<unknown, number>();
-    const offsets = new RowOffsets(items.length, stride, index => {
-      const key = keyAt(items, index);
+    const offsets = new RowOffsets(source.length, stride, index => {
+      const key = keyAt(source, index);
       const height = heights.get(key);
       if (height === undefined) return stride;
       retained.set(key, height);
       return height + gap;
     });
     heights = retained;
-    return { items, gap, estimate, offsets };
+    return { source, gap, estimate, offsets };
   });
   let pending: MeasuredScrollRequest | undefined;
   const cancelJump = () => {
@@ -430,8 +1144,8 @@ function mountMeasuredList<T>(
     realign.cancel();
     pending = undefined;
   };
-  const fullHeightOf = ({ items, gap, offsets }: MeasuredListModel<T>) =>
-    items.length > 0 ? Math.max(0, offsets.before(items.length) - gap) : 0;
+  const fullHeightOf = ({ source, gap, offsets }: MeasuredListModel<T>) =>
+    source.length > 0 ? Math.max(0, offsets.before(source.length) - gap) : 0;
   const jump = (top: number, behavior: ScrollBehavior) => {
     if (behavior === "instant" || getReducedMotion()) setScrollTop(top);
     scrollTo(scroller, { top, behavior });
@@ -494,10 +1208,19 @@ function mountMeasuredList<T>(
     }
   });
 
-  const range = createMemo(() => {
+  const range = createMemo<WindowGeometry>(() => {
     const current = model();
-    const { items, gap, offsets } = current;
-    if (items.length === 0) return { start: 0, end: 0, lead: 0, trail: 0 };
+    const { source, gap, offsets } = current;
+    if (source.length === 0) {
+      return {
+        start: 0,
+        end: 0,
+        lead: 0,
+        trail: 0,
+        bodyHeight: 0,
+        compressed: false,
+      };
+    }
     version();
     const overscan = validateOverscan(props.overscan ?? 3);
     const port = viewportHeight();
@@ -506,7 +1229,7 @@ function mountMeasuredList<T>(
       const position = physicalToLogical(scrollTop(), fullHeight, port);
       const anchor = offsets.at(position);
       const start = Math.max(0, anchor - overscan);
-      const end = Math.min(items.length, offsets.at(position + port) + 1 + overscan);
+      const end = Math.min(source.length, offsets.at(position + port) + 1 + overscan);
       const bodyHeight =
         end > start ? Math.max(0, offsets.before(end) - offsets.before(start) - gap) : 0;
       const { lead, trail } = compressedOffsets(
@@ -517,27 +1240,29 @@ function mountMeasuredList<T>(
         Math.max(0, position - offsets.before(anchor)),
         bodyHeight,
       );
-      return { start, end, lead, trail };
+      return { start, end, lead, trail, bodyHeight, compressed: true };
     }
     const top = Math.min(scrollTop(), Math.max(0, fullHeight - port));
     const start = Math.max(0, offsets.at(top) - overscan);
-    const end = Math.min(items.length, offsets.at(top + port) + 1 + overscan);
+    const end = Math.min(source.length, offsets.at(top + port) + 1 + overscan);
+    const bodyHeight =
+      end > start ? Math.max(0, offsets.before(end) - offsets.before(start) - gap) : 0;
     return {
       start,
       end,
       lead: offsets.before(start),
-      trail: offsets.before(items.length) - offsets.before(end),
+      trail: offsets.before(source.length) - offsets.before(end),
+      bodyHeight,
+      compressed: false,
     };
   });
   const start = createMemo(() => range().start);
   const end = createMemo(() => range().end);
-  const lead = createMemo(() => range().lead);
-  const trail = createMemo(() => range().trail);
-  const visible = createMemo(() => model().items.slice(start(), end()));
-  const hasItems = createMemo(() => model().items.length > 0);
+  const visible = createMemo(() => model().source.slice(start(), end()));
+  const hasItems = createMemo(() => model().source.length > 0);
 
   const needsSample = (current: MeasuredListModel<T>, row: number) =>
-    row < start() || row >= end() || !heights.has(keyAt(current.items, row));
+    row < start() || row >= end() || !heights.has(keyAt(current.source, row));
   const onController = untrack(() => props.controller);
   onController?.({
     scrollToIndex(index, options) {
@@ -546,8 +1271,8 @@ function mountMeasuredList<T>(
       }
       const current = model();
       cancelJump();
-      if (current.items.length === 0) return;
-      const row = Math.max(0, Math.min(current.items.length - 1, Math.trunc(index)));
+      if (current.source.length === 0) return;
+      const row = Math.max(0, Math.min(current.source.length - 1, Math.trunc(index)));
       const align = options?.align ?? "auto";
       const top = target(current, row, align);
       const behavior = options?.behavior ?? "instant";
@@ -568,8 +1293,8 @@ function mountMeasuredList<T>(
     observeGeometry(row, "borderBox", ({ height }) => {
       const current = model();
       const position = index();
-      if (position < 0 || position >= current.items.length) return;
-      const key = keyAt(current.items, position);
+      if (position < 0 || position >= current.source.length) return;
+      const key = keyAt(current.source, position);
       const previous = heights.get(key);
       const delta = height - (previous ?? current.estimate);
       heights.set(key, height);
@@ -606,15 +1331,7 @@ function mountMeasuredList<T>(
   };
   const body = createElement("column");
   const gap = createMemo(() => model().gap);
-  spread(
-    body,
-    {
-      get style() {
-        return paneStyle(lead(), trail(), gap());
-      },
-    },
-    true,
-  );
+  bindPaneGeometry(body, range, gap);
   slot(body, () => {
     if (!hasItems()) return props.fallback ?? null;
     if (typeof props.keyed === "function") {
@@ -626,9 +1343,12 @@ function mountMeasuredList<T>(
         (item: Accessor<T>, index: Accessor<number>) => measure(index, children(item, index)),
       );
     }
-    const children = props.children;
-    return renderMappedItems(visible, start, props.keyed, (item: T, index: Accessor<number>) =>
-      measure(index, children(item, index)),
+    const children = props.children as (item: T, index: Accessor<number>) => NativeChild;
+    return renderMappedItems(
+      visible,
+      start,
+      props.keyed as true | undefined,
+      (item: T, index: Accessor<number>) => measure(index, children(item, index)),
     );
   });
   append(scroller, body);
@@ -638,9 +1358,10 @@ function mountMeasuredList<T>(
 /**
  * Windowed vertical list with fixed-stride or measured rows. Only visible rows plus overscan mount.
  */
-export function VirtualList<T>(props: VirtualListIdentityProps<T>): NativeNode;
-export function VirtualList<T>(props: VirtualListKeyedProps<T>): NativeNode;
-export function VirtualList<T>(props: VirtualListProps<T>): NativeNode {
+export function VirtualList<T = number>(props: VirtualListIdentityProps<T>): NativeNode;
+export function VirtualList<T = number>(props: VirtualListKeyedProps<T>): NativeNode;
+export function VirtualList<T = number>(props: VirtualListSlotProps<T>): NativeNode;
+export function VirtualList<T = number>(props: VirtualListProps<T>): NativeNode {
   const [fixed, estimated, initial] = untrack(
     () => [props.itemHeight, props.estimatedItemHeight, props.initialHeight] as const,
   );
@@ -652,6 +1373,8 @@ export function VirtualList<T>(props: VirtualListProps<T>): NativeNode {
   const rest = omit(
     props,
     "each",
+    "count",
+    "itemAt",
     "itemHeight",
     "estimatedItemHeight",
     "gap",
@@ -680,17 +1403,15 @@ export function VirtualList<T>(props: VirtualListProps<T>): NativeNode {
     }
   });
 
-  const metrics = createMemo(() => {
-    const itemHeight = validatePositive(props.itemHeight!, "VirtualList itemHeight");
-    const gap = validateNonNegative(props.gap ?? 0, "VirtualList gap");
-    const overscan = validateOverscan(props.overscan ?? 3);
-    const items = props.each;
-    return {
-      itemHeight,
-      gap,
-      items,
-      ...computeWindow(items.length, itemHeight, gap, overscan, scrollTop(), viewportHeight()),
-    };
+  const source = createMemo(() => resolveSource(props, "VirtualList"));
+  const layoutConfig = createMemo(() => ({
+    itemHeight: validatePositive(props.itemHeight!, "VirtualList itemHeight"),
+    gap: validateNonNegative(props.gap ?? 0, "VirtualList gap"),
+    overscan: validateOverscan(props.overscan ?? 3),
+  }));
+  const windowGeom = createMemo(() => {
+    const { itemHeight, gap, overscan } = layoutConfig();
+    return computeWindow(source().length, itemHeight, gap, overscan, scrollTop(), viewportHeight());
   });
 
   const onController = untrack(() => props.controller);
@@ -699,12 +1420,13 @@ export function VirtualList<T>(props: VirtualListProps<T>): NativeNode {
       if (!Number.isFinite(index)) {
         throw new RangeError("VirtualList scrollToIndex index must be a finite number");
       }
-      const { items, itemHeight, gap } = metrics();
-      if (items.length === 0) return;
-      const clamped = Math.max(0, Math.min(items.length - 1, Math.trunc(index)));
+      const currentSource = source();
+      const { itemHeight, gap } = layoutConfig();
+      if (currentSource.length === 0) return;
+      const clamped = Math.max(0, Math.min(currentSource.length - 1, Math.trunc(index)));
       const targetTop = computeTargetScrollTop(
         clamped,
-        items.length,
+        currentSource.length,
         itemHeight,
         gap,
         scrollTop(),
@@ -718,31 +1440,61 @@ export function VirtualList<T>(props: VirtualListProps<T>): NativeNode {
     },
   });
 
-  const items = createMemo(() => metrics().items);
-  const start = createMemo(() => metrics().start);
-  const end = createMemo(() => metrics().end);
-  const lead = createMemo(() => metrics().lead);
-  const trail = createMemo(() => metrics().trail);
-  const gap = createMemo(() => metrics().gap);
-  const hasItems = createMemo(() => items().length > 0);
-  const visibleItems = createMemo<readonly T[]>(() => items().slice(start(), end()));
+  const start = createMemo(() => windowGeom().start);
+  const end = createMemo(() => windowGeom().end);
+  const gap = createMemo(() => layoutConfig().gap);
+  const hasItems = createMemo(() => source().length > 0);
 
   const body = createElement("column");
-  spread(
-    body,
-    {
-      get style() {
-        return paneStyle(lead(), trail(), gap());
-      },
-    },
-    true,
-  );
+  const isSlotPooled = untrack(() => props.keyed === "slot");
 
-  slot(body, () =>
-    hasItems()
-      ? renderMappedItems(visibleItems, start, props.keyed, props.children)
-      : (props.fallback ?? null),
-  );
+  if (isSlotPooled) {
+    const focusTracker: SlotFocusTracker = {
+      currentSlotId: null,
+      nodeToSlotId: new WeakMap(),
+    };
+    bindPaneGeometry(body, windowGeom, gap, {
+      onFocusCapture(event: NativeFocusEvent) {
+        const bridge = bridgeFor(body);
+        let cur: NativeNode | null = event.target;
+        while (cur !== null) {
+          const parent: NativeNode | null = bridge.getParentNode(cur) ?? null;
+          if (parent === body) {
+            focusTracker.currentSlotId = focusTracker.nodeToSlotId.get(cur) ?? null;
+            return;
+          }
+          cur = parent;
+        }
+        focusTracker.currentSlotId = null;
+      },
+      onBlurCapture() {
+        focusTracker.currentSlotId = null;
+      },
+    });
+    const renderSlot = props.children as (
+      item: Accessor<T>,
+      index: Accessor<number>,
+    ) => NativeChild;
+    slot(body, () =>
+      hasItems()
+        ? renderSlotPooledItems(source, start, end, renderSlot, focusTracker)
+        : (props.fallback ?? null),
+    );
+  } else {
+    bindPaneGeometry(body, windowGeom, gap);
+    const visibleItems = createMemo<readonly T[]>(() => source().slice(start(), end()));
+    slot(body, () =>
+      hasItems()
+        ? renderMappedItems(
+            visibleItems,
+            start,
+            props.keyed as true | ((item: T) => unknown) | undefined,
+            props.children,
+          )
+        : (props.fallback ?? null),
+    );
+  }
+
   append(scroller, body);
   return scroller;
 }
@@ -755,14 +1507,16 @@ interface GridRow<T> {
 
 /**
  * Windowed 2D grid backed by a native `<scroll>` container and `observeGeometry("scrollPosition")`.
- * Virtualizes by row so grids with hundreds or thousands of tiles stay within QuickJS turn budgets.
+ * Virtualizes by row so grids with hundreds or thousands of tiles stay within JS turn budgets.
  */
-export function VirtualGrid<T>(props: VirtualGridIdentityProps<T>): NativeNode;
-export function VirtualGrid<T>(props: VirtualGridKeyedProps<T>): NativeNode;
-export function VirtualGrid<T>(props: VirtualGridProps<T>): NativeNode {
+export function VirtualGrid<T = number>(props: VirtualGridIdentityProps<T>): NativeNode;
+export function VirtualGrid<T = number>(props: VirtualGridKeyedProps<T>): NativeNode;
+export function VirtualGrid<T = number>(props: VirtualGridProps<T>): NativeNode {
   const rest = omit(
     props,
     "each",
+    "count",
+    "itemAt",
     "itemHeight",
     "columns",
     "minColumnWidth",
@@ -797,7 +1551,8 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): NativeNode {
     }
   });
 
-  const metrics = createMemo(() => {
+  const source = createMemo(() => resolveSource(props, "VirtualGrid"));
+  const gridConfig = createMemo(() => {
     const itemHeight = validatePositive(props.itemHeight, "VirtualGrid itemHeight");
     const gap = validateNonNegative(props.gap ?? 0, "VirtualGrid gap");
     const overscan = validateOverscan(props.overscan ?? 2);
@@ -811,30 +1566,29 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): NativeNode {
       const minWidth = validatePositive(props.minColumnWidth ?? 140, "VirtualGrid minColumnWidth");
       cols = Math.max(1, Math.floor((viewportWidth() + gap) / (minWidth + gap)));
     }
-    const items = props.each;
-    const totalRows = Math.ceil(items.length / cols);
-    return {
-      itemHeight,
-      gap,
-      cols,
-      totalRows,
-      items,
-      ...computeWindow(totalRows, itemHeight, gap, overscan, scrollTop(), viewportHeight()),
-    };
+    return { itemHeight, gap, overscan, cols };
+  });
+  const totalRows = createMemo(() => Math.ceil(source().length / gridConfig().cols));
+  const windowGeom = createMemo(() => {
+    const { itemHeight, gap, overscan } = gridConfig();
+    return computeWindow(totalRows(), itemHeight, gap, overscan, scrollTop(), viewportHeight());
   });
 
-  props.controller?.({
+  const onController = untrack(() => props.controller);
+  onController?.({
     scrollToIndex(index, options) {
       if (!Number.isFinite(index)) {
         throw new RangeError("VirtualGrid scrollToIndex index must be a finite number");
       }
-      const { items, itemHeight, gap, cols, totalRows } = metrics();
-      if (items.length === 0) return;
-      const clamped = Math.max(0, Math.min(items.length - 1, Math.trunc(index)));
+      const currentSource = source();
+      const { itemHeight, gap, cols } = gridConfig();
+      const rows = totalRows();
+      if (currentSource.length === 0) return;
+      const clamped = Math.max(0, Math.min(currentSource.length - 1, Math.trunc(index)));
       const rowIndex = Math.floor(clamped / cols);
       const targetTop = computeTargetScrollTop(
         rowIndex,
-        totalRows,
+        rows,
         itemHeight,
         gap,
         scrollTop(),
@@ -848,39 +1602,28 @@ export function VirtualGrid<T>(props: VirtualGridProps<T>): NativeNode {
     },
   });
 
-  const items = createMemo(() => metrics().items);
-  const cols = createMemo(() => metrics().cols);
-  const start = createMemo(() => metrics().start);
-  const end = createMemo(() => metrics().end);
-  const lead = createMemo(() => metrics().lead);
-  const trail = createMemo(() => metrics().trail);
-  const gap = createMemo(() => metrics().gap);
-  const itemHeight = createMemo(() => metrics().itemHeight);
-  const hasItems = createMemo(() => items().length > 0);
+  const cols = createMemo(() => gridConfig().cols);
+  const start = createMemo(() => windowGeom().start);
+  const end = createMemo(() => windowGeom().end);
+  const gap = createMemo(() => gridConfig().gap);
+  const itemHeight = createMemo(() => gridConfig().itemHeight);
+  const hasItems = createMemo(() => source().length > 0);
   const visibleRows = createMemo<readonly GridRow<T>[]>(() => {
-    const list = items();
+    const src = source();
     const columns = cols();
     const first = start();
     const last = end();
     const rows: GridRow<T>[] = [];
     for (let rowIndex = first; rowIndex < last; rowIndex += 1) {
       const rowStart = rowIndex * columns;
-      const rowEnd = Math.min(list.length, rowStart + columns);
-      rows.push({ rowIndex, rowStart, items: list.slice(rowStart, rowEnd) });
+      const rowEnd = Math.min(src.length, rowStart + columns);
+      rows.push({ rowIndex, rowStart, items: src.slice(rowStart, rowEnd) });
     }
     return rows;
   });
 
   const body = createElement("column");
-  spread(
-    body,
-    {
-      get style() {
-        return paneStyle(lead(), trail(), gap());
-      },
-    },
-    true,
-  );
+  bindPaneGeometry(body, windowGeom, gap);
 
   slot(body, () =>
     hasItems()

@@ -116,14 +116,30 @@ export type { PortalProps } from "./portal.js";
 export { Button } from "./button.js";
 export { TextField, TextArea } from "./text-control.js";
 export { Image } from "./image.js";
-export { VirtualGrid, VirtualList } from "./virtual-list.js";
+export {
+  VirtualGrid,
+  VirtualList,
+  createVirtualItems,
+  sortVirtualIndices,
+} from "./virtual-list.js";
 export type {
+  VirtualCollection,
+  VirtualGridIdentityProps,
+  VirtualGridKeyedProps,
   VirtualGridProps,
+  VirtualItemSource,
   VirtualListController,
+  VirtualListIdentityProps,
+  VirtualListKeyedProps,
   VirtualListProps,
   VirtualListRowSizing,
+  VirtualListSlotProps,
   VirtualScrollAlign,
   VirtualScrollToIndexOptions,
+  VirtualSortDirection,
+  VirtualSortOptions,
+  VirtualSourceProps,
+  VirtualTypedArray,
 } from "./virtual-list.js";
 export { startInternalDrag, startOutboundDrag } from "./dnd.js";
 export type {

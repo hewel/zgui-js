@@ -188,6 +188,10 @@ export function createHost({ monitors = [], reducedMotion = false } = {}) {
       focus() {},
       getWindowRect: n => rects.get(n) ?? null,
       isAnimating: () => false,
+      setTransformOverride(node, value) {
+        if (value == null) node.props.delete("transformOverride");
+        else node.props.set("transformOverride", { ...value });
+      },
       installStylesheet: (name, css) => stylesheets.set(name, css),
       removeStylesheet: name => stylesheets.delete(name),
       scrollTo: (node, left, top, behavior = "instant") =>
