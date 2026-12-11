@@ -119,6 +119,7 @@ export { Image } from "./image.js";
 export {
   VirtualGrid,
   VirtualList,
+  VirtualSection,
   createVirtualItems,
   sortVirtualIndices,
 } from "./virtual-list.js";
@@ -136,6 +137,11 @@ export type {
   VirtualListSlotProps,
   VirtualScrollAlign,
   VirtualScrollToIndexOptions,
+  VirtualSectionCommonProps,
+  VirtualSectionIdentityProps,
+  VirtualSectionKeyedProps,
+  VirtualSectionProps,
+  VirtualSectionSlotProps,
   VirtualSortDirection,
   VirtualSortOptions,
   VirtualSourceProps,

@@ -1,5 +1,6 @@
 import { createEffect, getOwner, onCleanup } from "#solid";
-import { flush } from "./renderer/index.js";
+import { flush, setProp } from "./renderer/index.js";
+import { isKnownPortalNode, isKnownScrollNode } from "./scroll-registry.js";
 import {
   bridgeFor,
   bridgeForTarget,
@@ -7,6 +8,7 @@ import {
   getBackgroundBlurSupported,
   getReducedMotion,
   rememberBridge,
+  sameDocument,
   setReducedMotion,
   withCallbackBridge,
 } from "./host.js";
@@ -18,6 +20,7 @@ import type {
   NativeDismissLayer,
   NativeDismissLayerOptions,
   NativeDismissReason,
+  NativeEvent,
   NativeFocusOptions,
   NativeFocusTrapOptions,
   NativeGeometry,
@@ -127,22 +130,33 @@ function bindNodeLease(
   return stop;
 }
 
+/** Register a lease whose caller manages its lifetime. */
+export function attachGeometry<K extends NativeGeometryKind>(
+  node: NativeNode,
+  kind: K,
+  callback: (value: NativeGeometry[K]) => void,
+  onAttachment?: (attached: boolean) => void,
+): () => void {
+  const bridge = bridgeFor(node);
+  const deliver = (value: NativeGeometry[K]) =>
+    withCallbackBridge(bridge, () => {
+      callback(value);
+      flush();
+    });
+  return onAttachment === undefined
+    ? bridge.observeGeometry(node, kind, deliver)
+    : bridge.observeGeometry(node, kind, deliver, onAttachment);
+}
+
 export function observeGeometry<K extends NativeGeometryKind>(
   node: NativeNodeTarget,
   kind: K,
   callback: (value: NativeGeometry[K]) => void,
 ): () => void {
-  const attach = (target: NativeNode): (() => void) => {
-    const bridge = bridgeFor(target);
-    return bridge.observeGeometry(target, kind, value =>
-      withCallbackBridge(bridge, () => {
-        callback(value);
-        flush();
-      }),
-    );
-  };
-  if (typeof node === "function") return bindNodeLease(node, attach);
-  const dispose = attach(node);
+  if (typeof node === "function") {
+    return bindNodeLease(node, target => attachGeometry(target, kind, callback));
+  }
+  const dispose = attachGeometry(node, kind, callback);
   if (getOwner()) onCleanup(dispose);
   return dispose;
 }
@@ -386,4 +400,90 @@ export function mountStylesheet(name: string, css: string, target?: NativeNode):
   };
   if (getOwner()) onCleanup(dispose);
   return dispose;
+}
+
+/** Discover a registered `<scroll>` ancestor without leaving the section's Portal. */
+export function findNearestScrollAncestor(
+  node: NativeNode,
+  target?: NativeNode | null,
+): NativeNode | null {
+  if (target === null || (target !== undefined && !sameDocument(node, target))) return null;
+  const bridge = bridgeFor(node);
+  for (let cur = bridge.getParentNode(node); cur != null; cur = bridge.getParentNode(cur)) {
+    if (isKnownPortalNode(cur)) break;
+    if ((target === undefined || cur === target) && isKnownScrollNode(cur)) return cur;
+  }
+  return null;
+}
+
+export interface SectionPlacement {
+  readonly offset: number;
+  readonly padTop: number;
+  readonly padBottom: number;
+}
+
+/** Compute the section's content-box offset in the scroller's unscrolled coordinates. */
+export function readSectionPlacement(
+  sectionNode: NativeNode,
+  scrollerNode: NativeNode,
+  sampledScrollTop: number,
+  knownSectionBorderY?: number,
+): SectionPlacement | null {
+  const bridge = bridgeFor(sectionNode);
+  const borderY = knownSectionBorderY ?? bridge.getWindowRect(sectionNode)?.y;
+  if (borderY === undefined) return null;
+  const scroller = bridge.getLayoutMetrics?.(scrollerNode);
+  const scrollerTop = scroller?.contentBox.y ?? bridge.getWindowRect(scrollerNode)?.y;
+  if (scrollerTop === undefined) return null;
+  const section = bridge.getLayoutMetrics?.(sectionNode);
+  const insetTop = section ? section.border.top + section.padding.top : 0;
+  return {
+    offset: sampledScrollTop + (borderY + insetTop - scrollerTop),
+    padTop: scroller?.padding.top ?? 0,
+    padBottom: scroller?.padding.bottom ?? 0,
+  };
+}
+
+const scrollInputByRoot = new WeakMap<NativeNode, Map<NativeNode, Set<() => void>>>();
+
+/** Capture at the mount root or Portal, leaving both phases of the scroller's handlers alone. */
+export function observeSectionScrollInput(scroller: NativeNode, callback: () => void): () => void {
+  const bridge = bridgeFor(scroller);
+  let root = scroller;
+  while (!isKnownPortalNode(root)) {
+    const parent = bridge.getParentNode(root);
+    if (parent == null) break;
+    root = parent;
+  }
+
+  let listeners = scrollInputByRoot.get(root);
+  if (listeners === undefined) {
+    const byScroller = new Map<NativeNode, Set<() => void>>();
+    listeners = byScroller;
+    scrollInputByRoot.set(root, byScroller);
+    const dispatch = (event: NativeEvent) => {
+      let cur: NativeNode | null | undefined = event.target;
+      while (cur != null) {
+        byScroller.get(cur)?.forEach(cancel => cancel());
+        if (cur === root || isKnownPortalNode(cur) || byScroller.size === 0) break;
+        cur = bridge.getParentNode(cur);
+      }
+    };
+    rememberBridge(root, bridge);
+    setProp(root, "onWheelCapture", dispatch);
+    setProp(root, "onPointerDownCapture", dispatch);
+  }
+
+  let callbacks = listeners.get(scroller);
+  if (callbacks === undefined) listeners.set(scroller, (callbacks = new Set()));
+  callbacks.add(callback);
+  return () => {
+    callbacks.delete(callback);
+    if (callbacks.size === 0) listeners.delete(scroller);
+    if (listeners.size === 0) {
+      scrollInputByRoot.delete(root);
+      setProp(root, "onWheelCapture", null);
+      setProp(root, "onPointerDownCapture", null);
+    }
+  };
 }

@@ -104,6 +104,7 @@ export const EXPORT_CATALOG: Readonly<
     TextField: UNTHEMED,
     VirtualGrid: PURE,
     VirtualList: PURE,
+    VirtualSection: PURE,
     WindowSurface: PURE,
     action: PURE,
     beginWindowMoveDrag: PURE,

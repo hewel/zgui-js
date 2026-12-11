@@ -33,6 +33,7 @@ import {
 import type { UiBridge, UniversalRendererBridge } from "../host.js";
 import type { InternalProps } from "../internal-props.js";
 import { invalidateTreeOrder } from "../tree-order.js";
+import { rememberScrollNode } from "../scroll-registry.js";
 
 /** Native specialization of Solid Universal's DOM-independent runtime helpers. */
 export interface NativeRenderer {
@@ -413,6 +414,8 @@ function setNativeProperty(
   setNativePropertyOn(bridgeFor(node), node, name, value, previous);
 }
 
+const SCROLL_TAG_ID = 6;
+
 // Resolve the bridge at invocation, so module preflight never allocates native nodes.
 const renderer = createNativeRenderer({
   createElement: (tag, staticProps) => {
@@ -425,6 +428,7 @@ const renderer = createNativeRenderer({
       ensureEventInvoker(bridge)
     ) {
       const node = rememberBridge(bridge.createElementWithProps(tagId, staticProps), bridge);
+      if (tagId === SCROLL_TAG_ID) rememberScrollNode(node);
       rememberParent(bridge, node, null);
       return node;
     }
@@ -433,6 +437,7 @@ const renderer = createNativeRenderer({
         ? bridge.createElementId(tagId)
         : bridge.createElement(tag);
     const node = rememberBridge(raw, bridge);
+    if (tagId === SCROLL_TAG_ID) rememberScrollNode(node);
     rememberParent(bridge, node, null);
     if (staticProps) {
       for (const key of Object.keys(staticProps)) {
@@ -544,6 +549,7 @@ export function createElementWithText(
       bridge.createElementWithText(tagId, staticProps ?? null, str),
       bridge,
     );
+    if (tagId === SCROLL_TAG_ID) rememberScrollNode(node);
     rememberParent(bridge, node, null);
     invalidateTreeOrder();
     return node;
@@ -553,6 +559,7 @@ export function createElementWithText(
       ? bridge.createElementId(tagId)
       : bridge.createElement(tag);
   const node = rememberBridge(raw, bridge);
+  if (tagId === SCROLL_TAG_ID) rememberScrollNode(node);
   rememberParent(bridge, node, null);
   if (staticProps) {
     for (const key of Object.keys(staticProps)) {
@@ -761,6 +768,38 @@ function getOrCompileTemplate(bridge: UiBridge, spec: StaticTemplateSpec): Compi
   return entry;
 }
 
+function rememberTemplateScrollAncestors(
+  bridge: UiBridge,
+  spec: StaticTemplateSpec,
+  node: NativeNode,
+  nodeIdx: number | undefined,
+): void {
+  if (nodeIdx === undefined) return;
+  if (spec.n[nodeIdx]!.t === SCROLL_TAG_ID) {
+    rememberScrollNode(node);
+  }
+  let ancIdx = spec.n[nodeIdx]!.p;
+  let hasInternalScroll = false;
+  while (ancIdx >= 0) {
+    if (spec.n[ancIdx]!.t === SCROLL_TAG_ID) {
+      hasInternalScroll = true;
+      break;
+    }
+    ancIdx = spec.n[ancIdx]!.p;
+  }
+  if (!hasInternalScroll) return;
+  let cur: NativeNode | null | undefined = node;
+  ancIdx = spec.n[nodeIdx]!.p;
+  while (ancIdx >= 0 && cur != null) {
+    cur = bridge.getParentNode(cur);
+    if (cur != null) {
+      rememberBridge(cur, bridge);
+      if (spec.n[ancIdx]!.t === SCROLL_TAG_ID) rememberScrollNode(cur);
+    }
+    ancIdx = spec.n[ancIdx]!.p;
+  }
+}
+
 function registerExposedTemplateResult(
   bridge: UiBridge,
   spec: StaticTemplateSpec,
@@ -769,7 +808,8 @@ function registerExposedTemplateResult(
 ): NativeNode | NativeNode[] {
   if (Array.isArray(result)) {
     for (let i = 0; i < result.length; i++) {
-      rememberBridge(result[i]!, bridge);
+      const node = rememberBridge(result[i]!, bridge);
+      rememberTemplateScrollAncestors(bridge, spec, node, spec.e[i]);
     }
     const parentSlots = entry.exposedParentSlot!;
     for (let i = 0; i < result.length; i++) {
@@ -783,6 +823,7 @@ function registerExposedTemplateResult(
   } else {
     rememberBridge(result, bridge);
     const nodeIdx = spec.e[0];
+    rememberTemplateScrollAncestors(bridge, spec, result, nodeIdx);
     if (nodeIdx !== undefined && spec.n[nodeIdx]!.p === -1) {
       rememberParent(bridge, result, null);
     }
@@ -809,6 +850,7 @@ function instantiateTemplateFallbackJs(
           ? bridge.createElementId(item.t)
           : bridge.createElement(TAG_NAMES[item.t]!);
       node = rememberBridge(raw, bridge);
+      if (item.t === SCROLL_TAG_ID) rememberScrollNode(node);
       if (item.a !== undefined) {
         for (let k = 0; k < item.a.length; k += 2) {
           setNativePropertyOn(bridge, node, item.a[k] as string, item.a[k + 1]);
@@ -946,7 +988,9 @@ export function instantiateTemplate(
       const raw = bridge.takeTemplateSlots!(rootNode);
       const targets: NativeNode[] = new Array(raw.length);
       for (let i = 0; i < raw.length; i++) {
-        targets[i] = rememberBridge(raw[i]!, bridge);
+        const target = rememberBridge(raw[i]!, bridge);
+        rememberTemplateScrollAncestors(bridge, spec, target, spec.u?.[i]);
+        targets[i] = target;
       }
       slotTargets = targets;
     }

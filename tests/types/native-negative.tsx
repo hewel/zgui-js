@@ -1,4 +1,4 @@
-import { Image, LayerSurface, PopupSurface, SessionLockSurface, TextField, TextArea, WindowSurface, createCanvasScene, createProjection, createSpring, createStore, getBackgroundBlurMode, getBackgroundBlurSupported, getSessionGeneration, reconcile, renderApp, renderShell, requestSessionLock, useMonitors } from "@hewel/zgui";
+import { Image, LayerSurface, PopupSurface, SessionLockSurface, TextField, TextArea, VirtualSection, WindowSurface, createCanvasScene, createProjection, createSpring, createStore, getBackgroundBlurMode, getBackgroundBlurSupported, getSessionGeneration, reconcile, renderApp, renderShell, requestSessionLock, useMonitors } from "@hewel/zgui";
 import type { BlurRegion, BlurRegionNodes, NativeElementProps, NativeNode } from "@hewel/zgui";
 import {
   headingToward,
@@ -304,3 +304,9 @@ void <MenuSubTriggerPrimitive inset />;
 void <MenuSubContentPrimitive orientation="diagonal" />;
 // @ts-expect-error headingToward requires a target NativeWindowRect with width and height.
 headingToward({ x: 0, y: 0 }, { x: 10, y: 10 }, { x: 20, y: 0 });
+// @ts-expect-error VirtualSection keyed="slot" requires fixed itemHeight, not estimatedItemHeight.
+void (<VirtualSection each={[1, 2]} estimatedItemHeight={32} keyed="slot">{item => <text>{item()}</text>}</VirtualSection>);
+// @ts-expect-error VirtualSection requires either itemHeight or estimatedItemHeight.
+void (<VirtualSection each={[1, 2]}>{item => <text>{item}</text>}</VirtualSection>);
+// @ts-expect-error VirtualSection scrollElement accepts a NativeNodeTarget, not a string selector.
+void (<VirtualSection scrollElement="#scroll" each={[1, 2]} itemHeight={32}>{item => <text>{item}</text>}</VirtualSection>);

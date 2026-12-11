@@ -394,6 +394,46 @@ export function mount(root: NativeNode) {
 }
 `;
 
+const VSECTION_SHARED_SOURCE = `
+import { VirtualSection, createSignal, mountStylesheet, renderApp } from "@hewel/zgui";
+import type { NativeNode, VirtualListController } from "@hewel/zgui";
+export const hostApiVersion = 1;
+const rowsA = Array.from({ length: 200 }, (_, i) => i);
+const rowsB = Array.from({ length: 200 }, (_, i) => i);
+export function mount(root: NativeNode) {
+  let ctrlA: VirtualListController, ctrlB: VirtualListController;
+  return renderApp(() => {
+    const [tallHeader, setTallHeader] = createSignal(false);
+    mountStylesheet("reset", ":root { padding: 0; background: #10141c; color: #f8fafc; }");
+    return (
+      <column style={{ width: "420px", height: "260px", padding: "8px", gap: "8px" }}>
+        <row style={{ height: "28px", gap: "8px", flexShrink: 0 }}>
+          <control role="button" testId="btn-expand-header" onClick={() => setTallHeader(true)}>Expand</control>
+          <control role="button" testId="btn-jump-b" onClick={() => ctrlB.scrollToIndex(50, { align: "start", behavior: "instant" })}>JumpB</control>
+          <control role="button" testId="btn-jump-a" onClick={() => ctrlA.scrollToIndex(0, { align: "start", behavior: "instant" })}>JumpA</control>
+        </row>
+        <scroll testId="shared-scroll" style={{ width: "400px", height: "200px" }}>
+          <column style={{ width: "100%" }}>
+            <box testId="hero-header" style={{ width: "100%", height: tallHeader() ? "360px" : "80px", flexShrink: 0, backgroundColor: "#334155" }}><text>Header</text></box>
+            <VirtualSection testId="sec-a" each={rowsA} itemHeight={32} overscan={2} initialHeight={200} controller={c => { ctrlA = c; }}>
+              {row => <box testId={"sa-" + row} style={{ height: "32px", flexShrink: 0 }}><text>A{row}</text></box>}
+            </VirtualSection>
+            <VirtualSection testId="sec-b" each={rowsB} estimatedItemHeight={40} overscan={2} initialHeight={200} controller={c => { ctrlB = c; }}>
+              {row => <box testId={"sb-" + row} style={{ height: row === 49 ? "64px" : "40px", flexShrink: 0 }}><text>B{row}</text></box>}
+            </VirtualSection>
+            <box style={{ display: "none" }}>
+              <VirtualSection testId="sec-hidden" each={rowsA} itemHeight={32} overscan={2} initialHeight={200}>
+                {row => <box testId={"sh-" + row} style={{ height: "32px", flexShrink: 0 }}><text>H{row}</text></box>}
+              </VirtualSection>
+            </box>
+          </column>
+        </scroll>
+      </column>
+    );
+  }, root);
+}
+`;
+
 const BREADCRUMB_MARQUEE_SOURCE = `
 import { VirtualGrid, createSignal, focus, renderApp, scrollTo } from "@hewel/zgui";
 import type { NativeNode } from "@hewel/zgui";
@@ -513,6 +553,7 @@ before(async () => {
     ["vlistMain", VLIST_GRID_IMPERATIVE_SOURCE],
     ["vlistMeasured", VLIST_MEASURED_SOURCE],
     ["vlistCompressed", VLIST_COMPRESSED_SOURCE],
+    ["vsectionShared", VSECTION_SHARED_SOURCE],
     ["marquee", BREADCRUMB_MARQUEE_SOURCE],
     ["router", ROUTER_SOURCE],
   ];
@@ -1153,6 +1194,54 @@ test(
     const endPort = getNode(cEnd, "compressed").boundsLogical,
       lastRow = getNode(cEnd, "crow-99999").boundsLogical;
     assert.ok(Math.abs(lastRow.y + lastRow.height - (endPort.y + endPort.height)) <= 2);
+
+    // 4. Shared <scroll> with dynamic header + two <VirtualSection> instances (offscreen 0-row unmounting & cross-section scrollToIndex)
+    const sec = await run(
+      "vsectionShared",
+      "vsection-shared",
+      [
+        adv(32),
+        cap("initial"),
+        click("btn-expand-header"),
+        adv(64),
+        cap("expanded"),
+        click("btn-jump-b"),
+        adv(96),
+        cap("jumped-b"),
+      ],
+      { width: 420, height: 260, scale: 1 },
+    );
+    const [sInit, sExp, sJumpB] = await Promise.all(
+      ["initial", "expanded", "jumped-b"].map(n => readTree(sec.out, n)),
+    );
+    // Initial: header=80 + secA=6400 + secB=8000 => contentHeight=14480; secA visible, secB completely offscreen (0 sb-* rows).
+    assert.ok(
+      Math.abs(getNode(sInit, "shared-scroll").scrollMetrics.contentHeight - 14_480) <= 4 &&
+        has(sInit, "sa-0") &&
+        !sInit.nodes.some(
+          n =>
+            typeof n.testId === "string" &&
+            (n.testId.startsWith("sb-") || n.testId.startsWith("sh-")),
+        ),
+    );
+    // Expanded header (360px > 200px viewport + 64px overscan): both secA and secB are completely below viewport + overscan -> 0 rows mounted!
+    assert.ok(
+      !sExp.nodes.some(
+        n =>
+          typeof n.testId === "string" &&
+          (n.testId.startsWith("sa-") || n.testId.startsWith("sb-") || n.testId.startsWith("sh-")),
+      ),
+    );
+    // Jumped to secB row 50 (row 49 measured 64px instead of 40px -> realigns so sb-50 sits at top of shared-scroll, while secA and hidden sec have 0 rows mounted).
+    const sharedPort = getNode(sJumpB, "shared-scroll").boundsLogical;
+    const sb50 = getNode(sJumpB, "sb-50").boundsLogical;
+    assert.ok(
+      !sJumpB.nodes.some(
+        n =>
+          typeof n.testId === "string" &&
+          (n.testId.startsWith("sa-") || n.testId.startsWith("sh-")),
+      ) && Math.abs(sb50.y - sharedPort.y) <= 2,
+    );
   },
 );
 

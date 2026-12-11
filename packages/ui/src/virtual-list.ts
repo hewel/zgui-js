@@ -1,17 +1,29 @@
-import { For, createMemo, createSignal, omit, untrack } from "#solid";
+import { For, createEffect, createMemo, createSignal, omit, onCleanup, untrack } from "#solid";
 import { createElement, mergeProps, setProp, spread } from "./renderer/index.js";
-import { append, slot, withDefaults } from "./components/shared.js";
+import { append, exclusiveSlot, slot, withDefaults } from "./components/shared.js";
 import { callHandler } from "./components/state.js";
 import { bridgeFor } from "./host.js";
-import { getReducedMotion, observeGeometry, scrollTo } from "./nodes.js";
+import {
+  attachGeometry,
+  findNearestScrollAncestor,
+  getReducedMotion,
+  observeGeometry,
+  observeSectionScrollInput,
+  readSectionPlacement,
+  scrollTo,
+  type SectionPlacement,
+} from "./nodes.js";
 import { createDelay } from "./timers.js";
+import { trackTreeOrder } from "./tree-order.js";
 import type {
   Accessor,
   NativeChild,
   NativeElementProps,
   NativeFocusEvent,
   NativeNode,
+  NativeNodeTarget,
   NativePointerDownEvent,
+  NativeScrollPosition,
   NativeStyle,
   NativeWheelEvent,
   ScrollBehavior,
@@ -457,6 +469,46 @@ export type VirtualListProps<T> =
   | VirtualListIdentityProps<T>
   | VirtualListKeyedProps<T>
   | VirtualListSlotProps<T>;
+
+export interface VirtualSectionCommonProps extends VirtualListCommonProps {
+  /** `<scroll>` ancestor in the same Portal (if any); omit to discover the nearest one. */
+  readonly scrollElement?: NativeNodeTarget | null | undefined;
+}
+
+interface VirtualSectionIdentity<T> extends VirtualSectionCommonProps {
+  readonly keyed?: true | undefined;
+  /** Row renderer receiving the item and its 0-based index. */
+  readonly children: (item: T, index: Accessor<number>) => NativeChild;
+}
+
+interface VirtualSectionKeyed<T> extends VirtualSectionCommonProps {
+  /** Stable key extractor; matches Solid `<For keyed={...}>` and passes an item accessor to `children`. */
+  readonly keyed: (item: T) => unknown;
+  /** Row renderer receiving a reactive item accessor and its 0-based index. */
+  readonly children: (item: Accessor<T>, index: Accessor<number>) => NativeChild;
+}
+
+interface VirtualSectionSlot<T> extends VirtualSectionCommonProps {
+  /** Recycle fixed-height row subtrees by window slot across large scroll jumps. */
+  readonly keyed: "slot";
+  /** Row renderer receiving a reactive item accessor and its 0-based index. */
+  readonly children: (item: Accessor<T>, index: Accessor<number>) => NativeChild;
+}
+
+export type VirtualSectionIdentityProps<T> = VirtualSectionIdentity<T> &
+  VirtualSourceProps<T> &
+  VirtualListRowSizing;
+export type VirtualSectionKeyedProps<T> = VirtualSectionKeyed<T> &
+  VirtualSourceProps<T> &
+  VirtualListRowSizing;
+export type VirtualSectionSlotProps<T> = VirtualSectionSlot<T> &
+  VirtualSourceProps<T> &
+  VirtualListFixedRowSizing;
+
+export type VirtualSectionProps<T> =
+  | VirtualSectionIdentityProps<T>
+  | VirtualSectionKeyedProps<T>
+  | VirtualSectionSlotProps<T>;
 
 export interface VirtualGridCommonProps extends Omit<NativeElementProps, "children"> {
   /** Fixed row height in logical pixels (must be finite and positive). */
@@ -931,6 +983,12 @@ function renderSlotPooledItems<T>(
   const usesIndex = renderSlot.length > 1;
   const renderSingle = renderSlot as unknown as (item: Accessor<T>) => NativeChild;
 
+  onCleanup(() => {
+    pool.clear();
+    prevSlots = [];
+    focusTracker.currentSlotId = null;
+  });
+
   const acquireSlot = (slotId: number, rowIndex: number, value: T): PooledSlot<T> => {
     const existing = pool.get(slotId);
     if (existing !== undefined) {
@@ -970,18 +1028,24 @@ function renderSlotPooledItems<T>(
       return [];
     }
 
-    // Focus-safe slot protection (FerroUI pattern): if a leaving row currently holds focus,
-    // retire its slot cleanly instead of rebinding a live focused subtree to an unrelated row,
-    // and clear `currentSlotId` immediately so subsequent scroll steps stay O(1) with 0 FFI calls.
+    // A focused subtree must not be rebound, even when a sort keeps its index in the window.
     let retiredFocusedSlotId: number | null = null;
+    let focusedRow = -1;
+    let focusedItem!: T;
     if (focusTracker.currentSlotId !== null) {
       const focusedSlot = pool.get(focusTracker.currentSlotId);
       if (focusedSlot === undefined) {
         focusTracker.currentSlotId = null;
-      } else if (focusedSlot.rowIndex < first || focusedSlot.rowIndex >= last) {
-        retiredFocusedSlotId = focusedSlot.slotId;
-        pool.delete(retiredFocusedSlotId);
-        focusTracker.currentSlotId = null;
+      } else {
+        if (focusedSlot.rowIndex >= first && focusedSlot.rowIndex < last) {
+          focusedRow = focusedSlot.rowIndex;
+          focusedItem = src.at(focusedRow);
+        }
+        if (focusedRow === -1 || !Object.is(untrack(focusedSlot.item), focusedItem)) {
+          retiredFocusedSlotId = focusedSlot.slotId;
+          pool.delete(retiredFocusedSlotId);
+          focusTracker.currentSlotId = null;
+        }
       }
     }
 
@@ -1014,7 +1078,11 @@ function renderSlotPooledItems<T>(
         nextSlotId += 1;
       }
       claimed.add(slotId);
-      next[offset] = acquireSlot(slotId, rowIndex, src.at(rowIndex));
+      next[offset] = acquireSlot(
+        slotId,
+        rowIndex,
+        rowIndex === focusedRow ? focusedItem : src.at(rowIndex),
+      );
     }
 
     // Drop any slot `<For>` is unmounting so disposed slots never retain stale item references.
@@ -1260,6 +1328,7 @@ function mountMeasuredList<T>(
   const end = createMemo(() => range().end);
   const visible = createMemo(() => model().source.slice(start(), end()));
   const hasItems = createMemo(() => model().source.length > 0);
+  const isActive = createMemo(() => end() > start());
 
   const needsSample = (current: MeasuredListModel<T>, row: number) =>
     row < start() || row >= end() || !heights.has(keyAt(current.source, row));
@@ -1332,8 +1401,9 @@ function mountMeasuredList<T>(
   const body = createElement("column");
   const gap = createMemo(() => model().gap);
   bindPaneGeometry(body, range, gap);
-  slot(body, () => {
+  exclusiveSlot(body, () => {
     if (!hasItems()) return props.fallback ?? null;
+    if (!isActive()) return null;
     if (typeof props.keyed === "function") {
       const { keyed: getKey, children } = props;
       return renderMappedItems(
@@ -1361,6 +1431,7 @@ function mountMeasuredList<T>(
 export function VirtualList<T = number>(props: VirtualListIdentityProps<T>): NativeNode;
 export function VirtualList<T = number>(props: VirtualListKeyedProps<T>): NativeNode;
 export function VirtualList<T = number>(props: VirtualListSlotProps<T>): NativeNode;
+export function VirtualList<T = number>(props: VirtualListProps<T>): NativeNode;
 export function VirtualList<T = number>(props: VirtualListProps<T>): NativeNode {
   const [fixed, estimated, initial] = untrack(
     () => [props.itemHeight, props.estimatedItemHeight, props.initialHeight] as const,
@@ -1660,4 +1731,563 @@ export function VirtualGrid<T = number>(props: VirtualGridProps<T>): NativeNode 
   );
   append(scroller, body);
   return scroller;
+}
+
+function computeSectionWindow(
+  totalRows: number,
+  rowHeight: number,
+  gap: number,
+  overscan: number,
+  localScrollTop: number,
+  viewportHeight: number,
+  clipPadTop = 0,
+  clipPadBottom = 0,
+): WindowGeometry {
+  if (totalRows <= 0) {
+    return { start: 0, end: 0, lead: 0, trail: 0, bodyHeight: 0, compressed: false };
+  }
+  const stride = rowHeight + gap;
+  const fullHeight = Math.max(0, totalRows * stride - gap);
+  const overscanPx = overscan * stride;
+  const winTop = localScrollTop - Math.max(0, clipPadTop) - overscanPx;
+  const winBottom =
+    localScrollTop + Math.max(0, viewportHeight) + Math.max(0, clipPadBottom) + overscanPx;
+  if (viewportHeight <= 0 || winBottom <= 0 || winTop >= fullHeight) {
+    return { start: 0, end: 0, lead: fullHeight, trail: 0, bodyHeight: 0, compressed: false };
+  }
+  const start = Math.max(0, Math.min(totalRows - 1, Math.floor(Math.max(0, winTop) / stride)));
+  const end = Math.max(
+    start + 1,
+    Math.min(totalRows, Math.ceil(Math.min(fullHeight, winBottom) / stride)),
+  );
+  const count = end - start;
+  const bodyHeight = count > 0 ? count * stride - gap : 0;
+  const lead = start * stride;
+  const trail = Math.max(0, fullHeight - lead - bodyHeight);
+  return { start, end, lead, trail, bodyHeight, compressed: false };
+}
+
+type SectionJump = (
+  scroller: NativeNode,
+  index: number,
+  align: VirtualScrollAlign,
+  behavior: ScrollBehavior,
+) => void;
+
+interface SectionScrollBinding {
+  readonly readyScroller: () => NativeNode | null;
+  readonly placement: Accessor<SectionPlacement | null>;
+  readonly scrollTop: Accessor<number>;
+  readonly viewportHeight: Accessor<number>;
+  readonly localScrollTop: Accessor<number>;
+  readonly targetTop: (
+    rowTop: number,
+    rowBottom: number,
+    fullHeight: number,
+    align: VirtualScrollAlign,
+  ) => number | null;
+  readonly applyScrollTo: (scroller: NativeNode, top: number, behavior: ScrollBehavior) => void;
+  readonly bindController: (jump: SectionJump) => void;
+  onBindingEnd?: () => void;
+  onScrollSample?: (pos: NativeScrollPosition) => void;
+}
+
+interface SectionScrollGeneration {
+  readonly scroller: NativeNode;
+  sample?: NativeScrollPosition;
+  placement: SectionPlacement | null;
+  top: number;
+}
+
+function bindSectionScroll<T>(
+  sectionRoot: NativeNode,
+  props: VirtualSectionProps<T>,
+): SectionScrollBinding {
+  const [attached, setAttached] = createSignal(true);
+  const [placement, setPlacement] = createSignal<SectionPlacement | null>(null, {
+    equals: (a, b) =>
+      a?.offset === b?.offset && a?.padTop === b?.padTop && a?.padBottom === b?.padBottom,
+  });
+  const [scrollTop, setScrollTop] = createSignal(0);
+  const [viewportHeight, setViewportHeight] = createSignal(0);
+  let active: SectionScrollGeneration | null = null;
+  let pendingJump: ((scroller: NativeNode) => void) | undefined;
+  let disposed = false;
+
+  const desiredScroller = createMemo(() => {
+    if (!attached()) return null;
+    trackTreeOrder();
+    const target = props.scrollElement;
+    return findNearestScrollAncestor(
+      sectionRoot,
+      typeof target === "function" ? (target() ?? null) : target,
+    );
+  });
+  const readyScroller = () =>
+    active?.placement && active.scroller === untrack(desiredScroller) ? active.scroller : null;
+
+  const drainJump = () => {
+    const scroller = readyScroller();
+    if (scroller === null || pendingJump === undefined) return;
+    const run = pendingJump;
+    pendingJump = undefined;
+    run(scroller);
+  };
+
+  const refreshPlacement = (binding: SectionScrollGeneration, borderY?: number) => {
+    const sample = binding.sample;
+    if (sample === undefined) return;
+    binding.placement = readSectionPlacement(
+      sectionRoot,
+      binding.scroller,
+      sample.offset.y,
+      borderY,
+    );
+    setPlacement(binding.placement);
+  };
+
+  const out: SectionScrollBinding = {
+    readyScroller,
+    placement,
+    scrollTop: () => active?.top ?? 0,
+    viewportHeight,
+    localScrollTop: () => scrollTop() - (placement()?.offset ?? 0),
+    targetTop(rowTop, rowBottom, fullHeight, align) {
+      const current = active;
+      if (!current?.placement || !current.sample) return null;
+      const offset = Math.max(0, current.placement.offset);
+      const height = current.sample.scrollport.height;
+      const total = Math.max(current.sample.contentSize.height, offset + fullHeight);
+      return alignScrollTop(
+        offset + rowTop,
+        offset + rowBottom,
+        current.top,
+        height,
+        Math.max(0, total - height),
+        align,
+      );
+    },
+    applyScrollTo(scroller, top, behavior) {
+      if (active?.scroller !== scroller) return;
+      if (behavior === "instant" || getReducedMotion()) {
+        active.top = top;
+        setScrollTop(top);
+      }
+      scrollTo(scroller, { top, behavior });
+    },
+    bindController(jump) {
+      untrack(() => props.controller)?.({
+        scrollToIndex(index, options) {
+          if (disposed) return;
+          if (!Number.isFinite(index)) {
+            throw new RangeError("VirtualSection scrollToIndex index must be a finite number");
+          }
+          const align = options?.align ?? "auto";
+          if (align !== "auto" && align !== "start" && align !== "center" && align !== "end") {
+            throw new TypeError(`unsupported VirtualSection scrollToIndex align: ${String(align)}`);
+          }
+          const behavior = options?.behavior ?? "instant";
+          pendingJump = scroller => jump(scroller, index, align, behavior);
+          drainJump();
+        },
+      });
+    },
+  };
+
+  onCleanup(
+    attachGeometry(
+      sectionRoot,
+      "borderBox",
+      rect => {
+        if (active === null) return;
+        refreshPlacement(active, rect.y);
+        drainJump();
+      },
+      setAttached,
+    ),
+  );
+  createEffect(desiredScroller, scroller => {
+    if (scroller === null) return;
+    const binding: SectionScrollGeneration = { scroller, placement: null, top: 0 };
+    active = binding;
+    const release = attachGeometry(scroller, "scrollPosition", pos => {
+      if (active !== binding || scroller !== untrack(desiredScroller)) return;
+      binding.sample = pos;
+      binding.top = Math.max(0, pos.offset.y);
+      setScrollTop(binding.top);
+      setViewportHeight(pos.scrollport.height);
+      refreshPlacement(binding);
+      out.onScrollSample?.(pos);
+      drainJump();
+    });
+    return () => {
+      active = null;
+      out.onBindingEnd?.();
+      release();
+      setPlacement(null);
+      setViewportHeight(0);
+    };
+  });
+  onCleanup(() => {
+    disposed = true;
+    pendingJump = undefined;
+  });
+  return out;
+}
+
+function mountMeasuredSection<T>(
+  sectionRoot: NativeNode,
+  props: VirtualSectionProps<T>,
+  nativeProps: NativeElementProps,
+  binding: SectionScrollBinding,
+): void {
+  const [version, invalidate] = createSignal(0);
+  const realign = createDelay();
+  let heights = new Map<unknown, number>();
+  const keyedProp = untrack(() => props.keyed);
+  if (keyedProp === "slot") {
+    throw new TypeError('VirtualSection keyed="slot" requires fixed itemHeight');
+  }
+  const keyed = typeof keyedProp === "function" ? keyedProp : undefined;
+  const keyAt = (source: ResolvedSource<T>, index: number) =>
+    keyed ? keyed(source.at(index)) : index;
+
+  const model = createMemo<MeasuredListModel<T>>(() => {
+    const source = resolveSource(props, "VirtualSection");
+    const gap = validateNonNegative(props.gap ?? 0, "VirtualSection gap");
+    const estimate = validatePositive(
+      props.estimatedItemHeight!,
+      "VirtualSection estimatedItemHeight",
+    );
+    const stride = estimate + gap;
+    if (heights.size === 0) {
+      return { source, gap, estimate, offsets: new RowOffsets(source.length, stride) };
+    }
+    const retained = new Map<unknown, number>();
+    const offsets = new RowOffsets(source.length, stride, index => {
+      const key = keyAt(source, index);
+      const height = heights.get(key);
+      if (height === undefined) return stride;
+      retained.set(key, height);
+      return height + gap;
+    });
+    heights = retained;
+    return { source, gap, estimate, offsets };
+  });
+
+  let pending: MeasuredScrollRequest | undefined;
+  let releaseInput: (() => void) | undefined;
+  const cancelJump = () => {
+    if (pending === undefined) return;
+    realign.cancel();
+    pending = undefined;
+    releaseInput?.();
+    releaseInput = undefined;
+  };
+  binding.onBindingEnd = cancelJump;
+
+  const fullHeightOf = ({ source, gap, offsets }: MeasuredListModel<T>) =>
+    source.length > 0 ? Math.max(0, offsets.before(source.length) - gap) : 0;
+
+  const target = (current: MeasuredListModel<T>, index: number, align: VirtualScrollAlign) =>
+    binding.targetTop(
+      current.offsets.before(index),
+      current.offsets.before(index + 1) - current.gap,
+      fullHeightOf(current),
+      align,
+    );
+
+  spread(sectionRoot, nativeProps, true);
+
+  const range = createMemo<WindowGeometry>(() => {
+    const current = model();
+    const { source, gap, offsets } = current;
+    if (source.length === 0) {
+      return { start: 0, end: 0, lead: 0, trail: 0, bodyHeight: 0, compressed: false };
+    }
+    version();
+    const fullHeight = fullHeightOf(current);
+    const placement = binding.placement();
+    const port = binding.viewportHeight();
+    if (placement === null || port <= 0) {
+      return { start: 0, end: 0, lead: fullHeight, trail: 0, bodyHeight: 0, compressed: false };
+    }
+    const overscan = validateOverscan(props.overscan ?? 3);
+    const overscanPx = overscan * (current.estimate + gap);
+    const localTop = binding.localScrollTop();
+    const visTop = localTop - Math.max(0, placement.padTop);
+    const visBottom = localTop + port + Math.max(0, placement.padBottom);
+    if (fullHeight <= 0 || visBottom + overscanPx <= 0 || visTop - overscanPx >= fullHeight) {
+      return { start: 0, end: 0, lead: fullHeight, trail: 0, bodyHeight: 0, compressed: false };
+    }
+    const clampedTop = Math.max(0, Math.min(fullHeight, visTop));
+    const clampedBottom = Math.max(clampedTop, Math.min(fullHeight, visBottom));
+    const start = Math.max(0, offsets.at(clampedTop) - overscan);
+    const end = Math.min(source.length, offsets.at(clampedBottom) + 1 + overscan);
+    const bodyHeight =
+      end > start ? Math.max(0, offsets.before(end) - offsets.before(start) - gap) : 0;
+    const lead = offsets.before(start);
+    const trail = Math.max(0, fullHeight - lead - bodyHeight);
+    return { start, end, lead, trail, bodyHeight, compressed: false };
+  });
+
+  const start = createMemo(() => range().start);
+  const end = createMemo(() => range().end);
+  const visible = createMemo(() => model().source.slice(start(), end()));
+  const hasItems = createMemo(() => model().source.length > 0);
+  const isActive = createMemo(() => end() > start());
+  const needsSample = (current: MeasuredListModel<T>, row: number) =>
+    row < start() || row >= end() || !heights.has(keyAt(current.source, row));
+
+  const scheduleRealignment = (request: MeasuredScrollRequest) => {
+    realign.schedule(0, () => {
+      if (pending !== request) return;
+      const current = model();
+      const scroller = binding.readyScroller();
+      if (current.offsets !== request.offsets || scroller === null) {
+        cancelJump();
+        return;
+      }
+      if (request.smoothTop !== undefined && needsSample(current, request.index)) {
+        pending = { offsets: request.offsets, index: request.index, align: request.align };
+      } else {
+        cancelJump();
+      }
+      const next = target(current, request.index, request.align);
+      if (next !== null && next !== binding.scrollTop()) {
+        binding.applyScrollTo(scroller, next, "instant");
+      }
+    });
+  };
+
+  binding.onScrollSample = pos => {
+    const request = pending;
+    if (request?.smoothTop !== undefined) {
+      const limit = Math.max(0, pos.contentSize.height - pos.scrollport.height);
+      if (Math.abs(Math.max(0, pos.offset.y) - Math.min(request.smoothTop, limit)) <= 1) {
+        scheduleRealignment(request);
+      }
+    }
+  };
+
+  binding.bindController((scroller, index, align, behavior) => {
+    const current = model();
+    cancelJump();
+    if (current.source.length === 0) return;
+    const row = Math.max(0, Math.min(current.source.length - 1, Math.trunc(index)));
+    const top = target(current, row, align);
+    const smoothTop =
+      top !== null && top !== binding.scrollTop() && behavior === "smooth" && !getReducedMotion()
+        ? top
+        : undefined;
+    if (smoothTop !== undefined || needsSample(current, row)) {
+      pending = { offsets: current.offsets, index: row, align, smoothTop };
+      releaseInput = observeSectionScrollInput(scroller, cancelJump);
+    }
+    if (top !== null) binding.applyScrollTo(scroller, top, behavior);
+  });
+
+  const measure = (index: Accessor<number>, children: NativeChild) => {
+    const row = createElement("column");
+    setProp(row, "style", { width: "100%", flexShrink: 0 });
+    observeGeometry(row, "borderSize", ({ height }) => {
+      const current = model();
+      const position = index();
+      if (position < 0 || position >= current.source.length) return;
+      const key = keyAt(current.source, position);
+      const previous = heights.get(key);
+      const delta = height - (previous ?? current.estimate);
+      heights.set(key, height);
+      const request = pending?.offsets === current.offsets ? pending : undefined;
+      if (delta !== 0) {
+        const curLocal = untrack(binding.localScrollTop);
+        const aboveAnchor =
+          request?.smoothTop === undefined &&
+          curLocal > 0 &&
+          position < current.offsets.at(curLocal);
+        current.offsets.add(position, delta);
+        invalidate(value => value + 1);
+        const scroller = binding.readyScroller();
+        if (aboveAnchor && scroller !== null) {
+          binding.applyScrollTo(scroller, Math.max(0, binding.scrollTop() + delta), "instant");
+        }
+      }
+      if (request?.index === position && request.smoothTop === undefined && !realign.pending()) {
+        if (delta !== 0) scheduleRealignment(request);
+        else cancelJump();
+      }
+    });
+    slot(row, children);
+    return row;
+  };
+
+  const body = createElement("column");
+  const gap = createMemo(() => model().gap);
+  bindPaneGeometry(body, range, gap);
+  exclusiveSlot(body, () => {
+    if (!hasItems()) return props.fallback ?? null;
+    if (!isActive()) return null;
+    if (typeof props.keyed === "function") {
+      const { keyed: getKey, children } = props;
+      return renderMappedItems(
+        visible,
+        start,
+        getKey,
+        (item: Accessor<T>, index: Accessor<number>) => measure(index, children(item, index)),
+      );
+    }
+    const children = props.children as (item: T, index: Accessor<number>) => NativeChild;
+    return renderMappedItems(
+      visible,
+      start,
+      props.keyed as true | undefined,
+      (item: T, index: Accessor<number>) => measure(index, children(item, index)),
+    );
+  });
+  append(sectionRoot, body);
+}
+
+/**
+ * Windowed vertical section mounted inside an external `<scroll>` ancestor.
+ * Unmounts 100% of rows while preserving spacer height when scrolled outside the viewport + overscan.
+ */
+export function VirtualSection<T = number>(props: VirtualSectionIdentityProps<T>): NativeNode;
+export function VirtualSection<T = number>(props: VirtualSectionKeyedProps<T>): NativeNode;
+export function VirtualSection<T = number>(props: VirtualSectionSlotProps<T>): NativeNode;
+export function VirtualSection<T = number>(props: VirtualSectionProps<T>): NativeNode;
+export function VirtualSection<T = number>(props: VirtualSectionProps<T>): NativeNode {
+  const [fixed, estimated, initial] = untrack(
+    () => [props.itemHeight, props.estimatedItemHeight, props.initialHeight] as const,
+  );
+  if ((fixed === undefined) === (estimated === undefined)) {
+    throw new TypeError("VirtualSection requires exactly one of itemHeight or estimatedItemHeight");
+  }
+  if (estimated !== undefined) validatePositive(estimated, "VirtualSection estimatedItemHeight");
+  if (initial !== undefined) validatePositive(initial, "VirtualSection initialHeight");
+  const rest = omit(
+    props,
+    "scrollElement",
+    "each",
+    "count",
+    "itemAt",
+    "itemHeight",
+    "estimatedItemHeight",
+    "gap",
+    "overscan",
+    "initialHeight",
+    "controller",
+    "keyed",
+    "fallback",
+    "children",
+  );
+  const sectionRoot = createElement("column");
+  const nativeProps = mergeProps(rest, withDefaults({ role: "list" as const }, rest));
+  const binding = bindSectionScroll(sectionRoot, props);
+
+  if (estimated !== undefined) {
+    mountMeasuredSection(sectionRoot, props, nativeProps, binding);
+  } else {
+    spread(sectionRoot, nativeProps, true);
+    const source = createMemo(() => resolveSource(props, "VirtualSection"));
+    const layoutConfig = createMemo(() => ({
+      itemHeight: validatePositive(props.itemHeight!, "VirtualSection itemHeight"),
+      gap: validateNonNegative(props.gap ?? 0, "VirtualSection gap"),
+      overscan: validateOverscan(props.overscan ?? 3),
+    }));
+    const windowGeom = createMemo(() => {
+      const { itemHeight, gap, overscan } = layoutConfig();
+      const totalRows = source().length;
+      const placement = binding.placement();
+      if (placement === null) {
+        const stride = itemHeight + gap;
+        const fullHeight = totalRows > 0 ? Math.max(0, totalRows * stride - gap) : 0;
+        return { start: 0, end: 0, lead: fullHeight, trail: 0, bodyHeight: 0, compressed: false };
+      }
+      return computeSectionWindow(
+        totalRows,
+        itemHeight,
+        gap,
+        overscan,
+        binding.localScrollTop(),
+        binding.viewportHeight(),
+        placement.padTop,
+        placement.padBottom,
+      );
+    });
+
+    binding.bindController((scroller, index, align, behavior) => {
+      const currentSource = source();
+      const { itemHeight, gap } = layoutConfig();
+      if (currentSource.length === 0) return;
+      const clamped = Math.max(0, Math.min(currentSource.length - 1, Math.trunc(index)));
+      const stride = itemHeight + gap;
+      const rowTop = clamped * stride;
+      const target = binding.targetTop(
+        rowTop,
+        rowTop + itemHeight,
+        Math.max(0, currentSource.length * stride - gap),
+        align,
+      );
+      if (target !== null) binding.applyScrollTo(scroller, target, behavior);
+    });
+
+    const start = createMemo(() => windowGeom().start);
+    const end = createMemo(() => windowGeom().end);
+    const gap = createMemo(() => layoutConfig().gap);
+    const hasItems = createMemo(() => source().length > 0);
+    const isActive = createMemo(() => end() > start());
+    const body = createElement("column");
+    const isSlotPooled = untrack(() => props.keyed === "slot");
+
+    if (isSlotPooled) {
+      const focusTracker: SlotFocusTracker = {
+        currentSlotId: null,
+        nodeToSlotId: new WeakMap(),
+      };
+      bindPaneGeometry(body, windowGeom, gap, {
+        onFocusCapture(event: NativeFocusEvent) {
+          const bridge = bridgeFor(body);
+          let cur: NativeNode | null = event.target;
+          while (cur !== null) {
+            const parent: NativeNode | null = bridge.getParentNode(cur) ?? null;
+            if (parent === body) {
+              focusTracker.currentSlotId = focusTracker.nodeToSlotId.get(cur) ?? null;
+              return;
+            }
+            cur = parent;
+          }
+          focusTracker.currentSlotId = null;
+        },
+        onBlurCapture() {
+          focusTracker.currentSlotId = null;
+        },
+      });
+      const renderSlot = props.children as (
+        item: Accessor<T>,
+        index: Accessor<number>,
+      ) => NativeChild;
+      exclusiveSlot(body, () => {
+        if (!hasItems()) return props.fallback ?? null;
+        if (!isActive()) return null;
+        return renderSlotPooledItems(source, start, end, renderSlot, focusTracker);
+      });
+    } else {
+      bindPaneGeometry(body, windowGeom, gap);
+      const visibleItems = createMemo<readonly T[]>(() => source().slice(start(), end()));
+      exclusiveSlot(body, () => {
+        if (!hasItems()) return props.fallback ?? null;
+        if (!isActive()) return null;
+        return renderMappedItems(
+          visibleItems,
+          start,
+          props.keyed as true | ((item: T) => unknown) | undefined,
+          props.children,
+        );
+      });
+    }
+
+    append(sectionRoot, body);
+  }
+
+  return sectionRoot;
 }

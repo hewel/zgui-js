@@ -81,6 +81,11 @@ export function slot(
   insert(parent, content, marker);
 }
 
+/** Single-owner dynamic child slot for containers with no static sibling children. */
+export function exclusiveSlot(parent: NativeNode, content: NativeChild): void {
+  insert(parent, content);
+}
+
 export function provide<T>(
   context: Context<T>,
   value: T,

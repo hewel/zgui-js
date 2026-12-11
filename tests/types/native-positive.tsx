@@ -22,6 +22,8 @@ import type {
   StoreSetter,
   SurfaceInsets,
   VirtualListController,
+  VirtualListProps,
+  VirtualSectionProps,
   WindowState,
 } from "@hewel/zgui";
 import { createRetainedPresence, createVirtualFocus, headingToward } from "@hewel/zgui/primitives";
@@ -131,6 +133,14 @@ export const retainedCheck: readonly [PresenceController, { id: string } | undef
   retained.value(),
 ];
 
+export function forwardSection<T>(p: VirtualSectionProps<T>) {
+  return Z.VirtualSection(p);
+}
+
+export function forwardList<T>(p: VirtualListProps<T>) {
+  return Z.VirtualList(p);
+}
+
 let assigned!: NativeNode;
 const [refNode, setRefNode] = Z.createSignal<NativeNode | null>(null);
 const [listCtrl, setListCtrl] = Z.createSignal<VirtualListController | null>(null);
@@ -228,6 +238,24 @@ export function mount(root: NativeNode): () => void {
             <Z.VirtualGrid each={[1, 2]} itemHeight={64} minColumnWidth={120}>
               {(item, idx) => <text>{`${idx()}:${item}`}</text>}
             </Z.VirtualGrid>
+            <scroll ref={setRefNode}>
+              <Z.VirtualSection each={[{ id: 1, name: "s" }]} itemHeight={32} keyed={it => it.id}>
+                {(item, idx) => <text>{`${idx()}:${item().name}`}</text>}
+              </Z.VirtualSection>
+              <Z.VirtualSection
+                scrollElement={refNode}
+                count={100}
+                itemAt={i => `row-${i}`}
+                itemHeight={28}
+                keyed="slot"
+                controller={setListCtrl}
+              >
+                {(item, idx) => <text>{`${idx()}:${item()}`}</text>}
+              </Z.VirtualSection>
+              <Z.VirtualSection each={[10, 20]} estimatedItemHeight={40}>
+                {(item, idx) => <text>{`${idx()}:${item}`}</text>}
+              </Z.VirtualSection>
+            </scroll>
           </Z.Errored>
         </Z.Loading>
       </ThemeCtx>
