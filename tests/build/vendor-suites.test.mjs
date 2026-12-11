@@ -4,6 +4,7 @@ import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { test } from "node:test";
 import { workspaceRoot } from "../../packages/build/src/build.ts";
+import { checkVendorDrift } from "../../tools/check-vendor-drift.mjs";
 
 test("tools/test-vendor.mjs stays in parity with Cargo.toml excludes and vendor/* crates", async () => {
   const [cargoToml, runnerSource] = await Promise.all([
@@ -51,4 +52,15 @@ test("tools/test-vendor.mjs stays in parity with Cargo.toml excludes and vendor/
     registeredTests.has("zgui-render-wgpu:dmabuf_import"),
     "register zgui-render-wgpu:dmabuf_import in tools/test-vendor.mjs",
   );
+});
+
+test("tools/check-vendor-drift.mjs enforces multi-root patch parity, license pins, and src/ext/ drift ceilings", async () => {
+  const result = await checkVendorDrift({ root: workspaceRoot });
+  assert.equal(result.ok, true, `vendor drift gate failed:\n${result.errors.join("\n")}`);
+  assert.equal(result.stats.vendorCrates, 22);
+  assert.ok(
+    result.stats.extFilesCount >= 6,
+    "expected src/ext/ modules in zgui-layout and zgui-render-wgpu",
+  );
+  assert.ok(result.stats.thinHookFilesCount >= 2, "expected thin-hook upstream files");
 });

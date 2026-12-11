@@ -5,7 +5,7 @@ use zgui_static_core::svg::SvgImage;
 use zgui_geom::{Device, Size};
 use zgui_image::{DecodeError, Decoded, Limits};
 
-use crate::image_policy::{RawRgbaBlob, SvgFonts, files::FileAccess};
+use crate::image_policy::{ImageSourceResolver, RawRgbaBlob, SvgFonts};
 
 
 /// Measured natural extent and whether the image can be cleanly rasterized at higher scales.
@@ -21,7 +21,7 @@ pub(super) enum Input {
     RawRgba(RawRgbaBlob),
     Package(Arc<[u8]>),
     Registered(Arc<Vec<u8>>),
-    External(FileAccess),
+    External(Arc<dyn ImageSourceResolver>),
     UnrestrictedPath,
     Denied(io::Error),
 }
@@ -94,7 +94,7 @@ impl Input {
     ) -> Result<T, DecodeError> {
         match self {
             Self::Dynamic(bytes) => work(&bytes),
-            Self::External(files) => work(&files.read_live(name)?),
+            Self::External(resolver) => work(&resolver.read_live_file(name)?),
             Self::Denied(error) => Err(error.into()),
             Self::RawRgba(_) | Self::Package(_) | Self::Registered(_) | Self::UnrestrictedPath => {
                 unreachable!("this source does not use the dynamic byte decoder")

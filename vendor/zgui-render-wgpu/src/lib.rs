@@ -51,12 +51,10 @@
 pub mod atlas_backend;
 pub mod bind;
 pub mod buffer;
-#[cfg(all(target_os = "linux", vulkan_hal))]
-mod dmabuf;
 pub mod effect;
+mod ext;
 pub mod filter;
 pub mod frame;
-mod frame_texture;
 pub mod gpu;
 pub mod pipeline;
 pub mod renderer;
@@ -68,13 +66,13 @@ pub mod target;
 pub use wgpu;
 
 #[cfg(all(target_os = "linux", vulkan_hal))]
-pub use crate::dmabuf::{Dmabuf, DmabufError, DmabufFormat, DmabufPlane, ImportedFrame};
+pub use crate::ext::dmabuf::{Dmabuf, DmabufError, DmabufFormat, DmabufPlane, ImportedFrame};
 pub use crate::effect::{
     EffectProgram, Effects, ParamsField, ParamsLayout, check_params as check_effect, declare,
 };
-pub use crate::frame_texture::FrameTexture;
+pub use crate::ext::frame_texture::FrameTexture;
 #[cfg(all(target_os = "linux", vulkan_hal))]
-pub use crate::frame_texture::Nv12Target;
+pub use crate::ext::frame_texture::Nv12Target;
 #[cfg(target_arch = "wasm32")]
 pub use crate::gpu::canvas::Canvas;
 pub use crate::gpu::device::Gpu;

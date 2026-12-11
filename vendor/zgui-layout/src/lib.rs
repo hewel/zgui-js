@@ -74,6 +74,7 @@ pub mod axis;
 pub mod boxtree;
 pub mod container_query;
 pub mod custom;
+pub mod ext;
 pub mod fragment;
 pub mod inline;
 pub mod intrinsic;
@@ -90,7 +91,7 @@ pub mod text;
 pub mod tree;
 
 pub use crate::axis::Axis;
-pub use crate::fragment::blur::{
+pub use crate::ext::blur::{
     BlurPiece, BlurShape, BlurShapePiece, BlurSurfaceMapping, MAX_BLUR_RECTS, from_wl_fixed,
     is_blur_eligible_kind, quantize_wl_fixed, resolve_blur_rects, resolve_blur_shape_rects,
     resolve_blur_shapes,

@@ -19,9 +19,9 @@ use crate::gpu::loss::DeviceLoss;
 /// Timestamp queries are asked for only when [pass timing](crate::gpu::timing) was asked for, so
 /// the default device keeps its default feature set.
 fn optional_features() -> wgpu::Features {
-    let features = wgpu::Features::DUAL_SOURCE_BLENDING | wgpu::Features::PIPELINE_CACHE;
-    #[cfg(all(target_os = "linux", vulkan_hal))]
-    let features = features | wgpu::Features::TEXTURE_FORMAT_NV12;
+    let features = crate::ext::optional_features(
+        wgpu::Features::DUAL_SOURCE_BLENDING | wgpu::Features::PIPELINE_CACHE,
+    );
     if crate::gpu::timing::requested() {
         features | wgpu::Features::TIMESTAMP_QUERY
     } else {
@@ -66,16 +66,7 @@ fn with_presenter(adapter: &wgpu::Adapter, extensions: &[&'static CStr]) -> Vec<
         {
             extensions.push(name);
         }
-        #[cfg(target_os = "linux")]
-        if adapter
-            .features()
-            .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
-            && adapter.get_info().device_type != wgpu::DeviceType::Cpu
-            && !extensions.contains(&crate::dmabuf::FOREIGN)
-            && extensions::granted_by(adapter, &[crate::dmabuf::FOREIGN])
-        {
-            extensions.push(crate::dmabuf::FOREIGN);
-        }
+        crate::ext::push_device_extensions(adapter, &mut extensions);
         extensions
     }
     #[cfg(not(vulkan_hal))]
@@ -135,12 +126,7 @@ pub struct Gpu {
     loss: Arc<DeviceLoss>,
     /// Whether another program part opened the device and gave it to this one.
     adopted: bool,
-    #[cfg(all(target_os = "linux", vulkan_hal))]
-    pub(crate) drm_modifiers: std::sync::OnceLock<[Vec<crate::dmabuf::Modifier>; 3]>,
-    #[cfg(all(target_os = "linux", vulkan_hal))]
-    pub(crate) nv12_pipelines: std::sync::OnceLock<crate::frame_texture::Nv12Pipelines>,
-    #[cfg(all(target_os = "linux", vulkan_hal))]
-    pub(crate) frame_retirement: crate::dmabuf::Retirement,
+    pub(crate) ext: crate::ext::GpuExt,
 }
 
 impl Gpu {
@@ -260,12 +246,7 @@ impl Gpu {
             extensions,
             loss,
             adopted: false,
-            #[cfg(all(target_os = "linux", vulkan_hal))]
-            drm_modifiers: Default::default(),
-            #[cfg(all(target_os = "linux", vulkan_hal))]
-            nv12_pipelines: Default::default(),
-            #[cfg(all(target_os = "linux", vulkan_hal))]
-            frame_retirement: Default::default(),
+            ext: crate::ext::GpuExt::default(),
         }
     }
 
@@ -320,12 +301,7 @@ impl Gpu {
             extensions: Vec::new(),
             loss: Arc::new(DeviceLoss::new()),
             adopted: true,
-            #[cfg(all(target_os = "linux", vulkan_hal))]
-            drm_modifiers: Default::default(),
-            #[cfg(all(target_os = "linux", vulkan_hal))]
-            nv12_pipelines: Default::default(),
-            #[cfg(all(target_os = "linux", vulkan_hal))]
-            frame_retirement: Default::default(),
+            ext: crate::ext::GpuExt::default(),
         })
     }
 

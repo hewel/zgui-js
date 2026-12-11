@@ -240,7 +240,7 @@ impl Gpu {
     }
 
     fn drm_modifiers(&self) -> &[Vec<Modifier>; 3] {
-        self.drm_modifiers.get_or_init(|| {
+        self.ext.drm_modifiers.get_or_init(|| {
             [
                 DmabufFormat::Rgba8,
                 DmabufFormat::Bgra8,
@@ -546,7 +546,7 @@ fn import(
         allocation_sizes,
         disjoint,
     )?;
-    let extent = crate::frame_texture::extent(size);
+    let extent = crate::ext::frame_texture::extent(size);
     let desc = wgpu::TextureDescriptor {
         label: Some("zgui.dma-buf"),
         size: extent,
@@ -796,6 +796,6 @@ fn transfer(
         }
     });
     if retiring {
-        gpu.frame_retirement.wake(gpu);
+        gpu.ext.frame_retirement.wake(gpu);
     }
 }

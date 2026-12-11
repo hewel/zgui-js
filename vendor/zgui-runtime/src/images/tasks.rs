@@ -3,10 +3,8 @@ use super::*;
 use std::{collections::BTreeMap, sync::mpsc};
 use std::io;
 
-use crate::image_policy::{
-    BlobEntry,
-    files::{self, FileAccess},
-};
+use crate::image_policy::{BlobEntry, ResolvedFileSource, ResolvedPackageSource};
+use zgui_static_core::files::{denied_file_uri, undeclared_package_asset};
 
 use super::input::Input;
 
@@ -28,11 +26,6 @@ struct Batch {
     next: u64,
     arrived: BTreeMap<u64, (SourceKey, u64, Arrival)>,
     work: mpsc::Sender<Box<dyn FnOnce() + Send>>,
-}
-
-fn canonical_source(name: &str) -> bool {
-    !name.is_empty() && !name.starts_with('/') && !name.contains([':', '\\', '?', '#'])
-        && name.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 impl Tasks {
@@ -62,7 +55,9 @@ impl Tasks {
 
     pub(super) fn strict(&self) -> bool { self.policy.strict }
 
-    pub(super) fn restricted(&self) -> bool { self.policy.assets.is_some() }
+    pub(super) fn restricted(&self) -> bool {
+        self.policy.resolver_ref().is_restricted()
+    }
 
     pub(super) fn policy(&self) -> &crate::ImagePolicy { &self.policy }
 
@@ -139,18 +134,20 @@ impl Tasks {
     }
 
     pub(super) fn declarations(&self, limit: usize) -> (Vec<String>, u64) {
-        let Some(assets) = &self.policy.assets else { return (Vec::new(), 0); };
-        (assets.keys().take(limit).cloned().collect(), assets.len().saturating_sub(limit) as u64)
+        self.policy.resolver_ref().declarations(limit)
     }
 
     pub(super) fn policy_error(&self, key: &SourceKey) -> Option<io::Error> {
+        let resolver = self.policy.resolver_ref();
         match key {
-            SourceKey::File(uri) => (!self.policy.files.permits(uri)).then(|| files::denied(uri)),
+            SourceKey::File(uri) => (!resolver.permits_file(uri)).then(|| denied_file_uri(uri)),
             SourceKey::Blob(uri) => (!self.owns_blob(uri)).then(|| missing_blob(uri)),
-            SourceKey::Path(name) if self.policy.assets.as_ref().is_some_and(|assets| {
-                !canonical_source(name) || !assets.contains_key(name)
-            }) => Some(undeclared(name)),
-            SourceKey::Bytes(name) if self.restricted() => Some(undeclared(name)),
+            SourceKey::Path(name) if !resolver.permits_package_asset(name) => {
+                Some(undeclared_package_asset(name))
+            }
+            SourceKey::Bytes(name) if resolver.is_restricted() => {
+                Some(undeclared_package_asset(name))
+            }
             _ => None,
         }
     }
@@ -169,10 +166,12 @@ impl Tasks {
     }
 
     pub(super) fn input(&self, key: &SourceKey) -> Input {
+        let resolver = self.policy.resolver_ref();
         match key {
-            SourceKey::File(uri) => match &self.policy.files {
-                access @ FileAccess::Live(_) => Input::External(access.clone()),
-                access => access.fixture(uri).map_or_else(|| Input::Denied(files::denied(uri)), Input::Dynamic),
+            SourceKey::File(uri) => match resolver.resolve_file(uri) {
+                ResolvedFileSource::Live => Input::External(self.policy.resolver()),
+                ResolvedFileSource::Fixture(bytes) => Input::Dynamic(bytes),
+                ResolvedFileSource::Denied => Input::Denied(denied_file_uri(uri)),
             },
             SourceKey::Blob(uri) => {
                 match self
@@ -186,15 +185,21 @@ impl Tasks {
                     None => Input::Denied(missing_blob(uri)),
                 }
             }
-            SourceKey::Path(name) => match &self.policy.assets {
-                None => Input::UnrestrictedPath,
-                Some(assets) => assets.get(name).filter(|_| canonical_source(name)).cloned()
-                    .map_or_else(|| Input::Denied(undeclared(name)), Input::Package),
+            SourceKey::Path(name) => match resolver.resolve_package_asset(name) {
+                ResolvedPackageSource::Unrestricted => Input::UnrestrictedPath,
+                ResolvedPackageSource::Package(bytes) => Input::Package(bytes),
+                ResolvedPackageSource::Denied => Input::Denied(undeclared_package_asset(name)),
             },
-            SourceKey::Bytes(name) if self.restricted() => Input::Denied(undeclared(name)),
+            SourceKey::Bytes(name) if resolver.is_restricted() => {
+                Input::Denied(undeclared_package_asset(name))
+            }
             SourceKey::Bytes(url) => zgui_image::bytes_for_url(url).map_or_else(
-                || Input::Denied(io::Error::new(io::ErrorKind::NotFound,
-                    "the ImageBytes handle was dropped before the work ran")),
+                || {
+                    Input::Denied(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "the ImageBytes handle was dropped before the work ran",
+                    ))
+                },
                 Input::Registered,
             ),
         }
@@ -279,10 +284,6 @@ impl Tasks {
 
 impl Drop for Tasks {
     fn drop(&mut self) { self.cancel(); }
-}
-
-fn undeclared(name: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::PermissionDenied, format!("image source is not a declared package asset: {name}"))
 }
 
 pub(super) fn missing_blob(uri: &str) -> io::Error {

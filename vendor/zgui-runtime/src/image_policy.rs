@@ -1,37 +1,56 @@
 //! Image access policy and owned readiness evidence for the native loader.
 
-use std::{collections::BTreeMap, sync::Arc};
-pub(crate) use zgui_static_core::svg::SvgFonts;
+use std::sync::Arc;
 pub use zgui_static_core::audit_stylesheet_image_urls;
+pub use zgui_static_core::files::{
+    ConfinedImageSources, ImageSourceResolver, ResolvedFileSource, ResolvedPackageSource,
+    RetainedSourceKind,
+};
+pub(crate) use zgui_static_core::svg::SvgFonts;
 
 mod blobs;
-pub(crate) mod files;
 
 pub use blobs::{BlobEntry, ImageBlobs, RawRgbaBlob};
-use files::FileAccess;
-
 
 /// Source authority and publication, selected before mounting or at a stopped-owner replacement.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ImagePolicy {
-    pub(crate) assets: Option<Arc<BTreeMap<String, Arc<[u8]>>>>,
+    pub(crate) sources: ConfinedImageSources,
+    pub(crate) custom_resolver: Option<Arc<dyn ImageSourceResolver>>,
     pub(crate) strict: bool,
-    pub(crate) files: FileAccess,
     pub(crate) blobs: Option<ImageBlobs>,
     pub(crate) svg_fonts: Option<Arc<SvgFonts>>,
+}
+
+impl Default for ImagePolicy {
+    fn default() -> Self {
+        Self {
+            sources: ConfinedImageSources::unrestricted(),
+            custom_resolver: None,
+            strict: false,
+            blobs: None,
+            svg_fonts: None,
+        }
+    }
 }
 
 impl ImagePolicy {
     /// Restricts sources to exact declared package-relative names backed by verified owned bytes.
     /// Strict publications happen only at `Window::poll_image_barrier`, in launch order.
     pub fn package_only(assets: impl IntoIterator<Item = (String, Arc<[u8]>)>) -> Self {
-        Self { strict: true, ..Self::package_assets(assets) }
+        Self {
+            strict: true,
+            ..Self::package_assets(assets)
+        }
     }
 
     /// Uses immutable declared package bytes with ordinary native asynchronous publication.
     /// No working-directory or registered-byte fallback is permitted.
     pub fn package_assets(assets: impl IntoIterator<Item = (String, Arc<[u8]>)>) -> Self {
-        Self { assets: Some(Arc::new(assets.into_iter().collect())), ..Self::default() }
+        Self {
+            sources: ConfinedImageSources::package_assets(assets),
+            ..Self::default()
+        }
     }
 
     /// Grants Linux worker reads of regular files beneath canonical absolute directory prefixes.
@@ -41,7 +60,8 @@ impl ImagePolicy {
     /// Callers resolve any package path templates before constructing this policy.
     #[must_use]
     pub fn with_file_prefixes(mut self, prefixes: &[String]) -> Self {
-        self.files = FileAccess::live(prefixes);
+        self.sources = self.sources.with_file_prefixes(prefixes);
+        self.custom_resolver = None;
         self
     }
 
@@ -55,8 +75,30 @@ impl ImagePolicy {
         prefixes: &[String],
         files: impl IntoIterator<Item = (String, Arc<[u8]>)>,
     ) -> Self {
-        self.files = FileAccess::fixtures(prefixes, files);
+        self.sources = self.sources.with_fixture_files(prefixes, files);
+        self.custom_resolver = None;
         self
+    }
+
+    /// Supplies a custom host [`ImageSourceResolver`] implementation from `zgui-static-core`.
+    #[must_use]
+    pub fn with_resolver(mut self, resolver: Arc<dyn ImageSourceResolver>) -> Self {
+        self.custom_resolver = Some(resolver);
+        self
+    }
+
+    pub(crate) fn resolver(&self) -> Arc<dyn ImageSourceResolver> {
+        match &self.custom_resolver {
+            Some(resolver) => Arc::clone(resolver),
+            None => Arc::new(self.sources.clone()),
+        }
+    }
+
+    pub(crate) fn resolver_ref(&self) -> &dyn ImageSourceResolver {
+        match &self.custom_resolver {
+            Some(resolver) => resolver.as_ref(),
+            None => &self.sources,
+        }
     }
 
     /// Makes this session's registered handles available without consulting the legacy byte registry.

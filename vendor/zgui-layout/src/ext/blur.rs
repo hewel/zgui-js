@@ -247,16 +247,30 @@ where
     let oy = f64::from(rect.origin.y.0);
     let rw = f64::from(rect.size.width.0);
     let rh = f64::from(rect.size.height.0);
-    if !ox.is_finite() || !oy.is_finite() || !rw.is_finite() || !rh.is_finite() || rw <= 0.0 || rh <= 0.0
+    if !ox.is_finite()
+        || !oy.is_finite()
+        || !rw.is_finite()
+        || !rh.is_finite()
+        || rw <= 0.0
+        || rh <= 0.0
     {
         return None;
     }
 
     let raw_radii = [
         (f64::from(radii.top_left.x.0), f64::from(radii.top_left.y.0)),
-        (f64::from(radii.top_right.x.0), f64::from(radii.top_right.y.0)),
-        (f64::from(radii.bottom_right.x.0), f64::from(radii.bottom_right.y.0)),
-        (f64::from(radii.bottom_left.x.0), f64::from(radii.bottom_left.y.0)),
+        (
+            f64::from(radii.top_right.x.0),
+            f64::from(radii.top_right.y.0),
+        ),
+        (
+            f64::from(radii.bottom_right.x.0),
+            f64::from(radii.bottom_right.y.0),
+        ),
+        (
+            f64::from(radii.bottom_left.x.0),
+            f64::from(radii.bottom_left.y.0),
+        ),
     ];
     for (rx, ry) in raw_radii {
         if !rx.is_finite() || !ry.is_finite() || rx < 0.0 || ry < 0.0 {
@@ -311,7 +325,9 @@ where
     let tr = scale_corner(raw_radii[1])?;
     let br = scale_corner(raw_radii[2])?;
     let bl = scale_corner(raw_radii[3])?;
-    let is_square = [tl, tr, br, bl].iter().all(|&(rx, ry)| rx <= 0.0 || ry <= 0.0);
+    let is_square = [tl, tr, br, bl]
+        .iter()
+        .all(|&(rx, ry)| rx <= 0.0 || ry <= 0.0);
 
     Some(LogicalRoundedRect {
         left,
@@ -698,10 +714,7 @@ where
     }
 
     // Unclipped (or square-clipped) single square-cornered box fast path.
-    if prepared.len() == 1
-        && prepared[0].target.is_square
-        && prepared[0].rounded_clips.is_empty()
-    {
+    if prepared.len() == 1 && prepared[0].target.is_square && prepared[0].rounded_clips.is_empty() {
         let p = &prepared[0];
         let x0 = quantize_center(p.aabb_l, max_x);
         let x1 = quantize_center(p.aabb_r, max_x);
@@ -720,10 +733,8 @@ where
     }
 
     // Collect merged active row ranges across all prepared pieces.
-    let mut row_ranges: Vec<(i32, i32)> = prepared
-        .iter()
-        .map(|p| (p.row_start, p.row_end))
-        .collect();
+    let mut row_ranges: Vec<(i32, i32)> =
+        prepared.iter().map(|p| (p.row_start, p.row_end)).collect();
     union_spans(&mut row_ranges);
 
     let mut rows: Vec<(i32, Vec<(i32, i32)>)> = Vec::new();
@@ -825,7 +836,17 @@ impl TickRect {
 
 impl LogicalRoundedRect {
     fn corners(self) -> [((f64, f64), [f64; 4]); 4] {
-        let Self { left: l, top: t, right: r, bottom: b, tl, tr, br, bl, .. } = self;
+        let Self {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+            tl,
+            tr,
+            br,
+            bl,
+            ..
+        } = self;
         [
             (tl, [l, t, l + tl.0, t + tl.1]),
             (tr, [r - tr.0, t, r, t + tr.1]),
@@ -845,15 +866,25 @@ fn exact_corners(
     bounds: [f64; 4],
 ) -> Option<([i32; 4], i32)> {
     if rounded_clips.iter().any(|clip| {
-        clip.corners().iter().any(|&((rx, ry), corner)| {
-            rx > 0.0 && ry > 0.0 && logical_overlap(bounds, corner)
-        })
+        clip.corners()
+            .iter()
+            .any(|&((rx, ry), corner)| rx > 0.0 && ry > 0.0 && logical_overlap(bounds, corner))
     }) {
         return None;
     }
     let [l, t, r, b] = bounds;
-    let clipped_x = [l > target.left, r < target.right, r < target.right, l > target.left];
-    let clipped_y = [t > target.top, t > target.top, b < target.bottom, b < target.bottom];
+    let clipped_x = [
+        l > target.left,
+        r < target.right,
+        r < target.right,
+        l > target.left,
+    ];
+    let clipped_y = [
+        t > target.top,
+        t > target.top,
+        b < target.bottom,
+        b < target.bottom,
+    ];
     let mut radii = [0; 4];
     for (i, ((rx, ry), corner)) in target.corners().into_iter().enumerate() {
         if rx <= 0.0 || ry <= 0.0 {
@@ -872,7 +903,9 @@ fn exact_corners(
         }
         radii[i] = quantize_wl_fixed((rx + ry) * 0.5)?;
     }
-    let exponent = if radii == [0; 4] { 512 } else {
+    let exponent = if radii == [0; 4] {
+        512
+    } else {
         quantize_wl_fixed(target.exponent.clamp(3.0 / 256.0, 64.0))?
     };
     Some((radii, exponent))
@@ -908,10 +941,19 @@ where
         return None;
     }
     let target = transform_rounded_rect(
-        piece.border_box, piece.radii, piece.shape, piece.transform, resolve_space, scale.0, scale.1,
+        piece.border_box,
+        piece.radii,
+        piece.shape,
+        piece.transform,
+        resolve_space,
+        scale.0,
+        scale.1,
     )?;
     let mut edges = [
-        target.left.max(0.0), target.top.max(0.0), target.right.min(dst.0), target.bottom.min(dst.1),
+        target.left.max(0.0),
+        target.top.max(0.0),
+        target.right.min(dst.0),
+        target.bottom.min(dst.1),
     ];
     let mut rounded = Vec::new();
     let mut cursor = piece.clip;
@@ -926,16 +968,33 @@ where
                 };
                 let [l, t, r, b] = edges.map(cell_edge);
                 return Some(ShapeCandidate {
-                    target, clips: rounded, edges, ticks, corners, opacity,
+                    target,
+                    clips: rounded,
+                    edges,
+                    ticks,
+                    corners,
+                    opacity,
                     strip_ticks: TickRect { l, t, r, b },
                 });
             }
             ClipNode::Link { link, parent, .. } => {
-                let ClipLink::RoundedRect { rect, radii, shape, space } = link else {
+                let ClipLink::RoundedRect {
+                    rect,
+                    radii,
+                    shape,
+                    space,
+                } = link
+                else {
                     return None;
                 };
                 let clip = transform_rounded_rect(
-                    *rect, *radii, *shape, Some(*space), resolve_space, scale.0, scale.1,
+                    *rect,
+                    *radii,
+                    *shape,
+                    Some(*space),
+                    resolve_space,
+                    scale.0,
+                    scale.1,
                 )?;
                 edges[0] = edges[0].max(clip.left);
                 edges[1] = edges[1].max(clip.top);
@@ -954,7 +1013,11 @@ where
 type OpacitySpan = (i32, i32, i32);
 
 // Sweep all span edges; an opacity tick is only 1..=256, so no tree is needed for active spans.
-fn max_opacity_spans(input: &[OpacitySpan], events: &mut Vec<(i32, i32)>, out: &mut Vec<OpacitySpan>) {
+fn max_opacity_spans(
+    input: &[OpacitySpan],
+    events: &mut Vec<(i32, i32)>,
+    out: &mut Vec<OpacitySpan>,
+) {
     out.clear();
     if input.len() <= 1 {
         out.extend_from_slice(input);
@@ -972,7 +1035,9 @@ fn max_opacity_spans(input: &[OpacitySpan], events: &mut Vec<(i32, i32)>, out: &
     for &(x, delta) in &*events {
         if left < x && max != 0 {
             if let Some((l, r, opacity)) = out.last_mut()
-                && *r == left && *opacity == max as i32 && x.checked_sub(*l).is_some()
+                && *r == left
+                && *opacity == max as i32
+                && x.checked_sub(*l).is_some()
             {
                 *r = x;
             } else {
@@ -1010,7 +1075,10 @@ impl Strips {
                 self.finished.extend(open.next());
             }
             let rect = if open.peek().is_some_and(|&(rect, op)| {
-                rect.b == t && rect.l == l && rect.r == r && op == opacity
+                rect.b == t
+                    && rect.l == l
+                    && rect.r == r
+                    && op == opacity
                     && b.checked_sub(rect.t).is_some()
             }) {
                 let (mut rect, _) = open.next().expect("matching open span");
@@ -1032,7 +1100,11 @@ impl Strips {
     fn limit(&mut self, count: usize) {
         if self.finished.len() > count {
             self.finished.select_nth_unstable_by_key(count, |&(r, _)| {
-                (std::cmp::Reverse(i64::from(r.r - r.l) * i64::from(r.b - r.t)), r.t, r.l)
+                (
+                    std::cmp::Reverse(i64::from(r.r - r.l) * i64::from(r.b - r.t)),
+                    r.t,
+                    r.l,
+                )
             });
             self.finished.truncate(count);
         }
@@ -1042,7 +1114,11 @@ impl Strips {
         self.finished.append(&mut self.open);
         self.limit(MAX_BLUR_RECTS - output.len());
         self.finished.sort_unstable_by_key(|&(r, _)| (r.t, r.l));
-        output.extend(self.finished.into_iter().map(|(r, op)| r.shape([0; 4], 512, op)));
+        output.extend(
+            self.finished
+                .into_iter()
+                .map(|(r, op)| r.shape([0; 4], 512, op)),
+        );
     }
 }
 
@@ -1062,14 +1138,23 @@ where
     let sh = f64::from(mapping.source.height.0);
     let dw = f64::from(mapping.destination.width.0);
     let dh = f64::from(mapping.destination.height.0);
-    if !sw.is_finite() || !sh.is_finite() || sw <= 0.0 || sh <= 0.0
-        || dw <= 0.0 || dh <= 0.0 || quantize_wl_fixed(dw).is_none() || quantize_wl_fixed(dh).is_none()
+    if !sw.is_finite()
+        || !sh.is_finite()
+        || sw <= 0.0
+        || sh <= 0.0
+        || dw <= 0.0
+        || dh <= 0.0
+        || quantize_wl_fixed(dw).is_none()
+        || quantize_wl_fixed(dh).is_none()
     {
         return Vec::new();
     }
-    let mut prepared: Vec<_> = pieces.iter().filter_map(|&piece| {
-        prepare_shape(piece, clips, &resolve_space, (dw, dh), (dw / sw, dh / sh))
-    }).collect();
+    let mut prepared: Vec<_> = pieces
+        .iter()
+        .filter_map(|&piece| {
+            prepare_shape(piece, clips, &resolve_space, (dw, dh), (dw / sw, dh / sh))
+        })
+        .collect();
 
     // First mark exact-tick intersections, then propagate through strip envelopes until stable.
     let mut degraded = Vec::new();
@@ -1083,7 +1168,13 @@ where
             }
         }
     }
-    degraded.extend(prepared.iter().enumerate().filter(|(_, p)| p.corners.is_none()).map(|(i, _)| i));
+    degraded.extend(
+        prepared
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.corners.is_none())
+            .map(|(i, _)| i),
+    );
     let mut cursor = 0;
     while let Some(&index) = degraded.get(cursor) {
         let bounds = prepared[index].strip_ticks;
@@ -1099,13 +1190,20 @@ where
         }
     }
 
-    let mut exact: Vec<_> = prepared.iter().filter_map(|p| {
-        let (r, e) = p.corners?;
-        Some((p.ticks, p.ticks.shape(r, e, p.opacity)))
-    }).collect();
+    let mut exact: Vec<_> = prepared
+        .iter()
+        .filter_map(|p| {
+            let (r, e) = p.corners?;
+            Some((p.ticks, p.ticks.shape(r, e, p.opacity)))
+        })
+        .collect();
     if exact.len() > MAX_BLUR_RECTS {
         exact.sort_unstable_by_key(|(r, _)| {
-            (std::cmp::Reverse(i64::from(r.r - r.l) * i64::from(r.b - r.t)), r.t, r.l)
+            (
+                std::cmp::Reverse(i64::from(r.r - r.l) * i64::from(r.b - r.t)),
+                r.t,
+                r.l,
+            )
         });
         exact.truncate(MAX_BLUR_RECTS);
     }
@@ -1114,10 +1212,13 @@ where
         return output;
     }
 
-    let mut row_ranges: Vec<_> = degraded.iter().map(|&i| {
-        let r = prepared[i].strip_ticks;
-        (r.t / 256, r.b / 256)
-    }).collect();
+    let mut row_ranges: Vec<_> = degraded
+        .iter()
+        .map(|&i| {
+            let r = prepared[i].strip_ticks;
+            (r.t / 256, r.b / 256)
+        })
+        .collect();
     union_spans(&mut row_ranges);
     let (mut input, mut events, mut spans) = (Vec::new(), Vec::new(), Vec::new());
     let mut strips = Strips::default();
@@ -1130,14 +1231,18 @@ where
                 if y * 256 < p.strip_ticks.t || y * 256 >= p.strip_ticks.b {
                     continue;
                 }
-                let Some((l, r)) = p.target.row_interval(s) else { continue };
+                let Some((l, r)) = p.target.row_interval(s) else {
+                    continue;
+                };
                 let Some((l, r)) = p.clips.iter().try_fold(
                     (l.max(p.edges[0]), r.min(p.edges[2])),
                     |(l, r), clip| {
                         let (cl, cr) = clip.row_interval(s)?;
                         Some((l.max(cl), r.min(cr)))
                     },
-                ) else { continue };
+                ) else {
+                    continue;
+                };
                 let left = quantize_center(l, i32::MAX / 256) * 256;
                 let right = quantize_center(r, i32::MAX / 256) * 256;
                 if left < right {
@@ -1155,11 +1260,19 @@ where
 /// Converts explicit logical rectangles into a disjoint union without losing subpixel edges.
 #[must_use]
 pub fn resolve_blur_shape_rects(rects: &[Rect<CssPx, Css>]) -> Vec<BlurShape> {
-    let ticks: Vec<_> = rects.iter().filter_map(|r| {
-        let l = f64::from(r.origin.x.0);
-        let t = f64::from(r.origin.y.0);
-        TickRect::from_edges([l, t, l + f64::from(r.size.width.0), t + f64::from(r.size.height.0)])
-    }).collect();
+    let ticks: Vec<_> = rects
+        .iter()
+        .filter_map(|r| {
+            let l = f64::from(r.origin.x.0);
+            let t = f64::from(r.origin.y.0);
+            TickRect::from_edges([
+                l,
+                t,
+                l + f64::from(r.size.width.0),
+                t + f64::from(r.size.height.0),
+            ])
+        })
+        .collect();
     let mut edges: Vec<_> = ticks.iter().flat_map(|r| [r.t, r.b]).collect();
     edges.sort_unstable();
     edges.dedup();
@@ -1167,8 +1280,12 @@ pub fn resolve_blur_shape_rects(rects: &[Rect<CssPx, Css>]) -> Vec<BlurShape> {
     let mut strips = Strips::default();
     for band in edges.windows(2) {
         input.clear();
-        input.extend(ticks.iter().filter(|r| r.t <= band[0] && band[1] <= r.b)
-            .map(|r| (r.l, r.r, 256)));
+        input.extend(
+            ticks
+                .iter()
+                .filter(|r| r.t <= band[0] && band[1] <= r.b)
+                .map(|r| (r.l, r.r, 256)),
+        );
         max_opacity_spans(&input, &mut events, &mut spans);
         strips.band(band[0], band[1], &spans);
     }
@@ -1199,8 +1316,12 @@ mod tests {
 
     fn wire_bounds(s: &BlurShape) -> TickRect {
         let tick = |v: f64| (v * 256.0) as i32;
-        TickRect { l: tick(s.x), t: tick(s.y), r: tick(s.x) + tick(s.width),
-            b: tick(s.y) + tick(s.height) }
+        TickRect {
+            l: tick(s.x),
+            t: tick(s.y),
+            r: tick(s.x) + tick(s.width),
+            b: tick(s.y) + tick(s.height),
+        }
     }
 
     fn assert_wire_disjoint(shapes: &[BlurShape]) {
@@ -1213,23 +1334,46 @@ mod tests {
 
     #[test]
     fn fixed_round_trips_scanner_and_checks_signed_limits() {
-        for (value, ticks) in [(2.83, 724), (-2.83, -724),
-            (from_wl_fixed(i32::MAX), i32::MAX), (from_wl_fixed(i32::MIN), i32::MIN)] {
+        for (value, ticks) in [
+            (2.83, 724),
+            (-2.83, -724),
+            (from_wl_fixed(i32::MAX), i32::MAX),
+            (from_wl_fixed(i32::MIN), i32::MIN),
+        ] {
             assert_eq!(quantize_wl_fixed(value), Some(ticks));
             assert_eq!((from_wl_fixed(ticks) * 256.0) as i32, ticks);
         }
-        assert_eq!(quantize_wl_fixed(from_wl_fixed(i32::MAX) + 1.0 / 256.0), None);
-        assert_eq!(quantize_wl_fixed(from_wl_fixed(i32::MIN) - 1.0 / 256.0), None);
+        assert_eq!(
+            quantize_wl_fixed(from_wl_fixed(i32::MAX) + 1.0 / 256.0),
+            None
+        );
+        assert_eq!(
+            quantize_wl_fixed(from_wl_fixed(i32::MIN) - 1.0 / 256.0),
+            None
+        );
         assert!(TickRect::from_edges([from_wl_fixed(i32::MIN), 0.0, 0.0, 1.0]).is_none());
     }
 
     #[test]
     fn explicit_rects_partition_exact_negative_and_shared_edges_within_budget() {
-        let rect = |x, y, w, h| Rect::new(Point::new(CssPx(x), CssPx(y)), Size::new(CssPx(w), CssPx(h)));
-        let out = resolve_blur_shape_rects(&[rect(-3.328125, -0.25, 5.0, 2.0), rect(-1.0, 0.0, 5.0, 1.0)]);
+        let rect = |x, y, w, h| {
+            Rect::new(
+                Point::new(CssPx(x), CssPx(y)),
+                Size::new(CssPx(w), CssPx(h)),
+            )
+        };
+        let out = resolve_blur_shape_rects(&[
+            rect(-3.328125, -0.25, 5.0, 2.0),
+            rect(-1.0, 0.0, 5.0, 1.0),
+        ]);
         assert_wire_disjoint(&out);
-        assert_eq!(out.iter().map(|s| s.width * s.height).sum::<f64>(), 12.328125);
-        let many: Vec<_> = (0..300).map(|i| rect(i as f32 * 2.0, -2.0, 1.0, 1.0)).collect();
+        assert_eq!(
+            out.iter().map(|s| s.width * s.height).sum::<f64>(),
+            12.328125
+        );
+        let many: Vec<_> = (0..300)
+            .map(|i| rect(i as f32 * 2.0, -2.0, 1.0, 1.0))
+            .collect();
         let out = resolve_blur_shape_rects(&many);
         assert_eq!(out.len(), MAX_BLUR_RECTS);
         assert_wire_disjoint(&out);
@@ -1238,35 +1382,73 @@ mod tests {
     #[test]
     fn exact_squircle_clipping_and_clip_corner_intersection() {
         let square = LogicalRoundedRect {
-            left: -10.0, top: 0.0, right: 70.0, bottom: 40.0,
-            tl: (10.0, 10.0), tr: (10.0, 10.0), br: (10.0, 10.0), bl: (10.0, 10.0),
-            exponent: 2.83, is_square: false,
+            left: -10.0,
+            top: 0.0,
+            right: 70.0,
+            bottom: 40.0,
+            tl: (10.0, 10.0),
+            tr: (10.0, 10.0),
+            br: (10.0, 10.0),
+            bl: (10.0, 10.0),
+            exponent: 2.83,
+            is_square: false,
         };
-        assert_eq!(exact_corners(square, &[], [0.0, 0.0, 70.0, 40.0]), Some(([0, 2560, 2560, 0], 724)));
+        assert_eq!(
+            exact_corners(square, &[], [0.0, 0.0, 70.0, 40.0]),
+            Some(([0, 2560, 2560, 0], 724))
+        );
         assert_eq!(exact_corners(square, &[], [-1.0, 0.0, 70.0, 40.0]), None);
         assert_eq!(exact_corners(square, &[], [0.0, 0.0, 65.0, 40.0]), None);
-        assert_eq!(exact_corners(square, &[square], [0.0, 0.0, 60.0, 30.0]), Some(([0; 4], 512)));
-        assert_eq!(exact_corners(square, &[square], [0.0, 0.0, 61.0, 30.0]), None);
-        let elliptical = LogicalRoundedRect { tl: (30.0, 10.0), ..square };
-        assert_eq!(exact_corners(elliptical, &[], [-10.0, 0.0, 70.0, 40.0]), None);
+        assert_eq!(
+            exact_corners(square, &[square], [0.0, 0.0, 60.0, 30.0]),
+            Some(([0; 4], 512))
+        );
+        assert_eq!(
+            exact_corners(square, &[square], [0.0, 0.0, 61.0, 30.0]),
+            None
+        );
+        let elliptical = LogicalRoundedRect {
+            tl: (30.0, 10.0),
+            ..square
+        };
+        assert_eq!(
+            exact_corners(elliptical, &[], [-10.0, 0.0, 70.0, 40.0]),
+            None
+        );
     }
 
     #[test]
     fn weighted_strip_union_uses_max_opacity_and_propagates_to_subpixel_neighbors() {
         let clips = ClipTable::rooted();
         let make = |x, w, opacity| BlurShapePiece {
-            piece: BlurPiece { border_box: drect(x, 1.0, w, 12.0),
+            piece: BlurPiece {
+                border_box: drect(x, 1.0, w, 12.0),
                 radii: Corners::uniform(Vec2::splat(DevicePx(0.0))),
-                shape: CornerShape::ROUND, transform: None, clip: ClipId::ROOT },
+                shape: CornerShape::ROUND,
+                transform: None,
+                clip: ClipId::ROOT,
+            },
             opacity,
         };
-        let result = resolve_blur_shapes(&[
-            make(-2.0, 6.0, 0.25), make(2.0, 5.6, 0.75),
-            make(7.7, 3.0, 0.5), make(2.0, 7.0, 0.001),
-        ], &clips, |_| None, map_1x(40.0, 40.0));
+        let result = resolve_blur_shapes(
+            &[
+                make(-2.0, 6.0, 0.25),
+                make(2.0, 5.6, 0.75),
+                make(7.7, 3.0, 0.5),
+                make(2.0, 7.0, 0.001),
+            ],
+            &clips,
+            |_| None,
+            map_1x(40.0, 40.0),
+        );
         assert_wire_disjoint(&result);
-        assert_eq!(result.iter().map(|s| (s.x, s.width, s.opacity)).collect::<Vec<_>>(),
-            [(0.0, 2.0, 0.25), (2.0, 6.0, 0.75), (8.0, 3.0, 0.5)]);
+        assert_eq!(
+            result
+                .iter()
+                .map(|s| (s.x, s.width, s.opacity))
+                .collect::<Vec<_>>(),
+            [(0.0, 2.0, 0.25), (2.0, 6.0, 0.75), (8.0, 3.0, 0.5)]
+        );
     }
 
     /// Completely independent brute-force pixel-center point-membership oracle matching `sdf.wgsl`
@@ -1433,12 +1615,24 @@ mod tests {
             transform: None,
             clip: ClipId::ROOT,
         };
-        let r_a = assert_matches_oracle(&[a], &clips, |_| Some(Matrix4::IDENTITY), map_1x(40.0, 20.0), "tie_a");
+        let r_a = assert_matches_oracle(
+            &[a],
+            &clips,
+            |_| Some(Matrix4::IDENTITY),
+            map_1x(40.0, 20.0),
+            "tie_a",
+        );
         assert_eq!(r_a.len(), 1);
         assert_eq!(r_a[0].origin, Point::new(CssPx(10.0), CssPx(5.0)));
         assert_eq!(r_a[0].size, Size::new(CssPx(10.0), CssPx(8.0)));
 
-        let r_ab = assert_matches_oracle(&[a, b], &clips, |_| Some(Matrix4::IDENTITY), map_1x(40.0, 20.0), "tie_ab");
+        let r_ab = assert_matches_oracle(
+            &[a, b],
+            &clips,
+            |_| Some(Matrix4::IDENTITY),
+            map_1x(40.0, 20.0),
+            "tie_ab",
+        );
         assert_eq!(r_ab.len(), 1, "adjacent .5-tied boxes merge cleanly");
         assert_eq!(r_ab[0].origin, Point::new(CssPx(10.0), CssPx(5.0)));
         assert_eq!(r_ab[0].size, Size::new(CssPx(20.0), CssPx(8.0)));
@@ -1513,13 +1707,29 @@ mod tests {
             transform: None,
             clip: ClipId::ROOT,
         };
-        assert!(resolve_blur_rects(&[valid_piece], &clips, |_| Some(Matrix4::IDENTITY), map_1x(60.0, 60.0)).is_empty());
+        assert!(
+            resolve_blur_rects(
+                &[valid_piece],
+                &clips,
+                |_| Some(Matrix4::IDENTITY),
+                map_1x(60.0, 60.0)
+            )
+            .is_empty()
+        );
 
         let inf_piece = BlurPiece {
             shape: CornerShape(f32::INFINITY),
             ..valid_piece
         };
-        assert!(resolve_blur_rects(&[inf_piece], &clips, |_| Some(Matrix4::IDENTITY), map_1x(60.0, 60.0)).is_empty());
+        assert!(
+            resolve_blur_rects(
+                &[inf_piece],
+                &clips,
+                |_| Some(Matrix4::IDENTITY),
+                map_1x(60.0, 60.0)
+            )
+            .is_empty()
+        );
 
         let bad_clip = clips.push(
             ClipId::ROOT,
@@ -1535,7 +1745,15 @@ mod tests {
             clip: bad_clip,
             ..valid_piece
         };
-        assert!(resolve_blur_rects(&[clipped_piece], &clips, |_| Some(Matrix4::IDENTITY), map_1x(60.0, 60.0)).is_empty());
+        assert!(
+            resolve_blur_rects(
+                &[clipped_piece],
+                &clips,
+                |_| Some(Matrix4::IDENTITY),
+                map_1x(60.0, 60.0)
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -1689,7 +1907,8 @@ mod tests {
                 ..base
             };
             assert!(
-                resolve_blur_rects(&[p], &clips, |id| tree.resolve(id), map_1x(100.0, 100.0)).is_empty(),
+                resolve_blur_rects(&[p], &clips, |id| tree.resolve(id), map_1x(100.0, 100.0))
+                    .is_empty(),
                 "transform {space:?} must be omitted"
             );
         }
@@ -1713,7 +1932,15 @@ mod tests {
             clip: mask_clip,
             ..base
         };
-        assert!(resolve_blur_rects(&[masked], &clips, |id| tree.resolve(id), map_1x(100.0, 100.0)).is_empty());
+        assert!(
+            resolve_blur_rects(
+                &[masked],
+                &clips,
+                |id| tree.resolve(id),
+                map_1x(100.0, 100.0)
+            )
+            .is_empty()
+        );
 
         // Fragment kind whitelist
         assert!(is_blur_eligible_kind(FragmentKind::Box));
@@ -1779,7 +2006,10 @@ mod tests {
         // Gap rows 300..310 must remain completely empty (zero bridged holes).
         for y in 300..310 {
             for x in 0..320 {
-                assert!(!rects_cover_pixel(&rects, x, y), "gap row {y} bridged at x={x}");
+                assert!(
+                    !rects_cover_pixel(&rects, x, y),
+                    "gap row {y} bridged at x={x}"
+                );
             }
         }
     }
@@ -1809,7 +2039,14 @@ mod tests {
             for x in 0..64 {
                 if rects_cover_pixel(&first, x, y) {
                     assert!(
-                        oracle_contains_pixel(&pieces, &clips, &|_| Some(Matrix4::IDENTITY), mapping, x, y),
+                        oracle_contains_pixel(
+                            &pieces,
+                            &clips,
+                            &|_| Some(Matrix4::IDENTITY),
+                            mapping,
+                            x,
+                            y
+                        ),
                         "fallback pixel ({x}, {y}) escaped step-1 interior"
                     );
                 }

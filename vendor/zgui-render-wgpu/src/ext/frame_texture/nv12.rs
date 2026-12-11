@@ -82,7 +82,7 @@ impl Nv12Target {
 
 fn convert(gpu: &Gpu, texture: &wgpu::Texture, target: &wgpu::TextureView, bt709: bool) {
     let device = gpu.device();
-    let Nv12Pipelines(pipelines) = gpu.nv12_pipelines.get_or_init(|| {
+    let Nv12Pipelines(pipelines) = gpu.ext.nv12_pipelines.get_or_init(|| {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("zgui.nv12"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),

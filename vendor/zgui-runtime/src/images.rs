@@ -1414,26 +1414,24 @@ impl ImageLoader {
         }
 
         let mut encoded_sources = Vec::new();
-        if let Some(assets) = &policy.assets {
-            for (name, bytes) in assets.iter() {
+        policy
+            .resolver_ref()
+            .visit_retained_sources(&mut |kind, key, bytes| {
+                let kind = match kind {
+                    crate::image_policy::RetainedSourceKind::PackageAsset => {
+                        EncodedSourceKind::PackageAsset
+                    }
+                    crate::image_policy::RetainedSourceKind::FixtureFile => {
+                        EncodedSourceKind::FixtureFile
+                    }
+                };
                 encoded_sources.push(EncodedSourceSnapshot {
-                    kind: EncodedSourceKind::PackageAsset,
+                    kind,
                     identity: BufferIdentity::of_slice(bytes),
                     bytes: bytes.len() as u64,
-                    referenced_by_surface: live_paths.contains(name.as_str()),
+                    referenced_by_surface: live_paths.contains(key),
                 });
-            }
-        }
-        if let crate::image_policy::files::FileAccess::Fixture(files) = &policy.files {
-            for (uri, bytes) in files.iter() {
-                encoded_sources.push(EncodedSourceSnapshot {
-                    kind: EncodedSourceKind::FixtureFile,
-                    identity: BufferIdentity::of_slice(bytes),
-                    bytes: bytes.len() as u64,
-                    referenced_by_surface: live_paths.contains(uri.as_str()),
-                });
-            }
-        }
+            });
         if let Some(blobs) = &policy.blobs {
             blobs.for_each_memory_entry(|id, entry| {
                 let (kind, bytes): (EncodedSourceKind, &[u8]) = match entry {

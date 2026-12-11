@@ -85,6 +85,8 @@ zgui-testkit-scene = { path = "../zgui-testkit-scene" }
 zgui-atlas = { path = "../zgui-atlas" }
 zgui-dom = { path = "../zgui-dom" }
 zgui-layout = { path = "../zgui-layout" }
+zgui-paint = { path = "." }
+zgui-platform = { path = "../zgui-platform" }
 zgui-style = { path = "../zgui-style" }
 zgui-vocab = { path = "../zgui-vocab" }
 zgui-scene = { path = "../zgui-scene" }
