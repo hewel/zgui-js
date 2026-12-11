@@ -79,7 +79,7 @@ export function InputGroupAddon(props: InputGroupAddonProps = {}): NativeNode {
   );
 }
 
-export const InputGroupText = part("box", partSheet, "zui-input-group__text");
+export const InputGroupText = /*#__PURE__*/ part("box", partSheet, "zui-input-group__text");
 
 export function InputGroupButton(props: InputGroupButtonProps = {}): NativeNode {
   useStylesheet(partSheet);

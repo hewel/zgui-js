@@ -19,7 +19,7 @@ export interface Stylesheet {
   readonly css: string;
 }
 
-const installedSheets = new WeakMap<object, Set<string>>();
+const installedSheets = /*#__PURE__*/ new WeakMap<object, Set<string>>();
 
 export function classes(...values: readonly (string | null | undefined | false)[]): string {
   return values.filter(Boolean).join(" ");
@@ -130,11 +130,12 @@ export function part(
   tag: NativeTag,
   sheet: Stylesheet,
   className: string,
-  defaults: NativeElementProps = {},
+  defaults?: NativeElementProps,
 ) {
-  const hasDefaults = Object.keys(defaults).length > 0;
+  let hasDefaults: boolean | undefined;
   return (props: NativeElementProps = {}): NativeNode => {
     useStylesheet(sheet);
+    hasDefaults ??= defaults !== undefined && Object.keys(defaults).length > 0;
     if (!hasDefaults && !($PROXY in props) && !("__zguiClass" in props)) {
       const node = createElement(tag);
       setProp(node, "__zguiClass", className);
@@ -143,7 +144,9 @@ export function part(
     }
     return element(
       tag,
-      mergeProps(props, withDefaults(defaults, props), { __zguiClass: className }),
+      mergeProps(props, defaults !== undefined ? withDefaults(defaults, props) : {}, {
+        __zguiClass: className,
+      }),
     );
   };
 }

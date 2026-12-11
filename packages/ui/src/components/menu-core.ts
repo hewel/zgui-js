@@ -108,12 +108,19 @@ interface MenuVariantConfig {
   readonly shortcut: (props: MenuShortcutProps) => NativeNode;
 }
 
-const ContextMenuContext = createContext<ContextMenuRecord | null>(null);
+const ContextMenuContext = /*#__PURE__*/ createContext<ContextMenuRecord | null>(null);
 
-export const MenuShortcutPart = part("text", menuSheet, "zui-menu__shortcut", { ariaHidden: true });
-export const MenubarShortcutPart = part("text", menubarSheet, "zui-menubar__shortcut", {
+export const MenuShortcutPart = /*#__PURE__*/ part("text", menuSheet, "zui-menu__shortcut", {
   ariaHidden: true,
 });
+export const MenubarShortcutPart = /*#__PURE__*/ part(
+  "text",
+  menubarSheet,
+  "zui-menubar__shortcut",
+  {
+    ariaHidden: true,
+  },
+);
 
 export const MENU_VARIANT: MenuVariantConfig = {
   sheet: menuSheet,

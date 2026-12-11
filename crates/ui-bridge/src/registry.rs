@@ -610,6 +610,7 @@ impl NodeRegistry {
             Some(node) => node,
             None => {
                 let node = self.dom.create_element(ElementName::new("box"));
+                self.dom.set_style_text(node, Some("display: none"));
                 self.portal_parking = Some(node);
                 node
             }
@@ -1005,7 +1006,8 @@ impl NodeRegistry {
         let mount = self.records[&self.root.token].native;
         if self.dom.is_live(native) && self.dom.is_live(mount) {
             // Detaching a never-linked node alone won't schedule native frame collection.
-            self.dom.insert(mount, native, None);
+            let anchor = self.retirement_anchor(mount);
+            self.dom.insert(anchor, native, None);
             self.dom.detach(native);
         }
         let mut invalidated = Vec::new();
@@ -1256,6 +1258,17 @@ impl NodeRegistry {
         }
     }
 
+    fn retirement_anchor(&self, root: NodeId) -> NodeId {
+        // Transiently linking unmounted nodes under an out-of-flow overlay layer avoids
+        // marking the application mount root's child list dirty across large content trees.
+        let overlay = self.dom.overlay_root(root, OverlayLayer::Toast);
+        if self.dom.is_live(overlay) {
+            overlay
+        } else {
+            root
+        }
+    }
+
     fn retire_portal_parking(&mut self) {
         if !self.portals.is_empty() {
             return;
@@ -1263,7 +1276,8 @@ impl NodeRegistry {
         if let Some(parking) = self.portal_parking.take() {
             let root = self.records[&0].native;
             if self.dom.is_live(parking) && self.dom.is_live(root) {
-                self.dom.insert(root, parking, None);
+                let anchor = self.retirement_anchor(root);
+                self.dom.insert(anchor, parking, None);
                 self.dom.detach(parking);
             }
         }

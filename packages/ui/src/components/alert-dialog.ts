@@ -53,8 +53,8 @@ export function AlertDialogContent(props: AlertDialogContentProps = {}): NativeC
   );
 }
 
-export const AlertDialogMedia = part("box", alertSheet, "zui-alert-dialog__media");
-export const AlertDialogFooter = part("row", dialogSheet, "zui-dialog__footer");
+export const AlertDialogMedia = /*#__PURE__*/ part("box", alertSheet, "zui-alert-dialog__media");
+export const AlertDialogFooter = /*#__PURE__*/ part("row", dialogSheet, "zui-dialog__footer");
 
 export function AlertDialogAction(props: ButtonProps = {}): NativeNode {
   return overlayClose(mergeProps(props, withDefaults({ variant: "default" as const }, props)));

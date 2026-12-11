@@ -46,6 +46,7 @@ interface PackageJsonShape {
   description?: string;
   license?: string;
   private?: boolean;
+  sideEffects?: boolean | string[];
   publishConfig?: { access?: string };
   repository?: { type?: string; url?: string; directory?: string };
   homepage?: string;
@@ -312,6 +313,9 @@ function cmdCheck({ tag }: { tag?: string } = {}): { version: string } {
     }
     if (manifest.scripts?.postpack?.includes("dist")) {
       errors.push(`${sdkDir}/package.json postpack must never delete dist/`);
+    }
+    if (manifest.sideEffects !== false) {
+      errors.push(`${sdkDir}/package.json must declare sideEffects: false for bundle tree-shaking`);
     }
   }
 

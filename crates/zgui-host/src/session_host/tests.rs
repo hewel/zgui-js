@@ -719,6 +719,58 @@ fn live_portal_reduced_motion_and_font_validation_behave_as_specified() {
     deferred.session.validate_font_families(&deferred.runtime.windows()[0]).unwrap();
     assert_eq!(deferred.session.reported_unregistered_fonts(), vec!["LateMissingFont".to_owned()]);
     assert!(deferred.session.retire().failure.is_none());
+
+    // Runtime ThemeProvider-style `:root` token sheets paired with `font-family: var(--...)`
+    // component sheets whose definitions resolve to generic fallbacks must NOT gate
+    // `validate_font_families` on `dom.revision()`, while redefining the variable to an
+    // unresolved missing font immediately re-enables DOM-revision validation.
+    let theme_font_pkg = Fixture::new(
+        r#"export const hostApiVersion = 1; let boxNode;
+        export function mount(root) {
+            __zgui.installStylesheet(
+                'zgui-ui-theme-0',
+                '@layer zgui.tokens { :root { --zui-type-family-sans: Geist, ui-sans-serif, system-ui, sans-serif; --zui-color-tooltip: var(--zui-color-fg); } }'
+            );
+            boxNode = __zgui.createElement('box');
+            __zgui.setProperty(boxNode, 'class', 'themed');
+            __zgui.insertNode(boxNode, __zgui.createTextNode('init'), null);
+            __zgui.insertNode(root, boxNode, null);
+            return () => __zgui.clearRoot(root);
+        }
+        export function mutateText() {
+            __zgui.replaceText(__zgui.getFirstChild(boxNode), 'updated');
+        }
+        export function installBadThemeFont() {
+            __zgui.installStylesheet(
+                'zgui-ui-theme-0',
+                '@layer zgui.tokens { :root { --zui-type-family-sans: UnregisteredThemeFont; } }'
+            );
+        }
+    "#,
+        "@layer zgui.components { .themed { font-family: var(--zui-type-family-sans); } }",
+    );
+    let mut themed = PrimaryApp::new(
+        &theme_font_pkg,
+        SessionPolicy::live(host_services::Executor::new(2, 64).unwrap()),
+    );
+    let tsid = themed.runtime.windows()[0].surface().id();
+    themed.runtime.surface_event(&themed.cx, tsid, SurfaceEvent::RedrawRequested);
+    themed.session.validate_font_families(&themed.runtime.windows()[0]).unwrap();
+    assert!(themed.session.reported_unregistered_fonts().is_empty());
+    assert_eq!(themed.session.primary_font_validation_tracks_dom(), Some(false));
+    themed.session.invoke("mutateText").unwrap();
+    themed.runtime.surface_event(&themed.cx, tsid, SurfaceEvent::RedrawRequested);
+    themed.session.validate_font_families(&themed.runtime.windows()[0]).unwrap();
+    assert_eq!(themed.session.primary_font_validation_tracks_dom(), Some(false));
+    themed.session.invoke("installBadThemeFont").unwrap();
+    themed.runtime.surface_event(&themed.cx, tsid, SurfaceEvent::RedrawRequested);
+    themed.session.validate_font_families(&themed.runtime.windows()[0]).unwrap();
+    assert_eq!(themed.session.primary_font_validation_tracks_dom(), Some(true));
+    assert_eq!(
+        themed.session.reported_unregistered_fonts(),
+        vec!["UnregisteredThemeFont".to_owned()]
+    );
+    assert!(themed.session.retire().failure.is_none());
 }
 
 #[test]

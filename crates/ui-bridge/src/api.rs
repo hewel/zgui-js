@@ -400,9 +400,13 @@ api_methods! {
         {
             let mut stylesheets = b.stylesheets.borrow_mut();
             if let Some((_, installed)) = stylesheets.iter_mut().find(|(candidate, _)| candidate == &name) {
-                installed.clone_from(&css);
+                if installed != &css {
+                    installed.clone_from(&css);
+                    b.stylesheets_revision.set(b.stylesheets_revision.get().wrapping_add(1));
+                }
             } else {
                 stylesheets.push((name.clone(), css.clone()));
+                b.stylesheets_revision.set(b.stylesheets_revision.get().wrapping_add(1));
             }
         }
         if !b.stylesheet_install_deferred.get() { b.host.install_stylesheet(&name, &css); }
@@ -416,6 +420,7 @@ api_methods! {
         let index = b.stylesheets.borrow().iter().position(|(candidate, _)| candidate == &name);
         if let Some(index) = index {
             b.stylesheets.borrow_mut().remove(index);
+            b.stylesheets_revision.set(b.stylesheets_revision.get().wrapping_add(1));
             b.host.remove_stylesheet(&name);
         }
         Ok(())

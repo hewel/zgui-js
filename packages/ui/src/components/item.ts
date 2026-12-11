@@ -36,13 +36,13 @@ export type ItemActionsProps = NativeElementProps;
 export type ItemHeaderProps = NativeElementProps;
 export type ItemFooterProps = NativeElementProps;
 
-const ItemContext = createContext<(() => void) | null>(null);
+const ItemContext = /*#__PURE__*/ createContext<(() => void) | null>(null);
 
-export const ItemContent = part("box", partSheet, "zui-item__content");
-export const ItemTitle = part("label", partSheet, "zui-item__title");
-export const ItemActions = part("box", partSheet, "zui-item__actions");
-export const ItemHeader = part("box", partSheet, "zui-item__header");
-export const ItemFooter = part("box", partSheet, "zui-item__footer");
+export const ItemContent = /*#__PURE__*/ part("box", partSheet, "zui-item__content");
+export const ItemTitle = /*#__PURE__*/ part("label", partSheet, "zui-item__title");
+export const ItemActions = /*#__PURE__*/ part("box", partSheet, "zui-item__actions");
+export const ItemHeader = /*#__PURE__*/ part("box", partSheet, "zui-item__header");
+export const ItemFooter = /*#__PURE__*/ part("box", partSheet, "zui-item__footer");
 
 export function Item(props: ItemProps = {}): NativeNode {
   useStylesheet(sheet);
@@ -122,13 +122,15 @@ export function ItemMedia(props: ItemMediaProps = {}): NativeNode {
   );
 }
 
-const descriptionPart = part("box", partSheet, "zui-item__description");
+const descriptionPart = /*#__PURE__*/ part("box", partSheet, "zui-item__description");
 export function ItemDescription(props: ItemDescriptionProps = {}): NativeNode {
   useContext(ItemContext)?.();
   return descriptionPart(props);
 }
 
-export const ItemGroup = part("box", groupSheet, groupSheet.className, { role: "list" });
+export const ItemGroup = /*#__PURE__*/ part("box", groupSheet, groupSheet.className, {
+  role: "list",
+});
 
 export function ItemSeparator(props: ItemSeparatorProps = {}): NativeNode {
   useStylesheet(groupSheet);

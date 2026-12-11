@@ -343,7 +343,7 @@ export function MenubarRadioItem(props: MenubarRadioItemProps): NativeNode {
   return buildMenuRadioItem(MENUBAR_VARIANT, props);
 }
 
-export const MenubarLabel = part("label", sheet, "zui-menubar__label");
+export const MenubarLabel = /*#__PURE__*/ part("label", sheet, "zui-menubar__label");
 
 export function MenubarSeparator(props: MenubarSeparatorProps = {}): NativeNode {
   return buildMenuSeparator("MenubarSeparator", sheet, "zui-menubar__separator", props);

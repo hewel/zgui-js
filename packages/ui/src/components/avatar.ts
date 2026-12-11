@@ -32,8 +32,8 @@ export function AvatarImage(props: AvatarImageProps = {}): NativeNode {
   );
 }
 
-export const AvatarFallback = part("box", sheet, "zui-avatar__fallback");
-export const AvatarGroupCount = part("box", sheet, "zui-avatar-group__count");
+export const AvatarFallback = /*#__PURE__*/ part("box", sheet, "zui-avatar__fallback");
+export const AvatarGroupCount = /*#__PURE__*/ part("box", sheet, "zui-avatar-group__count");
 
 export function AvatarBadge(props: AvatarBadgeProps = {}): NativeNode {
   useStylesheet(sheet);

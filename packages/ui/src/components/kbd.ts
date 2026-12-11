@@ -5,5 +5,5 @@ import { sheet } from "./generated/KbdStyle.js";
 export type KbdProps = NativeElementProps;
 export type KbdGroupProps = NativeElementProps;
 
-export const Kbd = part("box", sheet, sheet.className);
-export const KbdGroup = part("box", sheet, "zui-kbd-group");
+export const Kbd = /*#__PURE__*/ part("box", sheet, sheet.className);
+export const KbdGroup = /*#__PURE__*/ part("box", sheet, "zui-kbd-group");

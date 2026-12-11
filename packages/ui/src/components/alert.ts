@@ -17,8 +17,8 @@ export interface AlertProps extends NativeElementProps {
 export type AlertTitleProps = NativeElementProps;
 export type AlertDescriptionProps = NativeElementProps;
 
-export const AlertTitle = part("label", sheet, "zui-alert__title");
-export const AlertDescription = part("box", sheet, "zui-alert__description");
+export const AlertTitle = /*#__PURE__*/ part("label", sheet, "zui-alert__title");
+export const AlertDescription = /*#__PURE__*/ part("box", sheet, "zui-alert__description");
 
 export function Alert(props: AlertProps = {}): NativeNode {
   useStylesheet(sheet);

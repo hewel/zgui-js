@@ -27,8 +27,8 @@ export interface ThemeContext {
 }
 
 const ThemeSheet = "zgui-ui-theme";
-const tokenSet = new Set<string>(themeTokens);
-const Internal = createContext<ThemeContext | null>(null);
+let tokenSet: Set<string> | undefined;
+const Internal = /*#__PURE__*/ createContext<ThemeContext | null>(null);
 
 export function useTheme(): ThemeContext | undefined {
   return useContext(Internal) ?? undefined;
@@ -47,8 +47,9 @@ function presetDeclarations(theme: Theme, scheme: "light" | "dark"): string {
 function overrideDeclarations(theme: Theme): string {
   if (theme.tokens === undefined) return "";
   let out = "";
+  const allowedTokens = (tokenSet ??= new Set<string>(themeTokens));
   for (const [name, value] of Object.entries(theme.tokens)) {
-    if (!tokenSet.has(name)) throw new TypeError(`Unknown theme token: ${name}`);
+    if (!allowedTokens.has(name)) throw new TypeError(`Unknown theme token: ${name}`);
     if (typeof value !== "string" || value === "") {
       throw new TypeError(`Theme token ${name} must be a nonempty string`);
     }

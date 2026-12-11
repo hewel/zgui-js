@@ -14,11 +14,11 @@ export interface EmptyMediaProps extends NativeElementProps {
   variant?: EmptyMediaVariant;
 }
 
-export const Empty = part("box", sheet, sheet.className);
-export const EmptyHeader = part("box", sheet, "zui-empty__header");
-export const EmptyTitle = part("label", sheet, "zui-empty__title");
-export const EmptyDescription = part("box", sheet, "zui-empty__description");
-export const EmptyContent = part("box", sheet, "zui-empty__content");
+export const Empty = /*#__PURE__*/ part("box", sheet, sheet.className);
+export const EmptyHeader = /*#__PURE__*/ part("box", sheet, "zui-empty__header");
+export const EmptyTitle = /*#__PURE__*/ part("label", sheet, "zui-empty__title");
+export const EmptyDescription = /*#__PURE__*/ part("box", sheet, "zui-empty__description");
+export const EmptyContent = /*#__PURE__*/ part("box", sheet, "zui-empty__content");
 
 export function EmptyMedia(props: EmptyMediaProps = {}): NativeNode {
   useStylesheet(sheet);

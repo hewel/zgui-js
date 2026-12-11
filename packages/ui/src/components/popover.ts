@@ -41,7 +41,7 @@ export function PopoverClose(props: PopoverCloseProps = {}): NativeNode {
   return overlayClose(props);
 }
 
-export const PopoverHeader = part("column", sheet, "zui-popover__header");
+export const PopoverHeader = /*#__PURE__*/ part("column", sheet, "zui-popover__header");
 
 export function PopoverTitle(props: PopoverTitleProps = {}): NativeNode {
   return overlayTitle("box", sheet, "zui-popover__title", props);

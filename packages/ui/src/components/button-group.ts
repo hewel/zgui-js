@@ -42,7 +42,7 @@ export function ButtonGroup(props: ButtonGroupProps = {}): NativeNode {
   );
 }
 
-export const ButtonGroupText = part("box", sheet, "zui-button-group__text");
+export const ButtonGroupText = /*#__PURE__*/ part("box", sheet, "zui-button-group__text");
 
 export function ButtonGroupSeparator(props: ButtonGroupSeparatorProps = {}): NativeNode {
   useStylesheet(sheet);

@@ -16,8 +16,7 @@ mod scroll;
 
 use js::{Array, Function, Global, L, Object, S, ToValue, Value, put};
 use js_runtime::v8_helpers::{
-    alloc_bytes, alloc_string, get_prop, throw_range_error, throw_reference_error,
-    throw_type_error,
+    alloc_bytes, alloc_string, get_prop, throw_range_error, throw_reference_error, throw_type_error,
 };
 use js_runtime::{
     Brand, JsResult, PendingException, new_branded, read_brand, read_brand_with, try_read_brand,
@@ -879,6 +878,7 @@ pub struct UiBridge {
     next_caps_lock_id: Cell<u64>,
     style_diagnostics: RefCell<Vec<StyleDiagnostic>>,
     stylesheets: RefCell<Vec<(String, String)>>,
+    stylesheets_revision: Cell<u64>,
     stylesheet_install_deferred: Cell<bool>,
     events: RefCell<events::Events>,
     dnd: RefCell<dnd::DndListeners>,
@@ -978,6 +978,7 @@ impl UiBridge {
                 next_caps_lock_id: Cell::new(1),
                 style_diagnostics: RefCell::new(Vec::new()),
                 stylesheets: RefCell::new(Vec::new()),
+                stylesheets_revision: Cell::new(0),
                 stylesheet_install_deferred: Cell::new(options.defer_stylesheet_install),
                 events,
                 dnd: RefCell::new(dnd::DndListeners::default()),
@@ -1253,8 +1254,8 @@ impl UiBridge {
         let bytes = alloc_bytes(s, &[0u8; RETIREMENT_SLOT_COUNT * 4])?;
         let buffer = bytes.buffer(s).ok_or(PendingException)?;
         let store = buffer.get_backing_store();
-        let view = v8::Uint32Array::new(s, buffer, 0, RETIREMENT_SLOT_COUNT)
-            .ok_or(PendingException)?;
+        let view =
+            v8::Uint32Array::new(s, buffer, 0, RETIREMENT_SLOT_COUNT).ok_or(PendingException)?;
         let tracker = RetirementTracker {
             store,
             view: Global::new(s, view),
@@ -1460,6 +1461,18 @@ impl UiBridge {
     #[must_use]
     pub fn has_runtime_stylesheets(&self) -> bool {
         !self.stylesheets.borrow().is_empty()
+    }
+
+    /// Monotonic counter bumped whenever runtime bridge stylesheets are installed or removed.
+    #[must_use]
+    pub fn runtime_stylesheets_revision(&self) -> u64 {
+        self.stylesheets_revision.get()
+    }
+
+    /// Borrows the currently installed runtime bridge `(name, css)` stylesheets without cloning.
+    pub fn with_runtime_stylesheets<R>(&self, f: impl FnOnce(&[(String, String)]) -> R) -> R {
+        let sheets = self.stylesheets.borrow();
+        f(&sheets)
     }
 
     fn wake(&self) {
@@ -1749,6 +1762,10 @@ impl UiBridge {
             .drain(..)
             .map(|(name, _)| name)
             .collect();
+        if !stylesheets.is_empty() {
+            self.stylesheets_revision
+                .set(self.stylesheets_revision.get().wrapping_add(1));
+        }
         for name in stylesheets {
             js::catch_cleanup(|| self.host.remove_stylesheet(&name));
         }

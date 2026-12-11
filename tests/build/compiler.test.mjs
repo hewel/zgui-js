@@ -1567,3 +1567,81 @@ test("publishGeneration prunes stale UUID generations while preserving active, p
   }
   assert.equal(path.basename(await realpath(path.join(dir, "dist"))), activeOther);
 });
+
+test("SDK sideEffects:false and PURE part() tree-shake unused UI component stylesheets and services", async t => {
+  const dir = await mkdtemp(path.join(workspaceRoot, "tests/build/.fixture-treeshake-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await mkdir(path.join(dir, "src"), { recursive: true });
+  await symlink(path.join(workspaceRoot, "node_modules"), path.join(dir, "node_modules"), "dir");
+  await writeFile(
+    path.join(dir, "package.json"),
+    JSON.stringify({
+      name: "treeshake-app",
+      type: "module",
+      zgui: { id: "test.treeshake" },
+    }),
+  );
+  await writeFile(
+    path.join(dir, "tsconfig.json"),
+    JSON.stringify({
+      extends: "@hewel/zgui/tsconfig.native.json",
+      include: ["src/**/*.ts", "src/**/*.tsx"],
+    }),
+  );
+  await writeFile(
+    path.join(dir, "src/main.tsx"),
+    `import { renderApp, type NativeNode } from "@hewel/zgui";
+import { Button, DropdownMenu, DropdownMenuContent, DropdownMenuTrigger, MenuItem, ThemeProvider } from "@hewel/zgui/components";
+import { getInitialActivation } from "@hewel/zgui-services";
+export const hostApiVersion = 1;
+export function mount(root: NativeNode) {
+  const act = getInitialActivation();
+  return renderApp(() => (
+    <ThemeProvider scheme="light">
+      <DropdownMenu>
+        <DropdownMenuTrigger><Button>{act.args.join(",") || "Open"}</Button></DropdownMenuTrigger>
+        <DropdownMenuContent><MenuItem>One</MenuItem></DropdownMenuContent>
+      </DropdownMenu>
+    </ThemeProvider>
+  ), root);
+}
+`,
+  );
+
+  const { dist } = await buildApplication("treeshake-app", {
+    appDirectory: dir,
+  });
+  const componentsCss = await readFile(path.join(dist, "components.css"), "utf8");
+  const appMjs = await readFile(path.join(dist, "app.mjs"), "utf8");
+  const appMap = await readJson(path.join(dist, "app.mjs.map"));
+
+  assert.match(componentsCss, /--zui-button-ring/);
+  assert.match(componentsCss, /\.zui-menu__item/);
+  for (const unused of [
+    ".zui-calendar",
+    ".zui-command",
+    ".zui-data-table",
+    ".zui-tree",
+    ".zui-menubar__item",
+    ".zui-toast",
+  ]) {
+    assert.ok(!componentsCss.includes(unused), `unused ${unused} must be tree-shaken`);
+  }
+  assert.ok(
+    Buffer.byteLength(componentsCss, "utf8") < 12 * 1024,
+    `expected tree-shaken components.css < 12 KiB, got ${Buffer.byteLength(componentsCss, "utf8")} B`,
+  );
+  for (const unusedService of ["openSqlite", "connectWebSocket", "connectUnixSocket"]) {
+    assert.ok(!appMjs.includes(unusedService), `unused ${unusedService} must be tree-shaken`);
+  }
+  const sources = appMap.sources ?? [];
+  assert.ok(sources.length > 0, "expected non-empty app.mjs.map sources");
+  assert.ok(
+    sources.some(s => String(s).includes("components/button.")),
+    "used button component must appear in app.mjs.map sources",
+  );
+  assert.ok(
+    sources.every(s => !String(s).includes("calendar.") && !String(s).includes("sqlite.")),
+    "unused calendar and sqlite modules must be absent from app.mjs.map sources",
+  );
+});

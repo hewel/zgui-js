@@ -24,7 +24,7 @@ export type CardFooterProps = NativeElementProps;
 interface CardHeaderState {
   claim(): void;
 }
-const HeaderContext = createContext<CardHeaderState | null>(null);
+const HeaderContext = /*#__PURE__*/ createContext<CardHeaderState | null>(null);
 
 export function Card(props: CardProps = {}): NativeNode {
   useStylesheet(sheet);
@@ -67,8 +67,8 @@ export function CardHeader(props: CardHeaderProps = {}): NativeChild {
   return header;
 }
 
-export const CardTitle = part("label", sheet, "zui-card__title");
-export const CardDescription = part("box", sheet, "zui-card__description");
+export const CardTitle = /*#__PURE__*/ part("label", sheet, "zui-card__title");
+export const CardDescription = /*#__PURE__*/ part("box", sheet, "zui-card__description");
 
 export function CardAction(props: CardActionProps = {}): NativeNode {
   useStylesheet(sheet);
@@ -83,5 +83,5 @@ export function CardAction(props: CardActionProps = {}): NativeNode {
   );
 }
 
-export const CardContent = part("box", sheet, "zui-card__content");
-export const CardFooter = part("row", sheet, "zui-card__footer");
+export const CardContent = /*#__PURE__*/ part("box", sheet, "zui-card__content");
+export const CardFooter = /*#__PURE__*/ part("row", sheet, "zui-card__footer");

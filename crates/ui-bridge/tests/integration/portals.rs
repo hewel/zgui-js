@@ -235,3 +235,95 @@ fn js_portal_seam_validates_layers_stop_state_and_fault_cleanup() {
     assert_eq!(faulted.backend.text_content(f_band), "");
     assert_eq!(faulted.document.borrow().len(), f_base);
 }
+
+#[test]
+fn retiring_last_portal_does_not_dirty_content_mount_root() {
+    let native = NativeDoc::new();
+    let baseline = native.count();
+    let mut registry = native.registry(9, 1, 100);
+    let root = registry.root();
+
+    // Mount a display:none overlay holder and an active portal inside it, matching DropdownMenu.
+    registry.begin_turn();
+    let holder = registry.create_element("box").unwrap();
+    let portal = registry.create_portal(OverlayLayer::Popover).unwrap();
+    let item = registry.create_text("Export CSV").unwrap();
+    registry.insert(portal, item, None).unwrap();
+    registry.insert(holder, portal, None).unwrap();
+    registry.insert(root, holder, None).unwrap();
+    assert!(registry.finish_turn().is_empty());
+    native.backend.end_frame();
+
+    let mount_idx = native.backend.index_of(native.mount);
+    {
+        let mut doc = native.document.borrow_mut();
+        zgui_dom::dirty::walk::walk(
+            doc.store_mut(),
+            mount_idx,
+            zgui_dom::Dirty::all(),
+            &mut |_, _| {},
+        );
+    }
+
+    // Unmount the last portal from `holder`: `portal_parking` must retire through an overlay layer
+    // rather than transiently inserting/detaching under `native.mount` (which would force O(N)
+    // BoxTree/layout invalidation across large content documents).
+    registry.begin_turn();
+    registry.remove(holder, portal).unwrap();
+    assert_eq!(registry.finish_turn(), vec![portal, item]);
+
+    let (mount_own_dirty, _) = native
+        .document
+        .borrow()
+        .store()
+        .core(mount_idx)
+        .dirty()
+        .get();
+    assert!(
+        mount_own_dirty.is_empty(),
+        "retiring portal_parking must not mark content mount root dirty: own={mount_own_dirty:?}"
+    );
+
+    // Mount two sibling portals across layers and unmount both in the same turn: neither
+    // retirement nor `OverlayLayer::Toast` co-residency may dirty `native.mount` or leak nodes.
+    registry.begin_turn();
+    let p_pop = registry.create_portal(OverlayLayer::Popover).unwrap();
+    let p_toast = registry.create_portal(OverlayLayer::Toast).unwrap();
+    let t_pop = registry.create_text("Menu").unwrap();
+    let t_toast = registry.create_text("Saved").unwrap();
+    registry.insert(p_pop, t_pop, None).unwrap();
+    registry.insert(p_toast, t_toast, None).unwrap();
+    registry.insert(holder, p_pop, None).unwrap();
+    registry.insert(holder, p_toast, None).unwrap();
+    assert!(registry.finish_turn().is_empty());
+    native.backend.end_frame();
+    {
+        let mut doc = native.document.borrow_mut();
+        zgui_dom::dirty::walk::walk(
+            doc.store_mut(),
+            mount_idx,
+            zgui_dom::Dirty::all(),
+            &mut |_, _| {},
+        );
+    }
+    registry.begin_turn();
+    registry.remove(holder, p_pop).unwrap();
+    registry.remove(holder, p_toast).unwrap();
+    assert_eq!(registry.finish_turn(), vec![p_pop, t_pop, p_toast, t_toast]);
+    let (mount_dirty_pair, _) = native
+        .document
+        .borrow()
+        .store()
+        .core(mount_idx)
+        .dirty()
+        .get();
+    assert!(
+        mount_dirty_pair.is_empty(),
+        "same-turn sibling portal retirement must not dirty content mount root: own={mount_dirty_pair:?}"
+    );
+
+    native.backend.end_frame();
+    registry.dispose();
+    native.backend.end_frame();
+    assert_eq!(native.count(), baseline);
+}

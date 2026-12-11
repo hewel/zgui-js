@@ -36,18 +36,27 @@ export function Table(props: TableProps = {}): NativeNode {
   return node;
 }
 
-export const TableHeader = part("box", sheet, "zui-table__section", { role: "rowGroup" });
-export const TableBody = part("box", sheet, "zui-table__section zui-table__body", {
+export const TableHeader = /*#__PURE__*/ part("box", sheet, "zui-table__section", {
   role: "rowGroup",
 });
-export const TableFooter = part("box", sheet, "zui-table__section zui-table__footer", {
+export const TableBody = /*#__PURE__*/ part("box", sheet, "zui-table__section zui-table__body", {
   role: "rowGroup",
 });
-export const TableCaption = part("box", sheet, "zui-table__caption", { role: "caption" });
+export const TableFooter = /*#__PURE__*/ part(
+  "box",
+  sheet,
+  "zui-table__section zui-table__footer",
+  {
+    role: "rowGroup",
+  },
+);
+export const TableCaption = /*#__PURE__*/ part("box", sheet, "zui-table__caption", {
+  role: "caption",
+});
 
-const row = part("box", sheet, "zui-table__row", { role: "row" });
-const head = part("box", sheet, "zui-table__head", { role: "columnHeader" });
-const cell = part("box", sheet, "zui-table__cell", { role: "cell" });
+const row = /*#__PURE__*/ part("box", sheet, "zui-table__row", { role: "row" });
+const head = /*#__PURE__*/ part("box", sheet, "zui-table__head", { role: "columnHeader" });
+const cell = /*#__PURE__*/ part("box", sheet, "zui-table__cell", { role: "cell" });
 
 export function TableRow(props: NativeElementProps = {}): NativeNode {
   const { sticky } = useContext(TableContext);

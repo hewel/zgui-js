@@ -72,7 +72,7 @@ export function DialogDismiss(props: DialogDismissProps = {}): NativeNode {
   );
 }
 
-export const DialogHeader = part("column", sheet, "zui-dialog__header");
+export const DialogHeader = /*#__PURE__*/ part("column", sheet, "zui-dialog__header");
 
 export function DialogTitle(props: DialogTitleProps = {}): NativeNode {
   return overlayTitle("label", sheet, "zui-dialog__title", props);
