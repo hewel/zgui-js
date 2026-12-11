@@ -275,7 +275,8 @@ impl LayoutStore {
             .into_iter()
             .filter_map(|key| self.state(key))
             .map(BoxLayout::heap_bytes)
-            .sum()
+            .sum::<usize>()
+            + self.pure_lines.heap_bytes()
     }
 
     /// The size of one box's layout state record, for a memory report.
@@ -296,21 +297,23 @@ impl LayoutStore {
 
 impl LayoutStore {
     /// One box's layout-time state.
+    #[inline]
     pub(crate) fn state(&self, key: BoxKey) -> Option<&BoxLayout> {
-        self.layout.get(key)?.as_ref()
+        let idx = self.layout_slot_index(key)?;
+        self.layout_states.get(idx)?.as_ref()
     }
 
     /// One box's layout-time state, for modification, if the box has any.
+    #[inline]
     pub(crate) fn state_opt_mut(&mut self, key: BoxKey) -> Option<&mut BoxLayout> {
-        self.layout.get(key)?.as_ref()?;
-        self.layout.get_mut(key).as_mut()
+        let idx = self.layout_slot_index(key)?;
+        self.layout_states.get_mut(idx)?.as_mut()
     }
 
     /// One box's layout-time state, for modification.
+    #[inline]
     pub(crate) fn state_mut(&mut self, key: BoxKey) -> &mut BoxLayout {
-        self.layout
-            .get_mut(key)
-            .as_mut()
-            .expect("every live box has a layout entry")
+        self.state_opt_mut(key)
+            .expect("every formatted live box has a layout entry")
     }
 }

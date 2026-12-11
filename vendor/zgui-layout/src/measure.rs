@@ -196,6 +196,17 @@ pub trait MeasureContent: ShapedClusters {
         None
     }
 
+    /// Forks a worker measurer, moving `owned` shaped paragraphs into the worker and cloning
+    /// `shared` shaped paragraphs that later chunks in the same batch also break.
+    fn fork_measurer_shared(
+        &mut self,
+        owned: &[ParagraphKey],
+        shared: &[ParagraphKey],
+    ) -> Option<Box<dyn WorkerMeasure>> {
+        let _ = shared;
+        self.fork_measurer(owned)
+    }
+
     /// Takes back a measurer handed out by [`MeasureContent::fork_measurer`].
     ///
     /// Called once per fork after a batch commits, in request order.
@@ -274,6 +285,22 @@ impl MeasureContent for Box<dyn WorkerMeasure> {
 
     fn paint_slot(&mut self, paint: &TextPaint) -> Brush {
         (**self).paint_slot(paint)
+    }
+
+    fn fork_measurer(&mut self, owned: &[ParagraphKey]) -> Option<Box<dyn WorkerMeasure>> {
+        (**self).fork_measurer(owned)
+    }
+
+    fn fork_measurer_shared(
+        &mut self,
+        owned: &[ParagraphKey],
+        shared: &[ParagraphKey],
+    ) -> Option<Box<dyn WorkerMeasure>> {
+        (**self).fork_measurer_shared(owned, shared)
+    }
+
+    fn absorb_measurer(&mut self, worker: Box<dyn WorkerMeasure>) {
+        (**self).absorb_measurer(worker);
     }
 }
 

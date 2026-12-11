@@ -107,7 +107,7 @@ impl LinesKey {
             digest.push_tag(0);
             digest.push_length(kept.request().indent());
             digest.push(resolution.lines.len());
-            for line in &resolution.lines {
+            for line in resolution.lines.iter() {
                 digest.push(line.text.start);
                 digest.push(line.text.end);
             }

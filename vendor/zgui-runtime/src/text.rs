@@ -57,9 +57,8 @@ pub trait TextEngine: MeasureContent + ShapedGlyphs + ShapedClusters {
     /// being true — a font finishing loading, or an element's runs having to be re-brushed because
     /// the slot they name can no longer be rewritten on their behalf.
     ///
-    /// The count is not decoration. Everything measured from a dropped paragraph is stale, and a
-    /// caller has to invalidate exactly as much as was dropped: nothing, for a window holding no
-    /// text at all, and every box that was measured, for one that was.
+    /// Clears font-dependent measurements too. A caller performing a full reset must invalidate
+    /// layout even when the count is zero: a line probe can outlive its shaped paragraph.
     fn forget_shaped(&mut self) -> usize;
 
     /// Drops the shaped paragraphs held under `keys`, and reports how many that threw away.
@@ -132,6 +131,17 @@ pub trait TextEngine: MeasureContent + ShapedGlyphs + ShapedClusters {
         None
     }
 
+    /// Forks a layout batch worker measurer with both moved (`owned`) and cloned (`shared`)
+    /// shaped paragraphs; see [`MeasureContent::fork_measurer_shared`].
+    fn fork_worker_measurer_shared(
+        &mut self,
+        owned: &[ParagraphKey],
+        shared: &[ParagraphKey],
+    ) -> Option<Box<dyn zgui_layout::WorkerMeasure>> {
+        let _ = shared;
+        self.fork_worker_measurer(owned)
+    }
+
     /// Takes back a measurer handed out by [`TextEngine::fork_worker_measurer`].
     fn absorb_worker_measurer(&mut self, worker: Box<dyn zgui_layout::WorkerMeasure>) {
         let _ = worker;
@@ -141,7 +151,7 @@ pub trait TextEngine: MeasureContent + ShapedGlyphs + ShapedClusters {
 impl<S, R> TextEngine for zgui_layout::Paragraphs<S, R>
 where
     S: zgui_text::ParagraphShaper + Send + 'static,
-    S::Engine: Send + 'static,
+    S::Engine: Clone + Send + 'static,
     R: MeasureContent,
 {
     fn text_paints(&mut self) -> &mut TextPaintTable {
@@ -200,6 +210,15 @@ where
             .map(|worker| Box::new(worker) as Box<dyn zgui_layout::WorkerMeasure>)
     }
 
+    fn fork_worker_measurer_shared(
+        &mut self,
+        owned: &[ParagraphKey],
+        shared: &[ParagraphKey],
+    ) -> Option<Box<dyn zgui_layout::WorkerMeasure>> {
+        self.fork_worker_shared(owned, shared)
+            .map(|worker| Box::new(worker) as Box<dyn zgui_layout::WorkerMeasure>)
+    }
+
     fn absorb_worker_measurer(&mut self, worker: Box<dyn zgui_layout::WorkerMeasure>) {
         // The fork this engine produced is the one thing that can come back; anything else is a
         // batch mixing measurers, which the executor never does.
@@ -238,6 +257,14 @@ impl MeasureContent for Box<dyn TextEngine> {
         owned: &[ParagraphKey],
     ) -> Option<Box<dyn zgui_layout::WorkerMeasure>> {
         (**self).fork_worker_measurer(owned)
+    }
+
+    fn fork_measurer_shared(
+        &mut self,
+        owned: &[ParagraphKey],
+        shared: &[ParagraphKey],
+    ) -> Option<Box<dyn zgui_layout::WorkerMeasure>> {
+        (**self).fork_worker_measurer_shared(owned, shared)
     }
 
     fn absorb_measurer(&mut self, worker: Box<dyn zgui_layout::WorkerMeasure>) {
@@ -339,6 +366,14 @@ impl TextEngine for Box<dyn TextEngine> {
         owned: &[ParagraphKey],
     ) -> Option<Box<dyn zgui_layout::WorkerMeasure>> {
         (**self).fork_worker_measurer(owned)
+    }
+
+    fn fork_worker_measurer_shared(
+        &mut self,
+        owned: &[ParagraphKey],
+        shared: &[ParagraphKey],
+    ) -> Option<Box<dyn zgui_layout::WorkerMeasure>> {
+        (**self).fork_worker_measurer_shared(owned, shared)
     }
 
     fn absorb_worker_measurer(&mut self, worker: Box<dyn zgui_layout::WorkerMeasure>) {

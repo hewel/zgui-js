@@ -99,10 +99,10 @@ impl<'a, C: MeasureContent> LayoutTree<'a, C> {
     /// Runs one batch, serially where it stands or across the pool.
     pub(crate) fn run_batch(&mut self, requests: &[ChildRequest], results: &mut Vec<LayoutOutput>) {
         results.clear();
+        // A set, because this runs over the children of one box and a flexible container with
+        // ten thousand of them is a shape this probe should not be quadratic in.
+        let mut cold: rustc_hash::FxHashSet<u64> = rustc_hash::FxHashSet::default();
         let distributable = requests.len() >= MIN_COLD_NODES && self.batch_pool().is_some() && {
-            // A set, because this runs over the children of one box and a flexible container with
-            // ten thousand of them is a shape this probe should not be quadratic in.
-            let mut cold: rustc_hash::FxHashSet<u64> = rustc_hash::FxHashSet::default();
             for request in requests {
                 let node = u64::from(request.node);
                 if !cold.contains(&node) && !cephal::compute::is_cached(self, request) {
@@ -119,11 +119,16 @@ impl<'a, C: MeasureContent> LayoutTree<'a, C> {
             );
             return;
         }
-        self.distribute(requests, results);
+        self.distribute(requests, &cold, results);
     }
 
     /// Runs one batch across the pool.
-    fn distribute(&mut self, requests: &[ChildRequest], results: &mut Vec<LayoutOutput>) {
+    fn distribute(
+        &mut self,
+        requests: &[ChildRequest],
+        cold_nodes: &rustc_hash::FxHashSet<u64>,
+        results: &mut Vec<LayoutOutput>,
+    ) {
         let pool = self.batch_pool().expect("the caller tested for a pool");
         // The ownership unit is the node: one node can appear in several requests — the
         // flex-basis site asks two questions per item — and every question about a subtree has
@@ -189,17 +194,16 @@ impl<'a, C: MeasureContent> LayoutTree<'a, C> {
         // paragraphs its cold requests will break, and a snapshot of every standing resolution's
         // identifiers for the accounting afterwards.
         let mut plans: Vec<ChunkPlan> = Vec::with_capacity(chunk_count);
-        let mut snapshots: Vec<(BoxKey, Vec<ParagraphId>)> = Vec::new();
-        for (nodes, held) in &chunks {
+        let mut snapshots: Vec<(BoxKey, smallvec::SmallVec<[ParagraphId; 3]>)> = Vec::new();
+        for (nodes, _) in &chunks {
             let mut plan = ChunkPlan::default();
             for &node in nodes {
                 // A node is cold for ownership purposes when any of its questions is.
-                let cold = held.iter().any(|&index| {
-                    requests[index].node == node
-                        && !cephal::compute::is_cached(self, &requests[index])
-                });
+                let cold = cold_nodes.contains(&u64::from(node));
                 self.plan_subtree(from_node_id(node), cold, &mut plan, &mut snapshots);
             }
+            plan.paragraphs.sort_unstable();
+            plan.paragraphs.dedup();
             plans.push(plan);
         }
 
@@ -214,10 +218,32 @@ impl<'a, C: MeasureContent> LayoutTree<'a, C> {
             return;
         }
 
-        // Fork one measurer per chunk, each taking ownership of its chunk's shaped paragraphs.
-        let mut measurers: Vec<Box<dyn WorkerMeasure>> = Vec::with_capacity(chunk_count);
+        // Fork one measurer per chunk. Exclusive and final-chunk keys move out of the cache; keys
+        // still needed by a later chunk in this batch are cloned so every worker breaks warm.
+        let mut remaining_chunks: FxHashMap<ParagraphKey, u32> = FxHashMap::default();
         for plan in &plans {
-            match self.content.fork_measurer(&plan.paragraphs) {
+            for &key in &plan.paragraphs {
+                *remaining_chunks.entry(key).or_insert(0) += 1;
+            }
+        }
+        let mut measurers: Vec<Box<dyn WorkerMeasure>> = Vec::with_capacity(chunk_count);
+        let mut owned_keys: Vec<ParagraphKey> = Vec::new();
+        let mut shared_keys: Vec<ParagraphKey> = Vec::new();
+        for plan in &plans {
+            owned_keys.clear();
+            shared_keys.clear();
+            for &key in &plan.paragraphs {
+                let left = remaining_chunks
+                    .get_mut(&key)
+                    .expect("every planned paragraph was counted");
+                *left -= 1;
+                if *left == 0 {
+                    owned_keys.push(key);
+                } else {
+                    shared_keys.push(key);
+                }
+            }
+            match self.content.fork_measurer_shared(&owned_keys, &shared_keys) {
                 Some(measurer) => measurers.push(measurer),
                 None => break,
             }
@@ -254,27 +280,45 @@ impl<'a, C: MeasureContent> LayoutTree<'a, C> {
             ordered[index] = Some(self.compute_child_layout(request.node, request.input, None));
         }
 
-        // Carve one exclusive borrow per planned box out of the layout column. The sort is what
-        // lets the carving be ordinary splitting, and its strict-ascending requirement is also
-        // the disjointness check: two chunks claiming one box cannot survive it.
-        let mut tagged: Vec<(BoxKey, u32)> = plans
+        // Carve one exclusive borrow per planned box out of the dense `layout_states` slice.
+        // Sorting strictly by `slot_idx` lets ordinary `split_at_mut` yield disjoint mutable
+        // references with zero unsafe code while proving no two chunks claimed the same box.
+        let mut tagged: Vec<(usize, BoxKey, u32)> = plans
             .iter()
             .enumerate()
-            .flat_map(|(chunk, plan)| plan.boxes.iter().map(move |&key| (key, chunk as u32)))
+            .flat_map(|(chunk, plan)| {
+                let store = self.store.get();
+                plan.boxes.iter().filter_map(move |&key| {
+                    let slot_idx = store.layout_slot_index(key)?;
+                    Some((slot_idx, key, chunk as u32))
+                })
+            })
             .collect();
-        tagged.sort_unstable_by_key(|(key, _)| key.index());
-        let sorted: Vec<BoxKey> = tagged.iter().map(|&(key, _)| key).collect();
+        tagged.sort_unstable_by_key(|&(slot_idx, _, _)| slot_idx);
 
         let device = self.device;
         let generation = self.generation;
-        let (column, structure) = self.store.get_mut().split_for_batch();
+        let (states_slice, structure) = self.store.get_mut().split_for_batch();
         let mut tables: Vec<FxHashMap<u32, &mut BoxLayout>> = plans
             .iter()
             .map(|plan| FxHashMap::with_capacity_and_hasher(plan.boxes.len(), Default::default()))
             .collect();
-        for (&(key, chunk), slot) in tagged.iter().zip(column.disjoint_mut(&sorted)) {
-            let state = slot.as_mut().expect("a planned box holds layout state");
+        let mut tail: &mut [Option<BoxLayout>] = states_slice;
+        let mut base_offset = 0usize;
+        for &(slot_idx, key, chunk) in &tagged {
+            assert!(
+                slot_idx >= base_offset,
+                "duplicate layout slot {slot_idx} across parallel batch chunks"
+            );
+            let rel = slot_idx - base_offset;
+            let (_, from_slot) = tail.split_at_mut(rel);
+            let (head, rest) = from_slot
+                .split_first_mut()
+                .expect("a live layout slot index lies within layout_states");
+            let state = head.as_mut().expect("a planned box holds layout state");
             tables[chunk as usize].insert(key.index(), state);
+            tail = rest;
+            base_offset = slot_idx + 1;
         }
 
         let mut outcomes: Vec<Option<Outcome>> = (0..chunk_count).map(|_| None).collect();
@@ -352,16 +396,21 @@ impl<'a, C: MeasureContent> LayoutTree<'a, C> {
         root: BoxKey,
         cold: bool,
         plan: &mut ChunkPlan,
-        snapshots: &mut Vec<(BoxKey, Vec<ParagraphId>)>,
+        snapshots: &mut Vec<(BoxKey, smallvec::SmallVec<[ParagraphId; 3]>)>,
     ) {
         let structure = self.store.structure();
         let scale = self.device.scale;
         let mut stack = vec![root];
         while let Some(key) = stack.pop() {
+            if structure.node(key).is_unformatted_text_run() {
+                continue;
+            }
             plan.boxes.push(key);
+            let mut held_key = None;
             if let Some(resolution) = self.store.inline_resolution(key) {
                 snapshots.push((key, resolution.paragraphs().collect()));
                 if cold {
+                    held_key = Some(resolution.key);
                     plan.paragraphs.push(resolution.key);
                     for mark in [resolution.ellipsis.start, resolution.ellipsis.end]
                         .into_iter()
@@ -370,7 +419,8 @@ impl<'a, C: MeasureContent> LayoutTree<'a, C> {
                         plan.paragraphs.push(mark.key);
                     }
                 }
-            } else if cold && let Some(flattened) = self.store.flattened(key) {
+            }
+            if cold && let Some(flattened) = self.store.flattened(key) {
                 let generated = flattened.generated();
                 if generated.items.is_empty() {
                     let content = ParagraphContent {
@@ -381,7 +431,10 @@ impl<'a, C: MeasureContent> LayoutTree<'a, C> {
                         paragraph: &generated.paragraph,
                         scale,
                     };
-                    plan.paragraphs.push(generated.key(&content));
+                    let base = generated.key(&content);
+                    if held_key != Some(base) {
+                        plan.paragraphs.push(base);
+                    }
                 }
             }
             stack.extend(structure.node(key).children.iter().copied());
@@ -393,7 +446,7 @@ impl<'a, C: MeasureContent> LayoutTree<'a, C> {
     fn finish_batch_paragraphs(
         &mut self,
         plans: &[ChunkPlan],
-        snapshots: &[(BoxKey, Vec<ParagraphId>)],
+        snapshots: &[(BoxKey, smallvec::SmallVec<[ParagraphId; 3]>)],
     ) {
         // Indexed once rather than scanned per box: both sides of this grow with how much text the
         // batch carried, so scanning one for each entry of the other is quadratic in exactly the
@@ -423,7 +476,7 @@ impl<'a, C: MeasureContent> LayoutTree<'a, C> {
                     mark.paragraph = store.intern_paragraph(mark.key);
                 }
                 let old: &[ParagraphId] = snapshots.get(&key).copied().unwrap_or(&[]);
-                let new: Vec<ParagraphId> = resolution.paragraphs().collect();
+                let new: smallvec::SmallVec<[ParagraphId; 3]> = resolution.paragraphs().collect();
                 for id in &new {
                     if !old.contains(id) {
                         store.retain_paragraph(*id);

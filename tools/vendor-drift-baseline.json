@@ -249,23 +249,41 @@
       "maxAdded": 19,
       "maxRemoved": 6
     },
+    "vendor/zgui-layout/src/boxtree/anonymous.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 5,
+      "maxRemoved": 3
+    },
     "vendor/zgui-layout/src/boxtree/build.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 72,
-      "maxRemoved": 7
+      "maxAdded": 172,
+      "maxRemoved": 41
+    },
+    "vendor/zgui-layout/src/boxtree/patch/structure.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 23,
+      "maxRemoved": 9
     },
     "vendor/zgui-layout/src/boxtree/patch/subtree/children/mod.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 1,
-      "maxRemoved": 0
+      "maxAdded": 32,
+      "maxRemoved": 11
     },
     "vendor/zgui-layout/src/boxtree/patch/subtree/children/plan.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 19,
-      "maxRemoved": 1
+      "maxAdded": 31,
+      "maxRemoved": 7
+    },
+    "vendor/zgui-layout/src/boxtree/patch/subtree/confine.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 42,
+      "maxRemoved": 16
     },
     "vendor/zgui-layout/src/boxtree/patch/subtree/mod.rs": {
       "status": "modified",
@@ -306,32 +324,32 @@
     "vendor/zgui-layout/src/fragment/diff/mod.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 606,
-      "maxRemoved": 66
+      "maxAdded": 705,
+      "maxRemoved": 73
     },
     "vendor/zgui-layout/src/fragment/diff/rematrix.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 20,
-      "maxRemoved": 10
+      "maxAdded": 27,
+      "maxRemoved": 12
     },
     "vendor/zgui-layout/src/fragment/diff/rigid/walk.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 3,
-      "maxRemoved": 0
+      "maxAdded": 6,
+      "maxRemoved": 1
     },
     "vendor/zgui-layout/src/fragment/diff/walk.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 18,
+      "maxAdded": 21,
       "maxRemoved": 4
     },
     "vendor/zgui-layout/src/fragment/hit/index.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 110,
-      "maxRemoved": 7
+      "maxAdded": 201,
+      "maxRemoved": 10
     },
     "vendor/zgui-layout/src/fragment/hit/mod.rs": {
       "status": "modified",
@@ -411,11 +429,59 @@
       "maxAdded": 31,
       "maxRemoved": 0
     },
+    "vendor/zgui-layout/src/inline/content/collect.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 85,
+      "maxRemoved": 10
+    },
+    "vendor/zgui-layout/src/inline/content/memo.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 12,
+      "maxRemoved": 0
+    },
+    "vendor/zgui-layout/src/inline/kept.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 1,
+      "maxRemoved": 1
+    },
     "vendor/zgui-layout/src/inline/leaf_shell.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
       "maxAdded": 36,
       "maxRemoved": 4
+    },
+    "vendor/zgui-layout/src/inline/measure.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 316,
+      "maxRemoved": 202
+    },
+    "vendor/zgui-layout/src/inline/mod.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 9,
+      "maxRemoved": 1
+    },
+    "vendor/zgui-layout/src/inline/pure_cache.rs": {
+      "status": "added",
+      "track": "track2-upstream-pr",
+      "maxAdded": 271,
+      "maxRemoved": 0
+    },
+    "vendor/zgui-layout/src/inline/resolved.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 10,
+      "maxRemoved": 4
+    },
+    "vendor/zgui-layout/src/invariants/levels.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 9,
+      "maxRemoved": 0
     },
     "vendor/zgui-layout/src/lib.rs": {
       "status": "modified",
@@ -423,10 +489,22 @@
       "maxAdded": 8,
       "maxRemoved": 0
     },
+    "vendor/zgui-layout/src/measure.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 27,
+      "maxRemoved": 0
+    },
     "vendor/zgui-layout/src/metrics.rs": {
       "status": "added",
       "track": "track2-upstream-pr",
-      "maxAdded": 490,
+      "maxAdded": 520,
+      "maxRemoved": 0
+    },
+    "vendor/zgui-layout/src/node/box_node.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 15,
       "maxRemoved": 0
     },
     "vendor/zgui-layout/src/scroll_region/auto.rs": {
@@ -477,17 +555,77 @@
       "maxAdded": 4,
       "maxRemoved": 1
     },
+    "vendor/zgui-layout/src/text/paragraphs.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 37,
+      "maxRemoved": 5
+    },
+    "vendor/zgui-layout/src/text/reshape.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 13,
+      "maxRemoved": 8
+    },
+    "vendor/zgui-layout/src/tree/dirty.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 31,
+      "maxRemoved": 11
+    },
+    "vendor/zgui-layout/src/tree/executor.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 81,
+      "maxRemoved": 28
+    },
+    "vendor/zgui-layout/src/tree/store/fragments.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 42,
+      "maxRemoved": 14
+    },
+    "vendor/zgui-layout/src/tree/store/inline.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 22,
+      "maxRemoved": 19
+    },
     "vendor/zgui-layout/src/tree/store/mod.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 21,
-      "maxRemoved": 0
+      "maxAdded": 151,
+      "maxRemoved": 19
+    },
+    "vendor/zgui-layout/src/tree/store/resolved.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 6,
+      "maxRemoved": 2
+    },
+    "vendor/zgui-layout/src/tree/store/scroll.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 4,
+      "maxRemoved": 9
+    },
+    "vendor/zgui-layout/src/tree/store/state.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 11,
+      "maxRemoved": 8
     },
     "vendor/zgui-layout/src/tree/store/styles.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
       "maxAdded": 18,
       "maxRemoved": 3
+    },
+    "vendor/zgui-layout/src/tree/view.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 8,
+      "maxRemoved": 6
     },
     "vendor/zgui-paint/src/content/cache.rs": {
       "status": "modified",
@@ -1263,6 +1401,12 @@
       "maxAdded": 10,
       "maxRemoved": 8
     },
+    "vendor/zgui-runtime/src/budget/caches/shaping.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 4,
+      "maxRemoved": 13
+    },
     "vendor/zgui-runtime/src/budget/mod.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
@@ -1320,8 +1464,8 @@
     "vendor/zgui-runtime/src/host.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 231,
-      "maxRemoved": 29
+      "maxAdded": 239,
+      "maxRemoved": 32
     },
     "vendor/zgui-runtime/src/image_policy.rs": {
       "status": "added",
@@ -1400,6 +1544,12 @@
       "track": "track2-upstream-pr",
       "maxAdded": 24,
       "maxRemoved": 0
+    },
+    "vendor/zgui-runtime/src/text.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 39,
+      "maxRemoved": 4
     },
     "vendor/zgui-runtime/src/timer.rs": {
       "status": "modified",
@@ -1701,11 +1851,17 @@
       "maxAdded": 416,
       "maxRemoved": 15
     },
+    "vendor/zgui-text-parley/src/shape/engine.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 3,
+      "maxRemoved": 3
+    },
     "vendor/zgui-text-parley/src/shape/frozen.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 4,
-      "maxRemoved": 0
+      "maxAdded": 37,
+      "maxRemoved": 22
     },
     "vendor/zgui-text-parley/src/shape/glyphs.rs": {
       "status": "modified",
@@ -1718,6 +1874,12 @@
       "track": "track2-upstream-pr",
       "maxAdded": 9,
       "maxRemoved": 9
+    },
+    "vendor/zgui-text-parley/src/shape/reach.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 7,
+      "maxRemoved": 5
     },
     "vendor/zgui-text-parley/src/system/mod.rs": {
       "status": "modified",

@@ -7,7 +7,8 @@
 mod support;
 
 use support::text::{first_inline_root, inline_roots, lines, paragraph};
-use support::{Element, Fixture, lay_out, measurer};
+use support::{Element, Fixture, fragments, lay_out, measurer};
+use zgui_geom::{DevicePx, Point, Rect, Size};
 use zgui_layout::{BoxKind, BoxNode, FormattingContext};
 
 #[test]
@@ -382,4 +383,237 @@ fn re_colouring_a_document_touches_no_shaped_paragraph() {
     assert!(recoloured > 0, "no run claimed a brush slot at all");
     assert_eq!(content.cache().len(), held, "the shaped paragraph survived");
     assert_eq!(content.shaper().shapes, 1, "and was not shaped again");
+}
+
+#[test]
+fn identical_pure_text_boxes_share_one_line_box_arc_and_distinguish_subpixel_widths() {
+    use std::sync::Arc;
+
+    // Three identical pure-text cells at width 80px must share a single `Arc<[LineBox]>` while
+    // retaining their own `sources` `TextRun` identity; a fourth cell at `79.99px` vs `80.0px`
+    // straddling the 10-char `80.0px` wrap boundary (`BREAK_TOLERANCE = 1/64 = 0.015625`, so try
+    // `79.95px` vs `80.0px`) must NOT collide through float rounding.
+    let fixture = Fixture::new(
+        Element::new("root").children(vec![
+            Element::new("same").text("alpha beta"),
+            Element::new("same").text("alpha beta"),
+            Element::new("same").text("alpha beta"),
+            Element::new("tight").text("alpha beta"),
+        ]),
+        "root { display: block; width: 400px }
+         same { display: block; width: 80px }
+         tight { display: block; width: 79.6px }",
+    );
+    let mut store = fixture.box_tree();
+    let mut content = measurer();
+    lay_out(&mut store, &mut content, 400.0, 600.0);
+
+    let root = store.root().expect("root");
+    let children = &store.node(root).children;
+    let ifc = |idx: usize| -> zgui_layout::BoxKey { store.node(children[idx]).children[0] };
+    let r0 = store.inline_resolution(ifc(0)).expect("r0");
+    let r1 = store.inline_resolution(ifc(1)).expect("r1");
+    let r2 = store.inline_resolution(ifc(2)).expect("r2");
+    let r_tight = store.inline_resolution(ifc(3)).expect("r_tight");
+
+    assert!(
+        Arc::ptr_eq(&r0.lines, &r1.lines) && Arc::ptr_eq(&r1.lines, &r2.lines),
+        "identical pure-text boxes at equal width must share the same Arc<[LineBox]> allocation"
+    );
+    assert_ne!(
+        r0.sources[0], r1.sources[0],
+        "each InlineResolution must preserve its own box-local TextRun source key"
+    );
+    assert_eq!(
+        r0.lines.len(),
+        1,
+        "10 chars * 8px = 80px fits on 1 line at 80px"
+    );
+    assert_eq!(
+        r_tight.lines.len(),
+        2,
+        "sub-pixel 79.6px width must not round to 80px in PureLinesKey"
+    );
+    assert!(!Arc::ptr_eq(&r0.lines, &r_tight.lines));
+}
+
+#[test]
+fn duplicate_multiline_text_keeps_cold_geometry_and_both_baselines() {
+    use std::sync::Arc;
+
+    let cell = || Element::new("cell").text("alpha beta gamma delta");
+    let layout = |count| {
+        let fixture = Fixture::new(
+            Element::new("root").children((0..count).map(|_| cell()).collect()),
+            "root { display: block } cell { display: block; width: 75px; line-height: 21px }",
+        );
+        let mut store = fixture.box_tree();
+        lay_out(&mut store, &mut measurer(), 400.0, 600.0);
+        store
+    };
+    let cold = layout(1);
+    let warm = layout(8);
+    let cold_key = first_inline_root(&cold);
+    let cold_layout = cold.layout_of(cold_key).expect("cold layout");
+    let cold_lines = &cold.inline_resolution(cold_key).expect("cold lines").lines;
+    assert!(cold_layout.first_baseline < cold_layout.last_baseline);
+    let shared = &warm
+        .inline_resolution(first_inline_root(&warm))
+        .expect("first lines")
+        .lines;
+    for context in inline_roots(&warm) {
+        let resolved = warm.layout_of(context).expect("cached layout");
+        let lines = &warm.inline_resolution(context).expect("cached lines").lines;
+        assert!(Arc::ptr_eq(shared, lines));
+        assert_eq!(&**lines, &**cold_lines);
+        assert_eq!(resolved.size, cold_layout.size);
+        assert_eq!(resolved.content_size, cold_layout.content_size);
+        assert_eq!(resolved.first_baseline, cold_layout.first_baseline);
+        assert_eq!(resolved.last_baseline, cold_layout.last_baseline);
+    }
+}
+
+#[test]
+fn raw_text_metrics_share_the_placed_ifc_anchor_without_indexing_the_run() {
+    use zgui_layout::fragment::diff::Everything;
+    use zgui_layout::metrics;
+    use zgui_scene::Placements;
+
+    let fixture = Fixture::new(
+        Element::new("root").children(vec![
+            Element::new("panel").children(vec![Element::new("span").text("raw text")]),
+        ]),
+        "root { display: block; box-sizing: border-box; height: 90px;
+                padding: 20px 30px; overflow-y: scroll }
+         panel { display: block; height: 160px; padding: 7px 11px;
+                 border: 2px solid; transform: translate(13px, 17px) }
+         span { display: inline }",
+    );
+    let document = &fixture.document;
+    let dom = document.store();
+    let panel = dom.core(fixture.root).first_child().expect("panel");
+    let span = dom.core(panel).first_child().expect("span");
+    let text = dom.key_of(dom.core(span).first_child().expect("text node"));
+    let mut store = fixture.box_tree();
+    let root = store.root().expect("root box");
+    let run = store.boxes_of(text)[0];
+
+    let mut frame = lay_out(&mut store, &mut measurer(), 400.0, 200.0);
+    assert!(store.node(run).is_unformatted_text_run());
+    assert!(store.fragments_of_box(run).is_empty());
+    let assert_anchor = |frame: &support::Frame, store: &zgui_layout::LayoutStore, y| {
+        let placements = Placements::of(&frame.spatial);
+        let expected = Rect::new(Point::new(DevicePx(56.0), DevicePx(y)), Size::default());
+        let queried = metrics::for_node(document, store, &placements, text, 1.0)
+            .expect("raw text has placed geometry");
+        assert_eq!(metrics::window_box(store, run, &placements), Some(expected));
+        assert_eq!(queried.border_box, expected);
+        assert_eq!(queried.content_box, expected);
+        assert!(!queried.visible);
+        assert!(
+            frame
+                .hit
+                .indexed()
+                .all(|frag| store.fragment(frag).unwrap().box_ != run)
+        );
+    };
+    assert_anchor(&frame, &store, 46.0);
+
+    let root_node = dom.key_of(fixture.root);
+    let offset = Point::new(DevicePx(0.0), DevicePx(15.0));
+    assert_eq!(frame.scroll.scroll_to(&store, root_node, offset), offset);
+    fragments(&mut frame, &mut store, root, &mut Everything);
+    assert_anchor(&frame, &store, 31.0);
+}
+
+#[test]
+fn pure_lines_cache_separates_breaking_styles_under_recycled_brush_slot() {
+    // Frame 1: lay out `"alpha"` (40px wide) in an 80px box with `text-align: left`, claiming
+    // `PaintSlot(0)` and populating `PureLinesCache`.
+    // Frame 2: unmount `"alpha"` and release unused brushes so `TextPaintTable` recycles
+    // `PaintSlot(0)`.
+    // Frame 3: mount `"alpha"` in an 80px box with `text-align: right` (same colour -> claims the
+    // recycled `PaintSlot(0)` and hashes to the IDENTICAL `ParagraphKey`!). Without `breaking_key`
+    // in `PureLinesKey`, `PureLinesCache` serves the stale `offset = 0.0` line and corrupts
+    // `KeptBreak.key` (`kept::mismatched`).
+    let mut content = measurer();
+
+    let f1 = Fixture::new(
+        Element::new("root").children(vec![Element::new("cell").text("alpha")]),
+        "root { display: block; width: 400px }
+         cell { display: block; width: 80px; text-align: left; color: rgb(20, 40, 60) }",
+    );
+    let mut store = f1.box_tree();
+    lay_out(&mut store, &mut content, 400.0, 600.0);
+    let root1 = store.root().expect("root1");
+    let ifc1 = store.node(store.node(root1).children[0]).children[0];
+    let left_offset = store.inline_resolution(ifc1).expect("left").lines[0].offset;
+    assert_eq!(left_offset, 0.0);
+
+    // Alias Frame 2's `InheritedText` key onto `PaintSlot(0)` — the exact operation
+    // `Window::run_frame` performs when re-aliasing a restyled element's brush slot — so
+    // `text-align: right` shares `PaintSlot(0)` and `ParagraphKey` with the cached `text-align: left`
+    // entry in `PureLinesCache`!
+    let f2 = Fixture::new(
+        Element::new("root").children(vec![Element::new("cell").text("alpha")]),
+        "root { display: block; width: 400px }
+         cell { display: block; width: 80px; text-align: right; color: rgb(30, 50, 70) }",
+    );
+    let cell2 = f2
+        .document
+        .store()
+        .core(f2.root)
+        .first_child()
+        .expect("cell2");
+    let cell2_style = f2.document.node(cell2).primary_style().expect("styled");
+    let cell2_paint_key = zgui_css::PinnedGroup::inherited_text(&cell2_style).addr() as u64;
+    content
+        .paints_mut()
+        .alias(cell2_paint_key, zgui_scene::PaintSlot(0));
+    content.paints_mut().set(
+        zgui_scene::PaintSlot(0),
+        zgui_scene::TextPaint::new(zgui_css::values::color::to_color(
+            &cell2_style.get_inherited_text().color,
+        )),
+    );
+
+    zgui_layout::boxtree::build(&mut store, &f2.document);
+    lay_out(&mut store, &mut content, 400.0, 600.0);
+    let root2 = store.root().expect("root2");
+    let ifc2 = store.node(store.node(root2).children[0]).children[0];
+    let right_offset = store.inline_resolution(ifc2).expect("right").lines[0].offset;
+    assert!(
+        (right_offset - 40.0).abs() < 0.05,
+        "right-aligned box sharing ParagraphKey via aliased PaintSlot(0) got stale offset {right_offset}"
+    );
+}
+
+#[test]
+fn reclaim_paragraphs_evicts_dead_pure_lines_cache_entries() {
+    let fixture = Fixture::new(
+        Element::new("root").children(vec![
+            Element::new("para").text("first unmounted paragraph"),
+            Element::new("para").text("second unmounted paragraph"),
+        ]),
+        "root { display: block; width: 400px }
+         para { display: block; width: 200px }",
+    );
+    let mut store = fixture.box_tree();
+    let mut content = measurer();
+    lay_out(&mut store, &mut content, 400.0, 600.0);
+    assert!(store.layout_heap_bytes() > 0);
+
+    for key in store.keys() {
+        store.remove(key);
+    }
+    store.recycle();
+    assert!(
+        store.reclaim_paragraphs() >= 2,
+        "unmounted paragraphs must reclaim their ParagraphIds"
+    );
+    assert_eq!(
+        store.layout_heap_bytes(),
+        0,
+        "reclaim_paragraphs must evict dead PureLinesCache entries so zero LineBox slices leak"
+    );
 }

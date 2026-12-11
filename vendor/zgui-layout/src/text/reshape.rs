@@ -87,6 +87,7 @@ pub fn scope(store: &mut LayoutStore, nodes: impl IntoIterator<Item = NodeKey>) 
         }
     }
 
+    store.evict_pure_lines_paragraphs(&reshape.paragraphs);
     counter::add(Counter::BoxesReshaped, u64::from(reshape.boxes));
     reshape
 }
@@ -108,11 +109,12 @@ fn invalidate(store: &mut LayoutStore, key: BoxKey, reshape: &mut Reshape) {
     if let Some(resolution) = store.take_inline_resolution(key) {
         reshape.paragraphs.push(resolution.key);
     }
-    let state = store.state_mut(key);
-    state.first_baseline = None;
-    state.last_baseline = None;
-    state.forget_layout();
-    reshape.boxes += 1;
+    if let Some(state) = store.state_opt_mut(key) {
+        state.first_baseline = None;
+        state.last_baseline = None;
+        state.forget_layout();
+        reshape.boxes += 1;
+    }
 }
 
 /// One box's children in both orders, each named once.
@@ -122,9 +124,12 @@ fn invalidate(store: &mut LayoutStore, key: BoxKey, reshape: &mut Reshape) {
 /// is exactly that — so a descent over either alone would walk past the box holding the paragraph.
 fn children_of(node: &BoxNode) -> Vec<BoxKey> {
     let mut children = node.children.clone();
-    for key in &node.paint_children {
-        if !children.contains(key) {
-            children.push(*key);
+    if node.paint_children != node.children {
+        let mut seen: FxHashSet<BoxKey> = children.iter().copied().collect();
+        for &key in &node.paint_children {
+            if seen.insert(key) {
+                children.push(key);
+            }
         }
     }
     children

@@ -66,8 +66,13 @@ pub const FRAGMENT_ARENA: ArenaKind = match ArenaKind::new(2) {
 pub struct LayoutStore {
     /// The box records.
     boxes: ChunkArena<BoxNode>,
-    /// One entry per box, holding the engine's cache and the box's result.
-    layout: PagedVec<BoxKey, Option<BoxLayout>, 64>,
+    /// Compact 1-based slot into [`LayoutStore::layout_states`], `None` for unformatted nested
+    /// `TextRun`s that hold no layout cache or fragments of their own.
+    layout_slots: PagedVec<BoxKey, Option<core::num::NonZeroU32>, 64>,
+    /// Dense layout-state records for formatted boxes.
+    layout_states: Vec<Option<BoxLayout>>,
+    /// Recycled 0-based indices into [`LayoutStore::layout_states`].
+    free_layout_slots: Vec<u32>,
     /// Intrinsics and identifiers held only by replaced boxes.
     replaced: PagedVec<BoxKey, Option<ReplacedBox>, 64>,
     /// Registry references held only by custom boxes.
@@ -183,6 +188,8 @@ pub struct LayoutStore {
     ///
     /// See [`kept`](crate::inline::kept). An entry goes when the record of its copy is reclaimed.
     variant_bases: FxHashMap<zgui_text::ParagraphKey, zgui_text::ParagraphKey>,
+    /// Sharded concurrent-readable cache of pure-text `Arc<[LineBox]>` slices shared across boxes.
+    pure_lines: crate::inline::pure_cache::PureLinesCache,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -222,7 +229,9 @@ impl LayoutStore {
         let fragment_domain = DomainId::new(document, FRAGMENT_ARENA);
         Self {
             boxes: ChunkArena::new(box_domain),
-            layout: PagedVec::for_domain(box_domain),
+            layout_slots: PagedVec::for_domain(box_domain),
+            layout_states: Vec::new(),
+            free_layout_slots: Vec::new(),
             replaced: PagedVec::for_domain(box_domain),
             custom: PagedVec::for_domain(box_domain),
             declared: PagedVec::for_domain(box_domain),
@@ -264,6 +273,7 @@ impl LayoutStore {
             flattenings: 0,
             laid_out: None,
             variant_bases: FxHashMap::default(),
+            pure_lines: Default::default(),
         }
     }
 
@@ -300,7 +310,69 @@ impl LayoutStore {
 
     /// Makes `key` the box the document is laid out from.
     pub fn set_root(&mut self, key: BoxKey) {
+        self.ensure_layout_state(key);
         self.root = Some(key);
+    }
+
+    /// How many boxes currently hold a `BoxLayout` record.
+    ///
+    /// Formatted boxes (elements, anonymous inline roots, markers, and blockified flex/grid text
+    /// items) hold one each; unformatted nested `TextRun`s hold none.
+    pub fn layout_state_count(&self) -> usize {
+        self.layout_states.len() - self.free_layout_slots.len()
+    }
+
+    /// Whether `key` holds a `BoxLayout` slot.
+    #[inline]
+    pub(crate) fn has_layout_state(&self, key: BoxKey) -> bool {
+        self.layout_slot_index(key).is_some()
+    }
+
+    /// The 0-based index into `layout_states` held by `key`, if any.
+    #[inline]
+    pub(crate) fn layout_slot_index(&self, key: BoxKey) -> Option<usize> {
+        self.layout_slots
+            .get(key)
+            .copied()
+            .flatten()
+            .map(|nz| (nz.get() - 1) as usize)
+    }
+
+    /// Allocates a `BoxLayout` slot, roster classification, and pending engine style for `key` if
+    /// it was initially inserted without one (for example, a `TextRun` later promoted to a
+    /// blockified flex/grid item or root).
+    pub(crate) fn ensure_layout_state(&mut self, key: BoxKey) {
+        if self.has_layout_state(key) {
+            return;
+        }
+        let Some(style) = self.boxes.get(slot(key)).map(|node| node.style.clone()) else {
+            return;
+        };
+        let idx = match self.free_layout_slots.pop() {
+            Some(free) => {
+                self.layout_states[free as usize] = Some(BoxLayout::default());
+                free
+            }
+            None => {
+                let next = u32::try_from(self.layout_states.len())
+                    .expect("layout_states capacity fits in u32");
+                self.layout_states.push(Some(BoxLayout::default()));
+                next
+            }
+        };
+        let nz = core::num::NonZeroU32::new(idx.checked_add(1).expect("slot index + 1 fits u32"))
+            .expect("slot + 1 is non-zero");
+        self.layout_slots.replace(key, Some(nz));
+        self.born = self.born.saturating_add(1);
+        self.classify(key, &style);
+        self.engine_pending.push(key);
+    }
+
+    /// Sets the chain-dirty flag on a live box record without disturbing `layout_order` memos.
+    pub(crate) fn set_unformatted_dirty(&mut self, key: BoxKey, dirty: bool) {
+        if let Some(node) = self.boxes.get_mut(slot(key)) {
+            node.unformatted_dirty = dirty;
+        }
     }
 
     /// How many boxes were added since the last call, which then starts again from zero.
@@ -328,19 +400,19 @@ impl LayoutStore {
         } else {
             crate::node::kind::PaintedContent::Box
         };
+        let unformatted = node.is_unformatted_text_run();
         let key = named(self.boxes.insert(node));
-        self.born = self.born.saturating_add(1);
         let slot = self.styles.intern(&style);
         self.style_slots.replace(key, Some(slot));
-        self.layout.replace(key, Some(BoxLayout::default()));
         if let Some(replaced) = content.replaced {
             self.replaced.replace(key, Some(replaced));
         }
         if let Some(custom) = content.custom {
             self.custom.replace(key, Some(custom));
         }
-        self.classify(key, &style);
-        self.engine_pending.push(key);
+        if !unformatted {
+            self.ensure_layout_state(key);
+        }
         if let Some(source) = source {
             self.boxes_of_node.get_mut(source).push(key);
         }
@@ -393,8 +465,10 @@ impl LayoutStore {
             self.recoloured.insert(key);
         } else {
             self.restyled_unproven = true;
-            self.classify(key, style);
-            self.engine_pending.push(key);
+            if self.has_layout_state(key) {
+                self.classify(key, style);
+                self.engine_pending.push(key);
+            }
         }
         true
     }
@@ -458,7 +532,12 @@ impl LayoutStore {
         if self.styles.ensure_lowered(device) {
             // Every template moved with the device, so every engine style is owed a refresh.
             self.engine_pending.clear();
-            self.engine_pending.extend(self.keys());
+            let keys: Vec<BoxKey> = self
+                .keys()
+                .into_iter()
+                .filter(|&key| self.has_layout_state(key))
+                .collect();
+            self.engine_pending.extend(keys);
         }
         self.ensure_engine_styles();
     }
@@ -504,6 +583,9 @@ impl LayoutStore {
 
     /// Rebuilds one box's engine style from its lowering and its variant.
     fn refresh_engine_style(&mut self, key: BoxKey) {
+        let Some(slot_idx) = self.layout_slot_index(key) else {
+            return;
+        };
         let Some(node) = self.boxes.get(slot(key)) else {
             return;
         };
@@ -512,7 +594,7 @@ impl LayoutStore {
         };
         let lowered = self.styles.lowered(style_slot);
         let natural_ratio = self.replaced.get(key).and_then(|it| it.as_ref()?.ratio);
-        let state = self.layout.get(key).and_then(Option::as_ref);
+        let state = self.layout_states.get(slot_idx).and_then(Option::as_ref);
         let gutter = state.map_or((false, false), |state| {
             let held = state.auto_scroll;
             match state.scroll_lock {
@@ -528,7 +610,7 @@ impl LayoutStore {
         let style = crate::style::engine::engine_style(lowered, &variant);
         let scroll_container = style.is_scroll_container();
         let id = self.engine_styles.intern(style);
-        if let Some(state) = self.layout.get_mut(key).as_mut() {
+        if let Some(Some(state)) = self.layout_states.get_mut(slot_idx) {
             state.scroll_container = scroll_container;
         }
         if let Some(held) = self.engine_style.replace(key, Some(id)) {
@@ -546,11 +628,9 @@ impl LayoutStore {
     /// This split is what a parallel batch runs on: the workers' exclusive borrows are carved out
     /// of the returned column, and everything structural — boxes, styles, replaced content — is
     /// shared through [`Structure`], which the borrow checker can see touches no layout state.
-    pub(crate) fn split_for_batch(
-        &mut self,
-    ) -> (&mut PagedVec<BoxKey, Option<BoxLayout>, 64>, Structure<'_>) {
+    pub(crate) fn split_for_batch(&mut self) -> (&mut [Option<BoxLayout>], Structure<'_>) {
         (
-            &mut self.layout,
+            self.layout_states.as_mut_slice(),
             Structure {
                 boxes: &self.boxes,
                 styles: &self.styles,
@@ -559,6 +639,7 @@ impl LayoutStore {
                 replaced: &self.replaced,
                 root: self.root,
                 variant_bases: &self.variant_bases,
+                pure_lines: &self.pure_lines,
             },
         )
     }
@@ -573,7 +654,25 @@ impl LayoutStore {
             replaced: &self.replaced,
             root: self.root,
             variant_bases: &self.variant_bases,
+            pure_lines: &self.pure_lines,
         }
+    }
+
+    /// Clears the cross-box pure-text `LineBox` cache (used on scale or font invalidation).
+    pub(crate) fn clear_pure_lines_cache(&self) {
+        self.pure_lines.clear();
+    }
+
+    /// Evicts pure-text `LineBox` cache entries matching `keys` (or any variant's base key).
+    pub(crate) fn evict_pure_lines_paragraphs(&self, keys: &[zgui_text::ParagraphKey]) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut bases: smallvec::SmallVec<[zgui_text::ParagraphKey; 8]> = smallvec::SmallVec::new();
+        for &key in keys {
+            bases.push(self.variant_bases.get(&key).copied().unwrap_or(key));
+        }
+        self.pure_lines.evict_bases(&bases);
     }
 
     /// How many `calc()` expressions the lowerings hold.
@@ -597,7 +696,7 @@ impl LayoutStore {
     fn classify(&mut self, key: BoxKey, style: &ComputedStyle) {
         let content = crate::intrinsic::keywords::axes_of(style);
         let overflow = crate::style::convert::overflow::undecided_axes(style);
-        let Some(state) = self.layout.get_mut(key).as_mut() else {
+        let Some(state) = self.state_opt_mut(key) else {
             return;
         };
         let joined_content = content != [false, false] && state.content_axes == [false, false];
@@ -715,7 +814,13 @@ impl LayoutStore {
             self.engine_styles.release(id);
         }
         // A queued box that is gone is skipped by the scheduler through its missing state.
-        self.layout.clear(key);
+        if let Some(nz) = self.layout_slots.replace(key, None) {
+            let idx = (nz.get() - 1) as usize;
+            if let Some(slot_ref) = self.layout_states.get_mut(idx) {
+                *slot_ref = None;
+                self.free_layout_slots.push(idx as u32);
+            }
+        }
         self.replaced.clear(key);
         self.custom.clear(key);
         self.declared.clear(key);
@@ -758,7 +863,7 @@ impl LayoutStore {
                 self.spilled.remove(&key);
             }
         }
-        self.layout.compact_by(Option::is_none);
+        self.layout_slots.compact_by(Option::is_none);
         self.replaced.compact_by(Option::is_none);
         self.custom.compact_by(Option::is_none);
         self.declared.compact_by(Option::is_none);
@@ -802,9 +907,15 @@ pub(crate) struct Structure<'a> {
     root: Option<BoxKey>,
     /// The key each copy of a shared paragraph copies.
     variant_bases: &'a FxHashMap<zgui_text::ParagraphKey, zgui_text::ParagraphKey>,
+    /// Concurrent-readable pure-text `Arc<[LineBox]>` cache.
+    pure_lines: &'a crate::inline::pure_cache::PureLinesCache,
 }
 
 impl<'a> Structure<'a> {
+    /// Concurrent-readable pure-text `Arc<[LineBox]>` cache.
+    pub(crate) fn pure_lines(&self) -> &'a crate::inline::pure_cache::PureLinesCache {
+        self.pure_lines
+    }
     /// The key of the paragraph that `key` is a copy of, if it is a copy.
     pub(crate) fn variant_base(
         &self,

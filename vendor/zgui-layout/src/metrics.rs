@@ -1,11 +1,37 @@
 //! Measures completed layout and fragment geometry for native consumers.
 
+use zgui_dom::side::BoxKey;
 use zgui_dom::{Document, NodeKey};
 use zgui_geom::{Device, DevicePx, Edges, Point, Rect, Size};
 use zgui_scene::Placements;
 use zgui_vocab::LayoutMetrics;
 
+use crate::fragment::transform::placed;
 use crate::{FormattingContext, LayoutStore};
+
+/// Returns the box's placed window rectangle, including the zero-size anchor of a raw text run.
+///
+/// A run that is laid out only as part of a paragraph has no fragment of its own. Its anchor
+/// belongs to the enclosing inline formatting context, not to a line or a glyph.
+pub fn window_box(
+    layout: &LayoutStore,
+    box_key: BoxKey,
+    placements: &Placements,
+) -> Option<Rect<DevicePx, Device>> {
+    let mut node = layout.get(box_key)?;
+    if !node.is_unformatted_text_run() {
+        return placed::window_box(layout, box_key, placements);
+    }
+
+    let mut context = box_key;
+    while node.is_nested_inline() {
+        context = node.parent?;
+        node = layout.get(context)?;
+    }
+    let fragment = layout.fragment(*layout.fragments_of_box(context).first()?)?;
+    let anchor = Rect::new(fragment.content_box().origin, Size::default());
+    Some(placed::onto_device(anchor, fragment.transform, placements))
+}
 
 /// Computes the device-pixel box model for an attached, styled node.
 ///
@@ -40,8 +66,12 @@ pub fn for_node(
     let node = layout.get(box_key)?;
     let style = &node.style;
     let resolved = layout.layout_of(box_key);
-    let border_box = crate::fragment::transform::placed::window_box(layout, box_key, placements)
-        .or_else(|| resolved.map(|res| res.border_box()))?;
+    let border_box = window_box(layout, box_key, placements).or_else(|| {
+        // An unformatted run's synthetic layout is not a placement.
+        resolved
+            .filter(|_| !node.is_unformatted_text_run())
+            .map(|res| res.border_box())
+    })?;
     let (padding, border, margin, scrollbar, local_border_size) = if let Some(res) = resolved {
         (
             res.padding,
@@ -233,7 +263,7 @@ fn inline_lines_extent(
     let inline = layout.inline_resolution(box_key)?;
     let mut max_w = 0.0_f32;
     let mut max_h = 0.0_f32;
-    for line in &inline.lines {
+    for line in inline.lines.iter() {
         max_w = max_w.max(line.offset + line.width);
         max_h = max_h.max(line.top + line.height());
     }

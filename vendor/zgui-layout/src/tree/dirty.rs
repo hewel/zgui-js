@@ -25,7 +25,18 @@ pub(crate) const CHAIN: u8 = 0x10;
 /// Returns how many boxes were newly reached, the ancestor chain included.
 pub fn mark_dirty(store: &mut LayoutStore, box_: BoxKey) -> u32 {
     if store.state(box_).is_none() {
-        return 0;
+        let Some((is_unformatted, already_dirty, parent)) = store
+            .get(box_)
+            .map(|node| (node.is_unformatted_text_run(), node.unformatted_dirty, node.parent))
+        else {
+            return 0;
+        };
+        if !is_unformatted || already_dirty {
+            return 0;
+        }
+        store.set_unformatted_dirty(box_, true);
+        store.chain.push(box_);
+        return 1 + parent.map_or(0, |parent| mark_dirty(store, parent));
     }
     let mut marked = 0;
     let mut scheduler = core::mem::take(&mut store.scheduler);
@@ -65,16 +76,23 @@ pub fn mark_dirty(store: &mut LayoutStore, box_: BoxKey) -> u32 {
 pub(crate) fn clear_chain(store: &mut LayoutStore) {
     let chain = core::mem::take(&mut store.chain);
     for key in chain {
-        if store.state(key).is_some() {
-            store.state_mut(key).flags &= !CHAIN;
+        if let Some(state) = store.state_opt_mut(key) {
+            state.flags &= !CHAIN;
+        } else {
+            store.set_unformatted_dirty(key, false);
         }
     }
 }
 
 /// Whether `box_` is holding no layout answer, or is queued for one.
 pub fn is_dirty(store: &LayoutStore, box_: BoxKey) -> bool {
-    store.state(box_).is_none_or(|state| {
-        state.holds_no_layout() || state.flags & (cephal::schedule::DIRTY | CHAIN) != 0
+    if let Some(state) = store.state(box_) {
+        return state.holds_no_layout() || state.flags & (cephal::schedule::DIRTY | CHAIN) != 0;
+    }
+    store.get(box_).is_none_or(|node| {
+        !node.is_unformatted_text_run()
+            || node.unformatted_dirty
+            || node.parent.is_none_or(|parent| is_dirty(store, parent))
     })
 }
 
@@ -87,15 +105,17 @@ pub fn mark_all_dirty(store: &mut LayoutStore) -> u32 {
     // so a pass that compared viewports alone would find them equal and hold a document laid out at
     // the previous ratio.
     store.forget_root_layout();
+    store.clear_pure_lines_cache();
     let keys = store.keys();
     let mut marked = 0;
     for key in keys {
-        let held = store.state(key).is_none_or(|state| {
-            !state.holds_no_layout()
-                || state.first_baseline.is_some()
-                || state.last_baseline.is_some()
-                || state.inline.is_some()
-        });
+        let Some(state) = store.state(key) else {
+            continue;
+        };
+        let held = !state.holds_no_layout()
+            || state.first_baseline.is_some()
+            || state.last_baseline.is_some()
+            || state.inline.is_some();
         if !held {
             continue;
         }

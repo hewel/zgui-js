@@ -28,6 +28,7 @@ use std::sync::Arc;
 use crate::inline::content::{Generated, Role};
 use crate::inline::kept::KeptBreak;
 use crate::inline::lines::LineBox;
+use crate::inline::pure_cache::{PureLinesEntry, PureLinesKey};
 use crate::inline::resolved::{InlineResolution, Placement};
 use crate::inline::vertical_align::scale_strut;
 use crate::inline::{boxes, ellipsis, floats, lines, strut};
@@ -127,16 +128,30 @@ pub(crate) struct ProbeMemo {
     boxes: boxes::Boxes,
     run_extents: Vec<crate::inline::strut::RunExtents>,
     summary: crate::measure::ShapedSummary,
-    computed: Vec<LineBox>,
+    computed: (Arc<[LineBox]>, Measured),
 }
 
 impl ProbeMemo {
-    /// The capacity of the vectors this memo holds, in bytes.
+    /// The capacity of the vectors this memo owns exclusively, in bytes.
     pub(crate) fn heap_bytes(&self) -> usize {
         use core::mem::size_of;
+        let own_lines = if Arc::strong_count(&self.computed.0) == 1 {
+            self.computed.0.len() * size_of::<LineBox>()
+        } else {
+            0
+        };
         self.run_extents.capacity() * size_of::<crate::inline::strut::RunExtents>()
-            + self.computed.capacity() * size_of::<LineBox>()
+            + own_lines
             + self.boxes.heap_bytes()
+    }
+}
+
+/// The discriminant and float bits of one ask's width constraint.
+fn constraint_parts(ask: &Ask) -> (u8, u32) {
+    match ask.constraint() {
+        Constraint::Definite(width) => (0, width.to_bits()),
+        Constraint::MinContent => (1, 0),
+        Constraint::MaxContent => (2, 0),
     }
 }
 
@@ -178,75 +193,76 @@ pub(crate) fn compute<C: MeasureContent>(
     } else {
         None
     };
-    let (generated, root_strut, mut boxes, run_extents, base, summary, memo_lines) = match adopted {
-        Some(memo) => {
-            let ProbeMemo {
-                generated,
-                root_strut,
-                boxes,
-                run_extents,
-                summary,
-                computed,
-                ..
-            } = *memo;
-            // The probe may have run on another measurer. A pooled batch hands each worker its
-            // own paragraph cache, so the kept pass shapes the paragraph again where this
-            // measurer does not hold it. Where it does, this is a lookup.
-            let content = ParagraphContent {
-                text: &generated.text,
-                map: &generated.map,
-                runs: &generated.runs,
-                boxes: &boxes.geometry,
-                paragraph: &generated.paragraph,
-                scale,
-            };
-            let base = generated.key(&content);
-            shape_own(tree, key, base, &content);
-            (
-                generated,
-                root_strut,
-                boxes,
-                run_extents,
-                base,
-                summary,
-                Some(computed),
-            )
-        }
-        None => {
-            let generated = crate::inline::content_of(tree, key);
-            let root_strut = scale_strut(tree.content().strut(&generated.root), scale);
-            // Everything on the line that is not a glyph, at the size and the alignment it
-            // currently has.
-            let boxes = boxes::resolve(
-                tree,
-                &generated,
-                &root_strut,
-                ask.available,
-                basis,
-                ask.basis_height,
-            );
-            let run_extents = strut::of_runs(tree.content(), &generated.runs, scale);
-            let content = ParagraphContent {
-                text: &generated.text,
-                map: &generated.map,
-                runs: &generated.runs,
-                boxes: &boxes.geometry,
-                paragraph: &generated.paragraph,
-                scale,
-            };
-            let base = generated.key(&content);
-            let summary = shape_own(tree, key, base, &content);
-            (
-                generated,
-                root_strut,
-                boxes,
-                run_extents,
-                base,
-                summary,
-                None,
-            )
-        }
-    };
+    let (generated, root_strut, mut boxes, run_extents, base, summary, mut memo_lines) =
+        match adopted {
+            Some(memo) => {
+                let ProbeMemo {
+                    generated,
+                    root_strut,
+                    boxes,
+                    run_extents,
+                    summary,
+                    computed,
+                    ..
+                } = *memo;
+                // The probe may have run on another measurer. A pooled batch hands each worker its
+                // own paragraph cache, so the kept pass shapes the paragraph again where this
+                // measurer does not hold it. Where it does, this is a lookup.
+                let content = ParagraphContent {
+                    text: &generated.text,
+                    map: &generated.map,
+                    runs: &generated.runs,
+                    boxes: &boxes.geometry,
+                    paragraph: &generated.paragraph,
+                    scale,
+                };
+                let base = generated.key(&content);
+                shape_own(tree, key, base, &content);
+                (
+                    generated,
+                    root_strut,
+                    boxes,
+                    run_extents,
+                    base,
+                    summary,
+                    Some(computed),
+                )
+            }
+            None => {
+                let generated = crate::inline::content_of(tree, key);
+                let root_strut = scale_strut(tree.content().strut(&generated.root), scale);
+                // Everything on the line that is not a glyph, at the size and the alignment it
+                // currently has.
+                let boxes = boxes::resolve(
+                    tree,
+                    &generated,
+                    &root_strut,
+                    ask.available,
+                    basis,
+                    ask.basis_height,
+                );
+                let run_extents = strut::of_runs(tree.content(), &generated.runs, scale);
+                let content = ParagraphContent {
+                    text: &generated.text,
+                    map: &generated.map,
+                    runs: &generated.runs,
+                    boxes: &boxes.geometry,
+                    paragraph: &generated.paragraph,
+                    scale,
+                };
+                let base = generated.key(&content);
+                let summary = shape_own(tree, key, base, &content);
+                (
+                    generated,
+                    root_strut,
+                    boxes,
+                    run_extents,
+                    base,
+                    summary,
+                    None,
+                )
+            }
+        };
 
     // An inline-axis intrinsic probe is a question about the glyphs alone. Answering it from the
     // shaped result is not an optimisation of the general path: breaking at a candidate width would
@@ -273,12 +289,10 @@ pub(crate) fn compute<C: MeasureContent>(
     // each form back to the break its contexts keep; see `kept`.
     tree.note_lines(key, base);
 
-    // A pass whose answer is not the one that will be kept, on a context with nothing on its lines
-    // that has to be placed twice and no float to band around, is one break and one line-box
-    // computation and nothing else. Answered here so that it does not replace the resolution the
-    // last kept pass left behind: that would make a measurement taken at a candidate width what
-    // the box is painted as. What it computed is kept for the pass that will.
-    if !ask.final_pass && !boxes.needs_line_box() && !floats::any_floats(block.as_deref()) {
+    // Pure-text cache key: valid only when the context carries no atomic inlines, no nested inline
+    // box edges, and no floats to band around.
+    let any_floats = floats::any_floats(block.as_deref());
+    let pure = (generated.items.is_empty() && !any_floats).then(|| {
         let request = BreakRequest {
             runs: &generated.runs,
             boxes: &boxes.geometry,
@@ -286,24 +300,77 @@ pub(crate) fn compute<C: MeasureContent>(
             max_advance,
             indent_basis: max_advance,
             bands: LineBands::NONE,
-            probe: true,
+            probe: !ask.final_pass,
         };
-        let broken = tree.content().break_lines(summary.key, &request);
-        let computed = lines::compute(
-            &broken,
-            &generated.runs,
-            &run_extents,
+        let (constraint_tag, width_bits) = constraint_parts(&ask);
+        let breaking_key = request.key();
+        let pkey = PureLinesKey::new(
+            base,
+            breaking_key,
+            constraint_tag,
+            width_bits,
             &root_strut,
-            &boxes.geometry,
-            &broken.boxes,
+            &run_extents,
+            scale,
         );
-        let measured = Measured {
-            size: Size {
-                width: lines::width(&computed),
-                height: lines::height(&computed),
-            },
-            first_baseline: computed.first().map(LineBox::baseline),
-            last_baseline: computed.last().map(LineBox::baseline),
+        let entry = if let Some(cached) = tree.structure().pure_lines().get(&pkey) {
+            // The shared line slice is immutable, but paint reads glyphs from this worker's
+            // own laid-out form. Put it on the kept break when it doesn't already reflect it.
+            if ask.final_pass && tree.content().breaks_reflect(summary.key) != Some(breaking_key) {
+                tree.content().break_lines(summary.key, &request);
+            }
+            cached
+        } else {
+            let broken = tree.content().break_lines(summary.key, &request);
+            let (lines, measured) = memo_lines.take().unwrap_or_else(|| {
+                measure_lines(lines::compute(
+                    &broken,
+                    &generated.runs,
+                    &run_extents,
+                    &root_strut,
+                    &boxes.geometry,
+                    &broken.boxes,
+                ))
+            });
+            tree.structure().pure_lines().intern(
+                pkey,
+                PureLinesEntry {
+                    lines,
+                    measured,
+                    is_rtl: broken.geometry.is_rtl,
+                },
+            )
+        };
+        (entry, breaking_key)
+    });
+
+    // A pass whose answer is not the one that will be kept, on a context with nothing on its lines
+    // that has to be placed twice and no float to band around, is one break and one line-box
+    // computation and nothing else. Answered here so that it does not replace the resolution the
+    // last kept pass left behind: that would make a measurement taken at a candidate width what
+    // the box is painted as. What it computed is kept for the pass that will.
+    if !ask.final_pass && !boxes.needs_line_box() && !any_floats {
+        let (computed, measured) = if let Some((cached, _)) = pure {
+            (cached.lines, cached.measured)
+        } else {
+            let request = BreakRequest {
+                runs: &generated.runs,
+                boxes: &boxes.geometry,
+                paragraph: &generated.paragraph,
+                max_advance,
+                indent_basis: max_advance,
+                bands: LineBands::NONE,
+                probe: true,
+            };
+            let broken = tree.content().break_lines(summary.key, &request);
+            measure_lines(lines::compute(
+                &broken,
+                &generated.runs,
+                &run_extents,
+                &root_strut,
+                &boxes.geometry,
+                &broken.boxes,
+            ))
         };
         tree.state_mut(key).probe_memo = Some(Box::new(ProbeMemo {
             generation,
@@ -314,118 +381,148 @@ pub(crate) fn compute<C: MeasureContent>(
             boxes,
             run_extents,
             summary,
-            computed,
+            computed: (computed, measured),
         }));
         return measured;
     }
 
     let mut bands: Vec<LineBand> = Vec::new();
-    let mut broken;
-    let mut computed: Vec<LineBox>;
-    let mut passes = 0;
-    let mut realignments = 0;
-    loop {
-        let request = BreakRequest {
-            runs: &generated.runs,
-            boxes: &boxes.geometry,
-            paragraph: &generated.paragraph,
-            max_advance,
-            indent_basis: max_advance,
-            bands: LineBands::new(&bands),
-            // A probe that reaches this loop — a line-box-aligned atomic, a float — may be
-            // answered from a remembered break.
-            probe: !ask.final_pass,
-        };
-        broken = tree.content().break_lines(summary.key, &request);
-        // The kept pass over an adopted probe: the lines are the probe's, and the break above
-        // only moved the shaper's form to them.
-        if let Some(adopted) = memo_lines
-            .as_ref()
-            .filter(|_| passes == 0 && bands.is_empty())
-        {
-            computed = adopted.clone();
-            break;
-        }
-        computed = lines::compute(
-            &broken,
-            &generated.runs,
-            &run_extents,
-            &root_strut,
-            &boxes.geometry,
-            &broken.boxes,
-        );
-        passes += 1;
+    let mut computed;
+    let measured;
+    let is_rtl;
+    let kept_key;
+    let placements;
+    let mut non_pure_broken: Option<zgui_text::BrokenParagraph> = None;
 
-        // A box aligned with the line box's own edges could not be placed before the line box
-        // existed. Now that it does, the shift is resolved and the affected lines are broken again.
-        if realignments < MAX_REALIGN_PASSES
-            && boxes.needs_line_box()
-            && realign_to_lines(&mut boxes, &broken, &computed)
-        {
-            realignments += 1;
-            continue;
-        }
-        let Some(block) = block.as_deref() else {
-            break;
-        };
-        // A probe with no width to break into has no bands either: what a float leaves free is a
-        // question about a width, and answering it against nothing would squeeze every line to
-        // zero rather than report how wide the content wants to be.
-        let Some(available) = max_advance else {
-            break;
-        };
-        if !floats::any_floats(Some(block)) || passes >= floats::MAX_BAND_PASSES {
-            break;
-        }
-        let (top, left) = content_origin(tree, key);
-        let width = available.0;
-        let next = floats::bands(block, top, left, width, &computed);
-        if !floats::differ(&bands, &next) {
-            break;
-        }
-        bands = next;
-    }
-
-    // The form reflects the kept break now, so its key is read rather than hashed again.
-    let kept_key = if ask.final_pass {
-        tree.content().breaks_reflect(summary.key)
+    if let Some((cached, breaking_key)) = pure {
+        computed = cached.lines;
+        measured = cached.measured;
+        is_rtl = cached.is_rtl;
+        kept_key = ask.final_pass.then_some(breaking_key);
+        placements = Vec::new();
     } else {
-        None
-    };
-    let placements = place(
-        tree,
-        key,
-        &generated,
-        &boxes,
-        &computed,
-        &broken,
-        ask.final_pass,
-    );
-    // Only the kept pass, and only against a definite width. A probe is answered from the recalled
-    // break rather than from the engine's laid-out form, so its clusters are not the ones this
-    // context is currently holding — and an intrinsic probe has no box edge to overflow in the
-    // first place.
-    let ellipsis = match (ask.final_pass, ask.constraint()) {
-        (true, Constraint::Definite(width)) => mark_overflowing_lines(
+        let mut broken;
+        let mut passes = 0;
+        let mut realignments = 0;
+        (computed, measured) = loop {
+            let request = BreakRequest {
+                runs: &generated.runs,
+                boxes: &boxes.geometry,
+                paragraph: &generated.paragraph,
+                max_advance,
+                indent_basis: max_advance,
+                bands: LineBands::new(&bands),
+                // A probe that reaches this loop — a line-box-aligned atomic, a float — may be
+                // answered from a remembered break.
+                probe: !ask.final_pass,
+            };
+            broken = tree.content().break_lines(summary.key, &request);
+            // The kept pass over an adopted probe: the lines are the probe's, and the break above
+            // only moved the shaper's form to them.
+            if passes == 0
+                && bands.is_empty()
+                && let Some(adopted) = memo_lines.take()
+            {
+                break adopted;
+            }
+            let next_lines = lines::compute(
+                &broken,
+                &generated.runs,
+                &run_extents,
+                &root_strut,
+                &boxes.geometry,
+                &broken.boxes,
+            );
+            passes += 1;
+
+            // A box aligned with the line box's own edges could not be placed before the line box
+            // existed. Now that it does, the shift is resolved and the affected lines are broken again.
+            if realignments < MAX_REALIGN_PASSES
+                && boxes.needs_line_box()
+                && realign_to_lines(&mut boxes, &broken, &next_lines)
+            {
+                realignments += 1;
+                continue;
+            }
+            let Some(block) = block.as_deref() else {
+                break measure_lines(next_lines);
+            };
+            // A probe with no width to break into has no bands either: what a float leaves free is a
+            // question about a width, and answering it against nothing would squeeze every line to
+            // zero rather than report how wide the content wants to be.
+            let Some(available) = max_advance else {
+                break measure_lines(next_lines);
+            };
+            if !floats::any_floats(Some(block)) || passes >= floats::MAX_BAND_PASSES {
+                break measure_lines(next_lines);
+            }
+            let (top, left) = content_origin(tree, key);
+            let width = available.0;
+            let next = floats::bands(block, top, left, width, &next_lines);
+            if !floats::differ(&bands, &next) {
+                break measure_lines(next_lines);
+            }
+            bands = next;
+        };
+
+        // The form reflects the kept break now, so its key is read rather than hashed again.
+        kept_key = if ask.final_pass {
+            tree.content().breaks_reflect(summary.key)
+        } else {
+            None
+        };
+        is_rtl = broken.geometry.is_rtl;
+        placements = place(
             tree,
             key,
             &generated,
-            summary.key,
-            &mut computed,
-            broken.geometry.is_rtl,
-            width,
-        ),
+            &boxes,
+            &computed,
+            &broken,
+            ask.final_pass,
+        );
+        non_pure_broken = Some(broken);
+    }
+
+    // Only the kept pass, and only against a definite width. A probe is answered from the recalled
+    // break rather than from the engine's laid-out form, so its clusters are not the ones this
+    // context is currently holding — and an intrinsic probe has no box edge to overflow in the
+    // first place. Must run before `slices::compute`, which clamps nested inline box slices at the
+    // ellipsis cut coordinate.
+    let ellipsis = match (ask.final_pass, ask.constraint()) {
+        (true, Constraint::Definite(width)) => {
+            let kept_request = BreakRequest {
+                runs: &generated.runs,
+                boxes: &boxes.geometry,
+                paragraph: &generated.paragraph,
+                max_advance,
+                indent_basis: max_advance,
+                bands: LineBands::new(&bands),
+                probe: false,
+            };
+            mark_overflowing_lines(
+                tree,
+                key,
+                &generated,
+                summary.key,
+                &kept_request,
+                &mut computed,
+                is_rtl,
+                width,
+            )
+        }
         _ => Default::default(),
     };
     // Only the kept pass, and only when a nested inline box is on the lines: everything else holds
     // an empty list, which allocates nothing.
-    let slices = if ask.final_pass
+    let slices = if let Some(broken) = &non_pure_broken
+        && ask.final_pass
         && generated
             .items
             .iter()
             .any(|item| matches!(item.role, Role::StartEdge(_)))
     {
-        crate::inline::slices::compute(tree, &generated, &boxes, &computed, &broken, basis)
+        crate::inline::slices::compute(tree, &generated, &boxes, &computed, broken, basis)
     } else {
         Vec::new()
     };
@@ -435,7 +532,7 @@ pub(crate) fn compute<C: MeasureContent>(
         key: summary.key,
         lines: computed,
         placements,
-        is_rtl: broken.geometry.is_rtl,
+        is_rtl,
         map: generated.map.clone(),
         sources: generated.sources.clone(),
         ellipsis,
@@ -449,14 +546,6 @@ pub(crate) fn compute<C: MeasureContent>(
             key: kept_key,
         },
     };
-    let measured = Measured {
-        size: Size {
-            width: lines::width(&resolution.lines),
-            height: lines::height(&resolution.lines),
-        },
-        first_baseline: resolution.first_baseline(),
-        last_baseline: resolution.last_baseline(),
-    };
     // The kept pass owns the resolution. A probe may seed one where none is held, so an
     // intrinsic probe has lines to answer from, and never replaces one: its lines were broken at
     // a candidate width and carry no overflow marks, and a later kept pass that hits the layout
@@ -465,6 +554,18 @@ pub(crate) fn compute<C: MeasureContent>(
         tree.set_inline_resolution(key, resolution);
     }
     measured
+}
+
+fn measure_lines(lines: Vec<LineBox>) -> (Arc<[LineBox]>, Measured) {
+    let measured = Measured {
+        size: Size {
+            width: lines::width(&lines),
+            height: lines::height(&lines),
+        },
+        first_baseline: lines.first().map(LineBox::baseline),
+        last_baseline: lines.last().map(LineBox::baseline),
+    };
+    (Arc::from(lines), measured)
 }
 
 /// Shapes the paragraph of the context `key`, or finds it shaped.
@@ -500,7 +601,8 @@ fn mark_overflowing_lines<C: MeasureContent>(
     key: BoxKey,
     generated: &crate::inline::content::Generated,
     paragraph: zgui_text::ParagraphKey,
-    lines: &mut [LineBox],
+    kept_request: &BreakRequest<'_>,
+    lines: &mut Arc<[LineBox]>,
     is_rtl: bool,
     available: f32,
 ) -> ellipsis::EllipsisSource {
@@ -508,15 +610,17 @@ fn mark_overflowing_lines<C: MeasureContent>(
     let Some(governing) = ellipsis::governing(tree.structure(), key) else {
         return empty;
     };
-    let style = tree.structure().node(governing).style.clone();
-    if !ellipsis::clips_inline_axis(&style) {
-        return empty;
-    }
-    let overflowing = ellipsis::any_overflows(lines, available, BREAK_TOLERANCE);
-    if overflowing.is_none() {
-        return empty;
-    }
-    let sides = ellipsis::sides_of(&style, is_rtl);
+    let (overflowing, sides) = {
+        let style = &tree.structure().node(governing).style;
+        if !ellipsis::clips_inline_axis(style) {
+            return empty;
+        }
+        let overflowing = ellipsis::any_overflows(lines, available, BREAK_TOLERANCE);
+        if overflowing.is_none() {
+            return empty;
+        }
+        (overflowing, ellipsis::sides_of(style, is_rtl))
+    };
     let mut source = ellipsis::EllipsisSource::default();
     if overflowing.start {
         source.start = shape_mark(tree, generated, sides.start.text());
@@ -527,10 +631,20 @@ fn mark_overflowing_lines<C: MeasureContent>(
     if source.is_empty() {
         return empty;
     }
+    if tree.content().breaks_reflect(paragraph) != Some(kept_request.key()) {
+        tree.content().break_lines(paragraph, kept_request);
+    }
+    let owned: &mut [LineBox] = match Arc::get_mut(lines) {
+        Some(slice) => slice,
+        None => {
+            *lines = Arc::<[LineBox]>::from(&**lines);
+            Arc::get_mut(lines).expect("freshly cloned Arc<[LineBox]> is unique")
+        }
+    };
     ellipsis::annotate(
         tree.content(),
         paragraph,
-        lines,
+        owned,
         &source,
         available,
         BREAK_TOLERANCE,

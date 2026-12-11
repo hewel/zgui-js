@@ -39,8 +39,9 @@ pub(super) struct Plan {
     /// The out-of-flow boxes the container positions, which follow its in-flow children in its
     /// layout child list. A departing box is still in it.
     pub(super) tail: Vec<BoxKey>,
-    /// The boxes that go, each the root of a subtree proved confined and painted by the container.
-    pub(super) departing: Vec<BoxKey>,
+    /// The boxes that go, each the root of a subtree proved confined and painted by the container,
+    /// paired with the deduplicated list of boxes collected during confinement proof.
+    pub(super) departing: Vec<(BoxKey, Vec<BoxKey>)>,
 }
 
 /// Works out how to service `container`'s child list, or refuses.
@@ -126,7 +127,8 @@ pub(super) fn of(
             return None;
         }
         // An out-of-flow child takes no part in the wrapping or the ordering of the others.
-        if !out_of_flow(store, key)
+        let is_oof = out_of_flow(store, key);
+        if !is_oof
             && (!child.block_level
                 || matches!(fc, FormattingContext::Flex | FormattingContext::Grid)
                     && child.style.get_position().order != 0)
@@ -143,19 +145,23 @@ pub(super) fn of(
             kept.insert(index, key);
             continue;
         }
+        // In-flow entries in `held` were already proved above to match the `head` slice of
+        // `own.children` as well as `own.paint_children`, so `confine` need not rescan either
+        // vector (`O(K * N)`) to verify parent and painter membership.
+        let verified = (!is_oof && child.parent == Some(own)).then_some((own, own));
         // The box goes, so what it takes with it has to be exactly its own subtree. Which proof
         // establishes that depends on whether the child is still in the document: one whose boxes are
         // merely stale still has its ancestry, and one that has left has none left to read.
         let confined = if mine {
-            confine::confined(store, document, index, key)?
+            confine::confined_under(store, document, index, key, verified)?
         } else {
-            confine::departed(store, document, key)?
+            confine::departed_under(store, document, key, verified)?
         };
         if confined.painter != own {
             return None;
         }
         doomed.extend(confined.subtree.iter().copied());
-        departing.push(key);
+        departing.push((key, confined.subtree));
     }
 
     let container_style = document.node(container).primary_style()?;

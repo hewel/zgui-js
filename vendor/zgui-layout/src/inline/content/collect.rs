@@ -18,6 +18,78 @@ pub(crate) enum Piece {
     Leave(BoxKey),
 }
 
+/// Iterative cursor frame used by [`matches_pieces`] to verify an IFC's piece sequence in place
+/// without allocating a scratch `Vec<Piece>`.
+enum CursorFrame<'a> {
+    Children(core::slice::Iter<'a, BoxKey>),
+    Leave(BoxKey),
+}
+
+/// Returns whether walking `root` would emit the exact slice `expected`, allocating zero heap
+/// memory for ordinary nesting depths.
+pub(crate) fn matches_pieces(store: Structure<'_>, root: BoxKey, expected: &[Piece]) -> bool {
+    let root_node = store.node(root);
+    if root_node.text.is_some() {
+        return expected == [Piece::Text(root)];
+    }
+    let mut cursor = 0usize;
+    let mut stack: smallvec::SmallVec<[CursorFrame<'_>; 4]> = smallvec::SmallVec::new();
+    stack.push(CursorFrame::Children(root_node.children.iter()));
+    while let Some(top) = stack.last_mut() {
+        match top {
+            CursorFrame::Leave(leave_key) => {
+                let key = *leave_key;
+                stack.pop();
+                if expected.get(cursor) != Some(&Piece::Leave(key)) {
+                    return false;
+                }
+                cursor += 1;
+            }
+            CursorFrame::Children(iter) => {
+                let Some(&child) = iter.next() else {
+                    stack.pop();
+                    continue;
+                };
+                let Some(node) = store.get(child) else {
+                    continue;
+                };
+                match node.fc {
+                    FormattingContext::None => {}
+                    FormattingContext::Atomic
+                    | FormattingContext::Replaced
+                    | FormattingContext::Custom => {
+                        if expected.get(cursor) != Some(&Piece::Atomic(child)) {
+                            return false;
+                        }
+                        cursor += 1;
+                    }
+                    FormattingContext::Inline if node.text.is_some() => {
+                        if expected.get(cursor) != Some(&Piece::Text(child)) {
+                            return false;
+                        }
+                        cursor += 1;
+                    }
+                    FormattingContext::Inline => {
+                        if expected.get(cursor) != Some(&Piece::Enter(child)) {
+                            return false;
+                        }
+                        cursor += 1;
+                        stack.push(CursorFrame::Leave(child));
+                        stack.push(CursorFrame::Children(node.children.iter()));
+                    }
+                    _ => {
+                        if expected.get(cursor) != Some(&Piece::Atomic(child)) {
+                            return false;
+                        }
+                        cursor += 1;
+                    }
+                }
+            }
+        }
+    }
+    cursor == expected.len()
+}
+
 /// The pieces inside one inline formatting context, in document order.
 ///
 /// Nested inline boxes are entered rather than descended past, because their edges take up space
@@ -76,7 +148,7 @@ mod tests {
     use crate::node::kind::{BoxKind, FormattingContext};
     use crate::tree::store::LayoutStore;
 
-    use super::{Piece, pieces};
+    use super::{Piece, matches_pieces, pieces};
 
     /// A store holding `root > span > text`, plus a sibling image after the span.
     #[test]
@@ -105,14 +177,17 @@ mod tests {
         store.get_mut(span).expect("live").children = vec![text];
         store.get_mut(root).expect("live").children = vec![span, image];
 
-        assert_eq!(
-            pieces(store.structure(), root),
-            vec![
-                Piece::Enter(span),
-                Piece::Text(text),
-                Piece::Leave(span),
-                Piece::Atomic(image),
-            ]
-        );
+        let expected = vec![
+            Piece::Enter(span),
+            Piece::Text(text),
+            Piece::Leave(span),
+            Piece::Atomic(image),
+        ];
+        assert_eq!(pieces(store.structure(), root), expected);
+        assert!(matches_pieces(store.structure(), root, &expected));
+        assert!(!matches_pieces(store.structure(), root, &expected[..3]));
+        let mut longer = expected.clone();
+        longer.push(Piece::Text(text));
+        assert!(!matches_pieces(store.structure(), root, &longer));
     }
 }

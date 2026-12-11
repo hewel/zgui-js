@@ -179,6 +179,10 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
         let mut disjoint = true;
         let mut position = 0;
         while let Some(&child) = self.store.node(key).children.get(position) {
+            if self.store.node(child).is_unformatted_text_run() {
+                position += 1;
+                continue;
+            }
             let mut below = self.rematrix_box(child, below_matrix, below_fixed);
             match (below.anchor, own_anchor) {
                 // A fixed box inside a content space measures its ink where it hangs from.
@@ -205,8 +209,9 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
             }
             position += 1;
         }
-        disjoint &= !inks.iter().any(|piece| overlaps(ink, *piece));
-        disjoint &= pairwise_disjoint(&inks);
+        disjoint = disjoint
+            && !inks.iter().any(|piece| overlaps(ink, *piece))
+            && pairwise_disjoint(&inks);
         let subtree_ink = inks.iter().fold(ink, |held, piece| held.union(*piece));
 
         let count = self.store.fragments_of_box(key).len();

@@ -108,6 +108,25 @@ impl<S: ParagraphShaper, R: MeasureContent> Paragraphs<S, R> {
         Some(worker)
     }
 
+    /// Forks a worker measurer, moving `owned` entries and cloning `shared` entries so every
+    /// parallel chunk breaking a shared paragraph starts warm instead of reshaping cold.
+    pub fn fork_worker_shared(
+        &mut self,
+        owned: &[ParagraphKey],
+        shared: &[ParagraphKey],
+    ) -> Option<Paragraphs<S, NaturalSize>>
+    where
+        S::Engine: Clone,
+    {
+        let mut worker = self.fork_worker(owned)?;
+        for &key in shared {
+            if let Some(shaped) = self.cache.get(key).cloned() {
+                worker.cache.insert(shaped);
+            }
+        }
+        Some(worker)
+    }
+
     /// Takes a worker's shaped results into the cache the frame reads, and keeps the worker warm.
     ///
     /// Entries move whole — break state included — and replace what stands under their keys, so
@@ -115,6 +134,14 @@ impl<S: ParagraphShaper, R: MeasureContent> Paragraphs<S, R> {
     /// the winner of a shared key the one a serial pass would have kept.
     pub fn absorb_worker(&mut self, mut worker: Paragraphs<S, NaturalSize>) {
         for shaped in worker.cache.drain_shaped() {
+            if shaped.broken_as().is_none()
+                && self
+                    .cache
+                    .get(shaped.key())
+                    .is_some_and(|held| held.broken_as().is_some())
+            {
+                continue;
+            }
             self.cache.insert(shaped);
         }
         self.workers.push(worker);
@@ -249,14 +276,19 @@ impl<S: ParagraphShaper, R: MeasureContent> Paragraphs<S, R> {
         &mut self.replaced
     }
 
-    /// Drops every shaped paragraph, and reports how many that threw away.
+    /// Drops every shaped paragraph and resets forkable shapers after a font environment change.
     ///
-    /// A font finishing loading makes this necessary, and so does a run whose brush can no longer
-    /// be rewritten where it stands. The count is what tells a caller whether anything measured
-    /// from those paragraphs is now stale: every one of them has to be measured again, and a cache
-    /// that held nothing leaves nothing to do.
+    /// Returns the number of shaped paragraphs dropped, not the number of stale measurements:
+    /// probes and shaper-local struts may outlive the shaping cache.
     pub fn forget_shaped(&mut self) -> usize {
         let dropped = self.cache.clear();
+        // The shaper seam guarantees a fresh worker through `fork`, not a way to clear an
+        // existing worker's private measurements. Recreate that state only on this full reset.
+        if let Some(fresh) = self.shaper.fork() {
+            self.shaper = fresh;
+        }
+        self.forks.clear();
+        self.workers.clear();
         counter::add(Counter::ParagraphsForgotten, dropped as u64);
         self.publish_bytes();
         dropped

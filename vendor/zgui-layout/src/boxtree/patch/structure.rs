@@ -28,21 +28,32 @@ pub fn detach(store: &mut LayoutStore, key: BoxKey) -> u32 {
     removed
 }
 
+/// Removes a pre-collected deduplicated list of boxes, leaving every other list alone.
+pub(super) fn remove_collected(store: &mut LayoutStore, keys: &[BoxKey]) -> u32 {
+    let mut removed = 0;
+    for &key in keys {
+        if store.remove(key) {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// Removes a box and its descendants, leaving every other list alone.
 pub(super) fn remove_subtree(store: &mut LayoutStore, key: BoxKey) -> u32 {
+    let mut seen: rustc_hash::FxHashSet<BoxKey> = rustc_hash::FxHashSet::default();
     let mut removed = 0;
     let mut stack = vec![key];
     while let Some(current) = stack.pop() {
-        let Some(node) = store.get(current) else {
+        if !seen.insert(current) {
             continue;
-        };
-        stack.extend(node.children.iter().copied());
-        stack.extend(
-            node.paint_children
-                .iter()
-                .copied()
-                .filter(|child| !node.children.contains(child)),
-        );
+        }
+        if let Some(node) = store.get(current) {
+            stack.extend(node.children.iter().copied());
+            if node.paint_children != node.children {
+                stack.extend(node.paint_children.iter().copied());
+            }
+        }
         if store.remove(current) {
             removed += 1;
         }
@@ -72,6 +83,9 @@ pub fn replace(store: &mut LayoutStore, old: BoxKey, new: BoxKey) -> bool {
     if let Some(node) = store.get_mut(new) {
         node.parent = Some(parent);
         node.parent_fc = parent_fc;
+    }
+    if parent_fc != crate::node::kind::FormattingContext::Inline {
+        store.ensure_layout_state(new);
     }
     // The new box takes the old one's place in tree order: as an out-of-flow box, and as the
     // sibling an out-of-flow box was written after.

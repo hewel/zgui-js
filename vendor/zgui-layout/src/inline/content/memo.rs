@@ -47,6 +47,18 @@ impl Flattened {
         (self.scale == scale && self.pieces == pieces).then(|| Arc::clone(&self.content))
     }
 
+    /// The held form, verified directly against the live box tree without allocating a `Vec<Piece>`.
+    pub(crate) fn reuse_in(
+        &self,
+        scale: f32,
+        store: crate::tree::store::Structure<'_>,
+        root: zgui_dom::side::BoxKey,
+    ) -> Option<Arc<Generated>> {
+        (self.scale == scale
+            && crate::inline::content::collect::matches_pieces(store, root, &self.pieces))
+        .then(|| Arc::clone(&self.content))
+    }
+
     /// The capacity of the pieces this form was built from, in bytes.
     ///
     /// The flattened form itself is shared, and is left out.

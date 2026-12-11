@@ -40,7 +40,7 @@ fn beside_float(height: f32) -> Vec<LineBox> {
         .inline_resolution(inline_root(&store))
         .expect("laid out")
         .lines
-        .clone()
+        .to_vec()
 }
 
 #[test]

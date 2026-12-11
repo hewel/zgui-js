@@ -49,10 +49,7 @@ impl LayoutStore {
 
     /// The fragments one box produced, in the order it produced them.
     pub fn fragments_of_box(&self, key: BoxKey) -> &[FragKey] {
-        self.layout
-            .get(key)
-            .and_then(Option::as_ref)
-            .map_or(&[], |state| &state.fragments[..])
+        self.state(key).map_or(&[], |state| &state.fragments[..])
     }
 
     /// The identifier one shaped paragraph is named by, issuing one if it has none.
@@ -130,6 +127,8 @@ impl LayoutStore {
     /// paragraph cannot compare equal to an old fragment merely because it inherited its slot.
     pub fn reclaim_paragraphs(&mut self) -> usize {
         let mut reclaimed = 0;
+        let mut candidate_bases: smallvec::SmallVec<[zgui_text::ParagraphKey; 8]> =
+            smallvec::SmallVec::new();
         for id in std::mem::take(&mut self.unused_paragraphs) {
             let slot = id.index() as usize;
             let Some(held) = self.paragraphs.get_mut(slot) else {
@@ -144,11 +143,34 @@ impl LayoutStore {
             let key = entry.key;
             *held = None;
             self.paragraph_index.remove(&key);
-            if !self.variant_bases.is_empty() {
-                self.variant_bases.remove(&key);
-            }
+            let base = if self.variant_bases.is_empty() {
+                key
+            } else {
+                self.variant_bases.remove(&key).unwrap_or(key)
+            };
+            candidate_bases.push(base);
             self.free_paragraphs.push(slot as u32);
             reclaimed += 1;
+        }
+        if !candidate_bases.is_empty() {
+            candidate_bases.sort_unstable();
+            candidate_bases.dedup();
+            if self.variant_bases.is_empty() {
+                candidate_bases.retain(|&mut base| !self.paragraph_is_active(base));
+            } else {
+                let active_variant_bases: rustc_hash::FxHashSet<zgui_text::ParagraphKey> = self
+                    .variant_bases
+                    .iter()
+                    .filter(|(variant, _)| self.paragraph_is_active(**variant))
+                    .map(|(_, &base)| base)
+                    .collect();
+                candidate_bases.retain(|&mut base| {
+                    !self.paragraph_is_active(base) && !active_variant_bases.contains(&base)
+                });
+            }
+            if !candidate_bases.is_empty() {
+                self.pure_lines.evict_bases(&candidate_bases);
+            }
         }
         reclaimed
     }
@@ -350,15 +372,13 @@ impl LayoutStore {
     /// is painted after, and both ends are the neighbouring subtrees' ranges. A subtree with no
     /// indexed fragment holds `(MAX, 0)`, which folds away.
     pub fn subtree_order(&self, key: BoxKey) -> (HitOrder, HitOrder) {
-        self.layout
-            .get(key)
-            .and_then(Option::as_ref)
+        self.state(key)
             .map_or(SubtreeOrder::EMPTY.0, |state| state.subtree_order.0)
     }
 
     /// Writes the range of hit-order keys one box's subtree spans.
     pub(crate) fn set_subtree_order(&mut self, key: BoxKey, order: (HitOrder, HitOrder)) {
-        if let Some(state) = self.layout.get_mut(key).as_mut() {
+        if let Some(state) = self.state_opt_mut(key) {
             state.subtree_order = SubtreeOrder(order);
         }
     }
@@ -389,7 +409,7 @@ impl LayoutStore {
         slot: usize,
         kind: FragmentKind,
     ) -> Option<FragKey> {
-        let key = *self.layout.get(box_)?.as_ref()?.fragments.get(slot)?;
+        let key = *self.state(box_)?.fragments.get(slot)?;
         self.fragments
             .get(key)?
             .kind
@@ -414,7 +434,7 @@ impl LayoutStore {
             fill(&mut fragment);
             fragment
         });
-        if let Some(state) = self.layout.get_mut(box_).as_mut() {
+        if let Some(state) = self.state_opt_mut(box_) {
             state.fragments.push(key);
         }
         if let Some(node) = node {
@@ -433,7 +453,7 @@ impl LayoutStore {
     /// This is what a rebuild that produced fewer pieces than last time calls: the survivors keep
     /// their names, and the ones that ceased to exist are unregistered everywhere that named them.
     pub(crate) fn truncate_fragments(&mut self, box_: BoxKey, len: usize) {
-        let Some(state) = self.layout.get_mut(box_).as_mut() else {
+        let Some(state) = self.state_opt_mut(box_) else {
             return;
         };
         if state.fragments.len() <= len {
@@ -516,6 +536,14 @@ impl LayoutStore {
 
     /// Takes a fragment that is about to cease to exist out of the read-extent registry.
     fn forget_read_extent(&mut self, key: FragKey) {
+        if self.read_extents.is_empty()
+            || !self
+                .fragments
+                .get(key)
+                .is_some_and(|fragment| fragment.flags.contains(FragmentFlags::HAS_READ_EXTENT))
+        {
+            return;
+        }
         if let Some(at) = self.read_extents.iter().position(|held| *held == key) {
             self.read_extents.swap_remove(at);
         }

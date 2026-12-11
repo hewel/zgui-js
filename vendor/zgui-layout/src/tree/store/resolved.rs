@@ -67,8 +67,12 @@ impl ResolvedLayout {
 impl LayoutStore {
     /// One box's resolved geometry, or nothing if it has not been laid out.
     pub fn layout_of(&self, key: BoxKey) -> Option<ResolvedLayout> {
-        let entry = self.layout.get(key)?.as_ref()?;
-        Some(resolve(entry))
+        if let Some(entry) = self.state(key) {
+            return Some(resolve(entry));
+        }
+        self.get(key)
+            .is_some_and(crate::node::box_node::BoxNode::is_unformatted_text_run)
+            .then(ResolvedLayout::default)
     }
 }
 

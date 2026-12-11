@@ -121,12 +121,14 @@ fn flush(
         BoxKind::AnonymousInlineRoot,
         FormattingContext::Inline,
     );
-    wrapper.children = taken.clone();
-    wrapper.paint_children = taken.clone();
-    wrapper.block_level = true;
     wrapper.atomic_percent_block = crate::boxtree::percent::of_children(store, &taken);
+    wrapper.paint_children = taken.clone();
+    wrapper.children = taken;
+    wrapper.block_level = true;
     let key = store.insert(wrapper);
-    for child in taken {
+    let children_len = store.node(key).children.len();
+    for idx in 0..children_len {
+        let child = store.node(key).children[idx];
         if let Some(node) = store.get_mut(child) {
             node.parent = Some(key);
             node.parent_fc = FormattingContext::Inline;

@@ -33,7 +33,7 @@ pub struct InlineResolution {
     /// The key its shaped glyphs are held under.
     pub key: ParagraphKey,
     /// The line boxes, in visual order, relative to the context's content box.
-    pub lines: Vec<LineBox>,
+    pub lines: std::sync::Arc<[LineBox]>,
     /// Where each atomic inline ended up.
     pub placements: Vec<Placement>,
     /// Whether the base direction came out right-to-left.
@@ -64,12 +64,18 @@ pub struct InlineResolution {
 }
 
 impl InlineResolution {
-    /// The capacity of the vectors this resolution holds, in bytes.
+    /// The capacity of the vectors this resolution owns exclusively, in bytes.
     ///
-    /// The text map and the source list are shared, and are left out.
+    /// Shared `Arc` slices (including `map`, `sources`, and pure-text `lines` held in the store's
+    /// cross-box table) are left out here so per-box sums do not double-count shared allocations.
     pub(crate) fn heap_bytes(&self) -> usize {
         use core::mem::size_of;
-        self.lines.capacity() * size_of::<LineBox>()
+        let own_lines = if std::sync::Arc::strong_count(&self.lines) == 1 {
+            self.lines.len() * size_of::<LineBox>()
+        } else {
+            0
+        };
+        own_lines
             + self.placements.capacity() * size_of::<Placement>()
             + self.slices.capacity() * size_of::<InlineSlice>()
     }

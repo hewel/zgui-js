@@ -15,7 +15,7 @@ use crate::shape::reach::Reach;
 ///
 /// A paragraph that can break one way only holds a compact frozen form in place of the engine's
 /// layout. See [`Shaper::freezing`](crate::Shaper::freezing) for the conditions.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ShapedLayout {
     /// How many bytes at the front of the string the engine shaped belong to the directional
     /// prefix.
@@ -33,7 +33,7 @@ pub struct ShapedLayout {
 }
 
 /// The two forms a shaped paragraph is held in.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Form {
     /// The engine's layout, which breaks again at any request.
     Live(Box<Live>),
@@ -42,7 +42,7 @@ pub(crate) enum Form {
 }
 
 /// The engine's layout, and what the next break reads beside it.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Live {
     /// The glyphs, and whatever line breaking was last applied to them.
     pub(crate) layout: parley::Layout<SlotBrush>,

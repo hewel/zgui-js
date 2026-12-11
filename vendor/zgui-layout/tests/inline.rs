@@ -402,7 +402,7 @@ fn every_line_becomes_one_fragment() {
         .origin
         .y
         .0;
-    for (index, (fragment, line)) in fragments[1..].iter().zip(&resolution.lines).enumerate() {
+    for (index, (fragment, line)) in fragments[1..].iter().zip(resolution.lines.iter()).enumerate() {
         let fragment = store.fragment(*fragment).expect("live");
         assert_eq!(
             fragment.border_box.origin.y.0,

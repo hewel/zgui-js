@@ -45,9 +45,21 @@ pub(super) fn confined(
     target: NodeIndex,
     old: BoxKey,
 ) -> Option<Held> {
+    confined_under(store, document, target, old, None)
+}
+
+/// [`confined`] when the caller has already proved `(parent, painter)` membership in the
+/// container's layout and paint child lists.
+pub(super) fn confined_under(
+    store: &LayoutStore,
+    document: &Document,
+    target: NodeIndex,
+    old: BoxKey,
+    verified: Option<(BoxKey, BoxKey)>,
+) -> Option<Held> {
     // An element that has left the document is admitted too: its boxes go with the subtree, and
     // nothing the document still reaches can name them.
-    proved(store, document, old, &|index| {
+    proved(store, document, old, verified, &|index| {
         target::is_at_or_below(document, index, target) || gone(document, index)
     })
 }
@@ -65,8 +77,13 @@ pub(super) fn confined(
 /// the ancestry test refuses — a box written somewhere the document can still reach, positioned into
 /// this subtree, whose paint order is a list nothing here can repair — while admitting the subtree the
 /// caller is actually taking out.
-pub(super) fn departed(store: &LayoutStore, document: &Document, root: BoxKey) -> Option<Held> {
-    proved(store, document, root, &|index| gone(document, index))
+pub(super) fn departed_under(
+    store: &LayoutStore,
+    document: &Document,
+    root: BoxKey,
+    verified: Option<(BoxKey, BoxKey)>,
+) -> Option<Held> {
+    proved(store, document, root, verified, &|index| gone(document, index))
 }
 
 /// Whether `index` can no longer be reached from the document node.
@@ -93,21 +110,28 @@ fn proved(
     store: &LayoutStore,
     document: &Document,
     old: BoxKey,
+    verified: Option<(BoxKey, BoxKey)>,
     written_inside: &dyn Fn(NodeIndex) -> bool,
 ) -> Option<Held> {
-    let parent = store.get(old)?.parent?;
-    let above = store.get(parent)?;
-    if !above.children.contains(&old) {
-        return None;
-    }
-    let painter = if above.paint_children.contains(&old) {
-        parent
-    } else {
-        let painter = store.declared(old)?.parent;
-        if !store.get(painter)?.paint_children.contains(&old) {
-            return None;
+    let (parent, painter) = match verified {
+        Some(pair) => pair,
+        None => {
+            let parent = store.get(old)?.parent?;
+            let above = store.get(parent)?;
+            if !above.children.contains(&old) {
+                return None;
+            }
+            let painter = if above.paint_children.contains(&old) {
+                parent
+            } else {
+                let painter = store.declared(old)?.parent;
+                if !store.get(painter)?.paint_children.contains(&old) {
+                    return None;
+                }
+                painter
+            };
+            (parent, painter)
         }
-        painter
     };
 
     let subtree = collect(store, old);
@@ -145,7 +169,9 @@ fn collect(store: &LayoutStore, root: BoxKey) -> Vec<BoxKey> {
             continue;
         };
         stack.extend(node.children.iter().copied());
-        stack.extend(node.paint_children.iter().copied());
+        if node.paint_children != node.children {
+            stack.extend(node.paint_children.iter().copied());
+        }
     }
     out
 }

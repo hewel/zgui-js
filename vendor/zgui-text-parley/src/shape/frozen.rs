@@ -53,10 +53,18 @@ use crate::system::FontSystem;
 const INLINE_MIN: f32 = 0.0;
 
 /// One paragraph's glyphs and clusters at its one break.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Frozen {
     /// The lines, in order.
     lines: Box<[Line]>,
+    /// The immutable runs, pieces, glyphs and clusters shared across worker clones.
+    shared: Arc<Shared>,
+    /// Device pixels per CSS pixel, kept to shape the paragraph again.
+    scale: f32,
+}
+
+#[derive(Debug)]
+struct Shared {
     /// The engine runs of every line, line after line.
     runs: Box<[Run]>,
     /// The style-uniform glyph runs of every line, line after line.
@@ -65,12 +73,10 @@ pub(crate) struct Frozen {
     glyphs: Box<[Glyph]>,
     /// The clusters of every run.
     clusters: Box<[Cluster]>,
-    /// Device pixels per CSS pixel, kept to shape the paragraph again.
-    scale: f32,
 }
 
 /// One line.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Line {
     /// The advance of the white space at its end.
     trailing: f32,
@@ -260,10 +266,12 @@ pub(crate) fn freeze(
     }
     Some(Frozen {
         lines: lines.into_boxed_slice(),
-        runs: runs.into_boxed_slice(),
-        pieces: pieces.into_boxed_slice(),
-        glyphs: glyphs.into_boxed_slice(),
-        clusters: clusters.into_boxed_slice(),
+        shared: Arc::new(Shared {
+            runs: runs.into_boxed_slice(),
+            pieces: pieces.into_boxed_slice(),
+            glyphs: glyphs.into_boxed_slice(),
+            clusters: clusters.into_boxed_slice(),
+        }),
         scale,
     })
 }
@@ -388,10 +396,10 @@ impl Frozen {
         let alignment = line.offset;
         let left = alignment + INLINE_MIN;
         let mut glyphs: Vec<ShapedGlyph> = Vec::new();
-        for piece in &self.pieces[at(&line.pieces)] {
+        for piece in &self.shared.pieces[at(&line.pieces)] {
             glyphs.clear();
             let mut pen = (piece.start + INLINE_MIN) + alignment;
-            glyphs.extend(self.glyphs[at(&piece.glyphs)].iter().map(|glyph| {
+            glyphs.extend(self.shared.glyphs[at(&piece.glyphs)].iter().map(|glyph| {
                 let x = glyph.x + pen;
                 pen += glyph.advance;
                 ShapedGlyph {
@@ -425,20 +433,22 @@ impl Frozen {
         // The engine measures a run's start from the alignment offset across the runs before it.
         let mut edge = alignment;
         let mut clusters: Vec<ClusterGeometry> = Vec::new();
-        for run in &self.runs[at(&line.runs)] {
+        for run in &self.shared.runs[at(&line.runs)] {
             let start = edge - alignment;
             edge += run.advance;
             if run.clusters.is_empty() {
                 continue;
             }
             clusters.clear();
-            clusters.extend(self.clusters[at(&run.clusters)].iter().map(|cluster| {
-                ClusterGeometry {
-                    text: usize::from(cluster.start)..usize::from(cluster.end),
-                    offset: CssPx(cluster.offset),
-                    advance: CssPx(cluster.advance),
-                }
-            }));
+            clusters.extend(
+                self.shared.clusters[at(&run.clusters)]
+                    .iter()
+                    .map(|cluster| ClusterGeometry {
+                        text: usize::from(cluster.start)..usize::from(cluster.end),
+                        offset: CssPx(cluster.offset),
+                        advance: CssPx(cluster.advance),
+                    }),
+            );
             visit(ClusterRun {
                 direction: TextDirection::LeftToRight,
                 start: CssPx(start),
@@ -450,11 +460,12 @@ impl Frozen {
     /// The heap bytes the form holds.
     pub(crate) fn heap_bytes(&self) -> usize {
         core::mem::size_of_val(&*self.lines)
-            + core::mem::size_of_val(&*self.runs)
-            + core::mem::size_of_val(&*self.pieces)
-            + core::mem::size_of_val(&*self.glyphs)
-            + core::mem::size_of_val(&*self.clusters)
+            + core::mem::size_of_val(&*self.shared.runs)
+            + core::mem::size_of_val(&*self.shared.pieces)
+            + core::mem::size_of_val(&*self.shared.glyphs)
+            + core::mem::size_of_val(&*self.shared.clusters)
             + self
+                .shared
                 .pieces
                 .iter()
                 .map(|piece| core::mem::size_of_val(&*piece.coords))

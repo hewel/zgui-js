@@ -72,6 +72,8 @@ pub struct BoxNode {
     ///
     /// See [`LayoutOrderMemo`].
     pub(crate) layout_order: LayoutOrderMemo,
+    /// Chain-dirty bit for an unformatted nested `TextRun` that holds no `BoxLayout` of its own.
+    pub(crate) unformatted_dirty: bool,
 }
 
 /// A remembered "yes" from
@@ -134,6 +136,7 @@ impl BoxNode {
             painted: PaintedContent::Box,
             atomic_percent_block: false,
             layout_order: LayoutOrderMemo::default(),
+            unformatted_dirty: false,
         }
     }
 
@@ -173,5 +176,17 @@ impl BoxNode {
                 self.fc,
                 FormattingContext::Atomic | FormattingContext::Replaced | FormattingContext::Custom
             )
+    }
+
+    /// Whether this box is a text run nested inside an ancestor inline formatting context.
+    ///
+    /// Such a run never executes a layout algorithm of its own, produces no independent box
+    /// fragment, and carries no hit-test entry of its own; its characters are shaped, broken,
+    /// painted and hit-tested through the enclosing inline formatting context's line fragments.
+    #[inline]
+    pub fn is_unformatted_text_run(&self) -> bool {
+        self.kind == BoxKind::TextRun
+            && !self.block_level
+            && self.parent_fc == FormattingContext::Inline
     }
 }

@@ -9,13 +9,49 @@ use zgui_geom::{Corners, Device, DevicePx, Point, Rect, Size, Vec2};
 use zgui_profile::{Counter, counter};
 use zgui_scene::{ClipId, ClipLink, ClipNode, ClipTable, SpatialId, SpatialTree};
 
-use crate::fragment::FragKey;
 use crate::fragment::hit::HitOrder;
 use crate::fragment::hit::entry::{HitEntry, covers_rounded};
 use crate::fragment::hit::pointer_events::PointerEvents;
 use crate::fragment::hit::rtree::{Carried, Forest, Placed};
 use crate::fragment::hit::transform;
+use crate::fragment::{FragKey, FragmentKind, stacking};
+use crate::scroll_region::ScrollbarMode;
 use crate::tree::store::LayoutStore;
+
+/// Visits one subtree in CSS paint order, deferring overlay bars until after its children.
+/// A visitor can stop the walk when a required fragment is missing from the index.
+fn visit_paint_order(
+    store: &LayoutStore,
+    key: BoxKey,
+    visit: &mut impl FnMut(FragKey) -> bool,
+) -> bool {
+    let pieces = store.fragments_of_box(key);
+    let defer_bars = store.scrollbar_mode(key) == ScrollbarMode::Overlay;
+    let is_bar = |frag| {
+        store
+            .fragment(frag)
+            .is_some_and(|piece| matches!(piece.kind, FragmentKind::Scrollbar { .. }))
+    };
+    let mut deferred = false;
+    for &frag in pieces {
+        if defer_bars && is_bar(frag) {
+            deferred = true;
+        } else if !visit(frag) {
+            return false;
+        }
+    }
+    for &child in stacking::children_in_paint_order(store, key).iter() {
+        if !store.node(child).is_unformatted_text_run() && !visit_paint_order(store, child, visit) {
+            return false;
+        }
+    }
+    !deferred
+        || pieces
+            .iter()
+            .copied()
+            .filter(|&frag| is_bar(frag))
+            .all(visit)
+}
 
 /// How much of the index may be touched one entry at a time before rebuilding it is cheaper.
 ///
@@ -335,6 +371,38 @@ impl HitIndex {
         }
     }
 
+    /// Tells the index which pieces ceased to exist before or during the pass, latching a bulk
+    /// rebuild ahead of time whenever draining them through [`HitIndex::remove`] would cross the
+    /// churn limit anyway.
+    ///
+    /// In a shrink-only pass (`expect_births(0)`), removing `k` of `len` indexed entries raises
+    /// `churn` to `churn + k` while shrinking the denominator to `len - k`. Pre-latching that
+    /// exact post-removal threshold before the walk and before the removal loop avoids both
+    /// dead-weight rigid-move carries on surviving siblings and thousands of thrown-away R-tree
+    /// leaf removals on the way to a rebuild that is already inevitable.
+    pub fn expect_retirements(&mut self, retired: &[FragKey]) {
+        if self.owes_rebuild() || retired.is_empty() {
+            return;
+        }
+        let len = self.entries.len();
+        if len < 2 {
+            return;
+        }
+        let churn = self.churn as usize;
+        let max_k = len - 1;
+        let mut indexed = 0usize;
+        for &frag in retired {
+            if self.entries.get(frag).is_some() {
+                indexed += 1;
+                let k = indexed.min(max_k);
+                if churn + k > (len - k) / CHURN_FRACTION {
+                    self.owed_rebuild = true;
+                    return;
+                }
+            }
+        }
+    }
+
     /// Latches a bulk rebuild for the end of the current fragment pass.
     ///
     /// Used when painting order itself changes (restack or order-gap exhaustion) so incremental
@@ -378,60 +446,78 @@ impl HitIndex {
         };
         let mut order = ORDER_STRIDE;
         let mut staged = Vec::with_capacity(store.fragment_count() as usize);
-        self.emit_paint_order(store, root, scale, &mut order, &mut staged);
+        visit_paint_order(store, root, &mut |frag| {
+            if let Some(entry) = crate::fragment::hit::entry_for(store, frag, order, scale) {
+                staged.push((frag, entry.space, entry.envelope));
+                self.pack(frag, entry);
+                order += ORDER_STRIDE;
+            }
+            true
+        });
         self.forest.fill(staged);
         self.fold_orders(store, root);
     }
 
-    /// Walks `key` and its descendants in exact painting order: non-scrollbar fragments first,
-    /// children in CSS stacking order next, and scrollbar fragments last (matching `zgui-paint`
-    /// drawing scrollbars in `leave()` so visible overlay bars win hits over scrolled children).
-    fn emit_paint_order(
+    /// Reassigns only the order labels of retained siblings. A failed preflight leaves the index
+    /// untouched so the caller can latch a full rebuild before descending into the children.
+    pub(crate) fn relabel_siblings(
         &mut self,
-        store: &LayoutStore,
-        key: BoxKey,
-        scale: f32,
-        order: &mut HitOrder,
-        staged: &mut Vec<(FragKey, Option<SpatialId>, Rect<DevicePx, Device>)>,
-    ) {
-        let defer_bars =
-            store.scrollbar_mode(key) == crate::scroll_region::ScrollbarMode::Overlay;
-        let mut has_scrollbars = false;
-        for &frag in store.fragments_of_box(key) {
-            if defer_bars
-                && store
-                    .fragment(frag)
-                    .is_some_and(|f| matches!(f.kind, crate::fragment::FragmentKind::Scrollbar { .. }))
-            {
-                has_scrollbars = true;
-                continue;
+        store: &mut LayoutStore,
+        siblings: &[BoxKey],
+        parent: Option<FragKey>,
+        (lower, upper): (HitOrder, HitOrder),
+    ) -> bool {
+        let mut count = 0;
+        for &key in siblings {
+            let (first, last) = store.subtree_order(key);
+            if first <= lower || first > last || last >= upper {
+                return false;
             }
-            let Some(entry) = crate::fragment::hit::entry_for(store, frag, *order, scale) else {
-                continue;
+            // A child adopted from another parent is not a same-parent permutation, even if
+            // its old order happens to fit in the gap.
+            let Some(piece) = store
+                .fragments_of_box(key)
+                .first()
+                .and_then(|&id| store.fragment(id))
+            else {
+                return false;
             };
-            staged.push((frag, entry.space, entry.envelope));
-            self.pack(frag, entry);
-            *order += ORDER_STRIDE;
-        }
-        for &child in crate::fragment::stacking::children_in_paint_order(store, key).iter() {
-            self.emit_paint_order(store, child, scale, order, staged);
-        }
-        if has_scrollbars {
-            for &frag in store.fragments_of_box(key) {
-                if !store.fragment(frag).is_some_and(|f| {
-                    matches!(f.kind, crate::fragment::FragmentKind::Scrollbar { .. })
-                }) {
-                    continue;
-                }
-                let Some(entry) = crate::fragment::hit::entry_for(store, frag, *order, scale)
-                else {
-                    continue;
+            if piece.parent != parent {
+                return false;
+            }
+            let mut range = (HitOrder::MAX, 0);
+            if !visit_paint_order(store, key, &mut |frag| {
+                let Some(order) = self.order_of(frag) else {
+                    return false;
                 };
-                staged.push((frag, entry.space, entry.envelope));
-                self.pack(frag, entry);
-                *order += ORDER_STRIDE;
+                range = (range.0.min(order), range.1.max(order));
+                count += 1;
+                order >= first && order <= last
+            }) || range != (first, last)
+            {
+                return false;
             }
         }
+        let gap = upper - lower;
+        if count >= gap {
+            return false;
+        }
+        // Keep room for births wherever possible, including at both ends of the span.
+        let stride = (gap / (count + 1)).min(ORDER_STRIDE);
+        let mut order = lower;
+        for &key in siblings {
+            visit_paint_order(store, key, &mut |frag| {
+                order += stride;
+                self.entries
+                    .get_mut(frag)
+                    .expect("relabel preflight checked every fragment")
+                    .order = order;
+                true
+            });
+            self.fold_orders(store, key);
+        }
+        self.generation += 1;
+        true
     }
 
     /// The order key one fragment holds, if it is indexed.
@@ -454,8 +540,10 @@ impl HitIndex {
         }
         let mut position = 0;
         while let Some(&child) = store.node(key).children.get(position) {
-            let below = self.fold_orders(store, child);
-            range = (range.0.min(below.0), range.1.max(below.1));
+            if !store.node(child).is_unformatted_text_run() {
+                let below = self.fold_orders(store, child);
+                range = (range.0.min(below.0), range.1.max(below.1));
+            }
             position += 1;
         }
         if !store.fragments_of_box(key).is_empty() {

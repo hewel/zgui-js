@@ -31,6 +31,8 @@
 //! be built: one with a right-to-left run, an out-of-flow box, or a box out of text order or
 //! inside a run.
 
+use std::sync::Arc;
+
 use parley::{BreakReason, IndentOptions, InlineBox, InlineBoxKind};
 
 use crate::shape::brush::SlotBrush;
@@ -153,17 +155,17 @@ struct Held {
 }
 
 /// One paragraph's step table, and the widths its current break holds over.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Table {
     /// Empty when the paragraph is not covered.
-    steps: Box<[Step]>,
+    steps: Arc<[Step]>,
     held: Option<Held>,
 }
 
 /// What a shaped paragraph knows about the widths its lines hold over.
 ///
 /// The step table is built at the second covered pass, so a paragraph broken once pays nothing.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Reach(Option<Box<Table>>);
 
 impl Reach {
@@ -258,7 +260,7 @@ enum Item {
 
 /// Builds the step table of a broken layout, or `None` for a paragraph this module does not
 /// cover.
-fn steps(layout: &parley::Layout<SlotBrush>) -> Option<Box<[Step]>> {
+fn steps(layout: &parley::Layout<SlotBrush>) -> Option<Arc<[Step]>> {
     if layout.is_rtl() {
         return None;
     }
@@ -373,7 +375,7 @@ fn steps(layout: &parley::Layout<SlotBrush>) -> Option<Box<[Step]>> {
             at = index + 1;
         }
     }
-    (at == advances.len() && at > 0).then(|| steps.into_boxed_slice())
+    (at == advances.len() && at > 0).then(|| Arc::from(steps))
 }
 
 fn flags_of(cluster: &parley::Cluster<'_, SlotBrush>) -> u8 {

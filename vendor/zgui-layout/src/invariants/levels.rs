@@ -184,6 +184,12 @@ fn check_box(store: &LayoutStore, key: BoxKey, out: &mut Vec<Violation>) {
         }
         Some(_) => {}
     }
+    if !node.is_unformatted_text_run() && !store.has_layout_state(key) {
+        out.push(Violation::new(format!(
+            "formatted box {} holds no layout state",
+            key.index()
+        )));
+    }
 }
 
 /// Every box's roster memberships say what its style says.
@@ -198,6 +204,9 @@ fn check_rosters(store: &LayoutStore, key: BoxKey, out: &mut Vec<Violation>) {
     let Some(node) = store.get(key) else {
         return;
     };
+    if node.is_unformatted_text_run() {
+        return;
+    }
     let content = crate::intrinsic::keywords::axes_of(&node.style);
     if content != store.content_axes(key) {
         out.push(Violation::new(format!(

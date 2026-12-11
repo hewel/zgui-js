@@ -55,18 +55,6 @@ impl<'a> ParagraphShapingBudget<'a> {
             tracked,
         }
     }
-
-    /// Drops every shaped result and marks everything measured from one as stale.
-    ///
-    /// Returns how many results went. Nothing dropped is nothing stale, which is the whole of a
-    /// window that holds no text: the tree is not touched at all in that case.
-    fn drop_shaping(&mut self) -> usize {
-        let dropped = self.text.forget_shaped();
-        if dropped > 0 {
-            zgui_layout::tree::dirty::mark_all_dirty(&mut self.layout.borrow_mut());
-        }
-        dropped
-    }
 }
 
 impl Budgeted for ParagraphShapingBudget<'_> {
@@ -126,6 +114,9 @@ impl Budgeted for ParagraphShapingBudget<'_> {
     }
 
     fn forget(&mut self) {
-        self.drop_shaping();
+        self.text.forget_shaped();
+        // A pure-lines probe can outlive its shaped paragraph. Reset layout even if there
+        // was nothing resident for the shaper to drop.
+        zgui_layout::tree::dirty::mark_all_dirty(&mut self.layout.borrow_mut());
     }
 }

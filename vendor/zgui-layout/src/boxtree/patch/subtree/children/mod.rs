@@ -70,11 +70,20 @@ pub(super) fn splice(
     // The container's two lists are written whole below, so a child of it is only removed here.
     // Taking each one out of those lists first costs the list's length per departing child.
     let mut removed = 0;
-    for &key in &plan.departing {
-        removed += if store.get(key).and_then(|node| node.parent) == Some(plan.container) {
-            structure::remove_subtree(store, key)
+    for (key, subtree) in &plan.departing {
+        removed += if store.get(*key).and_then(|node| node.parent) == Some(plan.container) {
+            structure::remove_collected(store, subtree)
+        } else if let Some(parent) = store.get(*key).and_then(|node| node.parent) {
+            if let Some(node) = store.get_mut(parent) {
+                node.children.retain(|&child| child != *key);
+                node.paint_children.retain(|&child| child != *key);
+            }
+            let count = structure::remove_collected(store, subtree);
+            mark_dirty(store, parent);
+            crate::boxtree::percent::refresh(store, parent);
+            count
         } else {
-            structure::detach(store, key)
+            structure::remove_collected(store, subtree)
         };
     }
     // The layout order: the in-flow children in document order, then the out-of-flow boxes the
@@ -93,19 +102,30 @@ pub(super) fn splice(
             );
             continue;
         }
-        if let Some(node) = store.get_mut(key) {
+        if store
+            .get(key)
+            .is_some_and(|node| node.parent != Some(plan.container) || node.parent_fc != plan.fc)
+            && let Some(node) = store.get_mut(key)
+        {
             node.parent = Some(plan.container);
             node.parent_fc = plan.fc;
+            if plan.fc != FormattingContext::Inline {
+                store.ensure_layout_state(key);
+            }
         }
         layout.push(key);
         after = Some(key);
     }
-    layout.extend(
-        plan.tail
-            .iter()
-            .copied()
-            .filter(|key| !plan.departing.contains(key)),
-    );
+    if !plan.tail.is_empty() {
+        let departing_roots: FxHashSet<BoxKey> =
+            plan.departing.iter().map(|(key, _)| *key).collect();
+        layout.extend(
+            plan.tail
+                .iter()
+                .copied()
+                .filter(|key| !departing_roots.contains(key)),
+        );
+    }
     let node = store.get_mut(plan.container)?;
     node.children = layout;
     node.paint_children = made.order;

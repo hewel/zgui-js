@@ -307,3 +307,61 @@ fn the_fragment_keeps_the_fingerprint_of_its_cut() {
         "widened again, the fragment says the line is whole"
     );
 }
+
+#[test]
+fn ellipsis_copy_on_write_never_pollutes_shared_pure_lines_cache() {
+    use std::sync::Arc;
+
+    // Three siblings hold identical text ("abcdefghij" = 80px) at identical width (48px):
+    // 1. `plain_before`: `overflow: visible` (populates `PureLinesCache` with un-annotated line).
+    // 2. `clipped`: `overflow: hidden; text-overflow: ellipsis` (must COW-clone and annotate).
+    // 3. `plain_after`: `overflow: visible` (must still receive the clean un-annotated `Arc`).
+    // 4. `fits_a` & `fits_b`: `overflow: hidden; text-overflow: ellipsis` whose text FITS ("abcd"
+    //    = 32px <= 48px) must NOT clone and must still `Arc::ptr_eq` share!
+    let fixture = Fixture::new(
+        Element::new("root").children(vec![
+            Element::new("plain").text("abcdefghij"),
+            Element::new("clipped").text("abcdefghij"),
+            Element::new("plain").text("abcdefghij"),
+            Element::new("clipped").text("abcd"),
+            Element::new("clipped").text("abcd"),
+        ]),
+        "root { display: block; width: 400px }
+         plain { display: block; width: 48px; white-space: nowrap }
+         clipped { display: block; width: 48px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }",
+    );
+    let mut store = fixture.box_tree();
+    let mut content = measurer();
+    lay_out(&mut store, &mut content, 400.0, 600.0);
+
+    let root = store.root().expect("root");
+    let children = &store.node(root).children;
+    let res = |idx: usize| {
+        let ifc = store.node(children[idx]).children[0];
+        store.inline_resolution(ifc).expect("resolved")
+    };
+    let plain_before = res(0);
+    let clipped = res(1);
+    let plain_after = res(2);
+    let fits_a = res(3);
+    let fits_b = res(4);
+
+    assert_eq!(plain_before.lines[0].ellipsis, None);
+    assert!(clipped.lines[0].ellipsis.is_some(), "overflowing clipped box must annotate ellipsis");
+    assert_eq!(
+        plain_after.lines[0].ellipsis, None,
+        "ellipsis annotation must never leak back into PureLinesCache"
+    );
+    assert!(
+        Arc::ptr_eq(&plain_before.lines, &plain_after.lines),
+        "non-clipping siblings before and after an ellipsis sibling must still share one Arc<[LineBox]>"
+    );
+    assert!(
+        !Arc::ptr_eq(&plain_before.lines, &clipped.lines),
+        "ellipsis sibling must own a detached COW Arc<[LineBox]>"
+    );
+    assert!(
+        Arc::ptr_eq(&fits_a.lines, &fits_b.lines),
+        "ellipsis-styled boxes whose text fits must not clone Arc<[LineBox]>"
+    );
+}

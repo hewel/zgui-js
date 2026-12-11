@@ -38,6 +38,7 @@ pub mod kept;
 pub mod leaf_shell;
 pub mod lines;
 pub(crate) mod measure;
+pub(crate) mod pure_cache;
 pub mod resolved;
 pub mod slices;
 pub mod strut;
@@ -129,7 +130,14 @@ pub(crate) fn content_of<C: MeasureContent>(
     key: BoxKey,
 ) -> Arc<Generated> {
     let scale = tree.device().scale;
-    let pieces = content::collect::pieces(tree.structure(), key);
+    let structure = tree.structure();
+    if let Some(held) = tree
+        .flattened_of(key)
+        .and_then(|held| held.reuse_in(scale, structure, key))
+    {
+        return held;
+    }
+    let pieces = content::collect::pieces(structure, key);
     if let Some(held) = tree
         .flattened_of(key)
         .and_then(|held| held.reuse(scale, &pieces))

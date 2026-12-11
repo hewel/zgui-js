@@ -434,3 +434,183 @@ fn a_removed_box_keeps_its_slot_until_the_frame_is_recycled() {
         "the recycling left the removed box resolvable, so its slot was never given back"
     );
 }
+
+#[test]
+fn unformatted_nested_text_runs_allocate_zero_layout_state_fragments_and_hit_entries() {
+    let _recording = Recording::begin();
+    // Covers:
+    // - 3 nested unformatted `TextRun`s (`<text>` blockified inside `<column>`, `<span>` inline,
+    //   and `::before { display: inline; content: "*" }`)
+    // - 1 blockified flex-item `TextRun` (bare text inside `<row>`)
+    // - 1 block `::after { display: block; content: "END" }` `TextRun`
+    let mut fixture = Fixture::new(
+        Element::new("root").children(vec![
+            Element::new("card").children(vec![
+                Element::new("label").text("nested one"),
+                Element::new("para").children(vec![Element::new("span").text("nested two")]),
+                Element::new("flexrow").text("flex bare item"),
+            ]),
+        ]),
+        "root { display: block; width: 400px }
+         card { display: flex; flex-direction: column }
+         label { display: inline }
+         label::before { content: \"*\"; display: inline }
+         label::after { content: \"END\"; display: block }
+         para { display: block }
+         span { display: inline }
+         flexrow { display: flex }",
+    );
+    let mut store = fixture.box_tree();
+    let mut content = support::measurer();
+    let mut frame = support::Frame::new();
+    support::lay_out_only(&mut store, &mut content, 400.0, 600.0);
+    let root = store.root().expect("root");
+    support::fragments(
+        &mut frame,
+        &mut store,
+        root,
+        &mut zgui_layout::fragment::diff::Everything,
+    );
+
+    let keys = store.keys();
+    let unformatted: Vec<_> = keys
+        .iter()
+        .copied()
+        .filter(|&k| store.node(k).is_unformatted_text_run())
+        .collect();
+    assert_eq!(
+        unformatted.len(),
+        3,
+        "expected 3 unformatted nested TextRuns (label text, span text, inline ::before text)"
+    );
+    assert_eq!(
+        store.layout_state_count(),
+        keys.len() - unformatted.len(),
+        "unformatted nested TextRuns must allocate zero BoxLayout slots"
+    );
+    for &run in &unformatted {
+        assert!(
+            store.fragments_of_box(run).is_empty(),
+            "unformatted TextRun must emit zero 0x0 FragmentKind::Box fragments"
+        );
+    }
+    assert!(
+        zgui_layout::invariants::check(&store, &frame.hit).is_empty(),
+        "invariants must hold with zero-state unformatted TextRuns"
+    );
+
+    // Retext + mark_dirty on a nested TextRun must propagate through its enclosing IFC and update
+    // layout geometry, and repeated full rebuilds must recycle layout_states slots cleanly.
+    let card = fixture
+        .document
+        .store()
+        .core(fixture.root)
+        .first_child()
+        .expect("card");
+    let label = fixture
+        .document
+        .store()
+        .core(card)
+        .first_child()
+        .expect("label");
+    let text_node = fixture
+        .document
+        .store()
+        .core(label)
+        .first_child()
+        .expect("label text");
+    fixture.edit_and_restyle(|edit| {
+        edit.set_text(text_node, "nested one updated with a much longer line of words");
+    });
+    assert_eq!(
+        zgui_layout::boxtree::patch::retext(&mut store, &fixture.document, fixture.root),
+        zgui_layout::boxtree::patch::Retext::Patched(1),
+        "in-place retext on unformatted TextRun must succeed"
+    );
+    support::lay_out_only(&mut store, &mut content, 400.0, 600.0);
+    let root = store.root().expect("root");
+    support::fragments(
+        &mut frame,
+        &mut store,
+        root,
+        &mut zgui_layout::fragment::diff::Everything,
+    );
+    assert!(zgui_layout::invariants::check(&store, &frame.hit).is_empty());
+
+    let expected_states = store.layout_state_count();
+    for _ in 0..5 {
+        zgui_layout::boxtree::build(&mut store, &fixture.document);
+        store.recycle();
+        assert_eq!(store.layout_state_count(), expected_states);
+    }
+}
+
+#[test]
+fn flex_blockifying_inline_element_with_text_runs_lays_out_without_missing_engine_styles() {
+    let _recording = Recording::begin();
+    // Build an inline element (`display: inline`) holding two inline children (`"hello "` and
+    // `<b>"world"</b>`) using `StyleDraft` / `blockify_item` directly (or `display: contents`
+    // inside `display: flex`), exercising `boxtree::build::blockify_item` promoting an
+    // already-linked `FormattingContext::Inline` box to `FormattingContext::Block`.
+    let fixture = Fixture::new(
+        Element::new("root").children(vec![
+            Element::new("flexrow").children(vec![
+                Element::new("passthrough").children(vec![
+                    Element::new("inline_badge")
+                        .text("hello ")
+                        .children(vec![Element::new("em").text("world")]),
+                ]),
+            ]),
+        ]),
+        "root { display: block; width: 400px }
+         flexrow { display: flex; gap: 8px }
+         passthrough { display: contents }
+         inline_badge { display: inline }
+         em { display: inline }",
+    );
+    let mut store = fixture.box_tree();
+
+    // Also test direct `blockify_item` on a `StyleDraft::initial()` inline element with a
+    // `TextRun` child (the exact path `blockify_item` exists for when cascade did not pre-blockify).
+    let style = zgui_css::StyleDraft::initial().build();
+    let inline_el = store.insert(zgui_layout::BoxNode::new(
+        style.clone(),
+        zgui_layout::BoxKind::Element,
+        zgui_layout::FormattingContext::Inline,
+    ));
+    let mut raw_run = zgui_layout::BoxNode::new(
+        style,
+        zgui_layout::BoxKind::TextRun,
+        zgui_layout::FormattingContext::Inline,
+    )
+    .with_text("draft");
+    raw_run.parent = Some(inline_el);
+    raw_run.parent_fc = zgui_layout::FormattingContext::Inline;
+    let run_key = store.insert(raw_run);
+    {
+        let parent = store.get_mut(inline_el).expect("live");
+        parent.children.push(run_key);
+        parent.paint_children.push(run_key);
+    }
+    zgui_layout::boxtree::build::blockify_item(&mut store, inline_el);
+    let flex_box = store.node(store.root().expect("root")).children[0];
+    store.get_mut(inline_el).expect("live").parent = Some(flex_box);
+    store.get_mut(inline_el).expect("live").parent_fc = zgui_layout::FormattingContext::Flex;
+    store.get_mut(flex_box).expect("live").children.push(inline_el);
+    store.get_mut(flex_box).expect("live").paint_children.push(inline_el);
+
+    let mut content = support::measurer();
+    let mut frame = support::Frame::new();
+    support::lay_out_only(&mut store, &mut content, 400.0, 600.0);
+    let root = store.root().expect("root");
+    support::fragments(
+        &mut frame,
+        &mut store,
+        root,
+        &mut zgui_layout::fragment::diff::Everything,
+    );
+    assert!(
+        zgui_layout::invariants::check(&store, &frame.hit).is_empty(),
+        "invariants must hold when blockify_item promotes an inline element holding TextRuns"
+    );
+}

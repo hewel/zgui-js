@@ -28,7 +28,7 @@ pub(crate) fn lines(store: &LayoutStore) -> Vec<LineBox> {
         .inline_resolution(first_inline_root(store))
         .expect("laid out")
         .lines
-        .clone()
+        .to_vec()
 }
 
 /// A paragraph of `words` words, long enough to wrap many times at any usual width.

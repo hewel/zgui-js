@@ -143,9 +143,10 @@ impl<'a> StoreView<'a> {
     pub(crate) fn hold_flattened(&mut self, key: BoxKey, flattened: Flattened) {
         match self {
             Self::Exclusive(store) => store.hold_flattened(key, flattened),
-            Self::Worker(_) => {
-                self.state_mut(key).flattened = Some(Box::new(flattened));
-            }
+            Self::Worker(_) => match &mut self.state_mut(key).flattened {
+                Some(boxed) => **boxed = flattened,
+                slot @ None => *slot = Some(Box::new(flattened)),
+            },
         }
     }
 
@@ -162,9 +163,10 @@ impl<'a> StoreView<'a> {
     pub(crate) fn set_inline_resolution(&mut self, key: BoxKey, resolution: InlineResolution) {
         match self {
             Self::Exclusive(store) => store.set_inline_resolution(key, resolution),
-            Self::Worker(_) => {
-                self.state_mut(key).inline = Some(Box::new(resolution));
-            }
+            Self::Worker(_) => match &mut self.state_mut(key).inline {
+                Some(boxed) => **boxed = resolution,
+                slot @ None => *slot = Some(Box::new(resolution)),
+            },
         }
     }
 

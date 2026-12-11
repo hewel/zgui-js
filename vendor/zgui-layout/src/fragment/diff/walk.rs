@@ -101,6 +101,9 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
         let mut served = true;
         for index in mark..end {
             let child = self.scratch.children[index];
+            if self.store.node(child).is_unformatted_text_run() {
+                continue;
+            }
             if !self.can_skip(child, owed.node) && !self.repaint_below(child, owed.node) {
                 served = false;
                 break;

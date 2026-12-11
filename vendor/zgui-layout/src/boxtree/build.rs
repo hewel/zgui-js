@@ -421,6 +421,11 @@ impl Builder<'_> {
         )
         .with_text(text);
         node.source = Some(self.document.store().key_of(index));
+        node.parent_fc = if matches!(parent_fc, FormattingContext::Flex | FormattingContext::Grid) {
+            parent_fc
+        } else {
+            FormattingContext::Inline
+        };
         let key = self.store.insert(node);
         counter::bump(Counter::BoxesRebuilt);
         Some(Placed {
@@ -438,6 +443,7 @@ impl Builder<'_> {
         style: &ComputedStyle,
     ) -> Placed {
         let node = pseudo::generated_box(source, kind, style);
+        let gen_fc = node.fc;
         let participation = if node.block_level {
             Participation::Block
         } else {
@@ -455,6 +461,7 @@ impl Builder<'_> {
                 .with_text(text);
                 run.source = Some(source);
                 run.parent = Some(key);
+                run.parent_fc = gen_fc;
                 let run_key = self.store.insert(run);
                 let parent = self.store.get_mut(key).expect("just inserted");
                 parent.children.push(run_key);
@@ -474,38 +481,43 @@ impl Builder<'_> {
         key: BoxKey,
         fc: FormattingContext,
         style: &ComputedStyle,
-        children: Vec<Placed>,
+        mut children: Vec<Placed>,
     ) {
+        if children.is_empty() {
+            return;
+        }
         // A box that establishes an inline formatting context holds its children directly: the run
         // of them *is* the context, and wrapping it in a second anonymous one would nest a context
         // inside itself.
         let paint_children: Vec<BoxKey> = children.iter().map(|child| child.key).collect();
-        let in_flow: Vec<Placed> = children
-            .iter()
-            .filter(|child| !child.out_of_flow)
-            .copied()
-            .collect();
-        let wrapped = if fc == FormattingContext::Inline {
-            in_flow.iter().map(|child| child.key).collect()
-        } else {
-            let items: Vec<Placed> = in_flow
+        let any_oof = children.iter().any(|child| child.out_of_flow);
+        if matches!(fc, FormattingContext::Flex | FormattingContext::Grid) {
+            for child in &mut children {
+                if !child.out_of_flow {
+                    child.participation = self.blockify_item(child.key);
+                }
+            }
+        }
+        let mut layout_children = if !any_oof {
+            if fc == FormattingContext::Inline {
+                paint_children.clone()
+            } else {
+                wrap_inline_runs(self.store, style, &children)
+            }
+        } else if fc == FormattingContext::Inline {
+            children
                 .iter()
-                .map(|child| Placed {
-                    key: child.key,
-                    participation: if matches!(
-                        fc,
-                        FormattingContext::Flex | FormattingContext::Grid
-                    ) {
-                        self.blockify_item(child.key)
-                    } else {
-                        child.participation
-                    },
-                    out_of_flow: false,
-                })
+                .filter(|child| !child.out_of_flow)
+                .map(|child| child.key)
+                .collect()
+        } else {
+            let in_flow: Vec<Placed> = children
+                .iter()
+                .filter(|child| !child.out_of_flow)
+                .copied()
                 .collect();
-            wrap_inline_runs(self.store, style, &items)
+            wrap_inline_runs(self.store, style, &in_flow)
         };
-        let mut layout_children = wrapped;
         if matches!(fc, FormattingContext::Flex | FormattingContext::Grid) {
             order::apply(self.store, &mut layout_children);
         }
@@ -519,18 +531,23 @@ impl Builder<'_> {
                 node.parent = Some(key);
                 node.parent_fc = fc;
             }
+            if fc != FormattingContext::Inline {
+                self.store.ensure_layout_state(child);
+            }
         }
         // Where each out-of-flow child was written, which orders it among the siblings it is
         // re-parented next to.
-        let mut after = None;
-        for child in &children {
-            if child.out_of_flow {
-                self.store.set_declared(
-                    child.key,
-                    Some(crate::boxtree::absolute::Declared { parent: key, after }),
-                );
-            } else {
-                after = Some(child.key);
+        if any_oof {
+            let mut after = None;
+            for child in &children {
+                if child.out_of_flow {
+                    self.store.set_declared(
+                        child.key,
+                        Some(crate::boxtree::absolute::Declared { parent: key, after }),
+                    );
+                } else {
+                    after = Some(child.key);
+                }
             }
         }
         let atomic_percent_block = fc == FormattingContext::Inline
@@ -566,21 +583,70 @@ pub fn blockify_item(store: &mut LayoutStore, key: BoxKey) -> Participation {
         let node = store.get_mut(key).expect("a live box");
         node.block_level = true;
         node.fc = FormattingContext::Inline;
+        store.ensure_layout_state(key);
         return Participation::Block;
     }
+    let old_fc = node.fc;
     let style = node.style.clone();
     let classification = blockify_with(
         Classification {
             participation: Participation::Inline,
-            fc: node.fc,
+            fc: old_fc,
             out_of_flow: false,
             positioned: false,
             list_item: false,
         },
         &style,
     );
+    let new_fc = classification.fc;
     let node = store.get_mut(key).expect("a live box");
     node.block_level = true;
-    node.fc = classification.fc;
+    node.fc = new_fc;
+    if new_fc != old_fc {
+        store.touch_engine_style(key);
+        let children = store.node(key).children.clone();
+        if !children.is_empty() {
+            if old_fc == FormattingContext::Inline && new_fc == FormattingContext::Block {
+                // Children were linked while `key` was `FormattingContext::Inline`, so inline runs
+                // were left unwrapped and unformatted `TextRun`s allocated no `BoxLayout`. Wrap
+                // inline runs into an `AnonymousInlineRoot` as a block container requires.
+                let placed: Vec<Placed> = children
+                    .iter()
+                    .filter_map(|&child| {
+                        let child_node = store.get(child)?;
+                        Some(Placed {
+                            key: child,
+                            participation: if child_node.block_level {
+                                Participation::Block
+                            } else {
+                                Participation::Inline
+                            },
+                            out_of_flow: false,
+                        })
+                    })
+                    .collect();
+                let wrapped = wrap_inline_runs(store, &style, &placed);
+                for &child in &wrapped {
+                    if let Some(child_node) = store.get_mut(child) {
+                        child_node.parent = Some(key);
+                        child_node.parent_fc = new_fc;
+                    }
+                    store.ensure_layout_state(child);
+                }
+                if let Some(parent_node) = store.get_mut(key) {
+                    parent_node.children = wrapped;
+                }
+            } else {
+                for child in children {
+                    if let Some(child_node) = store.get_mut(child) {
+                        child_node.parent_fc = new_fc;
+                    }
+                    if new_fc != FormattingContext::Inline {
+                        store.ensure_layout_state(child);
+                    }
+                }
+            }
+        }
+    }
     Participation::Block
 }

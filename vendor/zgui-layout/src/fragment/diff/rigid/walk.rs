@@ -135,7 +135,9 @@ impl<'a, 'b, D: FrameDirty> Walk<'a, 'b, D> {
         // child list. A descent that could add or remove a box would have to take a copy again.
         let mut position = 0;
         while let Some(&child) = self.store.node(key).children.get(position) {
-            self.subtree_from::<T>(child, inner, inner_shift, frontier);
+            if !self.store.node(child).is_unformatted_text_run() {
+                self.subtree_from::<T>(child, inner, inner_shift, frontier);
+            }
             position += 1;
         }
     }

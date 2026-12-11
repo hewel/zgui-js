@@ -211,9 +211,10 @@ impl core::fmt::Debug for Command {
                 .field("focus", focus)
                 .finish(),
             Self::ClearDocumentSelection => formatter.write_str("ClearDocumentSelection"),
-            Self::SelectDocumentAll(container) => {
-                formatter.debug_tuple("SelectDocumentAll").field(container).finish()
-            }
+            Self::SelectDocumentAll(container) => formatter
+                .debug_tuple("SelectDocumentAll")
+                .field(container)
+                .finish(),
         }
     }
 }
@@ -407,7 +408,10 @@ impl RuntimeHost {
 
     /// Appends a command for the next frame to carry out.
     pub fn issue(&self, command: Command) {
-        self.issue_queued(QueuedCommand { command, restore_from: None });
+        self.issue_queued(QueuedCommand {
+            command,
+            restore_from: None,
+        });
     }
 
     fn issue_queued(&self, command: QueuedCommand) {
@@ -449,7 +453,10 @@ impl RuntimeHost {
 
     /// Takes everything asked for since the last call.
     pub fn take_commands(&self) -> Vec<Command> {
-        self.take_scoped_commands().into_iter().map(|queued| queued.command).collect()
+        self.take_scoped_commands()
+            .into_iter()
+            .map(|queued| queued.command)
+            .collect()
     }
 
     pub(crate) fn take_scoped_commands(&self) -> Vec<QueuedCommand> {
@@ -458,7 +465,10 @@ impl RuntimeHost {
 
     pub(crate) fn has_pending_stylesheets(&self) -> bool {
         self.commands.borrow().iter().any(|queued| {
-            matches!(queued.command, Command::InstallStylesheet { .. } | Command::RemoveStylesheet { .. })
+            matches!(
+                queued.command,
+                Command::InstallStylesheet { .. } | Command::RemoveStylesheet { .. }
+            )
         })
     }
 
@@ -654,9 +664,9 @@ impl RuntimeHost {
                 use zgui_reactive::prelude::GetUntracked;
                 self.focused.get_untracked().is_some_and(|node| {
                     self.contains(owed.root, node)
-                        && self
-                            .key_of(node)
-                            .is_some_and(|key| !self.document.borrow().store().is_effectively_inert(key))
+                        && self.key_of(node).is_some_and(|key| {
+                            !self.document.borrow().store().is_effectively_inert(key)
+                        })
                 })
             };
             if inside {
@@ -710,11 +720,7 @@ impl ViewHost for RuntimeHost {
         let key = self.key_of(node)?;
         let layout = self.layout.borrow();
         let first = *layout.boxes_of(key).first()?;
-        zgui_layout::fragment::transform::placed::window_box(
-            &layout,
-            first,
-            &self.placements.borrow(),
-        )
+        zgui_layout::metrics::window_box(&layout, first, &self.placements.borrow())
     }
 
     fn layout_metrics(&self, node: NodeId) -> Option<LayoutMetrics> {
@@ -1119,7 +1125,6 @@ fn translate(direction: FocusMove) -> zgui_input::FocusDirection {
         _ => zgui_input::FocusDirection::Next,
     }
 }
-
 
 #[cfg(test)]
 mod tests {
