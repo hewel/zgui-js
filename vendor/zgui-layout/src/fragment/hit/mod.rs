@@ -55,7 +55,7 @@ pub fn entry_for(
     ) {
         Corners::uniform(Vec2::splat(zgui_geom::DevicePx(0.0)))
     } else {
-        crate::fragment::clip::radii(&node.style, fragment.border_box, scale)
+        store.fragment_radii(fragment, &node.style, scale)
     };
     Some(HitEntry {
         frag,
@@ -63,7 +63,11 @@ pub fn entry_for(
         order,
         clip: fragment.clip,
         space: fragment.transform,
-        pointer_events: pointer_events::of(&node.style),
+        pointer_events: if fragment.projection_suppresses_hit() {
+            PointerEvents::None
+        } else {
+            pointer_events::of(&node.style)
+        },
         radii,
         bounds: fragment.border_box,
         envelope: fragment.local_ink,

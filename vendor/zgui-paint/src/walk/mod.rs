@@ -49,6 +49,7 @@ use zgui_dom::side::AnimOverride;
 
 use crate::lower::anim::{AnimOverrides, NoAnim, OwnedPaints};
 use crate::lower::cache::{PaintStyleCache, PaintStyleRef};
+use crate::projection::{ContentFrame, ContentState, Walk as ContentWalk};
 use crate::walk::decorate::Decorations;
 use crate::walk::fill::TextFills;
 use crate::walk::order::{Emission, NoReplaced, ReplacedSource};
@@ -293,6 +294,8 @@ pub struct Painter {
     cache: PaintCache,
     /// The walk's stacks and per-frame maps, kept so a frame reuses the last frame's allocations.
     scratch: WalkScratch,
+    /// Only opt-in transition slots own a paint-only presentation history.
+    content: ContentState,
 }
 
 /// The containers one emit walk fills, empty between walks.
@@ -354,6 +357,7 @@ impl Painter {
     pub fn reset(&mut self) {
         self.styles.clear();
         self.cache.clear();
+        self.content = ContentState::default();
     }
 
     /// The report a document with nothing in it produces.
@@ -364,8 +368,29 @@ impl Painter {
         PaintReport::default()
     }
 
+    /// Stages keyed content presentation before emitting this candidate scene.
+    pub fn set_content_frame(
+        &mut self,
+        frame: &ContentFrame,
+        scene: &mut Scene,
+        resources: &dyn ResourceOwner,
+    ) {
+        self.content.stage(frame, scene, resources);
+    }
+
+    /// Accepts or discards the candidate presentation. A held submission must be resolved first.
+    pub fn finish_content_frame(
+        &mut self,
+        presented: bool,
+        scene: &mut Scene,
+        resources: &dyn ResourceOwner,
+    ) {
+        self.content.finish(presented, scene, resources);
+    }
+
     /// Walks the document in painting order and emits everything the damage reaches.
     pub fn emit(&mut self, input: &PaintInput<'_>, scene: &mut Scene) -> PaintReport {
+        let content = self.content.walk(input.store, scene, input.damage);
         let Some(root) = input.store.root() else {
             return PaintReport {
                 recorded: input.record_emitted,
@@ -379,6 +404,7 @@ impl Painter {
             painter: self,
             input,
             scene,
+            content,
             report: PaintReport {
                 recorded: input.record_emitted,
                 surface: input.surface,
@@ -514,6 +540,7 @@ impl Painter {
     /// Drops every record, releasing everything each one held into caches that survive.
     pub fn clear_records(&mut self, scene: &mut Scene, owner: &dyn ResourceOwner) {
         self.cache.clear_releasing(scene, owner);
+        self.content.clear(scene, owner);
     }
 }
 
@@ -525,6 +552,8 @@ struct Pass<'a, 'b> {
     input: &'a PaintInput<'b>,
     /// What it writes.
     scene: &'a mut Scene,
+    /// Candidate transition paint, absent in windows without transition slots.
+    content: Option<ContentWalk>,
     /// What it did.
     report: PaintReport,
     /// The box the walk starts at, which is the only box entered without a [`Visitor::descends`]
@@ -645,12 +674,14 @@ impl Pass<'_, '_> {
 
     /// The alpha every colour is multiplied by right now.
     fn alpha(&self) -> f32 {
-        self.alpha.iter().product::<f32>().clamp(0.0, 1.0)
+        let content = self.content.as_ref().map_or(1.0, ContentWalk::own_alpha);
+        (self.alpha.iter().product::<f32>() * content).clamp(0.0, 1.0)
     }
 
     /// Whether the target being drawn into right now is opaque.
     fn opaque(&self) -> bool {
         *self.opaque.last().unwrap_or(&self.input.opaque_surface)
+            && !self.content.as_ref().is_some_and(ContentWalk::requires_alpha_target)
     }
 
     /// The union of every fragment of `key`'s subtree ink, which is what the subtree skip tests.
@@ -663,7 +694,7 @@ impl Pass<'_, '_> {
     /// pixels. Which is what typing does, and is why such a field looks like one whose caret comes
     /// back the moment a letter goes in.
     fn subtree_ink(&self, key: BoxKey) -> Option<Rect<DevicePx, Device>> {
-        let mut held: Option<Rect<DevicePx, Device>> = None;
+        let mut held = self.content.as_ref().and_then(|content| content.exit_bounds(key));
         for frag in self.input.store.fragments_of_box(key) {
             let Some(fragment) = self.input.store.fragment(*frag) else {
                 continue;
@@ -793,8 +824,14 @@ impl Pass<'_, '_> {
         Self: 'e,
     {
         let node = self.input.store.node(fragment.box_);
-        let radii =
-            crate::lower::border::radii_of(&node.style, fragment.border_box, self.input.scale);
+        let store = self.input.store;
+        let radii = store.fragment_radii(fragment, &node.style, self.input.scale);
+        let has_replaced_ink = matches!(
+            fragment.kind,
+            FragmentKind::Replaced { .. } | FragmentKind::Vector | FragmentKind::Custom
+        );
+        let capturing = has_replaced_ink
+            && self.content.as_ref().is_some_and(ContentWalk::capturing);
         Emission {
             style,
             shaders: self.input.shaders,
@@ -826,6 +863,19 @@ impl Pass<'_, '_> {
             glyph_placements: self.input.glyph_placements,
             highlights: self.input.highlights,
             replaced: self.input.replaced,
+            content_box: if has_replaced_ink {
+                store.fragment_content_box(fragment)
+            } else {
+                fragment.border_box
+            },
+            content_clip: if has_replaced_ink {
+                store.fragment_content_clip(fragment)
+            } else {
+                fragment.clip
+            },
+            projected_content: has_replaced_ink
+                && store.projection(fragment.box_).is_some_and(|frame| frame.size.is_some()),
+            allow_deferred_layers: !capturing,
             vectors: self.input.vectors,
             vector_masks: self.input.vector_masks,
             custom: self.input.custom,
@@ -1105,9 +1155,9 @@ impl Pass<'_, '_> {
                     self.input.capabilities.subpixel_text,
                     self.opaque(),
                 ),
-            corners: corners::signature(crate::lower::border::radii_of(
+            corners: corners::signature(store.fragment_radii(
+                fragment,
                 &store.node(fragment.box_).style,
-                fragment.border_box,
                 self.input.scale,
             )),
             highlights: self.highlight_signature(fragment),
@@ -1117,12 +1167,14 @@ impl Pass<'_, '_> {
         let phase = self.layer_phase(fragment, transform);
         // A record drawing tiles replays only while their source stands: a source the layer cache
         // dropped names rasters nothing will place.
+        let capturing = self.content.as_ref().is_some_and(ContentWalk::capturing);
         let tiles_gone = self.painter.cache.tiled(fragment.key).is_some_and(|id| {
-            !self
-                .input
-                .vector_masks
-                .layers()
-                .is_some_and(|layers| layers.tiles_alive(id))
+            capturing
+                || !self
+                    .input
+                    .vector_masks
+                    .layers()
+                    .is_some_and(|layers| layers.tiles_alive(id))
         });
         let reuse = if tiles_gone {
             Reuse::Encode
@@ -1216,6 +1268,9 @@ impl Pass<'_, '_> {
                     self.input.resources,
                 );
             }
+        }
+        if capturing && let Some(content) = &mut self.content {
+            content.record(self.painter.cache.resources_of(fragment.key));
         }
         if self.input.record_emitted {
             self.report.emitted.push(frag);
@@ -1327,6 +1382,11 @@ impl stacking::Visitor for Pass<'_, '_> {
             counter::add(Counter::PrimitivesCulled, 1);
             return false;
         }
+        if let Some(content) = &mut self.content
+            && !content.enter(self.scene, key, own)
+        {
+            return false;
+        }
 
         // The two stacks are pushed once per entered box and popped once per leave, whatever the
         // box turned out to have: a push made conditionally and a pop made on a different condition
@@ -1342,7 +1402,7 @@ impl stacking::Visitor for Pass<'_, '_> {
             self.report.primitives += group::backdrop(
                 self.scene,
                 &style,
-                &node.style,
+                store.fragment_radii(fragment, &node.style, self.input.scale),
                 fragment,
                 fragment.clip,
                 self.input.shaders,
@@ -1418,10 +1478,20 @@ impl stacking::Visitor for Pass<'_, '_> {
             }
             self.paint(frag, style_ref, anim, owned);
         }
+        if let Some(content) = &mut self.content {
+            self.report.primitives += content.begin_content(
+                &mut self.painter.content, store, self.scene, self.input.resources, key,
+            );
+        }
         true
     }
 
     fn leave(&mut self, store: &LayoutStore, key: BoxKey) {
+        if let Some(content) = &mut self.content {
+            content.end_content(
+                &mut self.painter.content, store, self.scene, self.input.resources, key,
+            );
+        }
         // Scrollbars paint after the box's descendants so overlay thumbs float cleanly over
         // scrolled content, while still inheriting the box's alpha, group target, and place band.
         if let Some((style_ref, anim, owned)) = self.scrollbars.pop().flatten() {
@@ -1465,6 +1535,9 @@ impl stacking::Visitor for Pass<'_, '_> {
         if self.bands.last() == Some(&key) {
             self.bands.pop();
             self.scene.close_place_band();
+        }
+        if let Some(content) = &mut self.content {
+            content.leave(self.scene);
         }
     }
 }

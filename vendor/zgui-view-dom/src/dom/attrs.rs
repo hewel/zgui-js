@@ -268,6 +268,10 @@ impl Dom for DocumentDom {
         self.write_transform_override(el, value);
     }
 
+    fn set_projection(&self, el: NodeId, value: Option<zgui_vocab::projection::Projection>) {
+        self.write_projection(el, value);
+    }
+
     fn batch_writes(&self, body: &mut dyn FnMut()) {
         Self::batch_writes(self, body);
     }

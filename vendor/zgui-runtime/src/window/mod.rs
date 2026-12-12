@@ -22,6 +22,8 @@ pub mod observe;
 pub mod pointer_text;
 pub mod present;
 pub mod probe;
+#[path = "../ext/projection.rs"]
+mod projection;
 pub mod query;
 pub mod resize;
 #[cfg(test)]
@@ -34,6 +36,8 @@ mod secure;
 mod select;
 mod sheets;
 mod surface_focus;
+#[path = "../ext/surface_sync.rs"]
+mod surface_sync;
 pub mod text_aa;
 mod value;
 
@@ -280,6 +284,8 @@ pub struct Window {
     scene: Scene,
     /// The paint stage's state between frames.
     painter: Painter,
+    projection: projection::State,
+    surface_sync: surface_sync::SurfaceSync,
     /// Whether every replayed range is checked against the cache holding the rasters it draws.
     ///
     /// See [`Window::set_verify_replays`]. It is read once per frame and passed into the walk,
@@ -902,6 +908,8 @@ impl Window {
             hold_due: None,
             scene: Scene::new(),
             painter: Painter::new(),
+            projection: projection::State::default(),
+            surface_sync: surface_sync::SurfaceSync::default(),
             verify_replays: zgui_layout::invariants::enabled(),
             check_spatial_dependencies: zgui_scene::invariant::enabled(),
             content,
@@ -1227,6 +1235,8 @@ impl Window {
             }
             None => {
                 self.popup_auto_height = None;
+                self.surface_sync.popup_height = None;
+                self.surface_sync.popup_request = None;
             }
         }
     }

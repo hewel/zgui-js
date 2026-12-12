@@ -693,6 +693,23 @@ api_methods! {
         dom.set_transform_override(native, override_);
         Ok(())
     }
+    "setLayoutProjection" => fn set_layout_projection(b, s, a) -> () {
+        require_args(s, &a, 2)?;
+        let handle = node(s, a.get(0))?;
+        let options = js::optional(s, a.get(1), crate::projection::decode)?;
+        b.require_turn(s)?;
+        let registry = b.registry.borrow();
+        let native = match registry.native(handle) {
+            Ok(native) => native,
+            Err(BridgeError::StaleHandle) if options.is_none() => return Ok(()),
+            Err(error) => return Err(host_error(s, error)),
+        };
+        if registry.is_text(handle).map_err(|error| host_error(s, error))? {
+            return Err(throw_type_error(s, "layout motion requires a native element"));
+        }
+        registry.dom_handle().set_projection(native, options);
+        Ok(())
+    }
     "clearRoot" => fn clear_root(b, s, a) -> () {
         let root = node(s, a.get(0))?;
         b.require_turn(s)?;

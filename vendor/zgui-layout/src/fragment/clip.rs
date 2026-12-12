@@ -126,7 +126,18 @@ fn inner_radii(
     border: Edges<DevicePx>,
     scale: f32,
 ) -> Corners<Vec2<DevicePx>> {
-    let outer = radii(style, padding_box.outset(border), scale);
+    inset_radii(
+        radii(style, padding_box.outset(border), scale),
+        padding_box.size,
+        border,
+    )
+}
+
+pub(crate) fn inset_radii(
+    outer: Corners<Vec2<DevicePx>>,
+    padding_size: Size<DevicePx, Device>,
+    border: Edges<DevicePx>,
+) -> Corners<Vec2<DevicePx>> {
     let inset = |radius: Vec2<DevicePx>, horizontal: DevicePx, vertical: DevicePx| {
         Vec2::new(
             DevicePx((radius.x.0 - horizontal.0).max(0.0)),
@@ -139,7 +150,7 @@ fn inner_radii(
         bottom_right: inset(outer.bottom_right, border.right, border.bottom),
         bottom_left: inset(outer.bottom_left, border.left, border.bottom),
     }
-    .fit_within(padding_box.size)
+    .fit_within(padding_size)
 }
 
 /// One radius component, with a percentage taken of the extent it is measured along.

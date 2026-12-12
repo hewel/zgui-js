@@ -29,6 +29,35 @@ import type {
 import { createRetainedPresence, createVirtualFocus, headingToward } from "@hewel/zgui/primitives";
 import type { PresenceController, RetainedPresenceController } from "@hewel/zgui/primitives";
 
+export function NativeProjection(props: { page: "compact" | "expanded" }) {
+  const [moving, setMoving] = Z.createSignal(false);
+  return (
+    <Z.MotionConfig spring={{ stiffness: 210, velocityPrecision: 0.05 }} reducedMotion={false}>
+      <Z.LayoutGroup>
+        <Z.Transition
+          value={props.page}
+          mode="slide"
+          direction="left"
+          distance={16}
+          duration={160}
+          layout="size"
+        >
+          {current => (
+            <row
+              layout={!moving()}
+              layoutId="artwork"
+              layoutKey={current}
+              onClick={() => setMoving(true)}
+            >
+              <text layout="position">{current}</text>
+            </row>
+          )}
+        </Z.Transition>
+      </Z.LayoutGroup>
+    </Z.MotionConfig>
+  );
+}
+
 type AssertBoundary<T extends true> = T;
 export type BoundaryHasNoPointerActions = AssertBoundary<
   Extract<

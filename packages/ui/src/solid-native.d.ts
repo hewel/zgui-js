@@ -48,8 +48,13 @@ export declare function createSignal<T>(
 ): Signal<T>;
 export declare function createMemo<T>(
   compute: (previous: T | undefined) => T | PromiseLike<T>,
-  options?: MemoOptions<T>,
+  options?: MemoOptions<T> & { sync?: boolean },
 ): Accessor<T>;
+export declare function createRenderEffect<T>(
+  compute: (previous: T | undefined) => T,
+  apply: (value: T, previous: T | undefined) => (() => void) | void,
+  options?: ReactiveOptions & { sync?: boolean },
+): void;
 export declare function createEffect<T>(
   compute: (previous: T | undefined) => T | PromiseLike<T>,
   apply:

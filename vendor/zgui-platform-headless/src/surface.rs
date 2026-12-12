@@ -190,12 +190,15 @@ pub struct OffscreenSurface {
     blur_region: Mutex<RecordedBlurRegion>,
     /// Picture-bound blur region staged for the next buffer presentation.
     staged_blur: Mutex<Option<RecordedBlurRegion>>,
+    staged_input: Mutex<Option<InputRegion>>,
     /// Previous committed blur saved across `pre_present` for rollback on failed present.
     pre_presented_blur: Mutex<Option<RecordedBlurRegion>>,
     /// Monotonic revision bumped whenever the recorded blur region changes.
     blur_revision: AtomicU64,
     /// Monotonic revision bumped whenever the declared window geometry changes.
     window_geometry_revision: AtomicU64,
+    // The visual size while a currently projected pop-up uses a larger drawable.
+    projected_popup_geometry: Mutex<Option<Size<i32, Css>>>,
     /// Every normalized background blur region accepted by this surface, in order.
     blur_region_log: Mutex<Vec<RecordedBlurRegion>>,
     /// What the offscreen compositor is showing on this surface.
@@ -271,9 +274,11 @@ impl OffscreenSurface {
             blur_shapes_supported,
             blur_region: Mutex::new(RecordedBlurRegion::None),
             staged_blur: Mutex::new(None),
+            staged_input: Mutex::new(None),
             pre_presented_blur: Mutex::new(None),
             blur_revision: AtomicU64::new(0),
             window_geometry_revision: AtomicU64::new(0),
+            projected_popup_geometry: Mutex::new(None),
             blur_region_log: Mutex::new(Vec::new()),
             presentation: Mutex::new(Presentation::Window { visible: false }),
             title: Mutex::new(String::new()),
@@ -440,19 +445,16 @@ impl OffscreenSurface {
                 .unwrap_or_else(|_| Edges::new(0, 0, 0, 0)),
             _ => Edges::new(0, 0, 0, 0),
         };
-        let width = logical_w
-            .saturating_sub(insets.left)
-            .saturating_sub(insets.right)
-            .max(1);
-        let height = logical_h
-            .saturating_sub(insets.top)
-            .saturating_sub(insets.bottom)
-            .max(1);
+        let visual = self.projected_popup_geometry.lock().expect("the geometry is not poisoned");
+        let extent = visual.unwrap_or_else(|| Size::new(
+            logical_w.saturating_sub(insets.left).saturating_sub(insets.right).max(1),
+            logical_h.saturating_sub(insets.top).saturating_sub(insets.bottom).max(1),
+        ));
         RecordedWindowGeometry {
             x: insets.left,
             y: insets.top,
-            width,
-            height,
+            width: extent.width,
+            height: extent.height,
         }
     }
 
@@ -951,7 +953,7 @@ impl Surface for OffscreenSurface {
     }
 
     fn pre_present_frame(&self, _size: Size<i32, Device>, _scale: f64) {
-        self.promote_staged_blur();
+        self.pre_present_notify();
     }
 
     fn set_title(&self, title: &str) {
@@ -1236,6 +1238,18 @@ impl Surface for OffscreenSurface {
         Ok(())
     }
 
+    fn stage_shell_input_region(&self, region: Option<&InputRegion>) {
+        *self.staged_input.lock().expect("input staging lock poisoned") = region.cloned();
+    }
+
+    fn finalize_presented_shell_input(&self) {
+        // Offscreen renderers can present without invoking the platform buffer handoff.
+        let input = self.staged_input.lock().expect("input staging lock poisoned").take();
+        if let Some(input) = input {
+            let _ = self.set_shell_input_region(&input);
+        }
+    }
+
     fn reconfigure_layer(
         &self,
         placement: &LayerPlacement,
@@ -1288,8 +1302,21 @@ impl Surface for OffscreenSurface {
         placement: &PopupPlacement,
         size: Size<CssPx, Css>,
     ) -> Result<(), PlatformError> {
+        self.reconfigure_popup_presentation(placement, size, CssPx(0.0))
+    }
+
+    fn reconfigure_popup_presentation(
+        &self,
+        placement: &PopupPlacement,
+        size: Size<CssPx, Css>,
+        drawable_height: CssPx,
+    ) -> Result<(), PlatformError> {
         if self.popup_dismissed() {
             return Err(Unsupported.into());
+        }
+        let (visual_i32, _, mut expanded) = placement.expand_visual_size(size)?;
+        if drawable_height.0 > size.height.0 {
+            expanded = placement.expand_visual_size(Size::new(size.width, drawable_height))?.2;
         }
         let changed = {
             let mut attrs = self
@@ -1304,7 +1331,6 @@ impl Surface for OffscreenSurface {
                     "changing a pop-up's parent or grab requires reopening it".to_owned(),
                 ));
             }
-            let (visual_i32, _insets, drawable_i32) = placement.expand_visual_size(size)?;
             let visual_size = Size::new(
                 CssPx(visual_i32.width as f32),
                 CssPx(visual_i32.height as f32),
@@ -1312,21 +1338,24 @@ impl Surface for OffscreenSurface {
             if old != placement || attrs.size != Some(visual_size) {
                 attrs.role = SurfaceRole::Popup(placement.clone());
                 attrs.size = Some(visual_size);
-                Some(drawable_i32)
+                true
             } else {
-                None
+                false
             }
         };
-        if let Some(drawable) = changed {
-            let scale = self.scale_factor();
-            let logical = Size::new(CssPx(drawable.width as f32), CssPx(drawable.height as f32));
-            let taken = Size::new(
-                DevicePx((f64::from(drawable.width) * scale).round() as f32),
-                DevicePx((f64::from(drawable.height) * scale).round() as f32),
-            );
-            self.set_logical_size(logical);
-            self.resize(taken);
+        *self.projected_popup_geometry.lock().expect("the geometry is not poisoned") =
+            (drawable_height.0 > 0.0).then_some(visual_i32);
+        let scale = self.scale_factor();
+        let device = Size::new(
+            DevicePx((f64::from(expanded.width) * scale).round() as f32),
+            DevicePx((f64::from(expanded.height) * scale).round() as f32),
+        );
+        if changed {
             self.window_geometry_revision.fetch_add(1, Ordering::Release);
+        }
+        self.set_logical_size(Size::new(CssPx(expanded.width as f32), CssPx(expanded.height as f32)));
+        if device != self.size() {
+            self.resize(device);
             self.request_redraw();
         }
         Ok(())

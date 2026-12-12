@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use zgui_geom::{Css, CssPx, DevicePx, Edges, Point, Rect, Size};
 use zgui_platform::{
-    Anchor, AppHandler, CloseReason, Constrain, InputSerial, LayerPlacement, PlatformCx,
-    PlatformError, PopupPlacement, SurfaceAttributes, SurfaceEvent, SurfaceId, SurfaceRole,
+    Anchor, AppHandler, BlurRegion, CloseReason, Constrain, InputRect, InputRegion, InputSerial,
+    LayerPlacement, PlatformCx, PlatformError, PopupPlacement, SurfaceAttributes, SurfaceEvent, SurfaceId, SurfaceRole,
     WakeReason,
 };
 use zgui_platform_wayland::WaylandApp;
@@ -226,6 +226,8 @@ enum Object {
     XdgSurface(u32),
     Popup(usize),
     Region,
+    BackgroundEffectManager,
+    BackgroundEffect(u32),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -836,6 +838,130 @@ impl AppHandler for V2Client {
     fn wake(&mut self, _cx: &dyn PlatformCx, _reason: WakeReason) {}
 }
 
+const MOTION_TEST: &str = "popup_projection_keeps_drawable_and_masks_in_step";
+
+#[test]
+fn popup_projection_keeps_drawable_and_masks_in_step() {
+    if std::env::var_os(CLIENT).is_some() {
+        let mut app = WaylandApp::new(MotionClient::default()).expect("connect to compositor");
+        app.run().expect("Wayland client loop");
+        assert!(app.handler().dismissed, "popup_done must retire a popup in mid-growth");
+        return;
+    }
+
+    let (_socket, mut child, stream) = spawn_client(MOTION_TEST, "motion");
+    let mut server = InsetsCompositor::new(stream, 6);
+    server.motion = true;
+    server.run();
+    assert!(child.wait().expect("wait for motion client").success());
+    assert_eq!(server.popups.len(), 1, "projection must not recreate the popup");
+    let popup = &server.popups[0];
+    assert_eq!(
+        server.motion_positioners.iter().map(|place| place.size).collect::<Vec<_>>(),
+        [[96, 88], [96, 64], [96, 48], [96, 64]],
+        "positioners must track presented extents, never the reserved drawable",
+    );
+    let gravity = popup.initial_positioner.gravity;
+    assert_ne!(gravity, 0, "use non-centered (upward) gravity");
+    for (place, anchor_y) in server.motion_positioners.iter().zip([6, 8, 10, 12]) {
+        assert_eq!(place.gravity, gravity, "placement must keep its gravity while retargeting");
+        assert_eq!(place.rect[1], anchor_y, "the positioner must follow the updated anchor");
+        assert!(popup.window_geometries.contains(&[12, 16, place.size[0], place.size[1]]));
+    }
+    let expected: Vec<_> = [56, 88, 64, 48, 64].into_iter()
+        .map(|height| vec![[12, 16, 96, height]])
+        .collect();
+    assert_eq!(server.motion_input, expected, "input excludes reserved pixels and shadow bleed");
+    assert_eq!(server.motion_blur, expected, "blur and input follow the same presented panel");
+    assert!(server.motion_destroyed, "the dismissed role must be destroyed");
+}
+
+#[derive(Default)]
+struct MotionClient {
+    layer: Option<SurfaceId>,
+    popup: Option<SurfaceId>,
+    placement: Option<PopupPlacement>,
+    stage: usize,
+    dismissed: bool,
+}
+
+impl AppHandler for MotionClient {
+    fn surfaces_available(&mut self, cx: &dyn PlatformCx) {
+        let mut attrs = SurfaceAttributes::default();
+        attrs.role = SurfaceRole::Layer(LayerPlacement::default());
+        attrs.size = Some(size(300.0, 40.0));
+        self.layer = Some(cx.create_surface(&attrs).expect("open layer").id());
+    }
+
+    fn surface_event(&mut self, cx: &dyn PlatformCx, id: SurfaceId, event: SurfaceEvent) {
+        match event {
+            SurfaceEvent::Resized(_) if Some(id) == self.layer && self.popup.is_none() => {
+                let mut p = PopupPlacement::below(id, Rect::new(Point::new(CssPx(10.0), CssPx(4.0)), size(40.0, 20.0)))
+                    .with_geometry_insets(Edges::new(CssPx(16.0), CssPx(28.0), CssPx(32.0), CssPx(12.0)));
+                p.gravity = Anchor::Top;
+                self.popup = Some(open_popup(cx, p.clone(), size(96.0, 56.0)));
+                self.placement = Some(p);
+                cx.surface(id).expect("mapped layer").pre_present_notify();
+            }
+            SurfaceEvent::Resized(extent) if Some(id) == self.popup && self.stage == 0 => {
+                assert_eq!(extent, Size::new(DevicePx(136.0), DevicePx(104.0)));
+                let popup = cx.surface(id).expect("configured popup");
+                Self::draw(popup.as_ref(), 56);
+                self.stage = 1;
+                self.retarget(popup.as_ref(), 88, 112);
+                assert_eq!(popup.size().height, DevicePx(160.0), "grow drawable before expansion is revealed");
+            }
+            SurfaceEvent::ScaleFactorChanged { size: extent, scale_factor }
+                if Some(id) == self.popup && (1..=4).contains(&self.stage) =>
+            {
+                // The scripted compositor sends a scale event after each reposition configure,
+                // letting the test inspect the accepted geometry without timing sleeps.
+                let (visual, drawable) = [(88, 160), (64, 160), (48, 96), (64, 160)][self.stage - 1];
+                assert_eq!(extent.height, DevicePx((f64::from(drawable) * scale_factor) as f32));
+                let popup = cx.surface(id).expect("positioned popup");
+                Self::draw(popup.as_ref(), visual);
+                self.stage += 1;
+                if let Some((next, reserve)) = [(64, 112), (48, 0), (64, 112)].get(self.stage - 2) {
+                    self.retarget(popup.as_ref(), *next, *reserve);
+                }
+            }
+            SurfaceEvent::Closed(CloseReason::Dismissed) if Some(id) == self.popup => {
+                assert_eq!(self.stage, 5, "dismissal arrives during the next expansion");
+                let popup = cx.surface(id).expect("dismissed popup has not yet retired");
+                assert!(popup.popup_dismissed());
+                assert!(popup.reconfigure_popup_presentation(
+                    self.placement.as_ref().expect("placement"), size(96.0, 112.0), CssPx(112.0),
+                ).is_err(), "dismissal rejects residual motion updates");
+                cx.destroy_surface(id);
+                assert!(cx.surface(id).is_none(), "popup closes without waiting for the spring");
+                self.dismissed = true;
+                cx.request_exit();
+            }
+            _ => {}
+        }
+    }
+
+    fn wake(&mut self, _cx: &dyn PlatformCx, _reason: WakeReason) {}
+}
+
+impl MotionClient {
+    fn retarget(&mut self, popup: &dyn zgui_platform::Surface, visual: i32, reserve: i32) {
+        let placement = self.placement.as_mut().expect("placement");
+        placement.anchor_rect.origin.y.0 += 2.0;
+        popup.reconfigure_popup_presentation(placement, size(96.0, visual as f32), CssPx(reserve as f32))
+            .expect("reposition the same popup");
+    }
+
+    fn draw(popup: &dyn zgui_platform::Surface, height: i32) {
+        let region = InputRegion::Rects(vec![InputRect { x: 12, y: 16, width: 96, height }]);
+        popup.stage_shell_input_region(Some(&region));
+        let blur = Rect::new(Point::new(CssPx(12.0), CssPx(16.0)), size(96.0, height as f32));
+        popup.stage_blur_region_for_present(BlurRegion::Rects(&[blur]));
+        popup.pre_present_notify();
+        popup.finalize_presented_blur();
+    }
+}
+
 struct InsetsPopup {
     role: u32,
     xdg: u32,
@@ -858,6 +984,12 @@ struct InsetsCompositor {
     popups: Vec<InsetsPopup>,
     next_serial: u32,
     write_closed: bool,
+    motion: bool,
+    motion_positioners: Vec<Positioner>,
+    motion_input: Vec<Vec<[i32; 4]>>,
+    motion_blur: Vec<Vec<[i32; 4]>>,
+    motion_destroyed: bool,
+    regions: HashMap<u32, Vec<[i32; 4]>>,
 }
 
 impl InsetsCompositor {
@@ -872,6 +1004,12 @@ impl InsetsCompositor {
             popups: Vec::new(),
             next_serial: 100,
             write_closed: false,
+            motion: false,
+            motion_positioners: Vec::new(),
+            motion_input: Vec::new(),
+            motion_blur: Vec::new(),
+            motion_destroyed: false,
+            regions: HashMap::new(),
         }
     }
 
@@ -926,7 +1064,7 @@ impl InsetsCompositor {
                         (2, "wl_shm", 1),
                         (3, "xdg_wm_base", self.xdg_version),
                         (4, "zwlr_layer_shell_v1", 4),
-                    ] {
+                    ].into_iter().chain(self.motion.then_some((5, "ext_background_effect_manager_v1", 1))) {
                         let mut args = words(&[name]);
                         args.extend(string(interface));
                         args.extend(words(&[version]));
@@ -945,12 +1083,35 @@ impl InsetsCompositor {
                     2 => Object::Shm,
                     3 => Object::XdgShell,
                     4 => Object::LayerShell,
+                    5 => Object::BackgroundEffectManager,
                     name => panic!("unexpected global {name}"),
                 };
                 self.objects.insert(bound, object);
+                if matches!(object, Object::BackgroundEffectManager) {
+                    self.event(bound, 0, &[1]); // Capability::Blur
+                }
             }
             (Object::Compositor, 0) => { self.objects.insert(arg(0), Object::Surface); }
-            (Object::Compositor, 1) => { self.objects.insert(arg(0), Object::Region); }
+            (Object::Compositor, 1) => {
+                self.objects.insert(arg(0), Object::Region);
+                if self.motion { self.regions.insert(arg(0), Vec::new()); }
+            }
+            (Object::BackgroundEffectManager, 1) => {
+                self.objects.insert(arg(0), Object::BackgroundEffect(arg(1)));
+            }
+            (Object::BackgroundEffect(wl), 1) if self.popups.first().is_some_and(|popup| popup.wl == wl) => {
+                self.motion_blur.push(self.regions[&arg(0)].clone());
+            }
+            (Object::Region, 1) if self.motion => {
+                self.regions.get_mut(&id).expect("live region").push([0, 1, 2, 3].map(|i| arg(i) as i32));
+            }
+            (Object::Surface, 5) if self.motion && self.popups.first().is_some_and(|popup| popup.wl == id) => {
+                self.motion_input.push(self.regions[&arg(0)].clone());
+                if self.motion_input.len() == 5 {
+                    self.event(self.popups[0].role, 1, &[]);
+                }
+            }
+            (Object::Popup(_), 0) if self.motion => { self.motion_destroyed = true; }
             (Object::LayerShell, 0) => {
                 self.layer = Some(Layer { role: arg(0), wl: arg(1) });
                 self.objects.insert(arg(0), Object::Layer);
@@ -1006,6 +1167,11 @@ impl InsetsCompositor {
                 self.event(role, 2, &[token]);
                 self.event(role, 0, &[0, 0, pos.size[0] as u32, pos.size[1] as u32]);
                 self.event(xdg, 0, &[serial]);
+                if self.motion {
+                    self.motion_positioners.push(pos);
+                    let scale = 1 + (self.motion_positioners.len() % 2) as u32;
+                    self.event(self.popups[index].wl, 2, &[scale]);
+                }
             }
             (Object::XdgSurface(_), 3) => {
                 let geom = [0, 1, 2, 3].map(|i| arg(i) as i32);
@@ -1018,7 +1184,7 @@ impl InsetsCompositor {
                 let cb = arg(0);
                 self.event(cb, 0, &[1]);
                 self.event(1, 1, &[cb]);
-                if self.xdg_version >= 3
+                if !self.motion && self.xdg_version >= 3
                     && let Some(popup) = self.popups.first_mut()
                     && popup.wl == id
                     && !popup.sent_restatement_and_scale
@@ -1066,6 +1232,8 @@ impl InsetsCompositor {
             | (Object::XdgShell, 0 | 3)
             | (Object::XdgSurface(_), 0 | 4)
             | (Object::Popup(_), 0 | 1)
+            | (Object::BackgroundEffectManager, 0)
+            | (Object::BackgroundEffect(_), 0..=1)
             | (Object::Region, 0..=2)
             | (Object::Surface, 0..=2 | 4..=5 | 7..=10) => {}
             (object, _) => panic!("unexpected {object:?} opcode {opcode}"),

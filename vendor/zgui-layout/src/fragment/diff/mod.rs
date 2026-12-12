@@ -510,6 +510,10 @@ struct Held {
     transform_hash: u64,
     /// Its flags.
     flags: FragmentFlags,
+    /// The ancestor clip it was drawn under.
+    clip: ClipId,
+    /// Whether a presentation fade suppressed pointer hits here.
+    suppress_hit: bool,
     /// The union of its ink and everything below it.
     subtree_ink: Rect<DevicePx, Device>,
     /// Its padding box, which is a scroll container's port.
@@ -525,6 +529,8 @@ impl Held {
             transform: fragment.transform,
             transform_hash: store.fragment_extra(fragment).transform_hash,
             flags: fragment.flags,
+            clip: fragment.clip,
+            suppress_hit: fragment.projection_suppresses_hit(),
             subtree_ink: fragment.subtree_ink,
             padding_box: fragment.padding_box(),
             anchor: fragment.anchor,
@@ -898,12 +904,17 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
         let space_stable = previous.is_some_and(|held| {
             held.transform == placed.transform
                 && held.anchor == placed.anchor
+                && held.clip == placed.clip
+                && held.flags.contains(FragmentFlags::CLIPS_CHILDREN)
+                    == placed.flags.contains(FragmentFlags::CLIPS_CHILDREN)
                 && held.flags.contains(FragmentFlags::SCROLLS_CONTENT) == content.is_some()
         });
         // The marks that decide whether the children were composed against what this box hands
         // down. A scroll of a box that draws its children in a content space moves that space
         // and nothing the children are composed against.
         let mut leading = own;
+        let hit_policy_stable =
+            previous.is_some_and(|held| held.suppress_hit == placed.descent.suppress_hit);
         // How far the content space moved in this frame, when the children stay where they are in
         // it.
         let mut content_moved = None;
@@ -936,6 +947,9 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
         if own.contains(Dirty::RESTACK) {
             self.restacked = true;
             self.hit.request_rebuild();
+        }
+        if let Some(clip) = placed.projection_clip {
+            self.store.set_projection_clip(key, clip);
         }
         let (fragments, moved, born_bars) =
             self.write_fragments(key, &placed, parent, &owed, between);
@@ -1089,7 +1103,9 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
                 // system changed name, hands its children a different name, so they are composed
                 // again and take it. A kept name draws them in the wrong system, and a name given
                 // back stops resolving when the frame ends.
-                _ if !space_stable => self.visit(
+                // Likewise an inherited fade can change a clean child's hit policy without
+                // changing its layout, clip, or matrix.
+                _ if !space_stable || !hit_policy_stable => self.visit(
                     child,
                     placed.descent,
                     first_fragment,
@@ -1338,8 +1354,10 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
     ) -> Option<ContentSpace> {
         let owner = zgui_scene::PropertyOwner::of(key).content();
         let held = previous.is_some_and(|held| held.flags.contains(FragmentFlags::SCROLLS_CONTENT));
+        // Copying the port's pixels cannot also apply a newly projected clip around them.
         let wanted = self.refused != Some(key)
             && placed.scrolls
+            && placed.projection_hash == 0
             && placed.flags.contains(FragmentFlags::CLIPS_CHILDREN)
             && placed.descent.matrix.is_none()
             && previous.is_none_or(|previous| {
@@ -1819,7 +1837,14 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
                     }
                 }
             };
-            moved |= self.update(frag, kind, &geometry, parent, owed) != Change::Identical;
+            moved |= self.update(
+                frag,
+                kind,
+                &geometry,
+                parent,
+                owed,
+                placed.descent.suppress_hit,
+            ) != Change::Identical;
             self.born_order = None;
             self.scratch.written.push(frag);
         }
@@ -1944,7 +1969,7 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
                 extra: crate::fragment::FragmentExtra {
                     clip_transform: placed.clip_transform,
                     transform_hash: placed.transform_hash,
-                    content_hash: 0,
+                    content_hash: placed.projection_hash,
                 },
                 stacking: placed.stacking,
                 scroll: placed.scroll,
@@ -2132,6 +2157,7 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
         next: &Geometry,
         parent: Option<FragKey>,
         owed: &Owed,
+        suppress_hit: bool,
     ) -> Change {
         counter::bump(Counter::FragmentsDiffed);
         // The fragment's own element, which an anonymous box has none of, decides only whether this
@@ -2202,6 +2228,7 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
             fragment.anchor = next.anchor;
             fragment.set_stacking(next.stacking);
             fragment.set_scroll(next.scroll);
+            fragment.set_projection_hit_suppressed(suppress_hit);
             fragment.flags = next.flags.union(kept);
             // The style's half is decided where the box is placed; an animated opacity lives in
             // the document, beside the shared style.
@@ -2262,7 +2289,11 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
                 if own.intersects(REPAINTS_IN_PLACE) && !vacuous {
                     self.damage_beyond_a_move(self.device_now(next.ink, next.anchor), admitted);
                 }
-                if own.contains(Dirty::REHIT) {
+                if own.contains(Dirty::REHIT)
+                    || previous
+                        .as_ref()
+                        .is_some_and(|held| held.projection_suppresses_hit() != suppress_hit)
+                {
                     self.touch_hit(frag, change, false);
                 }
             }

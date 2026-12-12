@@ -21,7 +21,7 @@
 //! other engines and not in this one, and whether it did would depend on where a sibling happened to
 //! sit.
 
-use zgui_geom::{Device, DevicePx, Point, Rect, Size};
+use zgui_geom::{Corners, Device, DevicePx, Point, Rect, Size, Vec2};
 use zgui_layout::{Fragment, FragmentFlags};
 use zgui_profile::{Counter, counter};
 use zgui_scene::{BackdropFilter, ClipId, ClipLink, GroupBoundary, Scene, SpatialId};
@@ -202,12 +202,11 @@ pub fn close(scene: &mut Scene, boundary: &GroupBoundary) {
 /// It is pushed *before* the group's own content, because what it reads is what is under the group
 /// and not what the group draws.
 ///
-/// The filtered result is cut to the rounded border box, as the box's background is. `computed` is
-/// the box's computed style, which gives the radii.
+/// The filtered result is cut to the same presented rounded border box as the background.
 pub fn backdrop(
     scene: &mut Scene,
     style: &PaintStyle,
-    computed: &zgui_css::ComputedStyle,
+    radii: Corners<Vec2<DevicePx>>,
     fragment: &Fragment,
     clip: ClipId,
     shaders: &dyn crate::content::shader::ShaderSource,
@@ -232,7 +231,6 @@ pub fn backdrop(
     }
     // The border box is in the box's own coordinate system, as every other rectangle it paints.
     let space = fragment.transform.filter(|id| *id != SpatialId::VIEWPORT);
-    let radii = crate::lower::border::radii_of(computed, fragment.border_box, scale);
     let corners = ClipLink::shaped(
         fragment.border_box,
         radii,
@@ -471,7 +469,7 @@ mod tests {
         let pushed = super::backdrop(
             &mut scene,
             &style,
-            &StyleDraft::initial().build(),
+            zgui_layout::fragment::clip::radii(&StyleDraft::initial().build(), fragment.border_box, 1.0),
             &fragment,
             zgui_scene::ClipId::ROOT,
             &crate::content::shader::NoShaders,

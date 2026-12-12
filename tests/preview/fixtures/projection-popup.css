@@ -1,0 +1,37 @@
+:root {
+  background: transparent;
+  color: white;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 20px;
+}
+
+.anchor {
+  display: block;
+  width: 96px;
+  height: 32px;
+  margin: 8px 16px;
+  background: #145a60;
+  clip-path: inset(1px);
+}
+
+.popup-bleed {
+  padding: 12px;
+}
+
+.popup-panel {
+  display: block;
+  width: 160px;
+  height: 48px;
+  border-radius: 12px;
+  background: #2583eb;
+  box-shadow: 0 3px 5px 2px #00000099;
+}
+
+.popup-panel[data-tall="yes"] {
+  height: 148px;
+}

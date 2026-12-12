@@ -414,6 +414,13 @@ pub trait Surface: Send + Sync + 'static {
         Err(Unsupported.into())
     }
 
+    /// Stages a shell input region for the next buffer handoff, never for a bare commit.
+    /// Passing `None` cancels the staged region without changing committed input.
+    fn stage_shell_input_region(&self, _region: Option<&InputRegion>) {}
+
+    /// Finalizes a presented shell input region for backends without a buffer handoff callback.
+    fn finalize_presented_shell_input(&self) {}
+
     /// Atomically updates a shell layer's placement and logical size in place.
     ///
     /// # Errors
@@ -440,6 +447,22 @@ pub trait Surface: Send + Sync + 'static {
         _size: Size<CssPx, Css>,
     ) -> Result<(), PlatformError> {
         Err(Unsupported.into())
+    }
+
+    /// Updates the pop-up's visual extent and retains at least `drawable_height` logical pixels
+    /// (excluding geometry insets) of backing space for a size transition.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when this surface cannot update its pop-up presentation.
+    fn reconfigure_popup_presentation(
+        &self,
+        placement: &PopupPlacement,
+        size: Size<CssPx, Css>,
+        drawable_height: CssPx,
+    ) -> Result<(), PlatformError> {
+        let _ = drawable_height;
+        self.reconfigure_popup(placement, size)
     }
 
     /// Whether the compositor dismissed this pop-up before the close event was delivered.

@@ -765,6 +765,11 @@ impl PaintCache {
             .flat_map(|record| record.resources.iter().copied())
     }
 
+    /// Leases a retained presentation may duplicate from a complete fragment encoding.
+    pub(crate) fn resources_of(&self, key: FragKey) -> Option<&[AtlasKey]> {
+        self.records.get(&key).map(|record| record.resources.as_slice())
+    }
+
     /// The keys `fragment`'s record names that the cache no longer holds.
     ///
     /// Empty for a record that owns what it draws, and that is the whole assertion: a key in this

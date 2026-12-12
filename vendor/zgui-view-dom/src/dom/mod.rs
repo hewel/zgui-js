@@ -12,6 +12,7 @@ use rustc_hash::FxHashMap;
 use zgui_dom::{Document, EverythingMatters, NodeIndex, NodeKey, StyleFilter};
 use zgui_interned::{AttrName, ElementName};
 use zgui_view::{DocumentId, NodeId, TransformOverride};
+use zgui_vocab::projection::Projection;
 
 use crate::handlers::{Handler, Handlers};
 use crate::id;
@@ -94,6 +95,7 @@ pub struct DocumentDom {
     transform_overrides: RefCell<FxHashMap<NodeKey, TransformOverride>>,
     /// Nodes whose imperative transform override changed since the last frame drained them.
     pending_transform_overrides: RefCell<Vec<NodeKey>>,
+    projections: crate::ext::projection::Projections,
     /// Monotonic token counter for active imperative passive batches.
     next_batch_token: Cell<u64>,
     /// Open imperative passive batches paired via `begin_write_batch`/`end_write_batch`.
@@ -146,6 +148,7 @@ impl DocumentDom {
             attribute_hook: RefCell::new(None),
             transform_overrides: RefCell::new(FxHashMap::default()),
             pending_transform_overrides: RefCell::new(Vec::new()),
+            projections: crate::ext::projection::Projections::default(),
             next_batch_token: Cell::new(0),
             active_batches: RefCell::new(Vec::new()),
         }
@@ -465,6 +468,7 @@ impl DocumentDom {
         zgui_dom::arena::end_frame(&mut document);
         self.handlers.borrow_mut().retain_live(&document);
         self.observations.borrow_mut().retain_live(&document);
+        self.projections.retain_live(&document);
         let store = document.store();
         self.transform_overrides
             .borrow_mut()
@@ -495,6 +499,27 @@ impl DocumentDom {
             self.revision.set(self.revision.get().wrapping_add(1));
             self.document.borrow().request_redraw();
         }
+    }
+
+    pub(crate) fn write_projection(&self, node: NodeId, options: Option<Projection>) {
+        let Some(index) = self.live_index_of(node) else {
+            return;
+        };
+        let document = self.document.borrow();
+        if self.projections.set(&document, index, options) {
+            self.revision.set(self.revision.get().wrapping_add(1));
+            document.request_redraw();
+        }
+    }
+
+    /// Revision of projection settings and registered nodes' attachment to the document.
+    pub fn projection_revision(&self) -> u64 {
+        self.projections.revision(&self.document)
+    }
+
+    /// Snapshot of attached projection registrations in node-key order.
+    pub fn projections(&self) -> Vec<(NodeKey, Projection)> {
+        self.projections.snapshot(&self.document)
     }
 
     /// Drains nodes whose imperative transform override changed since the previous frame.

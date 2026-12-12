@@ -1176,6 +1176,7 @@ impl NodeRegistry {
             let Some(root_native) = slots.first().and_then(|s| s.native) else {
                 return;
             };
+            dom.set_projection(root_native, None);
             let mut portal_markers = FxHashMap::default();
             for portal in &portals {
                 portal_markers.insert(portal.slot, portal.marker);

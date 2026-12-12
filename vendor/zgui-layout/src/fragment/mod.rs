@@ -441,6 +441,8 @@ impl Packed {
     const IDENTITY: u8 = 1 << 3;
     /// The store holds this fragment's [`FragmentExtra`]. The two bits above are then clear.
     pub(crate) const SPILLED: u8 = 1 << 4;
+    /// Presentation hides this fragment from pointer hit testing.
+    const PROJECTED_HIT_SUPPRESSED: u8 = 1 << 5;
     /// The bits that state the [`FragmentExtra`].
     const EXTRA: u8 = Self::CLIP_IN_TRANSFORM | Self::IDENTITY | Self::SPILLED;
 
@@ -485,6 +487,17 @@ impl Fragment {
             subtree_rigid: true,
             packed: Packed::default(),
         }
+    }
+
+    /// Whether the composed projection excludes this fragment from pointer hit testing.
+    ///
+    /// This does not change the fragment's layout bounds, focusability or semantics.
+    pub fn projection_suppresses_hit(&self) -> bool {
+        self.packed.has(Packed::PROJECTED_HIT_SUPPRESSED)
+    }
+
+    pub(crate) fn set_projection_hit_suppressed(&mut self, suppressed: bool) {
+        self.packed = self.packed.with(Packed::PROJECTED_HIT_SUPPRESSED, suppressed);
     }
 
     /// Padding box, on the same terms as [`Fragment::border_box`]: the border box less the

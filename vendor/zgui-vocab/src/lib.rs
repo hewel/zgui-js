@@ -60,6 +60,12 @@ pub mod text;
 pub mod time;
 pub mod transform;
 
+mod ext {
+    pub mod projection;
+}
+
+pub use crate::ext::projection;
+
 #[cfg(test)]
 mod api;
 

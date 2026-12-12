@@ -10,6 +10,7 @@ mod events;
 mod focus;
 mod geometry;
 mod js;
+mod projection;
 mod properties;
 pub mod registry;
 mod scroll;

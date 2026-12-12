@@ -26,6 +26,7 @@ impl DocumentDom {
         let child = self.index_of(child);
         let before = before.map(|node| self.index_of(node));
         self.edit(|edit| edit.insert_before(parent, child, before));
+        self.projections.note_topology_change();
     }
 
     /// Takes `node` out of the document.
@@ -43,6 +44,7 @@ impl DocumentDom {
             return;
         };
         self.edit_unless_poisoned(|edit| edit.remove(node));
+        self.projections.note_topology_change();
     }
 
     /// What `node` currently sits under, or nothing when it sits under the document itself.

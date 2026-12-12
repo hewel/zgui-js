@@ -33,6 +33,7 @@ import type {
   WindowDecorations,
   WindowState,
 } from "./types.js";
+import type { NativeProjection } from "./layout-projection.js";
 
 export type LayerPlacement = Required<
   Omit<LayerSurfacePlacement, "output" | "namespace" | "margin">
@@ -45,9 +46,11 @@ export type PopupPlacement = Required<PopupSurfacePlacement> &
     readonly height: number | "auto";
     readonly minHeight?: number;
     readonly maxHeight?: number;
-    readonly anchorRect: NativeWindowRect;
     readonly geometryInsets: Readonly<Record<LayerAnchor, number>>;
-  };
+  } & (
+    | { readonly anchorRect: NativeWindowRect; readonly anchorNode?: never }
+    | { readonly anchorNode: NativeNode; readonly anchorRect?: never }
+  );
 export interface WindowOptions {
   readonly title: string;
   readonly appId?: string;
@@ -61,7 +64,11 @@ export interface WindowOptions {
   readonly decorations: WindowDecorations;
   readonly transparent: boolean;
 }
-export type NativeInputRegion = "full" | "empty" | readonly NativeWindowRect[];
+export type NativeInputRegion =
+  | "full"
+  | "empty"
+  | readonly NativeWindowRect[]
+  | { readonly nodes: readonly NativeNode[]; readonly rects: readonly NativeWindowRect[] };
 export type NativeBlurRegion =
   | "none"
   | "full"
@@ -193,6 +200,7 @@ interface RegionBridge extends SessionPreferenceBridge {
   ): () => void;
   precedes(first: NativeNode, second: NativeNode): boolean;
   setTransformOverride(node: NativeNode, value: NativeTransformOverride | null): void;
+  readonly setLayoutProjection: (node: NativeNode, value: NativeProjection | null) => void;
   clearRoot(root: NativeNode): void;
 }
 
@@ -509,8 +517,10 @@ function readHostPreference<T>(
   return state.current;
 }
 
-function sessionPreferences(): { bridge: UiBridge | undefined; state: SessionPreferences } {
-  const bridge = tryBridgeFor();
+function sessionPreferences(bridge = tryBridgeFor()): {
+  bridge: UiBridge | undefined;
+  state: SessionPreferences;
+} {
   const key = sessionScopeKey(bridge);
   if (!key) throw new ReferenceError("Native UI requires a mount region or shell session");
   return { bridge, state: preferencesFor(key) };
@@ -518,7 +528,11 @@ function sessionPreferences(): { bridge: UiBridge | undefined; state: SessionPre
 
 /** Reactive reduced-motion preference (runtime override when set, otherwise host/desktop preference). */
 export function getReducedMotion(): boolean {
-  const { bridge, state } = sessionPreferences();
+  return reducedMotionFor(tryBridgeFor());
+}
+
+export function reducedMotionFor(target: UiBridge | undefined): boolean {
+  const { bridge, state } = sessionPreferences(target);
   state.override();
   if (state.currentOverride !== null) return state.currentOverride;
   state.motion.value();

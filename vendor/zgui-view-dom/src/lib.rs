@@ -55,4 +55,8 @@ pub mod handlers;
 pub mod id;
 pub mod observations;
 
+mod ext {
+    pub(crate) mod projection;
+}
+
 pub use crate::dom::{DocumentDom, Roots};

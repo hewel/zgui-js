@@ -322,6 +322,13 @@ impl Window {
     pub fn present_held(&mut self, clock: &dyn Clock) {
         let now = clock.now();
         let outcome = self.renderer.present_held();
+        if self.projection.held {
+            self.finish_projection(outcome, false);
+            if self.projection.active() {
+                self.animation.advance(now, self.refresh_interval());
+            }
+        }
+        self.settle_shell_input(outcome);
         match outcome {
             FrameOutcome::Presented(_) => {
                 self.surface.finalize_presented_blur();
@@ -669,6 +676,7 @@ impl Window {
         mark("f.popup_auto_height");
         let (suppress_first_paint, popup_observed) = self.settle_popup_auto_height();
         observed |= popup_observed;
+        self.sync_shell_geometry(suppress_first_paint);
         // Only when something under the pointer could have changed: every fragment that moved,
         // appeared or went wrote the hit index, and any inertness change forces a stationary-
         // pointer re-hit even when geometry did not change.
@@ -699,6 +707,7 @@ impl Window {
         mark("f.paint");
         let paint_start = Instant::now();
         let (outcome, submitted) = self.paint_and_draw(suppress_first_paint);
+        self.settle_shell_input(outcome);
         let paint_elapsed = paint_start.elapsed();
         let paint_us = if probed {
             paint_elapsed.as_micros() as u64
@@ -746,6 +755,7 @@ impl Window {
             // stands until then.
             self.scene.clear_chunk_notes();
         }
+        self.finish_projection(outcome, suppress_first_paint);
         // A drawing drawn from a stretched layer, or deferred by the layer budget, is encoded
         // again on the next frame that reaches it. Its rectangles are what reaches it, and the
         // frame is asked for only when one is owed, so a window with none parks.
@@ -1186,7 +1196,7 @@ impl Window {
     }
 
     pub(crate) fn is_non_raf_animating(&self) -> bool {
-        if self.is_scrolling() || self.is_drag_scrolling() || self.overlay_scrollbars.is_animating()
+        if self.projection.active() || self.is_scrolling() || self.is_drag_scrolling() || self.overlay_scrollbars.is_animating()
         {
             return true;
         }
@@ -1543,6 +1553,7 @@ impl Window {
         self.broad_restyle = false;
         let mut layout = self.layout.borrow_mut();
         if pass.styled > 0 && layout.root().is_some() {
+            self.projection.restyled = true;
             zgui_layout::boxtree::patch::restyle(
                 &mut layout,
                 &document,
@@ -1778,6 +1789,13 @@ impl Window {
                 refragment_nodes.push(node);
                 continue;
             };
+            if layout.projection(box_key).is_some() {
+                if override_.is_none() {
+                    self.scene.withdraw_travel(space);
+                }
+                refragment_nodes.push(node);
+                continue;
+            }
             let target_matrix = match override_ {
                 Some(value) => Some(zgui_layout::fragment::transform::matrix_of_override(
                     box_node.style.get_box(),
@@ -1940,6 +1958,7 @@ impl Window {
             }
             let outcome = tree.relayout_root(zgui_layout::tree::viewport_of(surface));
             if !outcome.had_a_root() {
+                self.projection = Default::default();
                 return;
             }
             outcome.ran()
@@ -1973,14 +1992,27 @@ impl Window {
         self.carry_out_owed_scrolls();
         // For the same reason: the frame that moves the caret then also shows it.
         self.reveal_caret();
+        self.project_layout(relaid_out);
         zgui_profile::latency::note_with("w.laidout", || {
             format!(
                 "asked={width}x{height} scale={} surface={}x{} ran={relaid_out}",
                 self.scale, surface.width.0, surface.height.0
             )
         });
-        zgui_profile::latency::mark("f.fragments");
+        self.rebuild_projected_fragments();
+        self.damage_content();
+        if probed {
+            self.probed_layout_revision = probed_revision;
+        }
+    }
 
+    pub(super) fn rebuild_projected_fragments(&mut self) {
+        zgui_profile::latency::mark("f.fragments");
+        let probed = self.probe.is_some();
+        let device = DeviceStyle {
+            scale: self.scale,
+            ..DeviceStyle::default()
+        };
         let mut layout = self.layout.borrow_mut();
         let Some(root) = layout.root() else {
             return;
@@ -2082,9 +2114,6 @@ impl Window {
         // from both, and a view asking between frames must not be answered from one of them and
         // the other frame's other half.
         self.publish_placements();
-        if self.probe.is_some() {
-            self.probed_layout_revision = probed_revision;
-        }
     }
 
     /// Publishes `self.scene.spatial` to the host placement table and records any moved spaces
@@ -2202,26 +2231,56 @@ impl Window {
         let previous = self.surface.size();
         let current_drawable_css = (previous.height.0 / self.scale.max(f32::EPSILON)).round();
         let current_css = (current_drawable_css - vertical_bleed).max(1.0);
-        if (target_css - current_css).abs() < 1.0 {
-            if let Some(state) = self.popup_auto_height.as_mut() {
-                state.last_requested = Some(target_css);
+        let projected =
+            self.projection.has_size_motion() && self.surface.supports_popup_reposition();
+        let retained = self.surface_sync.popup_request;
+        let presented = if projected {
+            (self.projected_popup_height(measured) - vertical_bleed).clamp(min_h, max_h)
+        } else {
+            target_css
+        };
+        let reserve = if projected {
+            // Grow before the clip can enter that space. A shrinking panel still needs backing
+            // pixels for the current projection and for shadow outside its window geometry.
+            target_css.max(current_css).max(presented.ceil())
+        } else {
+            0.0
+        };
+        let request = super::surface_sync::PopupRequest {
+            presented: zgui_geom::CssPx(presented.round()),
+            reserve: zgui_geom::CssPx(reserve),
+        };
+        let size = Size::new(width, request.presented);
+        let needs_request = if projected {
+            retained != Some(request) || last_requested.is_none()
+        } else {
+            retained.is_some()
+                || ((target_css - current_css).abs() >= 1.0
+                    && last_requested.is_none_or(|prev| (prev - target_css).abs() >= 1.0))
+        };
+        if needs_request {
+            let result = if projected || retained.is_some() {
+                self.surface.reconfigure_popup_presentation(&placement, size, request.reserve)
+            } else {
+                self.surface.reconfigure_popup(&placement, size)
+            };
+            if result.is_err() {
+                return (false, false);
             }
-            return (false, false);
-        }
-        if last_requested.is_some_and(|prev| (prev - target_css).abs() < 1.0) {
-            return (false, false);
         }
         if let Some(state) = self.popup_auto_height.as_mut() {
             state.last_requested = Some(target_css);
         }
-        if self
-            .surface
-            .reconfigure_popup(&placement, Size::new(width, zgui_geom::CssPx(target_css)))
-            .is_err()
-        {
+        self.surface_sync.popup_request = projected.then_some(request);
+        let configured = self.surface.size();
+        let drawable_css = configured.height.0 / self.scale.max(f32::EPSILON);
+        let presented_drawable = presented.ceil() + vertical_bleed;
+        self.surface_sync.popup_height = (presented_drawable < drawable_css
+            && (projected || retained.is_some() || self.surface_sync.popup_height.is_some()))
+            .then_some(zgui_geom::CssPx(presented_drawable));
+        if !needs_request {
             return (false, false);
         }
-        let configured = self.surface.size();
         if configured != previous {
             let mut observed = false;
             // Synchronous backends (headless preview) resize immediately; re-lay out inside this
@@ -2361,7 +2420,7 @@ impl Window {
             // moving pixels the renderer already has replaces the whole port with the bands the
             // move leaves undefined, and everything the frame damaged for any *other* reason is
             // kept and drawn over them.
-            shift = if recovering_trimmed {
+            shift = if recovering_trimmed || self.projection.content_changes() {
                 None
             } else {
                 self.scroll_shift(viewport).ok()
@@ -2414,6 +2473,15 @@ impl Window {
                     self.scale,
                     &self.host.placements(),
                 );
+            }
+            let frame = &self.projection.content;
+            // A slot needs complete paint to become the next exit. Its newly reached ink can
+            // in turn reach a backdrop effect or another slot.
+            for _ in 0..frame.slots.len() {
+                if !zgui_paint::projection::expand_content_damage(frame, &layout, &self.scene, &mut self.damage, viewport) {
+                    break;
+                }
+                zgui_paint::expand(&layout, &mut self.damage, viewport, self.scale, &self.host.placements());
             }
             mark("p.expand.done");
             self.scene.begin_frame(viewport);
@@ -2470,6 +2538,11 @@ impl Window {
             } else {
                 &content
             };
+            if self.projection.painting {
+                self.painter.finish_content_frame(false, &mut self.scene, &content);
+            }
+            self.painter.set_content_frame(&self.projection.content, &mut self.scene, &content);
+            self.projection.painting = !self.projection.content.slots.is_empty();
             if !retired.is_empty() {
                 self.painter.retire(&retired, &mut self.scene, &content);
             }
@@ -2730,6 +2803,7 @@ impl Window {
                     mapping,
                     scale: self.scale,
                     prefer_shapes,
+                    popup_height: self.surface_sync.popup_height,
                 },
             )
         };

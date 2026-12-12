@@ -94,7 +94,7 @@ pub fn port_may_be_shifted(
     let port = clip_port(port, piece.clip, clips, placements)?;
     let node = store.get(box_key).ok_or(Refusal::NotAScroller)?;
     let padding_box = piece.padding_box();
-    let outer_radii = crate::lower::border::radii_of(&node.style, piece.border_box, scale);
+    let outer_radii = store.fragment_radii(piece, &node.style, scale);
     let padding_radii = crate::lower::border::inner_radii(outer_radii, piece.border)
         .fit_within(padding_box.size);
     let padding_on_device = zgui_layout::fragment::transform::placed::onto_device(
@@ -281,7 +281,7 @@ fn flat_and_opaque_over(device: OnDevice<'_>, key: BoxKey, port: Pixels) -> bool
                 piece.transform,
                 device.placements,
             );
-            let outer_radii = crate::lower::border::radii_of(style, piece.border_box, device.scale);
+            let outer_radii = store.fragment_radii(piece, style, device.scale);
             rounded_rect_covers(border_box, scale_radii(outer_radii, scale), port)
         })
 }

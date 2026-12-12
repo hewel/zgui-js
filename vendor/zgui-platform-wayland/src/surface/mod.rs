@@ -785,20 +785,7 @@ impl WaylandSurface {
                     (shared.wanted.height.0.round() as i32).max(1),
                 )
             });
-            let drawable = Size::new(
-                CssPx(
-                    visual
-                        .width
-                        .saturating_add(next_insets.left)
-                        .saturating_add(next_insets.right) as f32,
-                ),
-                CssPx(
-                    visual
-                        .height
-                        .saturating_add(next_insets.top)
-                        .saturating_add(next_insets.bottom) as f32,
-                ),
-            );
+            let drawable = shared.popup_drawable_extent(visual);
             if shared.configured_visual.is_some() {
                 let scale = shared.scale;
                 if let Some(event) = shared.resized(drawable, scale) {
@@ -1295,6 +1282,10 @@ impl Surface for WaylandSurface {
         Ok(())
     }
 
+    fn stage_shell_input_region(&self, region: Option<&InputRegion>) {
+        self.shared().input_staged = region.cloned();
+    }
+
     fn reconfigure_layer(
         &self,
         placement: &LayerPlacement,
@@ -1311,7 +1302,44 @@ impl Surface for WaylandSurface {
         if !chrome::valid_size(size) {
             return Err(PlatformError::SurfaceCreation("invalid pop-up extent".to_owned()));
         }
-        self.update_popup(Some(placement), size).map(|_| ())
+        self.reconfigure_popup_presentation(placement, size, CssPx(0.0))
+    }
+
+    fn reconfigure_popup_presentation(
+        &self,
+        placement: &PopupPlacement,
+        size: Size<CssPx, Css>,
+        drawable_height: CssPx,
+    ) -> Result<(), PlatformError> {
+        self.update_popup(Some(placement), size)?;
+        if !self.supports_popup_reposition() {
+            return Ok(());
+        }
+        let resized = {
+            let mut shared = self.shared();
+            let next = (drawable_height.0.round() as i32).max(0);
+            if shared.popup_drawable_height == next {
+                false
+            } else {
+                shared.popup_drawable_height = next;
+                if let Some(visual) = shared.configured_visual {
+                    let drawable = shared.popup_drawable_extent(visual);
+                    let scale = shared.scale;
+                    if let Some(event) = shared.resized(drawable, scale) {
+                        shared.unreported = Some(event);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+        };
+        if resized {
+            self.request_redraw();
+        }
+        Ok(())
     }
 
     fn popup_dismissed(&self) -> bool {

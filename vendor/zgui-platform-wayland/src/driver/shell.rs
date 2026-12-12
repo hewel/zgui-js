@@ -99,21 +99,7 @@ impl WaylandState {
                 if geom_changed {
                     shared.geometry_owed = true;
                 }
-                let drawable = zgui_geom::Size::new(
-                    zgui_geom::CssPx(
-                        visual
-                            .width
-                            .saturating_add(popup_insets.left)
-                            .saturating_add(popup_insets.right) as f32,
-                    ),
-                    zgui_geom::CssPx(
-                        visual
-                            .height
-                            .saturating_add(popup_insets.top)
-                            .saturating_add(popup_insets.bottom) as f32,
-                    ),
-                );
-                (drawable, false, geom_changed)
+                (shared.popup_drawable_extent(visual), false, geom_changed)
             } else {
                 let wanted = shared.wanted;
                 let (extent, state_flip) = shared.apply_shell_states(&pending, wanted);
@@ -170,7 +156,7 @@ impl WaylandState {
         }
         match resized {
             Some(event) => self.report(id, event),
-            None if answered => surface.request_redraw(),
+            None if answered || popup_geom_changed => surface.request_redraw(),
             // The rest are restatements. A drag delivers the same extent more than once — a
             // quarter of its configures, measured across a monitor — and each one used to run
             // the whole pipeline for a frame identical to the one already on the screen.

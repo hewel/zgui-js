@@ -111,7 +111,11 @@ impl<D: FrameDirty> Pass<'_, '_, D> {
                         transform::matrix_of(box_, fragment.border_box, scale)
                     }
                 };
-                match (outer, own_matrix) {
+                let local = self
+                    .store
+                    .projection(key)
+                    .map_or(own_matrix, |frame| frame.place(own_matrix));
+                match (outer, local) {
                     (None, None) => None,
                     (Some(outer), None) => Some(outer),
                     (None, Some(own)) => Some(own),

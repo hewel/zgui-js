@@ -397,6 +397,12 @@ export interface NativeElementProps extends NativeEventProps {
   id?: string | null | undefined;
   /** Diagnostic identity, not a native/CSS attribute. At most 512 UTF-8 bytes; null clears. */
   testId?: string | null | undefined;
+  /** Opts into layout presentation. `true` animates position and size; `false` opts out. */
+  layout?: boolean | "position" | "size" | "both" | undefined;
+  /** Matches another element only within its nearest LayoutGroup and native surface. Implies `layout` when omitted. */
+  layoutId?: string | undefined;
+  /** Changes the element's projection identity without remounting it. */
+  layoutKey?: string | number | undefined;
   /** Opt this container into native read-only cross-block `<text>` document selection. */
   documentSelection?: boolean | null | undefined;
   style?: NativeStyle | null | undefined;

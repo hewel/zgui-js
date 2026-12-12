@@ -32,6 +32,7 @@ import {
 } from "../host.js";
 import type { UiBridge, UniversalRendererBridge } from "../host.js";
 import type { InternalProps } from "../internal-props.js";
+import { hasLayoutProps, isLayoutProp, setLayoutProp } from "../layout-projection.js";
 import { invalidateTreeOrder } from "../tree-order.js";
 import { rememberScrollNode } from "../scroll-registry.js";
 
@@ -210,6 +211,8 @@ interface CompiledTemplateEntry {
 const wiredEventInvokers = new WeakSet<UiBridge>();
 const compiledTemplates = new WeakMap<UiBridge, WeakMap<object, CompiledTemplateEntry>>();
 const knownParents = new WeakMap<UiBridge, ParentCacheState>();
+const spreadOwners = new WeakMap<NativeNode, Owner>();
+let propEffectOwner: Owner | null = null;
 
 function getOrCreateParentCache(bridge: UiBridge): ParentCacheState {
   let state = knownParents.get(bridge);
@@ -382,6 +385,16 @@ function setNativePropertyOn(
   value: unknown,
   previous?: unknown,
 ): void {
+  if (isLayoutProp(name)) {
+    setLayoutProp(
+      bridge,
+      node,
+      name,
+      value,
+      spreadOwners.get(node) ?? propEffectOwner ?? getOwner(),
+    );
+    return;
+  }
   const propId = PROP_IDS[name];
   if (propId !== undefined) {
     if (propId >= 40 && typeof value === "function" && !ensureEventInvoker(bridge)) {
@@ -425,6 +438,7 @@ const renderer = createNativeRenderer({
       staticProps !== undefined &&
       tagId !== undefined &&
       bridge.createElementWithProps !== undefined &&
+      !hasLayoutProps(staticProps) &&
       ensureEventInvoker(bridge)
     ) {
       const node = rememberBridge(bridge.createElementWithProps(tagId, staticProps), bridge);
@@ -543,7 +557,7 @@ export function createElementWithText(
   if (
     tagId !== undefined &&
     bridge.createElementWithText !== undefined &&
-    (staticProps === undefined || ensureEventInvoker(bridge))
+    (staticProps === undefined || (!hasLayoutProps(staticProps) && ensureEventInvoker(bridge)))
   ) {
     const node = rememberBridge(
       bridge.createElementWithText(tagId, staticProps ?? null, str),
@@ -1055,7 +1069,6 @@ export function instantiateTemplate(
 }
 
 export const {
-  effect,
   memo,
   createComponent,
   createElement,
@@ -1066,6 +1079,31 @@ export const {
   applyRef,
   ref,
 } = renderer;
+
+// Solid applies native properties in an untracked callback, which need not run
+// with the owner that created the JSX. Resolve lazy projection bindings in that scope.
+export const effect: NativeRenderer["effect"] = (compute, apply) => {
+  const owner = getOwner();
+  renderer.effect(compute, (value, previous) => {
+    const prior = propEffectOwner;
+    propEffectOwner = owner;
+    try {
+      return apply(value, previous);
+    } finally {
+      propEffectOwner = prior;
+    }
+  });
+};
+
+function spreadTracked(
+  node: NativeNode,
+  props: Parameters<NativeRenderer["spread"]>[1],
+  skipChildren?: boolean,
+): void {
+  const owner = getOwner() ?? propEffectOwner;
+  if (owner !== null) spreadOwners.set(node, owner);
+  renderer.spread(node, props, skipChildren);
+}
 
 export function spread(
   node: NativeNode,
@@ -1088,13 +1126,13 @@ export function spread(
     // QuickJS-NG drops getter descriptors from Proxy getOwnPropertyDescriptor traps.
     if ($PROXY in props) {
       if (!skipChildren) {
-        renderer.spread(node, props, true);
+        spreadTracked(node, props, true);
         if (untrack(() => "children" in props)) {
           renderer.insert(node, () => (props as { children?: NativeChild }).children);
         }
         return;
       }
-      renderer.spread(node, props, true);
+      spreadTracked(node, props, true);
       return;
     }
     const record = props as Record<string, unknown>;
@@ -1134,7 +1172,7 @@ export function spread(
       return;
     }
   }
-  renderer.spread(node, props, skipChildren);
+  spreadTracked(node, props, skipChildren);
 }
 
 export function flush(): void;

@@ -1,6 +1,6 @@
 //! Reconcile compositor-owned popup trees in parent-before-child open order.
 use std::{collections::BTreeSet, rc::Rc};
-use zgui::{platform::{CloseReason, InputRegion, InputSerial, PlatformCx, SurfaceId}, runtime::{Runtime, WindowToken}};
+use zgui::{geom::{Css, CssPx, Rect}, platform::{CloseReason, InputSerial, PlatformCx, SurfaceId}, runtime::{Runtime, WindowToken}};
 
 use super::super::MountRootHeight;
 use super::{ImageChoice, Monitor, OpenRegionError, RuntimeSurface, Session, SessionHost, SessionSurface, ShellKind, ShellWindows, SurfaceOpacity, close_native_surface, open_region, present, shell_window_content};
@@ -13,6 +13,7 @@ pub(super) struct RunningPopup {
     pub(super) spec: PopupSpec,
     pub(super) id: u32,
     grab: Option<InputSerial>,
+    anchor_rect: Rect<CssPx, Css>,
 }
 
 #[derive(Clone, Copy)]
@@ -140,12 +141,23 @@ impl ShellWindows {
                 continue;
             };
             blocked = 0;
+            let anchor_rect = runtime.window_mut(parent).and_then(|window| spec.resolve_anchor(window));
+            let Some(anchor_rect) = anchor_rect else {
+                if let Some(index) = running {
+                    let surface = self.popups[index].surface;
+                    self.close_popup_tree(runtime, cx, session, surface, Removal::Owner)?;
+                }
+                // A live parent samples this node again when it gains visible geometry; there
+                // is no JS geometry callback and no retry loop for a hidden or detached node.
+                continue;
+            };
             if let Some(index) = running {
                 let popup = &mut self.popups[index];
-                if !popup.spec.geometry_eq(&spec) {
+                let geometry_changed = !popup.spec.geometry_eq(&spec);
+                if geometry_changed {
                     let was_auto = popup.spec.is_auto_height();
-                    let placement = spec.placement(parent, popup.grab);
-                    let auto = spec.auto_height(parent, popup.grab);
+                    let placement = spec.placement(parent, popup.grab, anchor_rect);
+                    let auto = spec.auto_height(&placement);
                     let is_auto = auto.is_some();
                     let next_size = match (&auto, was_auto) {
                         (Some(policy), true) => {
@@ -156,7 +168,7 @@ impl ShellWindows {
                                 ((surface.size().height.0 / scale).round() - old_vertical_bleed)
                                     .clamp(policy.min_height.0, policy.max_height.0)
                             });
-                            zgui::geom::Size::new(policy.width, zgui::geom::CssPx(current_h))
+                            zgui::geom::Size::new(policy.width, CssPx(current_h))
                         }
                         _ => spec.size(),
                     };
@@ -176,15 +188,19 @@ impl ShellWindows {
                             .request_frame(owned.region.document);
                     }
                 }
-                if popup.spec.input != spec.input {
-                    let Some(native) = cx.surface(popup.surface) else {
-                        let surface = popup.surface;
-                        self.close_popup_tree(runtime, cx, session, surface, Removal::Native)?;
-                        self.deferred_popups = true;
-                        continue;
-                    };
-                    native.set_shell_input_region(&spec.input).map_err(|error| error.to_string())?;
+                let moved = !geometry_changed && popup.anchor_rect != anchor_rect;
+                let input_changed = popup.spec.input != spec.input;
+                if moved || input_changed {
+                    let window = runtime.window_mut(popup.surface).ok_or("running popup has no runtime window")?;
+                    if moved {
+                        let placement = spec.placement(parent, popup.grab, anchor_rect);
+                        window.reposition_popup_anchor(&placement, spec.size()).map_err(|error| error.to_string())?;
+                    }
+                    if input_changed {
+                        spec.input.install(window);
+                    }
                 }
+                popup.anchor_rect = anchor_rect;
                 popup.spec = spec;
                 continue;
             }
@@ -193,8 +209,8 @@ impl ShellWindows {
                 .wants_grab()
                 .then(|| cx.surface(parent).and_then(|surface| surface.input_serial()))
                 .flatten();
-            let placement = spec.placement(parent, grab);
-            let auto = spec.auto_height(parent, grab);
+            let placement = spec.placement(parent, grab, anchor_rect);
+            let auto = spec.auto_height(&placement);
             let mut attrs = zgui::platform::SurfaceAttributes::popup(placement);
             attrs.title = name.as_str().into();
             attrs.size = Some(spec.size());
@@ -220,15 +236,13 @@ impl ShellWindows {
                 return Err(error.to_string().into());
             }
             let document = region.document;
-            self.popups.push(RunningPopup { id, token, surface, parent, spec, grab });
+            self.popups.push(RunningPopup { id, token, surface, parent, spec, grab, anchor_rect });
             let mut binding = RuntimeSurface::new(runtime, cx, images);
             binding.attach_shell(session, id, name, region, surface, ShellKind::Layer)?;
             let popup = self.popups.last_mut().expect("new popup is tracked before its first frame");
             if let Some(input) = session.shell.updated_input(id, &popup.spec.input) { popup.spec.input = input; }
-            if popup.spec.input != InputRegion::Full {
-                cx.surface(surface).ok_or("opened popup has no platform surface")?
-                    .set_shell_input_region(&popup.spec.input).map_err(|error| error.to_string())?;
-            }
+            let window = binding.runtime.window_mut(surface).ok_or("opened popup has no runtime window")?;
+            popup.spec.input.install(window);
             binding.request_frame(document);
         }
         Ok(())

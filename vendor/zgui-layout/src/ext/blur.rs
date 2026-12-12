@@ -9,12 +9,12 @@
 //! `sdf.wgsl`, coalesces identical horizontal spans across consecutive rows, and degrades safely
 //! within [`MAX_BLUR_RECTS`] while preserving `output ⊆ step1`.
 
-use zgui_css::ComputedStyle;
 use zgui_geom::{Corners, Css, CssPx, Device, DevicePx, Matrix4, Point, Rect, Size, Vec2};
 use zgui_scene::{ClipId, ClipLink, ClipNode, ClipTable, CornerShape, SpatialId};
 
 use crate::fragment::custom_properties::CustomProperties;
-use crate::fragment::{Fragment, FragmentKind, clip, corner};
+use crate::fragment::{Fragment, FragmentKind, corner};
+use crate::tree::store::LayoutStore;
 
 /// Maximum number of output rectangles emitted for one surface blur region.
 pub const MAX_BLUR_RECTS: usize = 256;
@@ -78,22 +78,23 @@ pub fn from_wl_fixed(ticks: i32) -> f64 {
 }
 
 impl BlurPiece {
-    /// Builds a [`BlurPiece`] from a laid-out fragment and its box's computed style.
+    /// Builds a [`BlurPiece`] from a presented fragment, including projected corner radii.
     ///
     /// Returns `None` for non-eligible [`FragmentKind`]s or non-positive/non-finite scale.
     #[must_use]
     pub fn from_fragment(
+        layout: &LayoutStore,
         fragment: &Fragment,
-        style: &ComputedStyle,
         declared: CustomProperties,
         scale: f32,
     ) -> Option<Self> {
         if !is_blur_eligible_kind(fragment.kind) || !scale.is_finite() || scale <= 0.0 {
             return None;
         }
+        let style = &layout.node(fragment.box_).style;
         Some(Self {
             border_box: fragment.border_box,
-            radii: clip::radii(style, fragment.border_box, scale),
+            radii: layout.fragment_radii(fragment, style, scale),
             shape: corner::shape_with(style, declared),
             transform: fragment.transform,
             clip: fragment.clip,

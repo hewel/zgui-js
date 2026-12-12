@@ -16,6 +16,8 @@ mod js_nodes;
 mod node_queries;
 #[path = "integration/portals.rs"]
 mod portals;
+#[path = "integration/projection.rs"]
+mod projection;
 #[path = "integration/properties.rs"]
 mod properties;
 #[path = "integration/scroll.rs"]
