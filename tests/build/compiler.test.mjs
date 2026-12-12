@@ -1779,3 +1779,54 @@ export function mount(root: NativeNode) {
   const effectIdx = body.indexOf("effect(");
   assert.ok(setPropIdx !== -1 && effectIdx !== -1 && setPropIdx < effectIdx, body);
 });
+
+test("static template slot batching isolates props.children, JSX prop getters, and container render callbacks from sibling prop effects", async t => {
+  const dir = await fixture(t);
+  await writeFile(
+    path.join(dir, "src/main.tsx"),
+    `import { createSignal, renderApp } from "@hewel/zgui";
+import type { NativeChild, NativeNode } from "@hewel/zgui";
+export const hostApiVersion = 1;
+export function AnimatedPane(props: { readonly opacity: () => number; readonly children: NativeChild }) {
+  return (
+    <column class="pane" style={{ opacity: props.opacity() }}>
+      {props.children}
+    </column>
+  );
+}
+export function HeaderBox(props: { readonly active: () => boolean; readonly header: NativeChild }) {
+  return <box class={props.active() ? "on" : "off"}>{props.header}</box>;
+}
+export function RenderBox(props: { readonly active: () => boolean; readonly render: () => NativeChild }) {
+  return <box class={props.active() ? "on" : "off"}>{props.render()}</box>;
+}
+export function mount(root: NativeNode) {
+  const [opacity] = createSignal(1);
+  const [active] = createSignal(false);
+  return renderApp(
+    () => (
+      <column>
+        <AnimatedPane opacity={opacity}>
+          <text>pane</text>
+        </AnimatedPane>
+        <HeaderBox active={active} header={<text>hdr</text>} />
+        <RenderBox active={active} render={() => <text>body</text>} />
+      </column>
+    ),
+    root,
+  );
+}
+`,
+  );
+  const { dist, manifest } = await buildApplication("fixture", { appDirectory: dir });
+  const code = await readFile(path.join(dist, manifest.entry), "utf8");
+  const start = code.indexOf("function AnimatedPane(");
+  const end = code.indexOf("function mount(");
+  const body = code.slice(start, end);
+  assert.doesNotMatch(
+    body,
+    /setTemplateSlot\(/,
+    "unsafe child slots paired with sibling prop effects must stay in separate insert() calls",
+  );
+  assert.equal((body.match(/\binsert\(/g) ?? []).length, 3);
+});

@@ -57,6 +57,7 @@ const TAG_IDS: Record<string, number> = Object.assign(Object.create(null), {
 });
 
 const CHILDLESS_TAG_IDS = new Set([8, 9, 10, 11]);
+const TEXT_ONLY_TAG_IDS = new Set([TAG_IDS.text!, TAG_IDS.label!]);
 
 const ALLOWED_STATIC_PROPS = new Set([
   "class",
@@ -1209,6 +1210,91 @@ function isPureDeferredPropValue(node: AstNode): boolean {
   );
 }
 
+/**
+ * Rejects child slots that may evaluate JSX prop getters, render callbacks, or component factories
+ * inside a shared multi-slot `compute` effect, so sibling prop updates never dispose child subtrees.
+ */
+function isSafeSharedChildSlotExpr(
+  raw: unknown,
+  targetTagId: number | undefined,
+  enclosingParams: ReadonlySet<string>,
+): boolean {
+  const isTextTarget = targetTagId !== undefined && TEXT_ONLY_TAG_IDS.has(targetTagId);
+
+  const check = (nodeRaw: unknown): boolean => {
+    const node = unwrapTsAndParens(nodeRaw);
+    if (!node) return false;
+    switch (node.type) {
+      case "Literal":
+        return true;
+      case "Identifier": {
+        const name = node.name;
+        if (typeof name !== "string") return false;
+        if (name === "undefined") return true;
+        if (name === "children") return false;
+        if (!isTextTarget && enclosingParams.has(name)) return false;
+        return true;
+      }
+      case "TemplateLiteral":
+        return Array.isArray(node.expressions) && node.expressions.every(e => check(e));
+      case "UnaryExpression":
+        return check(node.argument);
+      case "BinaryExpression":
+      case "LogicalExpression":
+        return check(node.left) && check(node.right);
+      case "ConditionalExpression":
+        return check(node.test) && check(node.consequent) && check(node.alternate);
+      case "ArrayExpression":
+        return (
+          isTextTarget &&
+          Array.isArray(node.elements) &&
+          node.elements.every(
+            el => el === null || (isAstNode(el) && el.type !== "SpreadElement" && check(el)),
+          )
+        );
+      case "MemberExpression": {
+        let cur: AstNode | null = node;
+        let depth = 0;
+        while (cur && cur.type === "MemberExpression") {
+          depth += 1;
+          if (cur.computed === true) {
+            if (asStringLiteral(cur.property) === "children") return false;
+            if (!isTextTarget) return false;
+            if (!check(cur.property)) return false;
+          } else {
+            const prop = unwrapParens(cur.property);
+            if (!prop || prop.type !== "Identifier" || typeof prop.name !== "string") return false;
+            if (prop.name === "children") return false;
+          }
+          cur = unwrapTsAndParens(cur.object);
+        }
+        if (!cur) return false;
+        if (cur.type === "Identifier" && typeof cur.name === "string") {
+          if (cur.name === "children") return false;
+          // Direct 1-level `param.prop` (e.g. `props.header`, `props.icon`) can be a Solid JSX
+          // getter returning a newly constructed component subtree.
+          if (depth === 1 && enclosingParams.has(cur.name)) return false;
+          return true;
+        }
+        return check(cur);
+      }
+      case "CallExpression": {
+        if (!isTextTarget) return false;
+        if (!Array.isArray(node.arguments) || node.arguments.length !== 0) return false;
+        const callee = unwrapTsAndParens(node.callee);
+        if (!callee || callee.type !== "Identifier" || typeof callee.name !== "string") {
+          return false;
+        }
+        return callee.name !== "children";
+      }
+      default:
+        return false;
+    }
+  };
+
+  return check(raw);
+}
+
 interface TextEdit {
   readonly start: number;
   readonly end: number;
@@ -1545,6 +1631,7 @@ export function lowerStaticTemplates(
     iifeCallNode: AstNode | null,
     scopeOwner: AstNode | null,
     enclosingSafeBindings: ReadonlySet<string>,
+    enclosingParams: ReadonlySet<string>,
   ): boolean => {
     if (stmts.length === 0) return false;
 
@@ -1657,6 +1744,7 @@ export function lowerStaticTemplates(
 
     // Verify no parameter of the enclosing function shadows a renderer helper or candidate var.
     const blockSafeBindings = new Set<string>(enclosingSafeBindings);
+    const blockParams = new Set<string>(enclosingParams);
     if (scopeOwner && Array.isArray(scopeOwner.params)) {
       const paramNames = new Set<string>();
       for (const p of scopeOwner.params) collectBindingNames(p, paramNames);
@@ -1668,6 +1756,7 @@ export function lowerStaticTemplates(
         } else if (!mutatedNames.has(name)) {
           blockSafeBindings.add(name);
         }
+        blockParams.add(name);
       }
     }
     for (let i = 0; i < declStart; i++) {
@@ -1678,6 +1767,7 @@ export function lowerStaticTemplates(
           if (isAstNode(d)) collectBindingNames(d.id, localNames);
         }
         for (const name of localNames) {
+          blockParams.delete(name);
           if (!mutatedNames.has(name) && !candidates.has(name)) {
             blockSafeBindings.add(name);
           }
@@ -2018,6 +2108,17 @@ export function lowerStaticTemplates(
           );
         });
         if (allBelong) rootPropEffects.push(eff);
+      }
+
+      const totalPropSlots = rootPropEffects.reduce((sum, eff) => sum + eff.slots.length, 0);
+      if (rootChildSlots.length + totalPropSlots > 1) {
+        for (let idx = rootChildSlots.length - 1; idx >= 0; idx--) {
+          const slot = rootChildSlots[idx]!;
+          const targetDecl = candidates.get(slot.targetVar);
+          if (!isSafeSharedChildSlotExpr(slot.exprNode, targetDecl?.tagId, blockParams)) {
+            rootChildSlots.splice(idx, 1);
+          }
+        }
       }
 
       if (rootChildSlots.length === 0 && rootPropEffects.length === 0) continue;
@@ -2459,7 +2560,11 @@ export function lowerStaticTemplates(
     return true;
   };
 
-  const tryFoldIife = (callNode: AstNode, enclosingBindings: ReadonlySet<string>): boolean => {
+  const tryFoldIife = (
+    callNode: AstNode,
+    enclosingBindings: ReadonlySet<string>,
+    enclosingParams: ReadonlySet<string>,
+  ): boolean => {
     if (
       typeof callNode.start !== "number" ||
       typeof callNode.end !== "number" ||
@@ -2482,18 +2587,26 @@ export function lowerStaticTemplates(
     ) {
       return false;
     }
-    return tryFoldBlock(fn.body.body as AstNode[], callNode, fn, enclosingBindings);
+    return tryFoldBlock(
+      fn.body.body as AstNode[],
+      callNode,
+      fn,
+      enclosingBindings,
+      enclosingParams,
+    );
   };
 
   // Walk AST top-down so outer IIFEs and function/block bodies fold before checking standalone calls.
+  const emptyParams: ReadonlySet<string> = new Set<string>();
   const walk = (
     node: unknown,
     parentFn: AstNode | null = null,
     enclosingBindings: ReadonlySet<string> = topConstBindings,
+    enclosingParams: ReadonlySet<string> = emptyParams,
   ) => {
     if (!node || typeof node !== "object") return;
     if (Array.isArray(node)) {
-      for (const item of node) walk(item, null, enclosingBindings);
+      for (const item of node) walk(item, null, enclosingBindings, enclosingParams);
       return;
     }
     const ast = node as AstNode;
@@ -2503,26 +2616,29 @@ export function lowerStaticTemplates(
       ast.type === "ArrowFunctionExpression"
     ) {
       const nextBindings = new Set<string>(enclosingBindings);
+      const nextParams = new Set<string>(enclosingParams);
       if (Array.isArray(ast.params)) {
         const paramNames = new Set<string>();
         for (const p of ast.params) collectBindingNames(p, paramNames);
         for (const name of paramNames) {
           if (!mutatedNames.has(name)) nextBindings.add(name);
+          nextParams.add(name);
         }
       }
       if (isAstNode(ast.body) && ast.body.type === "BlockStatement") {
-        walk(ast.body, ast, nextBindings);
+        walk(ast.body, ast, nextBindings, nextParams);
         return;
       }
       if (ast.body && typeof ast.body === "object") {
-        walk(ast.body, null, nextBindings);
+        walk(ast.body, null, nextBindings, nextParams);
       }
       return;
     }
     if (ast.type === "BlockStatement" && Array.isArray(ast.body)) {
       const stmts = ast.body as AstNode[];
-      tryFoldBlock(stmts, null, parentFn, enclosingBindings);
+      tryFoldBlock(stmts, null, parentFn, enclosingBindings, enclosingParams);
       const nextBindings = new Set<string>(enclosingBindings);
+      const nextParams = new Set<string>(enclosingParams);
       for (const stmt of stmts) {
         if (stmt.type === "VariableDeclaration" && Array.isArray(stmt.declarations)) {
           const bound = new Set<string>();
@@ -2530,6 +2646,7 @@ export function lowerStaticTemplates(
             if (isAstNode(d)) collectBindingNames(d.id, bound);
           }
           for (const name of bound) {
+            nextParams.delete(name);
             if (!mutatedNames.has(name)) nextBindings.add(name);
           }
         }
@@ -2540,12 +2657,12 @@ export function lowerStaticTemplates(
         ) {
           continue;
         }
-        walk(stmt, null, nextBindings);
+        walk(stmt, null, nextBindings, nextParams);
       }
       return;
     }
     if (ast.type === "CallExpression") {
-      if (tryFoldIife(ast, enclosingBindings)) {
+      if (tryFoldIife(ast, enclosingBindings, enclosingParams)) {
         const fn = unwrapParens(ast.callee);
         if (fn && isAstNode(fn.body) && Array.isArray(fn.body.body)) {
           for (const stmt of fn.body.body as AstNode[]) {
@@ -2556,7 +2673,7 @@ export function lowerStaticTemplates(
             ) {
               continue;
             }
-            walk(stmt, null, enclosingBindings);
+            walk(stmt, null, enclosingBindings, enclosingParams);
           }
         }
         return;
@@ -2595,7 +2712,7 @@ export function lowerStaticTemplates(
     }
     for (const [key, value] of Object.entries(ast)) {
       if (key === "type" || key === "start" || key === "end") continue;
-      if (value && typeof value === "object") walk(value, null, enclosingBindings);
+      if (value && typeof value === "object") walk(value, null, enclosingBindings, enclosingParams);
     }
   };
 

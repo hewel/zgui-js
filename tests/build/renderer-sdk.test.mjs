@@ -1562,3 +1562,134 @@ test("composite array/conditional child slots on static plain props mount all ch
     delete globalThis.__zgui;
   }
 });
+
+test("reactive style/class updates on wrappers never dispose or remount props.children, JSX prop slots, or render callbacks", async t => {
+  const mod = await moduleFor(
+    t,
+    `
+    import { createEffect, createSignal, onCleanup, renderApp } from "@hewel/zgui";
+    import type { NativeChild, NativeNode } from "@hewel/zgui";
+
+    export function mount(root: NativeNode) {
+      const [progress, setProgress] = createSignal(0);
+      const [active, setActive] = createSignal(false);
+      let childrenMounts = 0;
+      let childrenCleanups = 0;
+      let headerMounts = 0;
+      let renderMounts = 0;
+
+      function AnimatedPane(props: { readonly children: NativeChild }) {
+        return (
+          <column
+            testId="anim-pane"
+            class="pane"
+            style={{
+              opacity: progress(),
+              transform: \`translateX(\${((1 - progress()) * 24).toFixed(2)}px)\`,
+            }}
+          >
+            {props.children}
+          </column>
+        );
+      }
+
+      function SlotCard(props: {
+        readonly header: NativeChild;
+        readonly renderBody: () => NativeChild;
+      }) {
+        return (
+          <column testId="slot-card">
+            <box testId="header-host" class={active() ? "on" : "off"}>
+              {props.header}
+            </box>
+            <box testId="render-host" class={active() ? "on" : "off"}>
+              {props.renderBody()}
+            </box>
+          </column>
+        );
+      }
+
+      function StatefulChild() {
+        childrenMounts += 1;
+        createEffect(
+          () => 1,
+          () => {
+            onCleanup(() => {
+              childrenCleanups += 1;
+            });
+          },
+        );
+        return <text testId="stateful-child">child</text>;
+      }
+
+      function HeaderChild() {
+        headerMounts += 1;
+        return <text testId="header-child">hdr</text>;
+      }
+
+      function RenderChild() {
+        renderMounts += 1;
+        return <text testId="render-child">body</text>;
+      }
+
+      const dispose = renderApp(
+        () => (
+          <column>
+            <AnimatedPane>
+              <StatefulChild />
+            </AnimatedPane>
+            <SlotCard header={<HeaderChild />} renderBody={() => <RenderChild />} />
+          </column>
+        ),
+        root,
+      );
+
+      return {
+        dispose,
+        setProgress,
+        setActive,
+        counts: () => ({ childrenMounts, childrenCleanups, headerMounts, renderMounts }),
+      };
+    }
+  `,
+  );
+
+  const h = createHost();
+  wireTemplateSlotsFastPath(h);
+  globalThis.__zgui = h.host;
+  let api;
+  try {
+    api = mod.mount(h.makeNode("root"));
+    assert.deepEqual(api.counts(), {
+      childrenMounts: 1,
+      childrenCleanups: 0,
+      headerMounts: 1,
+      renderMounts: 1,
+    });
+
+    for (const step of [0.25, 0.5, 0.75, 1]) {
+      api.setProgress(step);
+      h.flush();
+    }
+    api.setActive(true);
+    h.flush();
+    api.setActive(false);
+    h.flush();
+
+    assert.deepEqual(
+      api.counts(),
+      {
+        childrenMounts: 1,
+        childrenCleanups: 0,
+        headerMounts: 1,
+        renderMounts: 1,
+      },
+      "reactive style/class updates must never dispose or remount child subtrees",
+    );
+    assert.equal(h.byTestId("anim-pane").props.get("style")?.opacity, "1");
+    assert.equal(textOf(h.byTestId("stateful-child")), "child");
+  } finally {
+    api?.dispose();
+    delete globalThis.__zgui;
+  }
+});
