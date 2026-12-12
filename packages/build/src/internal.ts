@@ -1,4 +1,5 @@
 export { workspaceRoot, packagedSdkRoot } from "./sdk.ts";
+export { bundle } from "./build.ts";
 export { buildSmoke, resolveSmokeTsconfigPath } from "./smoke.ts";
 export { typecheckProject } from "./typecheck.ts";
 export {
