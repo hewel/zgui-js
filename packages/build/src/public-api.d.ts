@@ -89,7 +89,7 @@ export type Manifest = {
   hostApiVersion: 1;
   entry: string;
   sourceMap: string;
-  bytecodeFormat?: "v8-codecache-v1";
+  bytecodeFormat?: "ibex-ibc-v1";
   engineAbi?: string;
   chunks?: ChunkDeclaration[];
   workers?: WorkerDeclaration[];
@@ -117,9 +117,8 @@ export type BuildInfo = {
   lockfile: { path: "bun.lock"; digest: string };
   cargoLock: { path: "Cargo.lock"; digest: string };
   engine: {
-    name: "V8";
-    rustyV8Version: string;
-    rustyV8Checksum: string;
+    name: "Ibex";
+    revision: string;
   };
   conditions: string[];
   target: "es2022";
@@ -253,6 +252,7 @@ export interface ResolvedNativeHost {
 
 export interface PackageApplicationOptions extends Omit<BuildApplicationOptions, "development"> {
   out?: string | undefined;
+  /** Emit Ibex bytecode by default. Set to false for an ES module package. */
   bytecode?: boolean | undefined;
   hostRoot?: string | undefined;
   hostExecutable?: string | undefined;

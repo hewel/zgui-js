@@ -1,6 +1,6 @@
 //! Cross-surface read-only memory ledger aggregating four strictly separated domains:
 //! - `process`: OS `/proc/self/smaps_rollup` metrics (`rss`, `pss`, `uss`, etc.)
-//! - `js`: V8 isolate heap / ArrayBuffer usage and compute-worker reserved heap
+//! - `js`: JS heap / ArrayBuffer usage and compute-worker reserved heap
 //! - `cpu`: host/runtime CPU caches with physical-allocation dedup of image buffers
 //! - `gpu`: physical GPU device allocations (with logical atlas & pooled target sub-attributions)
 //!
@@ -60,7 +60,7 @@ impl From<ProcessMemory> for ProcessMemoryLedger {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionJsMemoryLedger {
     pub generation: u64,
-    /// V8 managed heap + ArrayBuffer live usage (`JsRuntime::memory_usage_bytes`).
+    /// JS managed heap + ArrayBuffer live usage (`JsRuntime::memory_usage_bytes`).
     pub used_heap_bytes: u64,
     pub peak_heap_bytes: u64,
     /// Sub-attribution of `used_heap_bytes` for live ArrayBuffer backing stores.
@@ -68,7 +68,7 @@ pub(crate) struct SessionJsMemoryLedger {
     pub array_buffer_peak_bytes: u64,
     pub memory_limit_bytes: u64,
     pub stack_limit_bytes: u64,
-    /// Separately reserved compute-worker isolate heap budget (not part of `used_heap_bytes`).
+    /// Separately reserved compute-worker heap budget (not part of `used_heap_bytes`).
     pub worker_reserved_heap_bytes: u64,
 }
 
@@ -705,13 +705,6 @@ fn sample_session_input(session: &Session) -> SessionSnapshotInput {
         js.array_buffer_peak_bytes = ab_live.max(engine.array_buffer_peak_bytes());
         js.memory_limit_bytes = engine.memory_limit_bytes() as u64;
         js.stack_limit_bytes = engine.stack_limit_bytes() as u64;
-    }
-    #[cfg(feature = "ibex")]
-    if let Some(t) = session.live_telemetry() {
-        js.used_heap_bytes = t.js_heap_live_bytes;
-        js.peak_heap_bytes = t.js_heap_bytes;
-        js.memory_limit_bytes = t.js_memory_limit_bytes as u64;
-        js.stack_limit_bytes = t.js_stack_limit_bytes as u64;
     }
     SessionSnapshotInput {
         js,

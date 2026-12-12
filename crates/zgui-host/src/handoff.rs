@@ -5,7 +5,7 @@ use std::{
     rc::Rc,
 };
 
-use js_runtime::{JsResult, register_teardown_hook, v8, v8_helpers};
+use js_runtime::{JsResult, register_teardown_hook, js, helpers};
 
 pub(crate) const MAX_HANDOFF_BYTES: usize = 64 * 1024;
 const MAX_HANDOFF_DEPTH: usize = 32;
@@ -16,7 +16,7 @@ pub(crate) struct SessionHandoffSnapshot {
     pub(crate) json: String,
 }
 
-type Capture = (u64, v8::Global<v8::Function>);
+type Capture = (u64, js::Global<js::Function>);
 
 pub(crate) struct SessionHandoffStore {
     incoming: RefCell<Option<String>>,
@@ -33,7 +33,7 @@ impl SessionHandoffStore {
         }
     }
 
-    pub(crate) fn register_teardown(&self, s: &mut v8::PinScope<'_, '_>) -> JsResult<()> {
+    pub(crate) fn register_teardown(&self, s: &mut js::Scope<'_, '_>) -> JsResult<()> {
         let capture = Rc::downgrade(&self.capture);
         register_teardown_hook(s, move || {
             if let Some(capture) = capture.upgrade() {
@@ -42,16 +42,16 @@ impl SessionHandoffStore {
         })
     }
 
-    pub(crate) fn reserve_capture_id(&self, s: &mut v8::PinScope<'_, '_>) -> JsResult<u64> {
+    pub(crate) fn reserve_capture_id(&self, s: &mut js::Scope<'_, '_>) -> JsResult<u64> {
         let id = self.next_id.get();
         let next = id.checked_add(1).ok_or_else(|| {
-            v8_helpers::throw_range_error(s, "handoff registrations exhausted")
+            helpers::throw_range_error(s, "handoff registrations exhausted")
         })?;
         self.next_id.set(next);
         Ok(id)
     }
 
-    pub(crate) fn register_capture(&self, id: u64, callback: v8::Global<v8::Function>) {
+    pub(crate) fn register_capture(&self, id: u64, callback: js::Global<js::Function>) {
         *self.capture.borrow_mut() = Some((id, callback));
     }
 
@@ -68,20 +68,20 @@ impl SessionHandoffStore {
 
     pub(crate) fn take_incoming<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
-    ) -> JsResult<v8::Local<'s, v8::Value>> {
+        s: &mut js::Scope<'s, '_>,
+    ) -> JsResult<js::Local<'s, js::Value>> {
         let Some(json) = self.incoming.borrow_mut().take() else {
-            return Ok(v8::null(s).into());
+            return Ok(js::null(s).into());
         };
-        v8_helpers::parse_json_bytes(s, json.as_bytes())
+        helpers::parse_json_bytes(s, json.as_bytes())
     }
 
     /// Consume the outgoing serializer before calling JS, which may register another one.
-    pub(crate) fn capture(&self, s: &mut v8::PinScope<'_, '_>) -> Option<SessionHandoffSnapshot> {
+    pub(crate) fn capture(&self, s: &mut js::Scope<'_, '_>) -> Option<SessionHandoffSnapshot> {
         let (_, callback) = self.capture.borrow_mut().take()?;
-        let func = v8::Local::new(s, callback);
-        v8::tc_scope!(let tc, s);
-        let receiver = v8::undefined(tc);
+        let func = js::Local::new(s, &callback);
+        let tc = &mut s.catch_scope();
+        let receiver = js::undefined(tc);
         let Some(value) = func.call(tc, receiver.into(), &[]) else {
             if tc.has_terminated() {
                 let _ = tc.rethrow();
@@ -93,7 +93,7 @@ impl SessionHandoffStore {
         if value.is_null_or_undefined() {
             return None;
         }
-        let Some(json) = v8::json::stringify(tc, value) else {
+        let Some(json) = js::json::stringify(tc, value) else {
             if tc.has_terminated() {
                 let _ = tc.rethrow();
             } else if tc.has_caught() {

@@ -8,7 +8,6 @@ publish = false
 [workspace]
 
 [dependencies]
-js-runtime = { path = "../../crates/js-runtime" }
 ibex-bc = { path = "../../../js-runtime/ibex/crates/ibex-bc" }
 ibex-compile = { path = "../../../js-runtime/ibex/crates/ibex-compile" }
 ibex-value = { path = "../../../js-runtime/ibex/crates/ibex-value" }

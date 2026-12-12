@@ -6,7 +6,7 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { publishApplication } from "./build.ts";
 import { resolveCssModuleWatchDirectories, syncCssModuleTypes } from "./css.ts";
-import { workspaceRoot } from "./sdk.ts";
+import { ibexRevisionPath, workspaceRoot } from "./sdk.ts";
 import {
   buildSdkPackages,
   ensureSdkPackagesBuilt,
@@ -547,6 +547,12 @@ export function watchApplication(
           /^tsconfig.*\.json$/.test(filename?.toString() ?? "")
         )
           changed(filename);
+      }),
+    );
+    watchers.push(
+      watch(path.dirname(path.join(root, ibexRevisionPath)), (_event, filename) => {
+        if (filename === null || filename.toString() === path.basename(ibexRevisionPath))
+          changed(ibexRevisionPath);
       }),
     );
     for (const watcher of watchers) watcher.on("error", report);

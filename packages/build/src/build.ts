@@ -1,6 +1,7 @@
 import type {
   BuildApplicationOptions,
   BuildInfo,
+  Capabilities,
   Manifest,
   PublishedApplication,
   ResolveNativeHostOptions,
@@ -16,9 +17,11 @@ import { compileBundle, compileWorkerBundle, type CompilationResult } from "./co
 import { typecheckProject } from "./typecheck.ts";
 import { canonicalJson, sha256, moduleIdentity } from "./identity.ts";
 import {
+  BYTECODE_FORMAT,
   compileModuleBytecode,
   NativeHostUnavailableError,
   preflightBundle,
+  requireIbexHostAbi,
   resolveNativeHost,
 } from "./host.ts";
 import {
@@ -29,7 +32,7 @@ import {
 } from "./publication.ts";
 import { readManifestPolicy } from "./manifest-policy.ts";
 import { syncCssModuleTypes, validateStylesheet } from "./css.ts";
-import { workspaceRoot } from "./sdk.ts";
+import { readIbexRevision, workspaceRoot } from "./sdk.ts";
 import { ensureSdkPackagesBuilt } from "./sdk-packages.ts";
 
 export { DEFAULT_RETAIN_GENERATIONS, pruneGenerations, publishGeneration };
@@ -37,6 +40,8 @@ export { workspaceRoot };
 const require = createRequire(import.meta.url);
 
 type ManifestIdentity = Omit<Manifest, "buildId">;
+
+type ValidateCapabilities = (capabilities: Capabilities | undefined) => void;
 
 function readPackage(directory: string): { name?: unknown; version?: unknown } | undefined {
   try {
@@ -188,19 +193,7 @@ export async function buildInfo(
   result: CompilationResult,
   { appDirectory = root, development = false } = {},
 ): Promise<BuildInfo> {
-  const cargoLock = await Bun.file(path.join(root, "Cargo.lock")).text();
-  const v8 = cargoLock.match(
-    /^\[\[package\]\]\r?\nname = "v8"\r?\n([\s\S]*?)(?=^\[|(?![\s\S]))/m,
-  )?.[1];
-  const rustyV8Version = v8?.match(/^version = "([^"\r\n]+)"$/m)?.[1];
-  const rustyV8Checksum = v8?.match(/^checksum = "([a-f0-9]{64})"$/m)?.[1];
-  const cratesIo =
-    v8 && /^source = "registry\+https:\/\/github\.com\/rust-lang\/crates\.io-index"$/m.test(v8);
-  if (!cratesIo || !rustyV8Version || !rustyV8Checksum) {
-    throw new Error(
-      "Cargo.lock must contain a crates.io v8 package with a version and 64-hex checksum",
-    );
-  }
+  const revision = readIbexRevision(root);
   const packageJson = (await Bun.file(path.join(root, "package.json")).json()) as {
     packageManager: string;
   };
@@ -215,12 +208,11 @@ export async function buildInfo(
       path: "bun.lock",
       digest: sha256(await Bun.file(path.join(root, "bun.lock")).bytes()),
     },
-    cargoLock: { path: "Cargo.lock", digest: sha256(cargoLock) },
-    engine: {
-      name: "V8",
-      rustyV8Version,
-      rustyV8Checksum,
+    cargoLock: {
+      path: "Cargo.lock",
+      digest: sha256(await Bun.file(path.join(root, "Cargo.lock")).bytes()),
     },
+    engine: { name: "Ibex", revision },
     conditions: development ? ["development", "browser"] : ["browser", "production"],
     target: "es2022",
     solidRuntime: identity(result.solidRuntime),
@@ -295,13 +287,13 @@ export async function buildApplication(
   }: BuildApplicationOptions = {},
   {
     signal,
-    nativeHost,
     resolveHost,
+    validateCapabilities,
     onPreflightPassed,
   }: {
     signal?: AbortSignal | undefined;
-    nativeHost?: ResolvedNativeHost | undefined;
     resolveHost?: ((allowCargoBuild: boolean) => Promise<ResolvedNativeHost>) | undefined;
+    validateCapabilities?: ValidateCapabilities | undefined;
     onPreflightPassed?: ((packageDirectory: string) => void) | undefined;
   } = {},
 ): Promise<PublishedApplication> {
@@ -329,8 +321,8 @@ export async function buildApplication(
     hostRoot,
     hostExecutable,
     hostSearchFrom,
-    nativeHost,
     resolveHost,
+    validateCapabilities,
     onPreflightPassed,
     signal,
     extraCapabilities,
@@ -346,11 +338,17 @@ export async function buildWithResolvedHost(
     hostRoot,
     hostExecutable,
     signal,
-  }: Pick<ResolveNativeHostOptions, "hostRoot" | "hostExecutable" | "signal">,
+    validateCapabilities,
+    validateHost,
+  }: Pick<ResolveNativeHostOptions, "hostRoot" | "hostExecutable" | "signal"> & {
+    validateCapabilities?: ValidateCapabilities | undefined;
+    validateHost?: ((host: ResolvedNativeHost) => void) | undefined;
+  },
 ) {
   let host: ResolvedNativeHost | undefined;
-  const resolveHost = async (allowCargoBuild = true) =>
-    (host ??= await resolveNativeHost({
+  const resolveHost = async (allowCargoBuild = true) => {
+    if (host !== undefined) return host;
+    const resolved = await resolveNativeHost({
       hostExecutable,
       hostRoot,
       root: options.root,
@@ -358,16 +356,18 @@ export async function buildWithResolvedHost(
       searchFrom: options.hostSearchFrom,
       allowCargoBuild,
       signal,
-    }));
+    });
+    validateHost?.(resolved);
+    return (host = resolved);
+  };
   let preflightedDirectory: string | undefined;
-  // Bytecode needs the compiler early; packaging validates the manifest before resolving a runtime-only host.
   const application = await buildApplication(
     app,
     { ...options, hostRoot, hostExecutable },
     {
       signal,
-      nativeHost: options.bytecode ? await resolveHost() : undefined,
       resolveHost,
+      validateCapabilities,
       onPreflightPassed: packageDirectory => {
         preflightedDirectory = packageDirectory;
       },
@@ -389,8 +389,8 @@ export async function publishApplication(
     hostRoot,
     hostExecutable,
     hostSearchFrom,
-    nativeHost,
     resolveHost: resolveProvidedHost,
+    validateCapabilities,
     onPreflightPassed,
     extraCapabilities,
     capabilitiesFile,
@@ -399,8 +399,8 @@ export async function publishApplication(
     root: string;
     appDirectory: string;
     signal?: AbortSignal | undefined;
-    nativeHost?: ResolvedNativeHost | undefined;
     resolveHost?: ((allowCargoBuild: boolean) => Promise<ResolvedNativeHost>) | undefined;
+    validateCapabilities?: ValidateCapabilities | undefined;
     onPreflightPassed?: ((packageDirectory: string) => void) | undefined;
   },
 ): Promise<PublishedApplication> {
@@ -432,6 +432,7 @@ export async function publishApplication(
     workerEntries,
     fonts,
   } = await readManifestPolicy(app, appDirectory, assets, { extraCapabilities, capabilitiesFile });
+  validateCapabilities?.(capabilities);
   const workers: WorkerDeclaration[] = [];
   for (const worker of workerEntries) {
     signal?.throwIfAborted();
@@ -468,25 +469,21 @@ export async function publishApplication(
       const profileAdvice =
         profile === "standard" ? ' or select "resourceProfile": "extended"' : "";
       throw new Error(
-        `${modulePath} (${bytes} bytes) exceeds the ${profile} resource profile limit of ${limitMiB} MiB. V8 parse/AST memory can be several times the module source size. Split the code, move static data to assets/${profileAdvice}.`,
+        `${modulePath} (${bytes} bytes) exceeds the ${profile} resource profile limit of ${limitMiB} MiB. Split the code, move static data to assets/${profileAdvice}.`,
       );
     }
     if (bytes > warningMiB * mib) {
-      const message = `${modulePath} (${bytes} bytes) exceeds the ${profile} resource profile warning threshold of ${warningMiB} MiB. V8 parse/AST memory can be several times the module source size.`;
+      const message = `${modulePath} (${bytes} bytes) exceeds the ${profile} resource profile warning threshold of ${warningMiB} MiB.`;
       console.warn(message);
     }
   }
-  files.set(
-    "build-info.json",
-    Buffer.from(
-      JSON.stringify(await buildInfo(root, result, { appDirectory, development }), null, 2) + "\n",
-    ),
-  );
+  const info = await buildInfo(root, result, { appDirectory, development });
+  files.set("build-info.json", Buffer.from(JSON.stringify(info, null, 2) + "\n"));
   let entryPath = "app.mjs";
-  let bytecodeMeta: { bytecodeFormat: "v8-codecache-v1"; engineAbi: string } | undefined;
+  let bytecodeMeta: Pick<Manifest, "bytecodeFormat" | "engineAbi"> | undefined;
   let finalChunks = chunks;
   let finalWorkers = workers;
-  let resolvedHost = nativeHost;
+  let resolvedHost: ResolvedNativeHost | undefined;
   const resolveHost = (allowCargoBuild: boolean) =>
     resolveProvidedHost?.(allowCargoBuild) ??
     resolveNativeHost({
@@ -499,21 +496,15 @@ export async function publishApplication(
       signal,
     });
   if (bytecode) {
-    const host = (resolvedHost ??= await resolveHost(true));
-    const abi = host.abi;
-    const engineAbi = abi?.engineAbi;
-    if (abi?.engine !== "V8" || abi.bytecodeFormat !== "v8-codecache-v1" || !engineAbi) {
-      throw new Error(
-        `Resolved zgui-host (${host.executable}) must report engine V8, bytecodeFormat v8-codecache-v1, and a non-empty engineAbi for --bytecode compilation`,
-      );
-    }
+    const host = (resolvedHost = await resolveHost(true));
+    const engineAbi = requireIbexHostAbi(host.abi, host.executable, info.engine.revision);
     const tempDir = await mkdtemp(path.join(os.tmpdir(), "zgui-bytecode-"));
     try {
       const toBytecodePath = (jsPath: string): string => {
         if (!jsPath.endsWith(".mjs")) {
           throw new Error(`Expected .mjs module path for bytecode compilation: ${jsPath}`);
         }
-        return `${jsPath.slice(0, -4)}.v8bc`;
+        return `${jsPath.slice(0, -4)}.ibc`;
       };
       const sourceDir = path.join(tempDir, "src");
       const outDir = path.join(tempDir, "out");
@@ -555,7 +546,7 @@ export async function publishApplication(
           sourceMap: worker.sourceMap,
         });
       }
-      bytecodeMeta = { bytecodeFormat: "v8-codecache-v1", engineAbi };
+      bytecodeMeta = { bytecodeFormat: BYTECODE_FORMAT, engineAbi };
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }

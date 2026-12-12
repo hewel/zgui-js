@@ -1,4 +1,4 @@
-//! Private V8 code cache (`.zv8r`) keyed by ABI, canonical ID, source SHA-256, and import graph digest.
+//! Private bytecode cache (`.zgbc`) keyed by ABI, canonical ID, source SHA-256, and import graph digest.
 use std::{
     fs::{self, DirBuilder, OpenOptions},
     io::{Read, Write},
@@ -10,9 +10,9 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
-const ZV8R_MAGIC: &[u8; 4] = b"ZV8R";
-const ZV8R_FORMAT_VERSION: u32 = 1;
-const CACHE_EXTENSION: &str = "zv8r";
+const ZGBC_MAGIC: &[u8; 4] = b"ZGBC";
+const ZGBC_FORMAT_VERSION: u32 = 1;
+const CACHE_EXTENSION: &str = "zgbc";
 const FIXED_HEADER_BYTES: usize = 4 + 4 + 2 + 32 + 4 + 32;
 pub(crate) const DEFAULT_MAX_CACHE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_CACHE_ENTRY_BYTES: u64 = 48 * 1024 * 1024;
@@ -143,7 +143,7 @@ impl BytecodeCache {
             return None;
         }
 
-        let Some(payload) = verify_zv8r_record(&bytes, expected_abi, key) else {
+        let Some(payload) = verify_zgbc_record(&bytes, expected_abi, key) else {
             eprintln!("bytecode-cache-invalid: header/digest verification failed for {}, removing", path.display());
             let _ = fs::remove_file(&path);
             return None;
@@ -153,7 +153,7 @@ impl BytecodeCache {
         Some(payload)
     }
 
-    /// Atomically writes a private `ZV8R` record, then evicts least recently used records.
+    /// Atomically writes a private `ZGBC` record, then evicts least recently used records.
     pub(crate) fn put(&self, abi_tag: &str, key: &[u8; 32], payload: &[u8]) {
         let record_limit = self.max_bytes.min(MAX_CACHE_ENTRY_BYTES);
         let record_size = FIXED_HEADER_BYTES as u64 + abi_tag.len() as u64 + payload.len() as u64;
@@ -162,7 +162,7 @@ impl BytecodeCache {
             let _ = fs::remove_file(&final_path);
             return;
         }
-        let Ok(record) = encode_zv8r_record(abi_tag, key, payload) else {
+        let Ok(record) = encode_zgbc_record(abi_tag, key, payload) else {
             let _ = fs::remove_file(&final_path);
             return;
         };
@@ -234,7 +234,7 @@ impl BytecodeCache {
     }
 }
 
-fn encode_zv8r_record(abi_tag: &str, key: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>, String> {
+fn encode_zgbc_record(abi_tag: &str, key: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>, String> {
     let abi_bytes = abi_tag.as_bytes();
     let abi_len = u16::try_from(abi_bytes.len()).map_err(|_| "ABI tag exceeds u16 length".to_owned())?;
     let payload_len =
@@ -242,8 +242,8 @@ fn encode_zv8r_record(abi_tag: &str, key: &[u8; 32], payload: &[u8]) -> Result<V
     let payload_sha: [u8; 32] = Sha256::digest(payload).into();
 
     let mut out = Vec::with_capacity(FIXED_HEADER_BYTES + abi_bytes.len() + payload.len());
-    out.extend_from_slice(ZV8R_MAGIC);
-    out.extend_from_slice(&ZV8R_FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(ZGBC_MAGIC);
+    out.extend_from_slice(&ZGBC_FORMAT_VERSION.to_le_bytes());
     out.extend_from_slice(&abi_len.to_le_bytes());
     out.extend_from_slice(abi_bytes);
     out.extend_from_slice(key);
@@ -253,7 +253,7 @@ fn encode_zv8r_record(abi_tag: &str, key: &[u8; 32], payload: &[u8]) -> Result<V
     Ok(out)
 }
 
-fn verify_zv8r_record(bytes: &[u8], expected_abi: &str, expected_key: &[u8; 32]) -> Option<Vec<u8>> {
+fn verify_zgbc_record(bytes: &[u8], expected_abi: &str, expected_key: &[u8; 32]) -> Option<Vec<u8>> {
     if bytes.len() as u64 > MAX_CACHE_ENTRY_BYTES {
         return None;
     }
@@ -264,11 +264,11 @@ fn verify_zv8r_record(bytes: &[u8], expected_abi: &str, expected_key: &[u8; 32])
         *cursor = end;
         Some(slice)
     };
-    if take(4, &mut cursor)? != ZV8R_MAGIC {
+    if take(4, &mut cursor)? != ZGBC_MAGIC {
         return None;
     }
     let version = u32::from_le_bytes(take(4, &mut cursor)?.try_into().ok()?);
-    if version != ZV8R_FORMAT_VERSION {
+    if version != ZGBC_FORMAT_VERSION {
         return None;
     }
     let abi_len = usize::from(u16::from_le_bytes(take(2, &mut cursor)?.try_into().ok()?));
@@ -332,7 +332,7 @@ mod tests {
         assert!(cache.get(abi, &k1).is_none());
         assert!(legacy.exists(), "legacy cache files must not be opened");
         fs::rename(&legacy, &entry).unwrap();
-        assert!(cache.get(abi, &k1).is_none(), "legacy magic must be rejected at a V8 cache path");
+        assert!(cache.get(abi, &k1).is_none(), "legacy magic must be rejected at the current cache path");
         assert!(!entry.exists());
 
         cache.put(abi, &k1, payload);

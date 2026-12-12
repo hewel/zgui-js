@@ -2,7 +2,7 @@
   "actionSequence": 5,
   "allowedPendingAssets": [],
   "blurRegion": "none",
-  "buildId": "sha256:02a2804b1d9ab6816a843645e7f16176fcd1ef8cedda10139158707e8d8ce645",
+  "buildId": "sha256:12bcbb6cdf35f9307c516459f8f17ecebd895b7f0e0587284aa0b6c18118b0fd",
   "captureId": "after-increment",
   "configurationId": 2,
   "documentIdentity": "DocumentId(0)",
@@ -36,7 +36,7 @@
     "generation": 1,
     "nativeAcceptance": {
       "candidate": {
-        "buildId": "sha256:02a2804b1d9ab6816a843645e7f16176fcd1ef8cedda10139158707e8d8ce645",
+        "buildId": "sha256:12bcbb6cdf35f9307c516459f8f17ecebd895b7f0e0587284aa0b6c18118b0fd",
         "id": "dev.example.counter",
         "styleSystem": {
           "configDigest": "sha256:864ab49f77e8240f0abc9c85c23764f2eb766d29c61091c83c908d47e69f1ee1",
@@ -47,7 +47,7 @@
       "diagnostic": null,
       "document": "DocumentId(0)",
       "generation": 1,
-      "lastSuccessfulBuildId": "sha256:02a2804b1d9ab6816a843645e7f16176fcd1ef8cedda10139158707e8d8ce645",
+      "lastSuccessfulBuildId": "sha256:12bcbb6cdf35f9307c516459f8f17ecebd895b7f0e0587284aa0b6c18118b0fd",
       "schemaVersion": 1,
       "status": "accepted"
     },
@@ -107,7 +107,7 @@
   "surface": "main",
   "surfaceConfiguration": 0,
   "timingDeterministic": true,
-  "treeDigest": "sha256:71ed605f16bbcfd5242e8a4e7187656a94a23a5288e3828091d576a1c2ae35f4",
+  "treeDigest": "sha256:901528dc5d16f4ff9af5b1dd5f11895db9ae3b7cf5a7e281063402c9dbcdd3e6",
   "validatedStateRevision": 46,
   "validationFrame": {
     "drawId": 3,

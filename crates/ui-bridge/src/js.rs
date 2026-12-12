@@ -3,16 +3,16 @@ use std::{
     rc::Rc,
 };
 
-use js_runtime::v8_helpers::{alloc_string, set_prop, throw_range_error, throw_type_error};
-use js_runtime::{Brand, JsResult, PendingException, read_brand, v8};
+use js_runtime::helpers::{alloc_string, set_prop, throw_range_error, throw_type_error};
+use js_runtime::{Brand, JsResult, PendingException, js as engine, read_brand};
 
-pub(crate) use v8::{Global, Local as L, PinScope as S};
-pub(crate) type Value<'s> = L<'s, v8::Value>;
-pub(crate) type Object<'s> = L<'s, v8::Object>;
-pub(crate) type Array<'s> = L<'s, v8::Array>;
-pub(crate) type Function<'s> = L<'s, v8::Function>;
-pub(crate) type Args<'s> = v8::FunctionCallbackArguments<'s>;
-pub(crate) type Return<'s> = v8::ReturnValue<'s, v8::Value>;
+pub(crate) use engine::{Global, Local as L, Scope as S};
+pub(crate) type Value<'s> = L<'s, engine::Value>;
+pub(crate) type Object<'s> = L<'s, engine::Object>;
+pub(crate) type Array<'s> = L<'s, engine::Array>;
+pub(crate) type Function<'s> = L<'s, engine::Function>;
+pub(crate) type Args<'s> = engine::FunctionCallbackArguments<'s>;
+pub(crate) type Return<'s> = engine::ReturnValue<'s, engine::Value>;
 
 pub(crate) fn closure<'s>(
     s: &mut S<'s, '_>,
@@ -28,15 +28,6 @@ pub(crate) fn callback_boundary<'s>(s: &mut S<'s, '_>, run: impl FnOnce(&mut S<'
     if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| run(s))) {
         drop_panic_payload(payload);
         s.terminate_execution();
-        // V8 queues termination until a stack check. A caller can otherwise run
-        // straight-line JS after this callback (or return successfully). Force a
-        // JS entry with no app code and let its termination propagate outward.
-        if !s.is_execution_terminating() {
-            let source = v8::String::empty(s);
-            if let Some(script) = v8::Script::compile(s, source, None) {
-                script.run(s);
-            }
-        }
         true
     } else {
         false
@@ -61,18 +52,12 @@ pub(crate) fn call<'s>(
     f: Function<'s>,
     args: &[Value<'s>],
 ) -> JsResult<Value<'s>> {
-    let receiver = v8::undefined(s).into();
+    let receiver = engine::undefined(s).into();
     f.call(s, receiver, args).ok_or(PendingException)
 }
 
 pub(crate) fn own_enumerable_keys<'s>(s: &mut S<'s, '_>, obj: Object<'s>) -> JsResult<Array<'s>> {
-    let args = v8::GetPropertyNamesArgsBuilder::new()
-        .mode(v8::KeyCollectionMode::OwnOnly)
-        .property_filter(v8::PropertyFilter::ONLY_ENUMERABLE | v8::PropertyFilter::SKIP_SYMBOLS)
-        .index_filter(v8::IndexFilter::IncludeIndices)
-        .key_conversion(v8::KeyConversionMode::ConvertToString)
-        .build();
-    obj.get_own_property_names(s, args).ok_or(PendingException)
+    obj.own_keys(s).ok_or(PendingException)
 }
 
 pub(crate) fn index<'s>(s: &mut S<'s, '_>, array: Array<'s>, i: u32) -> JsResult<Value<'s>> {
@@ -85,7 +70,7 @@ pub(crate) fn bounded_array_len(
     limit: usize,
     message: &str,
 ) -> JsResult<u32> {
-    let len = array.length();
+    let len = array.length(s);
     if len as usize > limit {
         return Err(throw_range_error(s, message));
     }
@@ -93,7 +78,7 @@ pub(crate) fn bounded_array_len(
 }
 
 pub(crate) fn as_number(value: Value<'_>) -> Option<f64> {
-    L::<v8::Number>::try_from(value).ok().map(|n| n.value())
+    L::<engine::Number>::try_from(value).ok().map(|n| n.value())
 }
 
 pub(crate) fn as_bool(value: Value<'_>) -> Option<bool> {
@@ -112,7 +97,7 @@ pub(crate) fn object<'s>(
 }
 
 pub(crate) fn string(s: &mut S<'_, '_>, value: Value<'_>, message: &str) -> JsResult<String> {
-    let value = L::<v8::String>::try_from(value).map_err(|_| throw_type_error(s, message))?;
+    let value = L::<engine::String>::try_from(value).map_err(|_| throw_type_error(s, message))?;
     Ok(value.to_rust_string_lossy(s))
 }
 
@@ -141,7 +126,7 @@ pub(crate) fn brand_with_message<T: 'static>(
     message: &str,
 ) -> JsResult<Rc<T>> {
     {
-        v8::tc_scope!(let tc, s);
+        let tc = &mut s.catch_scope();
         let result = read_brand(tc, value, brand);
         if tc.has_terminated() {
             return Err(PendingException);
@@ -168,13 +153,13 @@ where
 
 impl<'s> ToValue<'s> for () {
     fn to_value(self, s: &mut S<'s, '_>) -> JsResult<Value<'s>> {
-        Ok(v8::undefined(s).into())
+        Ok(engine::undefined(s).into())
     }
 }
 
 impl<'s> ToValue<'s> for bool {
     fn to_value(self, s: &mut S<'s, '_>) -> JsResult<Value<'s>> {
-        Ok(v8::Boolean::new(s, self).into())
+        Ok(engine::Boolean::new(s, self).into())
     }
 }
 
@@ -194,7 +179,7 @@ impl<'s, T: ToValue<'s>> ToValue<'s> for Option<T> {
     fn to_value(self, s: &mut S<'s, '_>) -> JsResult<Value<'s>> {
         match self {
             Some(value) => value.to_value(s),
-            None => Ok(v8::null(s).into()),
+            None => Ok(engine::null(s).into()),
         }
     }
 }
@@ -203,7 +188,7 @@ macro_rules! number_value {
     ($($ty:ty),+) => {$(
         impl<'s> ToValue<'s> for $ty {
             fn to_value(self, s: &mut S<'s, '_>) -> JsResult<Value<'s>> {
-                Ok(v8::Number::new(s, self as f64).into())
+                Ok(engine::Number::new(s, self as f64).into())
             }
         }
     )+};
@@ -223,7 +208,7 @@ pub(crate) fn set<'s>(
 pub(crate) fn set_prop_key<'s>(
     s: &mut S<'s, '_>,
     obj: Object<'s>,
-    key: L<'s, v8::String>,
+    key: L<'s, engine::String>,
     value: impl ToValue<'s>,
 ) -> JsResult<()> {
     let value = value.to_value(s)?;
@@ -234,16 +219,7 @@ pub(crate) fn set_prop_key<'s>(
     }
 }
 
-pub(crate) fn set_method_key<'s>(
-    s: &mut S<'s, '_>,
-    obj: Object<'s>,
-    key: L<'s, v8::String>,
-    method: Function<'s>,
-) -> JsResult<()> {
-    set_prop_key(s, obj, key, method)
-}
-
-// Evaluate the field value before borrowing the V8 scope for the write.
+// Evaluate the field value before borrowing the JS scope for the write.
 macro_rules! put {
     ($s:expr, $obj:expr, $key:expr, $value:expr) => {{
         let value = $value;

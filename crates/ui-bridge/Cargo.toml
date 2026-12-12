@@ -8,12 +8,7 @@ license.workspace = true
 [lints]
 workspace = true
 
-[features]
-ibex = ["dep:serde_json", "dep:zgui-style"]
-
 [dependencies]
-serde_json = { workspace = true, optional = true }
-zgui-style = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18", optional = true }
 zgui.workspace = true
 js-runtime.workspace = true
 rustc-hash.workspace = true

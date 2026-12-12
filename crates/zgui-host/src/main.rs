@@ -1,8 +1,6 @@
 // Override process-wide malloc/free with jemalloc on Linux glibc targets.
 // Besides predictable multi-threaded throughput and prompt MADV_DONTNEED page
-// return for desktop shells, linking jemalloc ahead of rusty_v8's static
-// archive prevents v8_enable_pointer_compression from pulling PartitionAlloc's
-// libc malloc shim (whose ThreadCache is never initialized by rusty_v8).
+// return for desktop shells.
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
 #[global_allocator]
 static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -1020,7 +1018,7 @@ Usage: zgui-host [OPTIONS] [-- APP_ARGS...]
        zgui-host preview <COMMAND> [OPTIONS]
        zgui-host msg <APP_ID> [ARGS...]
        zgui-host inspect --socket <PATH> [--op snapshot|tree|profile|memory] [--surface <NAME>] [--root <NODE>|--root-test-id <ID>] [--test-id <ID>] [--role <ROLE>] [--kind <KIND>] [--max-depth <N>] [--offset <N>] [--limit <N>] [--compact]
-       zgui-host compile-bytecode --input <JS> --output <V8BC> [--module-name <NAME>] [--source-dir <DIR>]
+       zgui-host compile-bytecode --input <JS> --output <IBC> [--module-name <NAME>] [--source-dir <DIR>]
        zgui-host preflight --bundle <DIR>
 
 Options:
@@ -1034,15 +1032,15 @@ Options:
   --headless                   Run offscreen without a Wayland display
   --scale <FACTOR>             Override initial headless surface scale factor (default 1.0, requires --headless)
   --extensions-overlay <PATH>  Load and watch a verified extensions overlay JSON manifest
-  --bytecode-cache-dir <DIR>   Persistent 0600 V8 code cache directory (128 MiB LRU)
+  --bytecode-cache-dir <DIR>   Persistent 0600 Ibex bytecode cache directory (128 MiB LRU)
   --layer-config <FILE>        Mount primary surface as a Wayland layer-shell surface
   --width <PX>                 Override initial primary window width (logical px, default 1024)
   --height <PX>                Override initial primary window height (logical px, default 720)
   --title <TEXT>               Override initial primary window title
   --reduced-motion             Force reduced motion on for this session
-  --max-js-heap-bytes <N>      Override V8 memory limit in bytes (default from resourceProfile)
-  --max-js-stack-bytes <N>     Override V8 stack size limit in bytes (default from resourceProfile)
-  --max-js-turn-ms <MS>        Override V8 turn watchdog timeout in milliseconds (50..60000)
+  --max-js-heap-bytes <N>      Override JavaScript memory limit in bytes (default from resourceProfile)
+  --max-js-stack-bytes <N>     Override JavaScript stack size limit in bytes (default from resourceProfile)
+  --max-js-turn-ms <MS>        Override JavaScript turn watchdog timeout in milliseconds (50..60000)
   --bind-socket <NAME=PATH>    Bind a declared named Unix socket capability
   --bind-image-prefix <NAME>=<DIR>  Bind a declared image directory prefix (repeatable)
   --control-socket <PATH>      Override control channel Unix socket path
@@ -1064,18 +1062,7 @@ static BENCH_START: std::sync::LazyLock<Option<std::time::Instant>> = std::sync:
         .then(std::time::Instant::now)
 });
 
-#[cfg(feature = "ibex")]
-const ENGINE: (&str, &str) = ("Ibex", env!("IBEX_VM_VERSION"));
-#[cfg(not(feature = "ibex"))]
-const ENGINE: (&str, &str) = ("V8", js_runtime::v8::VERSION_STRING);
-
-fn engine_abi() -> String {
-    if cfg!(feature = "ibex") {
-        format!("ibex-source:{}", ENGINE.1)
-    } else {
-        js_runtime::engine_abi_tag()
-    }
-}
+const ENGINE: &str = "Ibex";
 
 fn format_version(json_mode: bool) -> String {
     let version = env!("CARGO_PKG_VERSION");
@@ -1087,10 +1074,10 @@ fn format_version(json_mode: bool) -> String {
             "hostApiVersion": package::HOST_API_VERSION,
             "schemaVersion": package::SCHEMA_VERSION,
             "platform": platform,
-            "engine": ENGINE.0,
-            "engineVersion": ENGINE.1,
-            "bytecodeFormat": (!cfg!(feature = "ibex")).then_some(js_runtime::BYTECODE_FORMAT),
-            "engineAbi": engine_abi(),
+            "engine": ENGINE,
+            "engineVersion": js_runtime::engine_version(),
+            "bytecodeFormat": js_runtime::BYTECODE_FORMAT,
+            "engineAbi": js_runtime::engine_abi_tag(),
             "styleProfile": "lightningcss-v1",
             "preflight": true,
         })
@@ -1127,7 +1114,7 @@ fn run_compile_bytecode(args: &[String]) -> Result<(), Box<dyn Error>> {
             }
             "--output" => {
                 idx += 1;
-                let value = args.get(idx).ok_or("--output requires a .v8bc output path")?;
+                let value = args.get(idx).ok_or("--output requires a .ibc output path")?;
                 output = Some(PathBuf::from(value));
             }
             "--module-name" => {
@@ -1151,7 +1138,7 @@ fn run_compile_bytecode(args: &[String]) -> Result<(), Box<dyn Error>> {
         idx += 1;
     }
     let input = input.ok_or("compile-bytecode requires --input <JS>")?;
-    let output = output.ok_or("compile-bytecode requires --output <V8BC>")?;
+    let output = output.ok_or("compile-bytecode requires --output <IBC>")?;
     let name = module_name.unwrap_or_else(|| {
         input
             .file_name()
@@ -1167,7 +1154,7 @@ fn run_compile_bytecode(args: &[String]) -> Result<(), Box<dyn Error>> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = output.with_extension(format!("v8bc.{}.tmp", std::process::id()));
+    let tmp = output.with_extension(format!("ibc.{}.tmp", std::process::id()));
     std::fs::write(&tmp, &bytecode)?;
     if let Err(err) = std::fs::rename(&tmp, &output) {
         let _ = std::fs::remove_file(&tmp);
@@ -1186,14 +1173,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "msg") {
         return control_cli::command(std::env::args_os().skip(2));
     }
-    let mode = match std::env::var("ZGUI_V8_SINGLE_THREADED").as_deref() {
-        Err(std::env::VarError::NotPresent) | Ok("0") => js_runtime::V8PlatformMode::Protected,
-        Ok("1") => js_runtime::V8PlatformMode::SingleThreaded,
-        _ => return Err("ZGUI_V8_SINGLE_THREADED must be unset, 0, or 1".into()),
-    };
-    if !cfg!(feature = "ibex") {
-        js_runtime::init_v8_platform(mode)?;
-    }
     match std::env::args_os()
         .nth(1)
         .as_deref()
@@ -1206,9 +1185,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             return inspector::run_cli_inspect(&std::env::args().skip(2).collect::<Vec<_>>());
         }
         Some("compile-bytecode") => {
-            if cfg!(feature = "ibex") {
-                return Err("the experimental Ibex host accepts source packages only".into());
-            }
             return run_compile_bytecode(&std::env::args().skip(2).collect::<Vec<_>>());
         }
         Some("preflight") => {
@@ -1267,9 +1243,6 @@ fn main() -> Result<(), Box<dyn Error>> {
                 return Ok(());
             }
             "--smoke-module" => {
-                if cfg!(feature = "ibex") {
-                    return Err("the V8 smoke runner is unavailable in the Ibex host".into());
-                }
                 let path = args
                     .next()
                     .transpose()?
@@ -1681,7 +1654,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     eprintln!(
         "zgui=e5ee44fb {}={} fontique=patched platform-selection={platform_label}",
-        ENGINE.0.to_ascii_lowercase(), ENGINE.1,
+        ENGINE.to_ascii_lowercase(), js_runtime::engine_version(),
     );
     let result = if headless {
         zgui_profile::latency::start_epoch();

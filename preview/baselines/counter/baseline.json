@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
   "run": "run",
-  "artifactsDigest": "sha256:be564f9208bd6546d8a244f088ce6e7121752528d8014a88c94c005326bd4196",
+  "artifactsDigest": "sha256:dc8a72097ee3b7eb5571ff6fcc8aad4729b48b3efc7162ef75f459cd5dd7ce2e",
   "policyDigest": "sha256:618dc201dcc2cc976d3b0ff41d440eca02b71b68c79b01d10814734b044bbeb9",
   "review": {
     "by": "coding-assistant",
-    "at": "2026-12-11T06:01:00Z",
-    "summary": "Reseal counter baseline after SDK tree-shaking (P0), static template slot batching (P1.2), and twin-gated cephal 0.2.0 / parley 0.11.1 Cargo.lock unlock (P2). Verified initial.png (51a9fcdd04...) and after-increment.png (420d80053e...) remain byte-for-byte identical.",
-    "buildId": "sha256:02a2804b1d9ab6816a843645e7f16176fcd1ef8cedda10139158707e8d8ce645",
+    "at": "2026-12-12T18:51:09Z",
+    "summary": "Recorded the Ibex host on the same Vulkan adapter and driver. Both source and IBC builds preserve the previous initial.png (51a9fcdd04...) and after-increment.png (420d80053e...) byte-for-byte.",
+    "buildId": "sha256:12bcbb6cdf35f9307c516459f8f17ecebd895b7f0e0587284aa0b6c18118b0fd",
     "captures": [
       {
         "captureId": "initial",

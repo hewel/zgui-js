@@ -149,12 +149,12 @@ test("published app, lazy, and worker modules use the selected profile's byte bu
   await writePayload(large, 2);
   await build();
   assert.equal(warnings.length, 1);
-  assert.match(warnings.pop(), /app\.mjs.*standard.*2 MiB.*V8/i);
+  assert.match(warnings.pop(), /app\.mjs.*standard.*2 MiB/i);
 
   await writePayload(large, 6);
   await assert.rejects(
     build({ bytecode: true, hostExecutable: path.join(dir, "not-a-host") }),
-    /app\.mjs.*standard.*6 MiB.*V8.*assets\/.*extended/is,
+    /app\.mjs.*standard.*6 MiB.*assets\/.*extended/is,
   );
   assert.deepEqual(warnings, []);
 
@@ -178,7 +178,7 @@ test("published app, lazy, and worker modules use the selected profile's byte bu
   assert.match(warnings.pop(), /extended.*6 MiB/i);
 
   await writePayload(path.join(dir, "src/worker.mjs"), 16);
-  await assert.rejects(build(), /workers\/compute\.mjs.*extended.*16 MiB.*V8/is);
+  await assert.rejects(build(), /workers\/compute\.mjs.*extended.*16 MiB/is);
 });
 
 test("local TypeScript CLI checks project paths literally, never emits, and preserves diagnostics", async t => {
@@ -341,9 +341,14 @@ test("real TSX bundles have one reactive runtime, composed maps, resources, and 
     Object.keys(info.packages).some(n => n.includes("babel")),
     false,
   );
-  assert.equal(info.engine.name, "V8");
-  assert.equal(info.engine.rustyV8Version, "158.0.0");
-  assert.match(info.engine.rustyV8Checksum, /^[a-f0-9]{64}$/);
+  assert.deepEqual(info.engine, {
+    name: "Ibex",
+    revision: "268e3c896c5f43aaaef7de769fb6caf51cadbe67",
+  });
+  assert.equal(
+    info.cargoLock.digest,
+    sha256(await readFile(path.join(workspaceRoot, "Cargo.lock"))),
+  );
   assert.deepEqual(
     [
       info.graph.chunks.length,
@@ -368,30 +373,16 @@ test("real TSX bundles have one reactive runtime, composed maps, resources, and 
   assert.equal(await readFile(path.join(root, "app.mjs"), "utf8"), code);
 });
 
-test("publication rejects missing or invalid V8 provenance even when neighboring packages have it", async t => {
+test("publication does not seal build provenance with an abbreviated Ibex revision", async t => {
   const appDirectory = await fixture(t);
   const root = path.join(appDirectory, "checkout");
-  await mkdir(root);
+  await mkdir(path.join(root, "vendor/ibex"), { recursive: true });
+  await writeFile(path.join(root, "vendor/ibex/REVISION"), "268e3c8\n");
   const compiled = await bundle(path.join(appDirectory, "src/main.tsx"), { appDirectory });
-  const version = 'version = "158.0.0"';
-  const source = 'source = "registry+https://github.com/rust-lang/crates.io-index"';
-  const checksum = `checksum = "${"a".repeat(64)}"`;
-  const neighbor = `[[package]]\nname = "another-crate"\n${version}\n${source}\n${checksum}\n`;
-  for (const fields of [
-    null,
-    [source, checksum],
-    [version, checksum],
-    [version, source],
-    [version, source, 'checksum = "invalid"'],
-    [version, 'source = "registry+https://example.invalid/index"', checksum],
-  ]) {
-    const v8 = fields ? `[[package]]\nname = "v8"\n${fields.join("\n")}\n\n` : "";
-    await writeFile(path.join(root, "Cargo.lock"), v8 + neighbor);
-    await assert.rejects(
-      publishApplication("fixture", compiled, { appDirectory, root }),
-      /Cargo\.lock must contain a crates\.io v8 package with a version and 64-hex checksum/,
-    );
-  }
+  await assert.rejects(
+    publishApplication("fixture", compiled, { appDirectory, root }),
+    /must contain a full Ibex Git revision/,
+  );
 });
 
 test("Lightning CSS Modules compile scoped rules, flatten nesting, preserve --zui-* tokens, and merge deterministically", async t => {

@@ -268,12 +268,12 @@ pub(crate) fn resolve_relative_in_extension(base_rel_path: &str, specifier: &str
 
 pub(super) fn is_bytecode_path(path: &str) -> bool {
     path.rsplit_once('.')
-        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("v8bc") || ext.eq_ignore_ascii_case("qjsb"))
+        .is_some_and(|(_, ext)| ["ibc", "v8bc", "qjsb"].iter().any(|format| ext.eq_ignore_ascii_case(format)))
 }
 
 fn read_verified_file(root: &Path, rel: &str, expected_digest: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
     if is_bytecode_path(rel) {
-        return Err(format!("extension artifact {rel:?} uses forbidden bytecode (.v8bc or legacy)"));
+        return Err(format!("extension artifact {rel:?} uses forbidden bytecode (.ibc or legacy)"));
     }
     if !valid_sha256_digest(expected_digest) {
         return Err(format!("invalid sha256 digest for {rel:?}: {expected_digest:?}"));
@@ -715,7 +715,7 @@ impl VerifiedOverlay {
                 })?;
                 if is_bytecode_path(&rel) {
                     return Err(format!(
-                        "extension {:?} forbids bytecode (.v8bc or legacy) in build_manifest: {rel:?}",
+                        "extension {:?} forbids bytecode (.ibc or legacy) in build_manifest: {rel:?}",
                         ext.id
                     ));
                 }

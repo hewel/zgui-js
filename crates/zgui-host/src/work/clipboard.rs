@@ -10,8 +10,9 @@ use std::{
 
 use host_services::fs::FileMode;
 use js_runtime::{
-    JsResult, v8,
-    v8_helpers::{alloc_string, get_prop, throw_range_error, throw_type_error},
+    JsResult,
+    helpers::{alloc_string, get_prop, throw_range_error, throw_type_error},
+    js,
 };
 use zgui::platform::{
     Clipboard, ClipboardData, ClipboardError, ClipboardFormat, ClipboardKind, ClipboardSerial,
@@ -104,8 +105,8 @@ impl ClipboardState {
 impl Work {
     pub(super) fn install_clipboard<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        services: v8::Local<'s, v8::Object>,
+        s: &mut js::Scope<'s, '_>,
+        services: js::Local<'s, js::Object>,
     ) -> JsResult<()> {
         for (name, kind, no_args_error) in [
             (
@@ -196,7 +197,7 @@ impl Work {
         })
     }
 
-    fn require_clipboard_read(&self, s: &mut v8::PinScope<'_, '_>) -> JsResult<()> {
+    fn require_clipboard_read(&self, s: &mut js::Scope<'_, '_>) -> JsResult<()> {
         self.require_creation(s)?;
         if self.clipboard.allow_read || self.in_user_gesture() {
             return Ok(());
@@ -210,10 +211,10 @@ impl Work {
 
     fn enqueue_clipboard_request<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         kind: ClipboardRequestKind,
         op: impl FnOnce(u64) -> ClipboardOp,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+    ) -> JsResult<js::Local<'s, js::Object>> {
         if self.clipboard.active.borrow().len() >= MAX_CLIPBOARD_REQUESTS {
             return Err(throw_range_error(
                 s,
@@ -236,9 +237,9 @@ impl Work {
 
     fn start_clipboard_read<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         kind: ClipboardRequestKind,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.require_clipboard_read(s)?;
         let format = match kind {
             ClipboardRequestKind::ReadText => ClipboardFormat::Text,
@@ -260,19 +261,19 @@ impl Work {
 
     fn start_clipboard_write_text<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        value: v8::Local<'s, v8::Value>,
-        options: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        s: &mut js::Scope<'s, '_>,
+        value: js::Local<'s, js::Value>,
+        options: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.require_creation(s)?;
-        let string = v8::Local::<v8::String>::try_from(value)
+        let string = js::Local::<js::String>::try_from(value)
             .map_err(|_| throw_type_error(s, "clipboard text must be a string"))?;
         let len = string.utf8_length(s);
         if len > MAX_CLIPBOARD_TEXT_BYTES {
             return Err(throw_range_error(s, "clipboard text exceeds 8 MiB limit"));
         }
         // Clipboard MIME payloads are length-delimited, including any embedded NUL.
-        let text = string_to_utf8(s, string, len)?;
+        let text = string_to_utf8(s, string)?;
         let write_options = parse_write_options(s, options)?;
         self.enqueue_clipboard_request(s, ClipboardRequestKind::Write, |id| ClipboardOp::Write {
             id,
@@ -283,14 +284,14 @@ impl Work {
 
     fn start_clipboard_write_image<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        source: v8::Local<'s, v8::Value>,
-        options: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        s: &mut js::Scope<'s, '_>,
+        source: js::Local<'s, js::Value>,
+        options: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.require_creation(s)?;
         let write_options = parse_write_options(s, options)?;
         let handle;
-        let bytes = if let Ok(view) = v8::Local::<v8::Uint8Array>::try_from(source) {
+        let bytes = if let Ok(view) = js::Local::<js::Uint8Array>::try_from(source) {
             Cow::Owned(clipboard_image_bytes(s, view)?)
         } else {
             handle = self.image_handle_bytes(s, source)?;
@@ -315,10 +316,10 @@ impl Work {
 
     pub(super) fn image_source_bytes<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
-        source: v8::Local<'s, v8::Value>,
+        s: &mut js::Scope<'s, '_>,
+        source: js::Local<'s, js::Value>,
     ) -> JsResult<Arc<[u8]>> {
-        if let Ok(view) = v8::Local::<v8::Uint8Array>::try_from(source) {
+        if let Ok(view) = js::Local::<js::Uint8Array>::try_from(source) {
             Ok(Arc::from(clipboard_image_bytes(s, view)?))
         } else {
             self.image_handle_bytes(s, source)
@@ -327,17 +328,16 @@ impl Work {
 
     fn image_handle_bytes<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
-        source: v8::Local<'s, v8::Value>,
+        s: &mut js::Scope<'s, '_>,
+        source: js::Local<'s, js::Value>,
     ) -> JsResult<Arc<[u8]>> {
-        let invalid = |s: &mut v8::PinScope<'_, '_>| {
+        let invalid = |s: &mut js::Scope<'_, '_>| {
             throw_type_error(s, "expected a Uint8Array or live ImageHandle")
         };
-        let handle = v8::Local::<v8::Object>::try_from(source).map_err(|_| invalid(s))?;
+        let handle = js::Local::<js::Object>::try_from(source).map_err(|_| invalid(s))?;
         let src = get_prop(s, handle, "src")?;
-        let src = v8::Local::<v8::String>::try_from(src).map_err(|_| invalid(s))?;
-        let len = src.utf8_length(s);
-        let src = string_to_utf8(s, src, len)?;
+        let src = js::Local::<js::String>::try_from(src).map_err(|_| invalid(s))?;
+        let src = string_to_utf8(s, src)?;
         self.image_blobs.lookup(&src).ok_or_else(|| {
             throw_service_error(
                 s,
@@ -349,10 +349,10 @@ impl Work {
 
     fn start_clipboard_write_files<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        entries: v8::Local<'s, v8::Array>,
-        options: Option<v8::Local<'s, v8::Object>>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        s: &mut js::Scope<'s, '_>,
+        entries: js::Local<'s, js::Array>,
+        options: Option<js::Local<'s, js::Object>>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.require_creation(s)?;
         let action = if let Some(options) = options {
             let action = get_prop(s, options, "action")?;
@@ -365,7 +365,7 @@ impl Work {
             Some("cut") => true,
             _ => return Err(throw_type_error(s, "clipboard action must be copy or cut")),
         };
-        let options = options.map_or_else(|| v8::undefined(s).into(), Into::into);
+        let options = options.map_or_else(|| js::undefined(s).into(), Into::into);
         let options = parse_write_options(s, options)?;
         let mode = if cut {
             FileMode::ReadWrite
@@ -499,7 +499,7 @@ impl Work {
 
     pub(crate) fn settle_clipboard<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         completion: ClipboardCompletion,
     ) -> JsResult<()> {
         if self.mode.get() != Mode::Mounted {
@@ -509,19 +509,19 @@ impl Work {
             return Ok(());
         };
         self.settle_slot_with(s, slot, |work, s, _| match completion.result {
-            ClipboardResult::Void => Ok(Settled::Resolve(v8::undefined(s).into())),
+            ClipboardResult::Void => Ok(Settled::Resolve(js::undefined(s).into())),
             ClipboardResult::Text(Some(text)) => {
                 Ok(Settled::Resolve(alloc_string(s, &text)?.into()))
             }
             ClipboardResult::Text(None) | ClipboardResult::Image(None) => {
-                Ok(Settled::Resolve(v8::null(s).into()))
+                Ok(Settled::Resolve(js::null(s).into()))
             }
             ClipboardResult::Files { paths, cut } => {
                 if paths.is_empty() {
-                    return Ok(Settled::Resolve(v8::null(s).into()));
+                    return Ok(Settled::Resolve(js::null(s).into()));
                 }
                 let entries = work.redeem_system_paths(s, &paths)?;
-                let value = v8::Object::new(s);
+                let value = js::Object::new(s)?;
                 let action = alloc_string(s, if cut { "cut" } else { "copy" })?;
                 set_prop(s, value, "action", action.into())?;
                 set_prop(s, value, "entries", entries.into())?;
@@ -550,8 +550,8 @@ impl Work {
 }
 
 fn clipboard_image_bytes(
-    s: &mut v8::PinScope<'_, '_>,
-    view: v8::Local<'_, v8::Uint8Array>,
+    s: &mut js::Scope<'_, '_>,
+    view: js::Local<'_, js::Uint8Array>,
 ) -> JsResult<Vec<u8>> {
     let bytes = read_uint8_array(
         s,
@@ -569,19 +569,19 @@ fn clipboard_image_bytes(
 }
 
 fn parse_write_options<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    value: v8::Local<'s, v8::Value>,
+    s: &mut js::Scope<'s, '_>,
+    value: js::Local<'s, js::Value>,
 ) -> JsResult<ClipboardWriteOptions> {
     if value.is_null_or_undefined() {
         return Ok(ClipboardWriteOptions::default());
     }
-    let object = v8::Local::<v8::Object>::try_from(value)
+    let object = js::Local::<js::Object>::try_from(value)
         .map_err(|_| throw_type_error(s, "clipboard write options must be an object"))?;
     let value = get_prop(s, object, "secret")?;
     let secret = if value.is_undefined() {
         false
     } else {
-        v8::Local::<v8::Boolean>::try_from(value)
+        js::Local::<js::Boolean>::try_from(value)
             .map(|flag| flag.is_true())
             .map_err(|_| throw_type_error(s, "clipboard write options.secret must be a boolean"))?
     };

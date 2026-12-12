@@ -1,4 +1,4 @@
-//! Web primitives in every V8 context, including compute workers.
+//! Web primitives in every JavaScript context, including compute workers.
 
 use std::{
     borrow::Cow,
@@ -7,17 +7,19 @@ use std::{
 };
 
 use crate::{
-    Brand, new_branded, read_brand,
-    v8_helpers::{
-        JsResult, PendingException, alloc_bytes, alloc_string, eval, fixed_buffer, new_closure,
-        set_prop, string_value, throw_error, throw_range_error, throw_type_error, with_uint8_array,
+    Brand,
+    helpers::{
+        JsResult, PendingException, alloc_bytes, alloc_string, eval, fixed_buffer, get_prop,
+        new_closure, push_array, set_prop, string_value, throw_error, throw_range_error,
+        throw_type_error,
     },
+    js::{
+        self, Array, ArrayBuffer, ArrayBufferView, Function, FunctionCallbackArguments, Local,
+        Object, Scope, Uint8Array, Value,
+    },
+    new_branded, read_brand, set_tracked_slot,
 };
 use url::{Url, form_urlencoded, quirks};
-use v8::{
-    Array, ArrayBufferView, Function, FunctionCallbackArguments, Local, Object, PinScope,
-    Uint8Array, Value,
-};
 
 /// Domain separation tag XORed with the run seed for deterministic virtual-time `crypto`.
 pub const CRYPTO_STREAM_TAG: u64 = 0x6372_7970_746f_5f76;
@@ -72,7 +74,7 @@ fn fill_os_random(_dest: &mut [u8]) -> Result<(), String> {
     Err("OS CSPRNG is unsupported on this platform".into())
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 enum CryptoSource {
     #[default]
     OsCsprng,
@@ -94,7 +96,7 @@ impl CryptoSource {
 }
 
 type AbortTimeoutScheduler =
-    dyn for<'s, 'i> Fn(&mut PinScope<'s, 'i>, Local<'s, Function>, f64) -> JsResult<()>;
+    dyn for<'s, 'i> Fn(&mut Scope<'s, 'i>, Local<'s, Function>, f64) -> JsResult<()>;
 
 #[derive(Default)]
 pub(crate) struct WebGlobalsSlot {
@@ -269,8 +271,23 @@ const SEARCH: u8 = 9;
 const HASH: u8 = 10;
 const MAX_PARAM_PAIRS: u32 = 65_536;
 
-pub(crate) fn install(s: &mut PinScope<'_, '_>) -> JsResult<()> {
-    let component = Object::new(s);
+pub(crate) fn install(s: &mut Scope<'_, '_>) -> JsResult<()> {
+    set_tracked_slot(s, RefCell::new(WebGlobalsSlot::default()))?;
+    let shared = ibex_shared_mem::SharedMemPolicy {
+        max_shared_bytes: s.vm.heap.max_heap_bytes,
+        ..Default::default()
+    };
+    ibex_shared_mem::install(s.vm, shared).map_err(|err| throw_error(s, &err.to_string()))?;
+    // No host wakeup/timeout integration is provided for asynchronous Atomics waiters.
+    let global = s.global();
+    let atomics = get_prop(s, global, "Atomics")?;
+    let wait_async = s.vm.roots.atoms.intern("waitAsync");
+    let atomics = atomics.raw(s);
+    if !ibex_vm::object::delete_prop_by_atom(s.vm, atomics, wait_async) {
+        return Err(throw_error(s, "cannot disable Atomics.waitAsync"));
+    }
+
+    let component = Object::new(s)?;
     for (name, id) in [
         ("href", HREF),
         ("origin", ORIGIN),
@@ -284,7 +301,7 @@ pub(crate) fn install(s: &mut PinScope<'_, '_>) -> JsResult<()> {
         ("search", SEARCH),
         ("hash", HASH),
     ] {
-        let id = v8::Integer::new(s, i32::from(id));
+        let id = js::Integer::new_from_unsigned(s, u32::from(id));
         set_prop(s, component, name, id.into())?;
     }
     let parse_url_fn = binding(s, |s, args| parse_url(s, args, false))?;
@@ -295,7 +312,7 @@ pub(crate) fn install(s: &mut PinScope<'_, '_>) -> JsResult<()> {
     let url_query_pairs = binding(s, url_query_pairs)?;
     let parse_params = binding(s, parse_params)?;
     let serialize_params = binding(s, serialize_params)?;
-    let max_pairs = v8::Integer::new_from_unsigned(s, MAX_PARAM_PAIRS);
+    let max_pairs = js::Integer::new_from_unsigned(s, MAX_PARAM_PAIRS);
     installer(
         s,
         include_str!("web_url.js"),
@@ -322,16 +339,22 @@ pub(crate) fn install(s: &mut PinScope<'_, '_>) -> JsResult<()> {
         Ok(new_branded(s, Brand::TextDecoder, RefCell::new(decoder))?.into())
     })?;
     let decode = binding(s, decode_utf8)?;
+    let immutable = binding(s, transfer_to_immutable)?;
     installer(
         s,
         include_str!("web_text.js"),
-        &[encode.into(), decoder.into(), decode.into()],
+        &[
+            encode.into(),
+            decoder.into(),
+            decode.into(),
+            immutable.into(),
+        ],
     )?;
 
     let schedule = binding(s, |s, args| {
         let scheduler = s
-            .get_slot::<WebGlobalsSlot>()
-            .and_then(|state| state.scheduler.clone());
+            .get_slot::<RefCell<WebGlobalsSlot>>()
+            .and_then(|state| state.borrow().scheduler.clone());
         let scheduled = if let Some(scheduler) = scheduler {
             let callback = Local::<Function>::try_from(args.get(0))
                 .map_err(|_| throw_type_error(s, "expected an abort callback"))?;
@@ -341,7 +364,7 @@ pub(crate) fn install(s: &mut PinScope<'_, '_>) -> JsResult<()> {
         } else {
             false
         };
-        Ok(v8::Boolean::new(s, scheduled).into())
+        Ok(js::Boolean::new(s, scheduled).into())
     })?;
     let dom_exception = installer(s, include_str!("web_events.js"), &[schedule.into()])?;
 
@@ -356,21 +379,21 @@ pub(crate) fn install(s: &mut PinScope<'_, '_>) -> JsResult<()> {
 }
 
 pub(crate) fn installer<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     text: &str,
     arguments: &[Local<'s, Value>],
 ) -> JsResult<Local<'s, Value>> {
     let f = Local::<Function>::try_from(eval(s, text)?)
         .map_err(|_| throw_error(s, "web installer is not a function"))?;
-    let receiver = v8::undefined(s);
+    let receiver = js::undefined(s);
     f.call(s, receiver.into(), arguments)
         .ok_or(PendingException)
 }
 
 pub(crate) fn binding<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     f: impl for<'a, 'i> Fn(
-        &mut PinScope<'a, 'i>,
+        &mut Scope<'a, 'i>,
         FunctionCallbackArguments<'a>,
     ) -> JsResult<Local<'a, Value>>
     + 'static,
@@ -384,21 +407,21 @@ pub(crate) fn binding<'s>(
 
 /// Switches this context's `globalThis.crypto` byte source to a deterministic
 /// `splitmix64-v1` stream (used strictly in virtual-time preview and preflight).
-pub fn set_deterministic_crypto(s: &mut PinScope<'_, '_>, state: Rc<Cell<u64>>) -> JsResult<()> {
-    let Some(web) = s.get_slot_mut::<WebGlobalsSlot>() else {
+pub fn set_deterministic_crypto(s: &mut Scope<'_, '_>, state: Rc<Cell<u64>>) -> JsResult<()> {
+    let Some(web) = s.get_slot::<RefCell<WebGlobalsSlot>>() else {
         return Err(throw_error(s, "web globals are not initialized"));
     };
-    web.source = CryptoSource::Deterministic(state);
+    web.borrow_mut().source = CryptoSource::Deterministic(state);
     Ok(())
 }
 
 fn fill_random_bytes<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     args: FunctionCallbackArguments<'s>,
 ) -> JsResult<Local<'s, Value>> {
     let view = Local::<ArrayBufferView>::try_from(args.get(0))
         .map_err(|_| throw_type_error(s, "expected a TypedArray view"))?;
-    let len = view.byte_length();
+    let len = view.byte_length(s);
     if len > MAX_RANDOM_BYTES {
         return Err(throw_range_error(
             s,
@@ -406,41 +429,36 @@ fn fill_random_bytes<'s>(
         ));
     }
     let buffer = view.buffer(s).ok_or(PendingException)?;
-    if buffer.is_immutable() {
+    if buffer.is_immutable(s) {
         return Err(throw_type_error(
             s,
             "crypto.getRandomValues cannot write to an immutable ArrayBuffer",
         ));
     }
-    let store = fixed_buffer(s, buffer, "crypto.getRandomValues")?;
-    let start = view.byte_offset();
-    let source = &s
-        .get_slot::<WebGlobalsSlot>()
+    fixed_buffer(s, buffer, "crypto.getRandomValues")?;
+    let start = view.byte_offset(s);
+    let source = s
+        .get_slot::<RefCell<WebGlobalsSlot>>()
         .expect("web globals installed")
-        .source;
-    // Chunk lengths are multiples of the PRNG word size except for the last piece.
-    let mut scratch = [0; 1024];
-    let result = store[start..start + len]
-        .chunks(scratch.len())
-        .try_for_each(|cells| {
-            let random = &mut scratch[..cells.len()];
-            source.fill_bytes(random)?;
-            for (cell, &byte) in cells.iter().zip(random.iter()) {
-                cell.set(byte);
-            }
-            Ok(())
-        });
-    result.map_err(|msg: String| throw_error(s, &msg))?;
-    Ok(v8::undefined(s).into())
+        .borrow()
+        .source
+        .clone();
+    let result = buffer
+        .with_buffer_bytes_mut(s, start, len, |bytes| source.fill_bytes(bytes))
+        .ok_or_else(|| throw_type_error(s, "could not write crypto.getRandomValues destination"))?;
+    result.map_err(|msg| throw_error(s, &msg))?;
+    Ok(js::undefined(s).into())
 }
 
-fn generate_random_uuid<'s>(s: &mut PinScope<'s, '_>) -> JsResult<Local<'s, Value>> {
+fn generate_random_uuid<'s>(s: &mut Scope<'s, '_>) -> JsResult<Local<'s, Value>> {
     let mut bytes = [0u8; 16];
-    s.get_slot::<WebGlobalsSlot>()
+    let generated = s
+        .get_slot::<RefCell<WebGlobalsSlot>>()
         .expect("web globals installed")
+        .borrow()
         .source
-        .fill_bytes(&mut bytes)
-        .map_err(|msg| throw_error(s, &msg))?;
+        .fill_bytes(&mut bytes);
+    generated.map_err(|msg| throw_error(s, &msg))?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Ok(alloc_string(s, &format_uuid_v4(&bytes))?.into())
@@ -464,46 +482,71 @@ fn format_uuid_v4(bytes: &[u8; 16]) -> String {
 
 /// Install the host timer integration used by `AbortSignal.timeout`.
 pub fn set_abort_timeout_scheduler(
-    s: &mut PinScope<'_, '_>,
-    scheduler: impl for<'a, 'i> Fn(&mut PinScope<'a, 'i>, Local<'a, Function>, f64) -> JsResult<()>
+    s: &mut Scope<'_, '_>,
+    scheduler: impl for<'a, 'i> Fn(&mut Scope<'a, 'i>, Local<'a, Function>, f64) -> JsResult<()>
     + 'static,
 ) -> JsResult<()> {
-    let Some(web) = s.get_slot_mut::<WebGlobalsSlot>() else {
+    let Some(web) = s.get_slot::<RefCell<WebGlobalsSlot>>() else {
         return Err(throw_error(s, "web globals are not initialized"));
     };
-    web.scheduler = Some(Rc::new(scheduler));
+    web.borrow_mut().scheduler = Some(Rc::new(scheduler));
     Ok(())
 }
 
 fn decode_utf8<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     args: FunctionCallbackArguments<'s>,
 ) -> JsResult<Local<'s, Value>> {
     let decoder = read_brand::<RefCell<NativeTextDecoder>>(s, args.get(0), Brand::TextDecoder)?;
     let view = Local::<Uint8Array>::try_from(args.get(1))
         .map_err(|_| throw_type_error(s, "expected a Uint8Array"))?;
     let stream = args.get(2).is_true();
-    let decoded = if view.has_buffer()
-        && let Some(store) = view.get_backing_store()
-        && store.is_shared()
-    {
-        if store.is_resizable_by_user_javascript() {
-            return Err(throw_type_error(s, "Expected a fixed-length buffer"));
-        }
-        // V8's CopyContents uses atomic reads for shared storage. Never borrow
-        // shared backing memory as a Rust slice while another agent can mutate it.
-        let mut bytes = vec![0; view.byte_length()];
-        if view.copy_contents(&mut bytes) != bytes.len() {
+    let buffer = view.buffer(s).ok_or(PendingException)?;
+    if buffer.is_resizable(s) {
+        return Err(throw_type_error(s, "Expected a fixed-length buffer"));
+    }
+    let view: Local<ArrayBufferView> = view.into();
+    let decoded = if buffer.is_shared(s) {
+        // Snapshot shared storage atomically rather than borrowing across concurrent writes.
+        let mut bytes = vec![0; view.byte_length(s)];
+        if view.copy_contents(s, &mut bytes) != bytes.len() {
             return Err(throw_type_error(s, "could not read TextDecoder input"));
         }
         decoder.borrow_mut().decode_chunk(&bytes, stream)
     } else {
-        with_uint8_array(s, view, usize::MAX, "TextDecoder input", |bytes| {
-            Ok(decoder.borrow_mut().decode_chunk(bytes, stream))
-        })?
+        fixed_buffer(s, buffer, "TextDecoder input")?;
+        let Some(bytes) = view.bytes(s) else {
+            return Err(throw_type_error(s, "could not read TextDecoder input"));
+        };
+        decoder.borrow_mut().decode_chunk(bytes, stream)
     };
     let text = decoded.map_err(|()| throw_type_error(s, "Invalid UTF-8 data"))?;
     Ok(alloc_string(s, &text)?.into())
+}
+
+fn transfer_to_immutable<'s>(
+    s: &mut Scope<'s, '_>,
+    args: FunctionCallbackArguments<'s>,
+) -> JsResult<Local<'s, Value>> {
+    let source = Local::<ArrayBuffer>::try_from(args.get(0))
+        .map_err(|_| throw_type_error(s, "Expected an ArrayBuffer"))?;
+    if source.is_shared(s) {
+        return Err(throw_type_error(s, "Cannot transfer a SharedArrayBuffer"));
+    }
+    let length = args.get(1);
+    let len = if length.is_undefined() {
+        source.byte_length(s)
+    } else {
+        let len = length.number_value(s).ok_or(PendingException)?.trunc();
+        if len.is_nan() {
+            0
+        } else if !(0.0..=9_007_199_254_740_991.0).contains(&len) {
+            return Err(throw_range_error(s, "Invalid immutable ArrayBuffer length"));
+        } else {
+            len as usize
+        }
+    };
+    Ok(source.transfer_to_immutable(s, len)?.into())
 }
 
 fn parse(input: &str, base: Option<&str>) -> Option<Url> {
@@ -515,7 +558,7 @@ fn parse(input: &str, base: Option<&str>) -> Option<Url> {
 }
 
 fn parse_url<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     args: FunctionCallbackArguments<'s>,
     test: bool,
 ) -> JsResult<Local<'s, Value>> {
@@ -527,17 +570,17 @@ fn parse_url<'s>(
     };
     let parsed = parse(&input, base.as_deref());
     if test {
-        Ok(v8::Boolean::new(s, parsed.is_some()).into())
+        Ok(js::Boolean::new(s, parsed.is_some()).into())
     } else if let Some(url) = parsed {
         let native = NativeUrl { url, revision: 0 };
         Ok(new_branded(s, Brand::Url, RefCell::new(native))?.into())
     } else {
-        Ok(v8::null(s).into())
+        Ok(js::null(s).into())
     }
 }
 
 fn get_url<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     args: FunctionCallbackArguments<'s>,
 ) -> JsResult<Local<'s, Value>> {
     let native = read_brand::<RefCell<NativeUrl>>(s, args.get(0), Brand::Url)?;
@@ -561,7 +604,7 @@ fn get_url<'s>(
 }
 
 fn set_url<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     args: FunctionCallbackArguments<'s>,
 ) -> JsResult<Local<'s, Value>> {
     let native = read_brand::<RefCell<NativeUrl>>(s, args.get(0), Brand::Url)?;
@@ -583,7 +626,7 @@ fn set_url<'s>(
             return Err(too_many_params(s));
         }
         let revision = native.borrow_mut().commit_query(candidate);
-        return Ok(v8::Number::new(s, revision as f64).into());
+        return Ok(js::Number::new(s, revision as f64).into());
     }
     let url = &mut native.borrow_mut().url;
     let _ = match key {
@@ -603,20 +646,20 @@ fn set_url<'s>(
         }
         _ => return Err(throw_error(s, "unknown writable URL component")),
     };
-    Ok(v8::undefined(s).into())
+    Ok(js::undefined(s).into())
 }
 
 fn url_revision<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     args: FunctionCallbackArguments<'s>,
 ) -> JsResult<Local<'s, Value>> {
     let native = read_brand::<RefCell<NativeUrl>>(s, args.get(0), Brand::Url)?;
     let revision = native.borrow().revision;
-    Ok(v8::Number::new(s, revision as f64).into())
+    Ok(js::Number::new(s, revision as f64).into())
 }
 
 fn url_query_pairs<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     args: FunctionCallbackArguments<'s>,
 ) -> JsResult<Local<'s, Value>> {
     let native = read_brand::<RefCell<NativeUrl>>(s, args.get(0), Brand::Url)?;
@@ -624,45 +667,42 @@ fn url_query_pairs<'s>(
 }
 
 fn parse_params<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     args: FunctionCallbackArguments<'s>,
 ) -> JsResult<Local<'s, Value>> {
     let query = string_value(s, args.get(0))?;
     query_pairs_array(s, form_urlencoded::parse(query.as_bytes()))
 }
 
-fn too_many_params(s: &mut PinScope<'_, '_>) -> PendingException {
+fn too_many_params(s: &mut Scope<'_, '_>) -> PendingException {
     throw_range_error(s, "too many URLSearchParams pairs")
 }
 
 fn query_pairs_array<'s, 'query>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     query: impl Iterator<Item = (Cow<'query, str>, Cow<'query, str>)>,
 ) -> JsResult<Local<'s, Value>> {
-    let pairs = Array::new(s, 0);
+    let pairs = Array::new(s, 0)?;
     for (index, (key, value)) in query.enumerate() {
         if index >= MAX_PARAM_PAIRS as usize {
             return Err(too_many_params(s));
         }
-        v8::scope!(let s, s);
+        let s = &mut s.child();
         let key = alloc_string(s, &key)?;
         let value = alloc_string(s, &value)?;
-        let pair = Array::new_with_elements(s, &[key.into(), value.into()]);
-        let index = alloc_string(s, &index.to_string())?;
-        if pairs.create_data_property(s, index.into(), pair.into()) != Some(true) {
-            return Err(PendingException);
-        }
+        let pair = Array::new_with_elements(s, &[key.into(), value.into()])?;
+        push_array(s, pairs, pair.into())?;
     }
     Ok(pairs.into())
 }
 
 fn serialize_params<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     args: FunctionCallbackArguments<'s>,
 ) -> JsResult<Local<'s, Value>> {
     let pairs = Local::<Array>::try_from(args.get(0))
         .map_err(|_| throw_type_error(s, "expected URLSearchParams pairs"))?;
-    let len = pairs.length();
+    let len = pairs.length(s);
     let extra = args.get(1);
     let count = len.saturating_add(u32::from(!extra.is_undefined()));
     if count > MAX_PARAM_PAIRS {
@@ -670,7 +710,7 @@ fn serialize_params<'s>(
     }
     let mut query = form_urlencoded::Serializer::new(String::new());
     for index in 0..count {
-        v8::scope!(let s, s);
+        let s = &mut s.child();
         let pair = if index == len {
             extra
         } else {

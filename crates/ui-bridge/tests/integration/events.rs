@@ -620,6 +620,11 @@ fn synchronous_action_methods_apply_once_and_reject_wrong_kinds_or_expiry() {
     }
     assert_eq!(*synth.borrow(), vec![(h.mount, EventKind::Click)]);
     assert_eq!(*capture.borrow(), vec![(h.mount, true), (h.mount, false)]);
+    h.runner
+        .engine
+        .borrow_mut()
+        .collect_memory_usage_bytes()
+        .expect("engine is idle");
     assert_eq!(h.eval(r#"
         for (const m of ['activateNow', 'capturePointer', 'releasePointer']) {
             let ok = false;
@@ -634,7 +639,8 @@ fn synchronous_action_methods_apply_once_and_reject_wrong_kinds_or_expiry() {
 #[test]
 fn event_control_callbacks_increment_bridge_calls() {
     let h = SyncFixture::synchronous(8, 100);
-    h.script(r#"
+    h.script(
+        r#"
         const child = __zgui.createElement('control');
         __zgui.insertNode(root, child, null);
         __zgui.setProperty(root, 'onPointerDown', e => {
@@ -646,7 +652,8 @@ fn event_control_callbacks_increment_bridge_calls() {
             e.releasePointer();
         });
         'armed'
-    "#);
+    "#,
+    );
     let before = h.bridge.work_counts().bridge_calls;
     let child = h.backend.children(h.mount)[0];
     let regs = registrations(&h.backend, h.mount);
@@ -668,7 +675,12 @@ fn event_control_callbacks_increment_bridge_calls() {
         &mut sink,
     );
     h.backend
-        .handler(regs.iter().find(|r| r.kind == EventKind::PointerDown).unwrap().id)
+        .handler(
+            regs.iter()
+                .find(|r| r.kind == EventKind::PointerDown)
+                .unwrap()
+                .id,
+        )
         .unwrap()(&mut cx);
     assert!(h.runner.last_error.borrow().is_none());
     assert_eq!(

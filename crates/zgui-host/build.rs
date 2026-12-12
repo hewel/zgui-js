@@ -17,8 +17,6 @@ fn sources(path: &Path, files: &mut Vec<PathBuf>) {
 }
 
 fn main() {
-    // Only the isolated benchmark manifest resolves the sibling Ibex checkout.
-    println!("cargo:rustc-check-cfg=cfg(feature, values(\"ibex\"))");
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"))
         .join("../..").canonicalize().expect("workspace root");
     let mut files = Vec::new();

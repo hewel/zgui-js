@@ -24,7 +24,7 @@
     "sqlite",
     "wayland",
     "desktop",
-    "v8"
+    "ibex"
   ],
   "engines": {
     "bun": ">=1.4.4"

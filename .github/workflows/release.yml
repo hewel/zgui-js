@@ -194,7 +194,7 @@ jobs:
           name: release-artifacts
           path: release-artifacts
 
-      - name: Verify isolated installation, bytecode packaging, headless preview, read-only inspect/smoke, oxlint, tsrs, and tsc
+      - name: Verify isolated installation, default IBC packaging, headless preview, read-only inspect/smoke, oxlint, tsrs, and tsc
         run: |
           LVP_ICD=""
           for candidate in \

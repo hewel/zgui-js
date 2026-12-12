@@ -1,6 +1,6 @@
 use std::{cell::RefCell, rc::Rc};
 
-use js_runtime::{PendingException, v8};
+use js_runtime::PendingException;
 use ui_bridge::BridgeOptions;
 use zgui::{
     geom::{DevicePx, Point, Size},
@@ -26,7 +26,7 @@ fn deliver_rejects(fx: &mut BridgeFixture, node: NodeId, value: ObservedValue, c
             count += 1;
             js.with_context(|ctx| {
                 {
-                    v8::tc_scope!(let tc, ctx);
+                    let tc = &mut ctx.catch_scope();
                     let result = cb.call(tc);
                     if tc.has_terminated() {
                         return Err(PendingException);

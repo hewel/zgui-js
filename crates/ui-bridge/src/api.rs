@@ -3,10 +3,11 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use js_runtime::v8_helpers::{
+use js_runtime::helpers::{
     get_prop, set_method, throw_range_error, throw_reference_error, throw_type_error,
 };
-use js_runtime::{JsResult, PendingException, register_teardown_hook, set_tracked_slot, v8};
+use js_runtime::{JsResult, js as engine, new_closure, register_teardown_hook, set_tracked_slot};
+use rustc_hash::FxHashMap;
 use zgui::view::{NodeId, ScrollTarget};
 use zgui::vocab::EventKind;
 
@@ -18,70 +19,20 @@ use crate::{
     try_decode_native_node_handle, valid_host_scale,
 };
 
-// An exact JS number holds a 32-bit generation and a 21-bit slot index.
-const SLOT_BITS: u32 = 21;
-const SLOT_MASK: u32 = (1 << SLOT_BITS) - 1;
-
-struct BridgeSlot {
-    generation: u32,
-    owner: Option<Weak<UiBridge>>,
-}
-
+// Callbacks capture their owners directly. This registry only binds bridges to a
+// runtime and lets its teardown release outstanding JS roots and native listeners.
 #[derive(Default)]
-struct BridgeTable {
-    entries: Vec<BridgeSlot>,
-    free: Vec<u32>,
+struct BoundBridges(RefCell<FxHashMap<*const UiBridge, Weak<UiBridge>>>);
+
+pub(super) struct RuntimeBinding {
+    owner: *const UiBridge,
+    bridges: Weak<BoundBridges>,
 }
 
-impl BridgeTable {
-    fn insert(&mut self, owner: Weak<UiBridge>) -> Option<u64> {
-        if let Some(index) = self.free.pop() {
-            let slot = &mut self.entries[index as usize];
-            slot.generation += 1;
-            slot.owner = Some(owner);
-            return Some((u64::from(slot.generation) << SLOT_BITS) | u64::from(index));
-        }
-        let index = u32::try_from(self.entries.len())
-            .ok()
-            .filter(|&i| i <= SLOT_MASK)?;
-        self.entries.push(BridgeSlot {
-            generation: 0,
-            owner: Some(owner),
-        });
-        Some(u64::from(index))
-    }
-
-    fn get(&self, key: u64) -> Option<&Weak<UiBridge>> {
-        let slot = self.entries.get((key as u32 & SLOT_MASK) as usize)?;
-        if u64::from(slot.generation) != key >> SLOT_BITS {
-            return None;
-        }
-        slot.owner.as_ref()
-    }
-
-    fn remove(&mut self, key: u64) {
-        let index = key as u32 & SLOT_MASK;
-        if let Some(slot) = self.entries.get_mut(index as usize) {
-            slot.owner = None;
-            // Never wrap: JavaScript can retain functions from any previous generation.
-            if slot.generation < u32::MAX {
-                self.free.push(index);
-            }
-        }
-    }
-}
-
-type Table = Rc<RefCell<BridgeTable>>;
-
-pub(super) struct IsolateBinding {
-    key: u64,
-    table: Weak<RefCell<BridgeTable>>,
-}
-
-impl Drop for IsolateBinding {
+impl Drop for RuntimeBinding {
     fn drop(&mut self) {
-        if let Some(table) = self.table.upgrade() {
-            table.borrow_mut().remove(self.key);
+        if let Some(bridges) = self.bridges.upgrade() {
+            bridges.0.borrow_mut().remove(&self.owner);
         }
     }
 }
@@ -89,19 +40,15 @@ impl Drop for IsolateBinding {
 impl UiBridge {
     pub(super) fn is_bound_to(&self, s: &S<'_, '_>) -> bool {
         self.binding.get().is_some_and(|binding| {
-            s.get_slot::<Table>().is_some_and(|table| {
-                table
-                    .borrow()
-                    .get(binding.key)
-                    .is_some_and(|bridge| bridge.ptr_eq(&self.self_weak))
-            })
+            s.get_slot::<Rc<BoundBridges>>()
+                .is_some_and(|bridges| std::ptr::eq(binding.bridges.as_ptr(), Rc::as_ptr(bridges)))
         })
     }
 
-    pub(super) fn bind_isolate(&self, s: &mut S<'_, '_>) -> JsResult<u64> {
-        if let Some(binding) = self.binding.get() {
+    pub(super) fn bind_runtime(&self, s: &mut S<'_, '_>) -> JsResult<()> {
+        if self.binding.get().is_some() {
             return if self.is_bound_to(s) {
-                Ok(binding.key)
+                Ok(())
             } else {
                 Err(throw_reference_error(
                     s,
@@ -109,46 +56,36 @@ impl UiBridge {
                 ))
             };
         }
-        let table = if let Some(table) = s.get_slot::<Table>() {
-            Rc::clone(table)
+
+        let bridges = if let Some(bridges) = s.get_slot::<Rc<BoundBridges>>() {
+            Rc::clone(bridges)
         } else {
-            let table = Table::default();
-            set_tracked_slot(s, Rc::clone(&table))?;
-            let weak_table = Rc::downgrade(&table);
+            let bridges = Rc::<BoundBridges>::default();
+            let weak = Rc::downgrade(&bridges);
             register_teardown_hook(s, move || {
-                if let Some(table) = weak_table.upgrade() {
-                    // Native cleanup can drop bindings. Don't hold the table borrow across it.
-                    let state = std::mem::take(&mut *table.borrow_mut());
-                    for weak in state.entries.into_iter().filter_map(|slot| slot.owner) {
+                if let Some(bridges) = weak.upgrade() {
+                    // Native cleanup can drop bindings. Don't hold the map borrow across it.
+                    let owners = std::mem::take(&mut *bridges.0.borrow_mut());
+                    for owner in owners.into_values() {
                         js::catch_cleanup(|| {
-                            if let Some(bridge) = weak.upgrade() {
-                                bridge.clear_v8_handles();
+                            if let Some(bridge) = owner.upgrade() {
+                                bridge.clear_js_handles();
                             }
                         });
                     }
                 }
             })?;
-            table
+            set_tracked_slot(s, Rc::clone(&bridges))?;
+            bridges
         };
-        let key = table
-            .borrow_mut()
-            .insert(self.self_weak.clone())
-            .ok_or_else(|| throw_range_error(s, "native bridge identifiers exhausted"))?;
-        self.binding.get_or_init(|| IsolateBinding {
-            key,
-            table: Rc::downgrade(&table),
+        let owner = self.self_weak.as_ptr();
+        bridges.0.borrow_mut().insert(owner, self.self_weak.clone());
+        self.binding.get_or_init(|| RuntimeBinding {
+            owner,
+            bridges: Rc::downgrade(&bridges),
         });
-        Ok(key)
+        Ok(())
     }
-}
-
-fn lookup_owner(s: &S<'_, '_>, data: Value<'_>) -> Option<Rc<UiBridge>> {
-    let key = L::<v8::Number>::try_from(data).ok()?.value() as u64;
-    s.get_slot::<Table>()?.borrow().get(key)?.upgrade()
-}
-
-fn callback_owner(s: &mut S<'_, '_>, data: Value<'_>) -> JsResult<Rc<UiBridge>> {
-    lookup_owner(s, data).ok_or_else(|| throw_reference_error(s, "bridge has been disposed"))
 }
 
 fn require_args(s: &mut S<'_, '_>, args: &Args<'_>, expected: i32) -> JsResult<()> {
@@ -164,25 +101,23 @@ fn require_args(s: &mut S<'_, '_>, args: &Args<'_>, expected: i32) -> JsResult<(
     Ok(())
 }
 
-// Each method has its own static trampoline. Only the bridge key travels through V8;
-// the body and its return conversion are monomorphized, not CallbackArena entries.
 macro_rules! api_methods {
     ($scope:lifetime; $($($mode:ident)? $name:literal => fn $fn:ident($bridge:ident, $s:ident, $args:ident) -> $ret:ty $body:block)+) => {
         impl UiBridge {
             /// Builds the private host API for this mount region without changing globals.
             pub fn api<'s>(self: &Rc<Self>, s: &mut S<'s, '_>) -> JsResult<Object<'s>> {
-                let key = self.bind_isolate(s)?;
-                let data = v8::Number::new(s, key as f64);
-                let api = v8::Object::new(s);
+                self.bind_runtime(s)?;
+                let api = engine::Object::new(s)?;
                 $(
-                    let method = v8::Function::builder($fn).data(data.into()).build(s).ok_or(PendingException)?;
+                    let weak = Rc::downgrade(self);
+                    let method = new_closure(s, move |s, args, rv| $fn(&weak, s, args, rv))?;
                     set_method(s, api, $name, method)?;
                 )+
                 Ok(api)
             }
         }
         $(
-            fn $fn<$scope>(s: &mut S<$scope, '_>, args: Args<$scope>, mut rv: Return<$scope>) {
+            fn $fn<$scope>(weak: &Weak<UiBridge>, s: &mut S<$scope, '_>, args: Args<$scope>, mut rv: Return<$scope>) {
                 fn run<$scope>(
                     $bridge: api_methods!(@owner_type $($mode)?),
                     $s: &mut S<$scope, '_>,
@@ -190,7 +125,7 @@ macro_rules! api_methods {
                 ) -> JsResult<$ret> $body
                 let mut owner = None;
                 let panicked = js::callback_boundary(s, |s| {
-                    let bridge = api_methods!(@owner_or_return s, args, owner $($mode)?);
+                    let bridge = api_methods!(@owner_or_return s, weak, owner $($mode)?);
                     api_methods!(@record_call bridge $($mode)?);
                     let result = run(bridge, s, args).and_then(|value| value.to_value(s));
                     if let Ok(value) = result { rv.set(value); }
@@ -205,12 +140,15 @@ macro_rules! api_methods {
     };
     (@owner_type) => { &UiBridge };
     (@owner_type optional) => { Option<&UiBridge> };
-    (@owner_or_return $s:ident, $args:ident, $owner:ident) => {{
-        let Ok(bridge) = callback_owner($s, $args.data()) else { return };
+    (@owner_or_return $s:ident, $weak:ident, $owner:ident) => {{
+        let Some(bridge) = $weak.upgrade() else {
+            throw_reference_error($s, "bridge has been disposed");
+            return;
+        };
         &*$owner.insert(bridge)
     }};
-    (@owner_or_return $s:ident, $args:ident, $owner:ident optional) => {{
-        $owner = lookup_owner($s, $args.data());
+    (@owner_or_return $s:ident, $weak:ident, $owner:ident optional) => {{
+        $owner = $weak.upgrade();
         $owner.as_deref()
     }};
     (@record_call $bridge:ident) => {
@@ -239,11 +177,11 @@ api_methods! {
         match prop_id {
             0 | 1 => {
                 b.require_turn(s)?;
-                let class = js::optional(s, value, v8_string)?;
+                let class = js::optional(s, value, expect_string)?;
                 b.registry.borrow().native(handle).map_err(|e| host_error(s, e))?;
                 let mut properties = b.properties.borrow_mut();
                 if let Some(class) = class {
-                    with_utf8(s, class, |class| properties.set_class_text(handle.token(), prop_id == 1, Some(class)));
+                    class.with_utf8(s, |class| properties.set_class_text(handle.token(), prop_id == 1, Some(class)));
                 } else {
                     properties.set_class_text(handle.token(), prop_id == 1, None);
                 }
@@ -367,9 +305,9 @@ api_methods! {
     }
     "replaceText" => fn replace_text(b, s, a) -> () {
         let handle = node(s, a.get(0))?;
-        let text = v8_string(s, a.get(1))?;
+        let text = expect_string(s, a.get(1))?;
         b.require_turn(s)?;
-        with_utf8(s, text, |text| b.registry.borrow_mut().replace_text(handle, text))
+        text.with_utf8(s, |text| b.registry.borrow_mut().replace_text(handle, text))
             .map_err(|e| host_error(s, e))
     }
     "isTextNode" => fn is_text_node(b, s, a) -> bool {
@@ -502,7 +440,7 @@ api_methods! {
         let native = editable(b, s, handle)?;
         let Some(range) = b.host.selection(native) else { return Ok(None); };
         let text = b.host.editable_text(native).unwrap_or_default();
-        let object = v8::Object::new(s);
+        let object = engine::Object::new(s)?;
         put!(s, object, "start", events::utf8_byte_to_utf16(&text, range.start))?;
         put!(s, object, "end", events::utf8_byte_to_utf16(&text, range.end))?;
         Ok(Some(object))
@@ -537,13 +475,13 @@ api_methods! {
         };
         let anchor_text = b.host.node_text(snapshot.anchor_node).unwrap_or_default();
         let focus_text = b.host.node_text(snapshot.focus_node).unwrap_or_default();
-        let anchor_obj = v8::Object::new(s);
+        let anchor_obj = engine::Object::new(s)?;
         put!(s, anchor_obj, "node", b.wrap(s, anchor)?)?;
         put!(s, anchor_obj, "offset", events::utf8_byte_to_utf16(&anchor_text, snapshot.anchor_offset))?;
-        let focus_obj = v8::Object::new(s);
+        let focus_obj = engine::Object::new(s)?;
         put!(s, focus_obj, "node", b.wrap(s, focus)?)?;
         put!(s, focus_obj, "offset", events::utf8_byte_to_utf16(&focus_text, snapshot.focus_offset))?;
-        let out = v8::Object::new(s);
+        let out = engine::Object::new(s)?;
         put!(s, out, "container", b.wrap(s, container)?)?;
         put!(s, out, "anchor", anchor_obj)?;
         put!(s, out, "focus", focus_obj)?;
@@ -603,7 +541,7 @@ api_methods! {
             let callback = b.dismissals.borrow_mut().take(id);
             if let Some(callback) = callback { b.events.borrow_mut().remove_callback(callback); }
         })?;
-        let lease = v8::Object::new(s);
+        let lease = engine::Object::new(s)?;
         set_method(s, lease, "update", update)?;
         set_method(s, lease, "dispose", dispose)?;
         let callback_id = b.events.borrow_mut().register_dismiss(s, callback)?;
@@ -634,17 +572,17 @@ api_methods! {
         if boxes.iter().chain(&edges).flatten().chain(&size).any(|v| !v.is_finite()) {
             return Err(throw_range_error(s, "native layout metrics must be finite"));
         }
-        let content_size = v8::Object::new(s);
+        let content_size = engine::Object::new(s)?;
         put!(s, content_size, "width", size[0])?;
         put!(s, content_size, "height", size[1])?;
-        let out = v8::Object::new(s);
+        let out = engine::Object::new(s)?;
         put!(s, out, "kind", kind)?;
         put!(s, out, "testId", test_id)?;
         for (key, values) in ["borderBox", "contentBox"].into_iter().zip(boxes) {
             put!(s, out, key, rect(s, values)?)?;
         }
         for (key, values) in ["padding", "border", "margin"].into_iter().zip(edges) {
-            let object = v8::Object::new(s);
+            let object = engine::Object::new(s)?;
             for (side, value) in ["top", "right", "bottom", "left"].into_iter().zip(values) { put!(s, object, side, value)?; }
             put!(s, out, key, object)?;
         }
@@ -745,10 +683,10 @@ api_methods! {
     "getNextSibling" => fn get_next_sibling(b, s, a) -> Value<'s> {
         query_node(b, s, a.get(0), NodeRegistry::next_sibling)
     }
-    "enableNodeRetirementTracking" => fn enable_node_retirement_tracking(b, s, _a) -> L<'s, v8::Uint32Array> {
+    "enableNodeRetirementTracking" => fn enable_node_retirement_tracking(b, s, _a) -> L<'s, engine::Uint32Array> {
         b.enable_node_retirement_tracking(s)
     }
-    "takeRetiredNodes" => fn take_retired_nodes(b, s, _a) -> L<'s, v8::Array> {
+    "takeRetiredNodes" => fn take_retired_nodes(b, s, _a) -> L<'s, engine::Array> {
         b.take_retired_nodes(s)
     }
 }
@@ -827,8 +765,8 @@ fn object<'s>(s: &mut S<'_, '_>, value: Value<'s>) -> JsResult<Object<'s>> {
     js::object(s, value, "expected an object")
 }
 
-fn array<'s>(s: &mut S<'_, '_>, value: Value<'s>) -> JsResult<L<'s, v8::Array>> {
-    L::<v8::Array>::try_from(value).map_err(|_| throw_type_error(s, "expected an array"))
+fn array<'s>(s: &mut S<'_, '_>, value: Value<'s>) -> JsResult<L<'s, engine::Array>> {
+    L::<engine::Array>::try_from(value).map_err(|_| throw_type_error(s, "expected an array"))
 }
 
 fn function<'s>(s: &mut S<'_, '_>, value: Value<'s>) -> JsResult<Function<'s>> {
@@ -839,26 +777,11 @@ fn string(s: &mut S<'_, '_>, value: Value<'_>) -> JsResult<String> {
     js::string(s, value, "expected a string")
 }
 
-pub(super) fn v8_string<'s>(s: &mut S<'_, '_>, value: Value<'s>) -> JsResult<L<'s, v8::String>> {
-    L::<v8::String>::try_from(value).map_err(|_| throw_type_error(s, "expected a string"))
-}
-
-pub(super) fn with_utf8<R>(s: &S<'_, '_>, text: L<'_, v8::String>, f: impl FnOnce(&str) -> R) -> R {
-    let mut bytes = [0; 256];
-    let len = text.length();
-    if len <= bytes.len() {
-        let mut read = 0;
-        let written = text.write_utf8_v2(
-            s,
-            &mut bytes,
-            v8::WriteFlags::kReplaceInvalidUtf8,
-            Some(&mut read),
-        );
-        if read == len {
-            return f(std::str::from_utf8(&bytes[..written]).expect("V8 replaces invalid UTF-8"));
-        }
-    }
-    f(&text.to_rust_string_lossy(s))
+pub(super) fn expect_string<'s>(
+    s: &mut S<'_, '_>,
+    value: Value<'s>,
+) -> JsResult<L<'s, engine::String>> {
+    L::<engine::String>::try_from(value).map_err(|_| throw_type_error(s, "expected a string"))
 }
 
 fn opt_string(s: &mut S<'_, '_>, args: &Args<'_>, i: i32) -> JsResult<Option<String>> {
@@ -891,7 +814,7 @@ const fn event_from_prop_id(id: u32) -> Option<(EventKind, bool)> {
 }
 
 fn uint(s: &mut S<'_, '_>, value: Value<'_>) -> JsResult<u32> {
-    L::<v8::Uint32>::try_from(value)
+    L::<engine::Uint32>::try_from(value)
         .map(|n| n.value())
         .map_err(|_| throw_type_error(s, "expected an unsigned integer"))
 }
@@ -971,7 +894,7 @@ fn dismiss_options<'s>(
 }
 
 fn rect<'s>(s: &mut S<'s, '_>, values: [f64; 4]) -> JsResult<Object<'s>> {
-    let obj = v8::Object::new(s);
+    let obj = engine::Object::new(s)?;
     for (key, value) in ["x", "y", "width", "height"].into_iter().zip(values) {
         put!(s, obj, key, value)?;
     }
@@ -1002,7 +925,7 @@ fn query_node<'s>(
     let related = query(&b.registry.borrow(), handle).map_err(|e| host_error(s, e))?;
     match related {
         Some(handle) => b.wrap(s, handle).map(Into::into),
-        None => Ok(v8::undefined(s).into()),
+        None => Ok(engine::undefined(s).into()),
     }
 }
 
@@ -1016,7 +939,7 @@ mod tests {
     use zgui_view_dom::DocumentDom;
 
     #[test]
-    fn dropped_regions_release_table_entries_without_rebinding_retained_functions() {
+    fn dropped_regions_release_runtime_bindings_without_rebinding_retained_functions() {
         let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
         let backend = Rc::new(DocumentDom::new(Rc::new(RefCell::new(Document::new()))));
         let root = backend.root_node();
@@ -1040,7 +963,10 @@ mod tests {
             engine
                 .with_context(|s| {
                     bridge.install(s)?;
-                    assert_eq!(s.get_slot::<Table>().unwrap().borrow().entries.len(), 2);
+                    assert_eq!(
+                        s.get_slot::<Rc<BoundBridges>>().unwrap().0.borrow().len(),
+                        2
+                    );
                     Ok(())
                 })
                 .unwrap();
@@ -1065,12 +991,16 @@ mod tests {
             drop(bridge);
             engine
                 .with_context(|s| {
-                    let table = s.get_slot::<Table>().unwrap().borrow();
-                    assert_eq!(table.entries.len(), 2);
-                    assert!(table.entries[1].owner.is_none());
+                    assert_eq!(
+                        s.get_slot::<Rc<BoundBridges>>().unwrap().0.borrow().len(),
+                        1
+                    );
                     Ok(())
                 })
                 .unwrap();
+            if i == 1 {
+                engine.collect_memory_usage_bytes().expect("engine is idle");
+            }
         }
     }
 }

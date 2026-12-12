@@ -9,7 +9,15 @@ license.workspace = true
 workspace = true
 
 [dependencies]
-v8.workspace = true
+ibex-vm.workspace = true
+ibex-heap.workspace = true
+ibex-value.workspace = true
+ibex-compile.workspace = true
+ibex-bc.workspace = true
+ibex-shared-mem.workspace = true
+serde.workspace = true
+sha2.workspace = true
+smallvec = "1"
 libc.workspace = true
 serde_json.workspace = true
 url.workspace = true

@@ -20,8 +20,9 @@ use host_services::{
     unix_socket::{self, Framing},
 };
 use js_runtime::{
-    JsResult, PendingException, new_closure, v8,
-    v8_helpers::{alloc_string, get_prop, throw_range_error, throw_type_error},
+    JsResult, PendingException,
+    helpers::{alloc_string, get_prop, throw_range_error, throw_type_error},
+    js, new_closure,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -39,7 +40,7 @@ const MAX_COMMAND_ARGS: u32 = 64;
 const MAX_ARG_BYTES: usize = 64 * 1024;
 const MAX_PROGRAM_BYTES: usize = 4096;
 
-type Callback = v8::Global<v8::Function>;
+type Callback = js::Global<js::Function>;
 
 enum Endpoint<T> {
     Live(T),
@@ -248,7 +249,7 @@ impl External {
         Some(registration)
     }
 
-    pub(super) fn clear_v8_handles(&self) {
+    pub(super) fn clear_js_handles(&self) {
         for registration in self.registrations.borrow_mut().values_mut() {
             match registration {
                 Registration::Socket {
@@ -312,7 +313,7 @@ impl External {
     }
 }
 
-fn thrown(s: &mut v8::PinScope<'_, '_>, error: &ServiceError) -> PendingException {
+fn thrown(s: &mut js::Scope<'_, '_>, error: &ServiceError) -> PendingException {
     throw_service_error(s, error.code, &error.message)
 }
 
@@ -332,8 +333,8 @@ fn control_response(
 impl Work {
     pub(super) fn install_external<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        services: v8::Local<'s, v8::Object>,
+        s: &mut js::Scope<'s, '_>,
+        services: js::Local<'s, js::Object>,
     ) -> JsResult<()> {
         let weak = Rc::downgrade(self);
         install_fn(s, services, "getAuthorizedEndpoint", move |s, args| {
@@ -377,16 +378,17 @@ impl Work {
 
     fn authorized_path<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
-        name: v8::Local<'s, v8::Value>,
+        s: &mut js::Scope<'s, '_>,
+        name: js::Local<'s, js::Value>,
         paths: &BTreeMap<String, Option<String>>,
         kind: &str,
         field: &str,
-    ) -> JsResult<v8::Local<'s, v8::Value>> {
-        let name = v8::Local::<v8::String>::try_from(name)
+    ) -> JsResult<js::Local<'s, js::Value>> {
+        let name = js::Local::<js::String>::try_from(name)
             .map_err(|_| throw_type_error(s, &format!("{kind} name must be a string")))?;
-        if let Some(len) = bounded_utf8_len(s, name, crate::runtime_paths::MAX_PATH_NAME_BYTES)
-            && let Ok(name) = strict_utf8(s, name, len)
+        if name.length(s) <= crate::runtime_paths::MAX_PATH_NAME_BYTES
+            && name.utf8_length(s) <= crate::runtime_paths::MAX_PATH_NAME_BYTES
+            && let Some(name) = name.to_utf8(s)
             && let Some(path) = paths.get(&name)
         {
             return path_value(s, path.as_deref());
@@ -401,7 +403,7 @@ impl Work {
 
     fn invalid_external(
         &self,
-        s: &mut v8::PinScope<'_, '_>,
+        s: &mut js::Scope<'_, '_>,
         code: &'static str,
         message: impl Into<String>,
     ) -> PendingException {
@@ -412,7 +414,7 @@ impl Work {
         throw_service_error(s, code, &message)
     }
 
-    fn require_external(&self, s: &mut v8::PinScope<'_, '_>) -> JsResult<()> {
+    fn require_external(&self, s: &mut js::Scope<'_, '_>) -> JsResult<()> {
         if self.can_create_work() {
             Ok(())
         } else {
@@ -426,18 +428,22 @@ impl Work {
 
     fn bounded_text(
         &self,
-        s: &mut v8::PinScope<'_, '_>,
-        value: v8::Local<'_, v8::Value>,
+        s: &mut js::Scope<'_, '_>,
+        value: js::Local<'_, js::Value>,
         limit: usize,
         name: &str,
     ) -> JsResult<String> {
-        let text = v8::Local::<v8::String>::try_from(value).map_err(|_| {
+        let text = js::Local::<js::String>::try_from(value).map_err(|_| {
             self.invalid_external(s, "InvalidArgument", format!("{name} must be a string"))
         })?;
-        let len = bounded_utf8_len(s, text, limit).ok_or_else(|| {
-            self.invalid_external(s, "TooLarge", format!("{name} exceeds {limit} UTF-8 bytes"))
-        })?;
-        strict_utf8(s, text, len).map_err(|_| {
+        if text.length(s) > limit || text.utf8_length(s) > limit {
+            return Err(self.invalid_external(
+                s,
+                "TooLarge",
+                format!("{name} exceeds {limit} UTF-8 bytes"),
+            ));
+        }
+        text.to_utf8(s).ok_or_else(|| {
             self.invalid_external(
                 s,
                 "InvalidUtf8",
@@ -448,9 +454,9 @@ impl Work {
 
     fn zero_arg_handle<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         id: u64,
-    ) -> JsResult<v8::Local<'s, v8::Function>> {
+    ) -> JsResult<js::Local<'s, js::Function>> {
         let weak = Rc::downgrade(self);
         new_closure(s, move |s, _, _| {
             if let Some(work) = weak.upgrade() {
@@ -461,10 +467,10 @@ impl Work {
 
     fn connect_socket<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        path: v8::Local<'s, v8::Value>,
-        options: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        s: &mut js::Scope<'s, '_>,
+        path: js::Local<'s, js::Value>,
+        options: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.require_external(s)?;
         let path = self.bounded_text(s, path, MAX_PROGRAM_BYTES, "socket path")?;
         if !self.resolved.allows_socket(&path) {
@@ -476,7 +482,7 @@ impl Work {
         }
         SocketAddr::from_pathname(&path)
             .map_err(|error| self.invalid_external(s, "InvalidArgument", error.to_string()))?;
-        let options = v8::Local::<v8::Object>::try_from(options).map_err(|_| {
+        let options = js::Local::<js::Object>::try_from(options).map_err(|_| {
             self.invalid_external(s, "InvalidArgument", "socket options must be an object")
         })?;
         let framing = get_prop(s, options, "framing")?;
@@ -537,17 +543,17 @@ impl Work {
             ));
         }
         let id = self.id(s)?;
-        let object = v8::Object::new(s);
+        let object = js::Object::new(s)?;
         let weak = Rc::downgrade(self);
         install_fn(s, object, "send", move |s, args| {
             owner(&weak, s)?.send_socket(s, id, args.get(0))?;
-            Ok(v8::undefined(s).into())
+            Ok(js::undefined(s).into())
         })?;
         let weak = Rc::downgrade(self);
         install_fn(s, object, "sendDescriptorHandoff", move |s, args| {
             let specs = expect_array(s, args.get(1))?;
             owner(&weak, s)?.send_descriptor_handoff(s, id, args.get(0), specs)?;
-            Ok(v8::undefined(s).into())
+            Ok(js::undefined(s).into())
         })?;
         let close_handle = self.zero_arg_handle(s, id)?;
         set_method(s, object, "close", close_handle)?;
@@ -602,9 +608,9 @@ impl Work {
 
     fn send_socket(
         &self,
-        s: &mut v8::PinScope<'_, '_>,
+        s: &mut js::Scope<'_, '_>,
         id: u64,
-        value: v8::Local<'_, v8::Value>,
+        value: js::Local<'_, js::Value>,
     ) -> JsResult<()> {
         let message =
             self.bounded_text(s, value, unix_socket::MAX_MESSAGE_BYTES, "socket message")?;
@@ -633,10 +639,10 @@ impl Work {
 
     fn send_descriptor_handoff<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         id: u64,
-        header: v8::Local<'s, v8::Value>,
-        specs: v8::Local<'s, v8::Array>,
+        header: js::Local<'s, js::Value>,
+        specs: js::Local<'s, js::Array>,
     ) -> JsResult<()> {
         self.require_external(s)?;
         let header_json = self.bounded_text(
@@ -730,20 +736,20 @@ impl Work {
 
     fn read_callback<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
-        value: v8::Local<'s, v8::Value>,
+        s: &mut js::Scope<'s, '_>,
+        value: js::Local<'s, js::Value>,
         name: &str,
     ) -> JsResult<Callback> {
-        let callback = v8::Local::<v8::Function>::try_from(value).map_err(|_| {
+        let callback = js::Local::<js::Function>::try_from(value).map_err(|_| {
             self.invalid_external(s, "InvalidArgument", format!("{name} must be a function"))
         })?;
-        Ok(v8::Global::new(s, callback))
+        Ok(js::Global::new(s, callback))
     }
 
     fn optional_callback<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
-        options: v8::Local<'s, v8::Object>,
+        s: &mut js::Scope<'s, '_>,
+        options: js::Local<'s, js::Object>,
         name: &str,
     ) -> JsResult<Option<Callback>> {
         let callback = get_prop(s, options, name)?;
@@ -755,13 +761,13 @@ impl Work {
 
     fn argv<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
-        args: v8::Local<'s, v8::Value>,
+        s: &mut js::Scope<'s, '_>,
+        args: js::Local<'s, js::Value>,
     ) -> JsResult<Vec<String>> {
-        let args = v8::Local::<v8::Array>::try_from(args).map_err(|_| {
+        let args = js::Local::<js::Array>::try_from(args).map_err(|_| {
             self.invalid_external(s, "InvalidArgument", "command arguments must be an array")
         })?;
-        let length = args.length();
+        let length = args.length(s);
         if length > MAX_COMMAND_ARGS {
             return Err(self.invalid_external(
                 s,
@@ -789,11 +795,11 @@ impl Work {
 
     fn spawn_command<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        program: v8::Local<'s, v8::Value>,
-        args: v8::Local<'s, v8::Value>,
-        options: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        s: &mut js::Scope<'s, '_>,
+        program: js::Local<'s, js::Value>,
+        args: js::Local<'s, js::Value>,
+        options: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.require_external(s)?;
         let program = self.bounded_text(s, program, MAX_PROGRAM_BYTES, "command program")?;
         if !self
@@ -815,7 +821,7 @@ impl Work {
         let settings = if options.is_undefined() {
             None
         } else {
-            Some(v8::Local::<v8::Object>::try_from(options).map_err(|_| {
+            Some(js::Local::<js::Object>::try_from(options).map_err(|_| {
                 self.invalid_external(s, "InvalidArgument", "command options must be an object")
             })?)
         };
@@ -824,7 +830,7 @@ impl Work {
             if stream.is_undefined() {
                 false
             } else {
-                v8::Local::<v8::Boolean>::try_from(stream)
+                js::Local::<js::Boolean>::try_from(stream)
                     .map_err(|_| {
                         self.invalid_external(s, "InvalidArgument", "stream must be a boolean")
                     })?
@@ -852,7 +858,7 @@ impl Work {
         if let Some(settings) = settings {
             let fds = get_prop(s, settings, "fds")?;
             if !fds.is_undefined() {
-                let fds = v8::Local::<v8::Array>::try_from(fds)
+                let fds = js::Local::<js::Array>::try_from(fds)
                     .map_err(|_| throw_type_error(s, "command fds must be an array"))?;
                 sources = parse_array(s, fds, 0, command::MAX_INPUT_FDS as u32, |s, value| {
                     self.parse_descriptor_source(s, value, DescriptorRole::RegularInput)
@@ -890,29 +896,8 @@ impl Work {
                 "command registration limit reached",
             ));
         }
-        let endpoint = match (
-            &self.external.fixture,
-            self.open_command_input_fds(s, sources)?,
-        ) {
-            (Some(fixture), CommandFdBatch::Fixture(paths)) => {
-                fixture
-                    .spawn_command(self.generation, id, &program, &args, mode, &paths)
-                    .map_err(|error| self.asset_error(s, AssetError::Contract(error)))?;
-                Endpoint::Fixture
-            }
-            (None, CommandFdBatch::Live(fds)) => Endpoint::Live(
-                command::Process::spawn_with_fds(program, args, fds, mode, self.wake.clone())
-                    .map_err(|error| thrown(s, &error.into()))?,
-            ),
-            _ => {
-                return Err(throw_file_error(
-                    s,
-                    "InvalidState",
-                    "command backend does not match filesystem backend",
-                ));
-            }
-        };
-        let object = v8::Object::new(s);
+        let inputs = self.open_command_input_fds(s, sources)?;
+        let object = js::Object::new(s)?;
         let cancel = self.zero_arg_handle(s, id)?;
         set_method(s, object, "cancel", cancel)?;
         let callbacks = match streaming_callbacks {
@@ -930,6 +915,27 @@ impl Work {
                 CommandCallbacks::Buffered(slot)
             }
         };
+        let endpoint = match (&self.external.fixture, inputs) {
+            (Some(fixture), CommandFdBatch::Fixture(paths)) => fixture
+                .spawn_command(self.generation, id, &program, &args, mode, &paths)
+                .map(|_| Endpoint::Fixture)
+                .map_err(|error| self.asset_error(s, AssetError::Contract(error))),
+            (None, CommandFdBatch::Live(fds)) => {
+                command::Process::spawn_with_fds(program, args, fds, mode, self.wake.clone())
+                    .map(Endpoint::Live)
+                    .map_err(|error| thrown(s, &error.into()))
+            }
+            _ => Err(throw_file_error(
+                s,
+                "InvalidState",
+                "command backend does not match filesystem backend",
+            )),
+        }
+        .inspect_err(|_| {
+            if let CommandCallbacks::Buffered(slot) = &callbacks {
+                self.slots.drop_silently(*slot, &self.images);
+            }
+        })?;
         self.external.registrations.borrow_mut().insert(
             id,
             Registration::Command {
@@ -942,9 +948,9 @@ impl Work {
 
     fn register_control<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        handler: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Function>> {
+        s: &mut js::Scope<'s, '_>,
+        handler: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Function>> {
         self.require_external(s)?;
         if !self.external.capabilities.control_channel {
             return Err(self.invalid_external(
@@ -975,7 +981,7 @@ impl Work {
         Ok(unsubscribe)
     }
 
-    fn cancel_external(&self, s: &mut v8::PinScope<'_, '_>, id: u64) -> JsResult<()> {
+    fn cancel_external(&self, s: &mut js::Scope<'_, '_>, id: u64) -> JsResult<()> {
         // Frame sockets keep their wire open for outstanding GPU credits, without joining here.
         let registration = self.external.cancel(id);
         self.frame_streams.close(id);
@@ -1058,7 +1064,7 @@ impl Work {
     /// Deliver one external event with no owner-state borrow held across user code.
     pub(crate) fn settle_external<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         event: Event,
     ) -> JsResult<()> {
         match event {
@@ -1092,7 +1098,7 @@ impl Work {
 
     fn deliver_socket(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'_, '_>,
+        s: &mut js::Scope<'_, '_>,
         id: u64,
         event: unix_socket::Event,
     ) -> JsResult<()> {
@@ -1102,7 +1108,7 @@ impl Work {
                     Some(Registration::Socket {
                         message: Some(callback),
                         ..
-                    }) => v8::Local::new(s, callback),
+                    }) => js::Local::new(s, callback),
                     _ => return Ok(()),
                 };
                 let js_text = alloc_string(s, &text)?;
@@ -1113,7 +1119,7 @@ impl Work {
                     Some(Registration::Socket {
                         image: Some(callback),
                         ..
-                    }) => v8::Local::new(s, callback),
+                    }) => js::Local::new(s, callback),
                     _ => return Ok(()),
                 };
                 if !self.images.can_admit(ImagePool::SocketEncoded, bytes.len()) {
@@ -1127,7 +1133,7 @@ impl Work {
                     Some(Registration::Socket {
                         raw_image: Some(callback),
                         ..
-                    }) => v8::Local::new(s, callback),
+                    }) => js::Local::new(s, callback),
                     _ => return Ok(()),
                 };
                 if !self
@@ -1136,14 +1142,14 @@ impl Work {
                 {
                     return self.socket_image_limit(s, id);
                 }
-                let delivery = v8::Object::new(s);
+                let delivery = js::Object::new(s)?;
                 let ticket = alloc_string(s, &image.ticket)?;
                 set_prop(s, delivery, "ticket", ticket.into())?;
                 let raster_key = alloc_string(s, &image.raster_key)?;
                 set_prop(s, delivery, "rasterKey", raster_key.into())?;
-                let width = v8::Integer::new_from_unsigned(s, image.width);
+                let width = js::Integer::new_from_unsigned(s, image.width);
                 set_prop(s, delivery, "width", width.into())?;
-                let height = v8::Integer::new_from_unsigned(s, image.height);
+                let height = js::Integer::new_from_unsigned(s, image.height);
                 set_prop(s, delivery, "height", height.into())?;
                 let handle = self.lease_raw_rgba_image(
                     s,
@@ -1169,7 +1175,7 @@ impl Work {
                     };
                     (
                         socket.frame_stream(stream_id),
-                        frame_stream.as_ref().map(|cb| v8::Local::new(s, cb)),
+                        frame_stream.as_ref().map(|cb| js::Local::new(s, cb)),
                     )
                 };
                 let Some(stream) = stream else {
@@ -1190,7 +1196,7 @@ impl Work {
         }
     }
 
-    fn socket_image_limit(&self, s: &mut v8::PinScope<'_, '_>, id: u64) -> JsResult<()> {
+    fn socket_image_limit(&self, s: &mut js::Scope<'_, '_>, id: u64) -> JsResult<()> {
         self.frame_streams.close(id);
         self.finish_socket(
             s,
@@ -1204,7 +1210,7 @@ impl Work {
 
     fn deliver_frame(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'_, '_>,
+        s: &mut js::Scope<'_, '_>,
         socket: u64,
         frame: crate::frame_stream::SyntheticFrame,
     ) -> JsResult<()> {
@@ -1212,7 +1218,7 @@ impl Work {
             Some(Registration::Socket {
                 frame_stream: Some(callback),
                 ..
-            }) => v8::Local::new(s, callback),
+            }) => js::Local::new(s, callback),
             _ => return Ok(()),
         };
         let stream_id = frame.stream_id;
@@ -1236,15 +1242,15 @@ impl Work {
 
     fn notify_frame_stream<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         token: u64,
         stream_id: u64,
-        callback: v8::Local<'s, v8::Function>,
+        callback: js::Local<'s, js::Function>,
     ) -> JsResult<()> {
-        let handle = v8::Object::new(s);
+        let handle = js::Object::new(s).inspect_err(|_| self.frame_streams.release(token))?;
         let kind = alloc_string(s, "frame-stream")?;
         set_prop(s, handle, "kind", kind.into())?;
-        let stream_id = v8::Number::new(s, stream_id as f64);
+        let stream_id = js::Number::new(s, stream_id as f64);
         set_prop(s, handle, "streamId", stream_id.into())?;
         let src = alloc_string(s, &self.frame_streams.src(token))?;
         set_prop(s, handle, "src", src.into())?;
@@ -1266,11 +1272,7 @@ impl Work {
         })?;
         for (name, getter) in [("width", width_getter), ("height", height_getter)] {
             let key = alloc_string(s, name)?;
-            let mut desc =
-                v8::PropertyDescriptor::new_from_get_set(getter.into(), v8::undefined(s).into());
-            desc.set_enumerable(true);
-            desc.set_configurable(true);
-            if handle.define_property(s, key.into(), &desc) != Some(true) {
+            if handle.define_getter(s, key, getter) != Some(true) {
                 return Err(PendingException);
             }
         }
@@ -1283,14 +1285,14 @@ impl Work {
                     .store(true, std::sync::atomic::Ordering::Release);
                 (work.wake)();
             }
-            Ok(v8::undefined(s).into())
+            Ok(js::undefined(s).into())
         })?;
         invoke_callback(s, callback, handle.into())
     }
 
     fn finish_socket(
         &self,
-        s: &mut v8::PinScope<'_, '_>,
+        s: &mut js::Scope<'_, '_>,
         registration: Option<Registration>,
         error: Option<ServiceError>,
     ) -> JsResult<()> {
@@ -1306,17 +1308,17 @@ impl Work {
         let Some(callback) = close else {
             return Ok(());
         };
-        let callback = v8::Local::new(s, &callback);
+        let callback = js::Local::new(s, &callback);
         let error = match error {
             Some(error) => service_error(s, error.code, &error.message)?.into(),
-            None => v8::null(s).into(),
+            None => js::null(s).into(),
         };
         invoke_callback(s, callback, error)
     }
 
     fn deliver_command(
         &self,
-        s: &mut v8::PinScope<'_, '_>,
+        s: &mut js::Scope<'_, '_>,
         id: u64,
         event: command::Event,
     ) -> JsResult<()> {
@@ -1349,10 +1351,10 @@ impl Work {
 
     fn command_line_callback<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         id: u64,
         pipe: CommandPipe,
-    ) -> Option<v8::Local<'s, v8::Function>> {
+    ) -> Option<js::Local<'s, js::Function>> {
         let registrations = self.external.registrations.borrow();
         let Registration::Command {
             callbacks: CommandCallbacks::Streaming { stdout, stderr, .. },
@@ -1365,19 +1367,19 @@ impl Work {
             CommandPipe::Stdout => stdout,
             CommandPipe::Stderr => stderr,
         };
-        callback.as_ref().map(|cb| v8::Local::new(s, cb))
+        callback.as_ref().map(|cb| js::Local::new(s, cb))
     }
 
     fn finish_command(
         &self,
-        s: &mut v8::PinScope<'_, '_>,
+        s: &mut js::Scope<'_, '_>,
         callbacks: CommandCallbacks,
         terminal: command::Event,
     ) -> JsResult<()> {
         match (callbacks, terminal) {
             (CommandCallbacks::Buffered(slot), command::Event::Output(output)) => {
                 self.resolve_slot_with(s, slot, |s| {
-                    let result = v8::Object::new(s);
+                    let result = js::Object::new(s)?;
                     let status = status_value(s, output.status);
                     set_prop(s, result, "status", status)?;
                     let stdout = alloc_string(s, &output.stdout)?;
@@ -1403,7 +1405,7 @@ impl Work {
                 },
                 command::Event::Exit(status),
             ) => {
-                let callback = v8::Local::new(s, &callback);
+                let callback = js::Local::new(s, &callback);
                 let status = status_value(s, status);
                 invoke_callback(s, callback, status)
             }
@@ -1414,7 +1416,7 @@ impl Work {
                 },
                 command::Event::Error(error),
             ) => {
-                let callback = v8::Local::new(s, &callback);
+                let callback = js::Local::new(s, &callback);
                 let error = service_error(s, error.code, &error.message)?;
                 invoke_callback(s, callback, error.into())
             }
@@ -1424,22 +1426,22 @@ impl Work {
 
     fn control_reply(
         &self,
-        s: &mut v8::PinScope<'_, '_>,
+        s: &mut js::Scope<'_, '_>,
         id: u64,
         args: &[String],
     ) -> JsResult<Result<String, String>> {
         let callback = match self.external.registrations.borrow().get(&id) {
-            Some(Registration::Control(Some(callback))) => v8::Local::new(s, callback),
+            Some(Registration::Control(Some(callback))) => js::Local::new(s, callback),
             _ => return Ok(Err("control handler unsubscribed".into())),
         };
-        let array = v8::Array::new(s, 0);
+        let array = js::Array::new(s, 0)?;
         for (index, arg) in args.iter().enumerate() {
             let index = u32::try_from(index)
                 .map_err(|_| throw_range_error(s, "control arguments exceed array limits"))?;
             let arg = alloc_string(s, arg)?;
             set_array_index(s, array, index, arg.into())?;
         }
-        let receiver = v8::undefined(s).into();
+        let receiver = js::undefined(s).into();
         let value = callback
             .call(s, receiver, &[array.into()])
             .ok_or(PendingException)?;
@@ -1449,12 +1451,12 @@ impl Work {
         if value.is_undefined() {
             return Ok(Ok(String::new()));
         }
-        let (text, serialized) = match v8::Local::<v8::String>::try_from(value) {
-            Ok(text) => (text, false),
+        let text = match js::Local::<js::String>::try_from(value) {
+            Ok(text) => text,
             Err(_) => {
-                v8::tc_scope!(let tc, s);
-                match v8::json::stringify(tc, value) {
-                    Some(text) => (text, true),
+                let tc = &mut s.catch_scope();
+                match js::json::stringify(tc, value) {
+                    Some(text) => text,
                     None if tc.has_caught() || tc.is_execution_terminating() => {
                         tc.rethrow();
                         return Err(PendingException);
@@ -1463,17 +1465,12 @@ impl Work {
                 }
             }
         };
-        let Some(len) = bounded_utf8_len(s, text, MAX_REPLY_BYTES) else {
+        if text.length(s) > MAX_REPLY_BYTES || text.utf8_length(s) > MAX_REPLY_BYTES {
             return Ok(Err("control reply exceeds 64 KiB".into()));
-        };
-        let text = match strict_utf8(s, text, len) {
-            Ok(text) => text,
-            Err(_) => return Ok(Err("control reply is not UTF-8".into())),
-        };
-        // The V8 API converts a missing JSON result to the string "undefined".
-        if serialized && text == "undefined" {
-            return Ok(Err("control reply must be text or JSON".into()));
         }
+        let Some(text) = text.to_utf8(s) else {
+            return Ok(Err("control reply is not UTF-8".into()));
+        };
         Ok(Ok(text))
     }
 }
@@ -1483,44 +1480,21 @@ enum CommandPipe {
     Stderr,
 }
 
-fn status_value<'s>(s: &mut v8::PinScope<'s, '_>, status: Option<i32>) -> v8::Local<'s, v8::Value> {
+fn status_value<'s>(s: &mut js::Scope<'s, '_>, status: Option<i32>) -> js::Local<'s, js::Value> {
     match status {
-        Some(status) => v8::Integer::new(s, status).into(),
-        None => v8::null(s).into(),
+        Some(status) => js::Integer::new(s, status).into(),
+        None => js::null(s).into(),
     }
 }
 
 fn invoke_callback<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    callback: v8::Local<'s, v8::Function>,
-    value: v8::Local<'s, v8::Value>,
+    s: &mut js::Scope<'s, '_>,
+    callback: js::Local<'s, js::Function>,
+    value: js::Local<'s, js::Value>,
 ) -> JsResult<()> {
-    let receiver = v8::undefined(s).into();
+    let receiver = js::undefined(s).into();
     callback
         .call(s, receiver, &[value])
         .map(|_| ())
         .ok_or(PendingException)
-}
-
-fn bounded_utf8_len(
-    s: &mut v8::PinScope<'_, '_>,
-    text: v8::Local<'_, v8::String>,
-    max: usize,
-) -> Option<usize> {
-    if text.length() > max {
-        return None;
-    }
-    let len = text.utf8_length(s);
-    (len <= max).then_some(len)
-}
-
-fn strict_utf8(
-    s: &mut v8::PinScope<'_, '_>,
-    text: v8::Local<'_, v8::String>,
-    len: usize,
-) -> Result<String, std::string::FromUtf8Error> {
-    let mut bytes = vec![0; len];
-    let written = text.write_utf8_v2(s, &mut bytes, v8::WriteFlags::empty(), None);
-    bytes.truncate(written);
-    String::from_utf8(bytes)
 }

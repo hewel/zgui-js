@@ -1,0 +1,477 @@
+/*
+ * Dispatch handler slice: returns, closures, upvalue cells, calls, exceptions, misc ops.
+ * Included inside `ibex_dispatch_enter` in `dispatch.c` (single computed-goto TU).
+ *
+ * @ref LLP 0005.002#step-0--pure-include-split-of-dispatchc-independent-zero-behavioral-change — call/closure/exception slice
+ */
+
+    OP_LABEL(OP_RET, ret) {
+        uint64_t ret_v = regs[ip[1]];
+        if (__builtin_expect((int32_t)fp->mod_id < 0 && (ret_v & PTAG_MASK) != PTAG_OBJECT, 0)) {
+            if (__builtin_expect((vm->funcs[fp->fn_id].flags & FUNC_FLAG_DERIVED_CTOR) != 0u, 0)) {
+                if (fp == vm->entry_fp) {
+                    vm->fp = fp; vm->cur_ip = ip; vm->fuel_budget_left = budget;
+                    ibex_slow_derived_ctor_bad_ret(vm, ret_v);
+                    return DISPATCH_THROW;
+                }
+                const uint8_t *nip = fp->saved_ip;
+                uint8_t op_len = fp->call_len;
+                uint64_t *pregs = fp->saved_regs;
+                Pic4 *pics = fp->saved_ics;
+                fp--; regs = pregs; ics = pics; ip = nip - op_len;
+                vm->fp = fp; vm->cur_ip = ip; vm->fuel_budget_left = budget;
+                ibex_slow_derived_ctor_bad_ret(vm, ret_v);
+                HANDLE_THROW(vm->exception);
+            }
+            ret_v = fp->this_val;
+        }
+        if (__builtin_expect(fp == vm->entry_fp, 0)) {
+            vm->fp = fp;
+            vm->cur_ip = ip;
+            vm->return_val = ret_v;
+            vm->fuel_budget_left = budget;
+            return DISPATCH_OK;
+        }
+        const uint8_t *nip = fp->saved_ip;
+        uint64_t *pregs = fp->saved_regs;
+        Pic4 *pics = fp->saved_ics;
+        pregs[fp->dst_reg] = ret_v;
+        fp--;
+        regs = pregs;
+        ics = pics;
+        NEXT_AT(nip);
+    }
+
+    OP_LABEL(OP_RET_UNDEF, ret_undef) {
+        if (__builtin_expect((int32_t)fp->mod_id < 0 && (vm->funcs[fp->fn_id].flags & FUNC_FLAG_DERIVED_CTOR) != 0u, 0)) {
+            if (fp == vm->entry_fp) {
+                vm->fp = fp; vm->cur_ip = ip; vm->fuel_budget_left = budget;
+                ibex_slow_derived_ctor_bad_ret(vm, ETAG_UNDEFINED);
+                return DISPATCH_THROW;
+            }
+            const uint8_t *nip = fp->saved_ip;
+            uint8_t op_len = fp->call_len;
+            uint64_t *pregs = fp->saved_regs;
+            Pic4 *pics = fp->saved_ics;
+            fp--; regs = pregs; ics = pics; ip = nip - op_len;
+            vm->fp = fp; vm->cur_ip = ip; vm->fuel_budget_left = budget;
+            ibex_slow_derived_ctor_bad_ret(vm, ETAG_UNDEFINED);
+            HANDLE_THROW(vm->exception);
+        }
+        uint64_t ret_v = __builtin_expect((int32_t)fp->mod_id < 0, 0) ? fp->this_val : ETAG_UNDEFINED;
+        if (__builtin_expect(fp == vm->entry_fp, 0)) {
+            vm->fp = fp;
+            vm->cur_ip = ip;
+            vm->return_val = ret_v;
+            vm->fuel_budget_left = budget;
+            return DISPATCH_OK;
+        }
+        const uint8_t *nip = fp->saved_ip;
+        uint64_t *pregs = fp->saved_regs;
+        Pic4 *pics = fp->saved_ics;
+        pregs[fp->dst_reg] = ret_v;
+        fp--;
+        regs = pregs;
+        ics = pics;
+        NEXT_AT(nip);
+    }
+
+    OP_LABEL(OP_NEW_CLOSURE, new_closure) { sh_u32 = rd_u16(ip + 2); sh_u8 = ip[4]; sh_next = ip + OP_LEN_NEW_CLOSURE; goto L_new_closure_body; }
+    OP_LABEL(OP_NEW_CLOSURE0, new_closure0) { sh_u32 = rd_u16(ip + 2); sh_u8 = 0u; sh_next = ip + OP_LEN_NEW_CLOSURE0; goto L_new_closure_body; }
+    OP_LABEL(OP_NEW_CLOSURE0_8, new_closure0_8) { sh_u32 = ip[2]; sh_u8 = 0u; sh_next = ip + OP_LEN_NEW_CLOSURE0_8; goto L_new_closure_body; }
+    OP_LABEL(OP_NEW_CLOSURE8, new_closure8) { sh_u32 = ip[2]; sh_u8 = ip[3]; sh_next = ip + OP_LEN_NEW_CLOSURE8; goto L_new_closure_body; }
+
+    OP_LABEL(OP_SET_CLOSURE_UPVAL, set_closure_upval) {
+        uint8_t cl_r = ip[1], idx = ip[2], val_r = ip[3];
+        uint32_t sv = pack_sv(vm, fp, &cage, regs[val_r]);
+        if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; return vm->status; }
+        uint32_t cl_off = (uint32_t)regs[cl_r];
+        memcpy(cage + cl_off + 24 + (size_t)idx * 4u, &sv, 4);
+        check_write_barrier(vm, cage, cl_off, sv);
+        NEXT_AT(ip + OP_LEN_SET_CLOSURE_UPVAL);
+    }
+
+    OP_LABEL(OP_GET_UPVAL, get_upval) {
+        uint32_t cl_off = (uint32_t)fp->closure;
+        uint32_t sv; memcpy(&sv, cage + cl_off + 24 + (size_t)ip[2] * 4u, 4);
+        regs[ip[1]] = unpack_sv(cage, sv);
+        NEXT_AT(ip + OP_LEN_GET_UPVAL);
+    }
+    OP_LABEL(OP_GET_UPVALS, get_upvals) {
+        uint32_t cl_off = (uint32_t)fp->closure;
+        const uint8_t *src = cage + cl_off + 24 + (size_t)ip[2] * 4u;
+        for (uint32_t i = 0; i < ip[3]; i++) {
+            uint32_t sv; memcpy(&sv, src + (size_t)i * 4u, 4);
+            regs[ip[1] + i] = unpack_sv(cage, sv);
+        }
+        NEXT_AT(ip + OP_LEN_GET_UPVALS);
+    }
+
+    OP_LABEL(OP_NEW_CELL, new_cell) {
+        uint8_t dst = ip[1], src = ip[2];
+        if (__builtin_expect(!vm->gc_stress && vm->nursery_ptr + 16u <= vm->nursery_end, 1)) {
+            uint32_t sv = pack_sv(vm, fp, &cage, regs[src]);
+            if (__builtin_expect(vm->status != DISPATCH_OK, 0)) { vm->fp = fp; return vm->status; }
+            if (__builtin_expect(vm->nursery_ptr + 16u <= vm->nursery_end, 1)) {
+                uint32_t off = vm->nursery_ptr;
+                vm->nursery_ptr = off + 16u;
+                uint8_t *p = cage + off;
+                uint64_t w0 = (uint64_t)CELL_UPVAL_CELL;
+                uint64_t w1 = (uint64_t)sv;
+                memcpy(p, &w0, 8);
+                memcpy(p + 8, &w1, 8);
+                regs[dst] = PTAG_CELL | (uint64_t)off;
+                NEXT_AT(ip + OP_LEN_NEW_CELL);
+            }
+        }
+        PREP_SLOW();
+        uint64_t r = ibex_slow_new_cell(vm, regs[src]);
+        CHECK_SLOW_STATUS();
+        regs[dst] = r;
+        NEXT_AT(ip + OP_LEN_NEW_CELL);
+    }
+
+    /* Pass-4 verifier (`verify_types.rs` / Verus-verified `verify_core.rs`) and IBS0
+     * snapshot closure upvalue-demand validation guarantee that `LoadCell`/`StoreCell`
+     * cell operands always hold a non-null `PTAG_CELL` pointing to a live `CELL_UPVAL_CELL`. */
+    OP_LABEL(OP_LOAD_CELL, load_cell) {
+        uint32_t cell_off = (uint32_t)regs[ip[2]];
+        uint32_t sv; memcpy(&sv, cage + cell_off + OFF_UPVAL_VALUE, 4);
+        regs[ip[1]] = unpack_sv(cage, sv);
+        NEXT_AT(ip + OP_LEN_LOAD_CELL);
+    }
+
+    OP_LABEL(OP_STORE_CELL, store_cell) {
+        uint32_t sv;
+        if (__builtin_expect(pack_sv_noalloc(regs[ip[2]], &sv), 1)) {
+            uint32_t cell_off = (uint32_t)regs[ip[1]];
+            memcpy(cage + cell_off + OFF_UPVAL_VALUE, &sv, 4);
+            check_write_barrier(vm, cage, cell_off, sv);
+            NEXT_AT(ip + OP_LEN_STORE_CELL);
+        }
+        goto L_store_cell_slow;
+    }
+
+    OP_LABEL(OP_CALL, call) {
+        uint8_t dst = ip[1], base = ip[2], argc = ip[3];
+        uint64_t callee_v = regs[base];
+        TRY_CALL_CLOSURE(callee_v, regs[base + 1], ip + OP_LEN_CALL, dst, OP_LEN_CALL, argc, 1, {
+            if (__builtin_expect(argc <= 3u, 1)) {
+                if (argc >= 1u) new_regs[0] = regs[base + 2];
+                if (argc >= 2u) new_regs[1] = regs[base + 3];
+                if (argc >= 3u) new_regs[2] = regs[base + 4];
+            } else {
+                for (uint32_t _i = 0; _i < argc; _i++) new_regs[_i] = regs[base + 2 + _i];
+            }
+            if ((uint32_t)argc < nregs) fill_undef_regs(new_regs, argc, nregs);
+        });
+        slow_callee = callee_v; slow_this = regs[base + 1];
+        slow_args = &regs[base + 2]; slow_argc = argc;
+        slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL;
+        goto L_call_native_slow;
+    }
+
+    OP_LABEL(OP_CONSTRUCT, construct) {
+        uint8_t dst = ip[1], base = ip[2], argc = ip[3];
+        CallFrame *cnxt = NULL;
+        const uint8_t *ccode = NULL;
+        if (__builtin_expect(ibex_try_construct_fast(vm, cage, fp, regs, ics, ip + OP_LEN_CONSTRUCT, dst, base, argc, &cnxt, &ccode), 1)) {
+            FuncExecMeta *cfm = &vm->funcs[cnxt->fn_id];
+            if (__builtin_expect(cfm->aot_fn != NULL, 0)) {
+                slow_aot_fn = cfm->aot_fn; slow_aot_nxt = cnxt; slow_aot_code = ccode;
+                goto L_call_aot_slow;
+            }
+            fp = cnxt; regs = cnxt->regs; ics = cfm->ics;
+            if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(ccode); }
+            NEXT_AT(ccode);
+        }
+        if ((regs[base] & PTAG_MASK) == PTAG_OBJECT) {
+            uint64_t ch; memcpy(&ch, cage + (uint32_t)regs[base], 8);
+            if (((uint32_t)ch & 0xffu) == CELL_NATIVE_FN) {
+                uint32_t nbid = (uint32_t)(ch >> 32);
+                uint64_t ar;
+                if (argc <= 1u && nbid == BID_ARRAY_CTOR
+                    && inline_try_array_ctor_fast(vm, cage, &regs[base + 2], argc, &ar)) {
+                    regs[dst] = ar;
+                    NEXT_AT(ip + OP_LEN_CONSTRUCT);
+                } else if ((nbid == BID_WEAKMAP_CTOR || nbid == BID_MAP_CTOR || nbid == BID_SET_CTOR) && argc <= 1u
+                    && ibex_try_construct_coll_fast(vm, cage, nbid, &regs[base + 2], argc, &ar)) {
+                    regs[dst] = ar;
+                    NEXT_AT(ip + OP_LEN_CONSTRUCT);
+                }
+                if (argc == 1u && nbid == BID_SET_CTOR
+                    && ibex_try_new_set_from_array_fast(vm, cage, regs[base + 2], &ar)) {
+                    regs[dst] = ar;
+                    NEXT_AT(ip + OP_LEN_CONSTRUCT);
+                }
+            }
+        }
+        PREP_SLOW(); vm->fuel_budget_left = budget;
+        uint64_t r = ibex_slow_construct(vm, regs[base], &regs[base + 2], argc);
+        budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
+        regs[dst] = r; NEXT_AT(ip + OP_LEN_CONSTRUCT);
+    }
+
+    OP_LABEL(OP_CALL_BUILTIN, call_builtin) {
+        uint8_t dst = ip[1], base = ip[4], argc = ip[5];
+        uint16_t bid = rd_u16(ip + 2);
+        if (__builtin_expect(bid == BID_BIGINT_STEP && argc == 2u, 1)) {
+            uint64_t a = regs[base], b = regs[base + 1];
+            if (__builtin_expect((a < FIRST_TAG_BITS) & (b < FIRST_TAG_BITS), 1)) {
+                regs[dst] = f64_to_u64(u64_to_f64(a) + u64_to_f64(b));
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
+        } else if (bid == BID_TO_PROPERTY_KEY && argc >= 1u) {
+            uint64_t a = regs[base];
+            if (__builtin_expect((a & PTAG_MASK) != PTAG_OBJECT, 1)) {
+                regs[dst] = a;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
+        } else if (bid == BID_IS_FAST_ARRAY && argc >= 1u) {
+            uint64_t a = regs[base];
+            if ((a & PTAG_MASK) != PTAG_OBJECT) {
+                regs[dst] = ETAG_FALSE;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
+            const uint8_t *ap = cage + (uint32_t)a;
+            uint32_t ameta, aproto, aprops;
+            memcpy(&ameta, ap, 4);
+            memcpy(&aproto, ap + 8, 4);
+            memcpy(&aprops, ap + 16, 4);
+            if ((ameta & 0xffu) != CELL_ARRAY || aproto != vm->array_proto || aprops != 0u
+                || (argc >= 2u && regs[base + 1] == ETAG_TRUE && (ameta >> 16) > 1u)) {
+                regs[dst] = ETAG_FALSE;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
+            if (__builtin_expect(vm->fast_array_valid_epoch == vm->proto_epoch, 1)) {
+                regs[dst] = ETAG_TRUE;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
+        } else if (bid == BID_PRIVATE_BRAND_GET && argc == 2u) {
+            uint64_t pbr;
+            if (__builtin_expect(ibex_try_private_brand_get(vm, cage, regs[base], regs[base + 1], &pbr), 1)) {
+                regs[dst] = pbr;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
+        } else if (bid == BID_CALL_SUPER || bid == BID_CALL_SUPER_SPREAD || bid == BID_CALL_SUPER_FORWARD) {
+            CallFrame *snxt = NULL;
+            const uint8_t *scode = NULL;
+            if (argc >= 2u && (regs[base + 1] & PTAG_MASK) == PTAG_OBJECT
+                && ibex_try_call_super_fast(vm, cage, fp, regs, ics, ip + OP_LEN_CALL_BUILTIN, dst, bid, base, argc, &snxt, &scode)) {
+                FuncExecMeta *sfm = &vm->funcs[snxt->fn_id];
+                if (__builtin_expect(sfm->aot_fn != NULL, 0)) {
+                    slow_aot_fn = sfm->aot_fn; slow_aot_nxt = snxt; slow_aot_code = scode;
+                    goto L_call_aot_slow;
+                }
+                fp = snxt; regs = snxt->regs; ics = sfm->ics;
+                if (__builtin_expect(--budget == 0u, 0)) { REFILL_BUDGET_AT(scode); }
+                NEXT_AT(scode);
+            }
+            if (bid == BID_CALL_SUPER) {
+                uint64_t br;
+                if (__builtin_expect(ibex_try_call_builtin_extra(vm, cage, bid, &regs[base], argc, &br), 1)) {
+                    regs[dst] = br;
+                    NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+                }
+            }
+        } else if (bid == BID_OBJECT_REST && argc >= 2u && argc <= 4u) {
+            uint64_t rr;
+            if (__builtin_expect(ibex_try_object_rest_fast(vm, cage, &regs[base], argc, &rr), 1)) {
+                regs[dst] = rr;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
+        } else if (bid == BID_SET_GENERATOR_PROTO && argc == 1u) {
+            uint64_t gpr;
+            if (__builtin_expect(ibex_try_set_generator_proto_fast(vm, cage, regs[base], fp->closure, &gpr), 1)) {
+                regs[dst] = gpr;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
+        } else if (bid == BID_AWAIT_PROMISE_THEN && argc == 3u) {
+            uint64_t awr;
+            if (ibex_try_await_promise_pending_fast(vm, cage, &regs[base], argc, &awr)) {
+                regs[dst] = awr;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
+        } else if (bid == BID_FOR_IN_KEYS || bid == BID_TAG_ARGUMENTS_OBJ || bid == BID_REGEXP_LIT_TEST || bid == BID_REGEXP_CTOR || bid == BID_CREATE_DATA_PROPERTY || bid == BID_ARRAY_APPEND_ITERABLE || bid == BID_REFLECT_GET || bid == BID_COPY_DATA_PROPERTIES) {
+            uint64_t br;
+            if (__builtin_expect(ibex_try_call_builtin_extra(vm, cage, bid, &regs[base], argc, &br), 1)) {
+                regs[dst] = br;
+                NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+            }
+        }
+        PREP_SLOW(); vm->fuel_budget_left = budget;
+        uint64_t r = ibex_slow_call_builtin(vm, bid, &regs[base], argc);
+        budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
+        regs[dst] = r; NEXT_AT(ip + OP_LEN_CALL_BUILTIN);
+    }
+
+    OP_LABEL(OP_NEW_CLOSURE1, new_closure1) { sh_u32 = rd_u16(ip + 2); sh_u8 = ip[4]; sh_next = ip + OP_LEN_NEW_CLOSURE1; goto L_new_closure1_body; }
+    OP_LABEL(OP_NEW_CLOSURE1_8, new_closure1_8) { sh_u32 = ip[2]; sh_u8 = ip[3]; sh_next = ip + OP_LEN_NEW_CLOSURE1_8; goto L_new_closure1_body; }
+
+    OP_LABEL(OP_CALL0, call0) {
+        uint8_t dst = ip[1];
+        uint64_t callee_v = regs[ip[2]];
+        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL0, dst, OP_LEN_CALL0, 0u, 1, {
+            if (nregs == 1u) { new_regs[0] = ETAG_UNDEFINED; }
+            else if (nregs == 2u) { new_regs[0] = ETAG_UNDEFINED; new_regs[1] = ETAG_UNDEFINED; }
+            else { fill_undef_regs(new_regs, 0, nregs); }
+        });
+        slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
+        slow_args = NULL; slow_argc = 0u;
+        slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL0;
+        goto L_call_native_slow;
+    }
+
+    OP_LABEL(OP_CALL1, call1) {
+        uint8_t dst = ip[1];
+        uint64_t callee_v = regs[ip[2]];
+        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL1, dst, OP_LEN_CALL1, 1u, 1, {
+            new_regs[0] = regs[ip[3]];
+            if (nregs > 1u) fill_undef_regs(new_regs, 1u, nregs);
+        });
+        slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
+        slow_abuf[0] = regs[ip[3]]; slow_args = slow_abuf; slow_argc = 1u;
+        slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL1;
+        goto L_call_native_slow;
+    }
+
+    OP_LABEL(OP_CALL2, call2) {
+        uint8_t dst = ip[1];
+        uint64_t callee_v = regs[ip[2]];
+        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL2, dst, OP_LEN_CALL2, 2u, 1, {
+            new_regs[0] = regs[ip[3]];
+            new_regs[1] = regs[ip[4]];
+            if (nregs > 2u) fill_undef_regs(new_regs, 2u, nregs);
+        });
+        slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
+        slow_abuf[0] = regs[ip[3]]; slow_abuf[1] = regs[ip[4]];
+        slow_args = slow_abuf; slow_argc = 2u;
+        slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL2;
+        goto L_call_native_slow;
+    }
+
+    OP_LABEL(OP_CALL3, call3) {
+        uint8_t dst = ip[1];
+        uint64_t callee_v = regs[ip[2]];
+        TRY_CALL_CLOSURE(callee_v, ETAG_UNDEFINED, ip + OP_LEN_CALL3, dst, OP_LEN_CALL3, 3u, 1, {
+            new_regs[0] = regs[ip[3]]; new_regs[1] = regs[ip[4]]; new_regs[2] = regs[ip[5]];
+            if (nregs > 3u) fill_undef_regs(new_regs, 3u, nregs);
+        });
+        slow_callee = callee_v; slow_this = ETAG_UNDEFINED;
+        slow_abuf[0] = regs[ip[3]]; slow_abuf[1] = regs[ip[4]]; slow_abuf[2] = regs[ip[5]];
+        slow_args = slow_abuf; slow_argc = 3u;
+        slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL3;
+        goto L_call_native_slow;
+    }
+
+    OP_LABEL(OP_CALL_THIS0, call_this0) {
+        uint8_t dst = ip[1];
+        uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
+        TRY_CALL_CLOSURE(callee_v, this_v, ip + OP_LEN_CALL_THIS0, dst, OP_LEN_CALL_THIS0, 0u, 1, {
+            if (nregs == 1u) { new_regs[0] = ETAG_UNDEFINED; }
+            else if (nregs == 2u) { new_regs[0] = ETAG_UNDEFINED; new_regs[1] = ETAG_UNDEFINED; }
+            else { fill_undef_regs(new_regs, 0, nregs); }
+        });
+        slow_callee = callee_v; slow_this = this_v;
+        slow_args = NULL; slow_argc = 0u;
+        slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_THIS0;
+        goto L_call_native_slow;
+    }
+
+    OP_LABEL(OP_CALL_THIS1, call_this1) {
+        uint8_t dst = ip[1];
+        uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
+        TRY_CALL_CLOSURE(callee_v, this_v, ip + OP_LEN_CALL_THIS1, dst, OP_LEN_CALL_THIS1, 1u, 1, {
+            new_regs[0] = regs[ip[4]];
+            if (nregs > 1u) fill_undef_regs(new_regs, 1u, nregs);
+        });
+        slow_callee = callee_v; slow_this = this_v;
+        slow_abuf[0] = regs[ip[4]]; slow_args = slow_abuf; slow_argc = 1u;
+        slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_THIS1;
+        goto L_call_native_slow;
+    }
+
+    OP_LABEL(OP_CALL_THIS2, call_this2) {
+        uint8_t dst = ip[1];
+        uint64_t callee_v = regs[ip[2]], this_v = regs[ip[3]];
+        TRY_CALL_CLOSURE(callee_v, this_v, ip + OP_LEN_CALL_THIS2, dst, OP_LEN_CALL_THIS2, 2u, 1, {
+            new_regs[0] = regs[ip[4]];
+            new_regs[1] = regs[ip[5]];
+            if (nregs > 2u) fill_undef_regs(new_regs, 2u, nregs);
+        });
+        slow_callee = callee_v; slow_this = this_v;
+        slow_abuf[0] = regs[ip[4]]; slow_abuf[1] = regs[ip[5]];
+        slow_args = slow_abuf; slow_argc = 2u;
+        slow_dst = dst; slow_ret_ip = ip + OP_LEN_CALL_THIS2;
+        goto L_call_native_slow;
+    }
+
+    OP_LABEL(OP_CALL_PROP0, call_prop0) { sh_u8 = ip[5]; goto L_call_prop0_body; }
+    OP_LABEL(OP_CALL_PROP0_8, call_prop0_8) { sh_u8 = ip[4]; goto L_call_prop0_body; }
+    OP_LABEL(OP_CALL_PROP1, call_prop1) { sh_u8 = ip[6]; goto L_call_prop1_body; }
+    OP_LABEL(OP_CALL_PROP1_8, call_prop1_8) { sh_u8 = ip[5]; goto L_call_prop1_body; }
+    OP_LABEL(OP_CALL_PROP2, call_prop2) { sh_u8 = ip[7]; goto L_call_prop2_body; }
+    OP_LABEL(OP_CALL_PROP2_8, call_prop2_8) { sh_u8 = ip[6]; goto L_call_prop2_body; }
+    OP_LABEL(OP_NEW_REST_ARRAY, new_rest_array) {
+        uint64_t r;
+        if (__builtin_expect(ibex_try_new_rest_array_fast(vm, cage, fp, ip[2], &r), 1)) {
+            regs[ip[1]] = r;
+            NEXT_AT(ip + OP_LEN_NEW_REST_ARRAY);
+        }
+        PREP_SLOW();
+        r = ibex_slow_new_rest_array(vm, ip[2]);
+        CHECK_SLOW_STATUS();
+        regs[ip[1]] = r;
+        NEXT_AT(ip + OP_LEN_NEW_REST_ARRAY);
+    }
+
+    OP_LABEL(OP_THROW, throw_op) { HANDLE_THROW(regs[ip[1]]); }
+    OP_LABEL(OP_THROW_ERROR, throw_error) { sh_u32 = rd_u16(ip + 2); goto L_throw_error_body; }
+    OP_LABEL(OP_THROW_ERROR8, throw_error8) { sh_u32 = ip[2]; goto L_throw_error_body; }
+    OP_LABEL(OP_ITER_OPEN, iter_open) {
+        uint64_t r;
+        if (__builtin_expect(ibex_try_iter_open_fast(vm, cage, regs[ip[2]], &r), 1)) {
+            regs[ip[1]] = r;
+            NEXT_AT(ip + OP_LEN_ITER_OPEN);
+        }
+        PREP_SLOW(); vm->fuel_budget_left = budget;
+        r = ibex_slow_iter_open(vm, regs[ip[2]]);
+        budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
+        regs[ip[1]] = r;
+        NEXT_AT(ip + OP_LEN_ITER_OPEN);
+    }
+    OP_LABEL(OP_ITER_NEXT, iter_next) { sh_rel = rd_i16(ip + 4); sh_next = ip + OP_LEN_ITER_NEXT; goto L_iter_next_body; }
+    OP_LABEL(OP_ITER_NEXT8, iter_next8) { sh_rel = (int8_t)ip[4]; sh_next = ip + OP_LEN_ITER_NEXT8; goto L_iter_next_body; }
+    OP_LABEL(OP_ITER_CLOSE, iter_close) {
+        if (__builtin_expect(ibex_try_iter_close_fast(vm, cage, regs[ip[1]]), 1)) {
+            NEXT_AT(ip + OP_LEN_ITER_CLOSE);
+        }
+        PREP_SLOW(); vm->fuel_budget_left = budget;
+        ibex_slow_iter_close(vm, regs[ip[1]], ip[2]);
+        budget = vm->fuel_budget_left; CHECK_SLOW_STATUS();
+        NEXT_AT(ip + OP_LEN_ITER_CLOSE);
+    }
+    OP_LABEL(OP_INSTANCE_OF, instanceof_op) {
+        uint32_t r = 0u;
+        if (__builtin_expect(ibex_rt_instanceof_fast(vm, cage, regs[ip[2]], regs[ip[3]], &r), 1)) {
+            regs[ip[1]] = ETAG_BOOL | r;
+            NEXT_AT(ip + OP_LEN_INSTANCE_OF);
+        }
+        PREP_SLOW();
+        r = ibex_slow_instanceof(vm, regs[ip[2]], regs[ip[3]]);
+        CHECK_SLOW_STATUS();
+        regs[ip[1]] = ETAG_BOOL | r;
+        NEXT_AT(ip + OP_LEN_INSTANCE_OF);
+    }
+    OP_LABEL(OP_IN, in_op) {
+        uint64_t kv = regs[ip[2]], ov = regs[ip[3]];
+        if (__builtin_expect(inline_in_dense_array(vm, cage, kv, ov), 1)) {
+            regs[ip[1]] = ETAG_TRUE;
+            NEXT_AT(ip + OP_LEN_IN);
+        }
+        PREP_SLOW();
+        uint32_t r = ibex_slow_in(vm, kv, ov);
+        CHECK_SLOW_STATUS();
+        regs[ip[1]] = ETAG_BOOL | r;
+        NEXT_AT(ip + OP_LEN_IN);
+    }

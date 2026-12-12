@@ -1,0 +1,265 @@
+//! Typed Ibex values. Heap references are GC root indices, not stable pointers:
+//! allocating and re-entering JavaScript may move any object in the heap.
+mod buffer;
+pub mod json;
+mod object;
+mod promise;
+mod value;
+
+pub use buffer::SharedUint32Backing;
+pub use object::{IntegrityLevel, OwnProperty, PropertyAttribute};
+pub use promise::PromiseState;
+pub use value::*;
+
+use crate::{JsResult, PendingException, State};
+use ibex_value::Value as Raw;
+use ibex_vm::{HostRoot, Vm};
+use std::{cell::Cell, marker::PhantomData, rc::Rc};
+
+/// An entry owns a contiguous suffix of the Ibex root stack. A catch scope
+/// shares that lifetime so an exception or return value can escape the catch.
+pub struct Scope<'s, 'i> {
+    pub(crate) vm: &'i mut Vm,
+    pub(crate) state: &'s State,
+    base: Option<usize>,
+    exception_slot: usize,
+    parent_exception: Option<usize>,
+}
+
+impl Drop for Scope<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(base) = self.base {
+            self.vm.pop_roots(base);
+        }
+    }
+}
+
+impl<'s, 'i> Scope<'s, 'i> {
+    pub(crate) fn new(state: &'s State, vm: &'i mut Vm) -> Self {
+        let mark = vm.push_root(Raw::EMPTY);
+        Self {
+            state,
+            vm,
+            base: Some(mark),
+            exception_slot: mark,
+            parent_exception: None,
+        }
+    }
+
+    pub fn child(&mut self) -> Scope<'_, '_> {
+        Scope {
+            base: Some(self.vm.roots.handles.len()),
+            state: self.state,
+            vm: self.vm,
+            exception_slot: self.exception_slot,
+            parent_exception: self.parent_exception,
+        }
+    }
+
+    pub fn catch_scope(&mut self) -> Scope<'s, '_> {
+        let mark = self.vm.push_root(Raw::EMPTY);
+        Scope {
+            state: self.state,
+            vm: self.vm,
+            base: None,
+            exception_slot: mark,
+            parent_exception: Some(self.exception_slot),
+        }
+    }
+
+    pub fn get_slot<T: 'static>(&self) -> Option<&T> {
+        self.state.slots.get()
+    }
+
+    pub fn global(&mut self) -> Local<'s, Object> {
+        self.bind(Raw::from_object(self.vm.roots.intrinsics.global_obj))
+    }
+
+    pub(crate) fn local(&mut self, raw: Raw) -> Local<'s, Value> {
+        self.bind(raw)
+    }
+    pub(crate) fn bind<T>(&mut self, raw: Raw) -> Local<'s, T> {
+        Local::root(self, raw)
+    }
+    pub(crate) fn result(&mut self, result: Result<Raw, Raw>) -> JsResult<Local<'s, Value>> {
+        match result {
+            Ok(value) => Ok(self.local(value)),
+            Err(error) => Err(self.error(error)),
+        }
+    }
+    pub(crate) fn error(&mut self, error: Raw) -> PendingException {
+        self.vm.set_root(self.exception_slot, error);
+        PendingException
+    }
+    pub(crate) fn oom(&mut self) -> PendingException {
+        let error = self.vm.make_range_error("Out of memory");
+        self.error(error)
+    }
+    pub fn throw_exception(&mut self, value: Local<'_, Value>) -> Local<'s, Value> {
+        self.error(value.raw(self));
+        undefined(self).into()
+    }
+    pub fn has_caught(&self) -> bool {
+        !self.vm.root_at(self.exception_slot).is_empty()
+    }
+    pub fn exception(&mut self) -> Option<Local<'s, Value>> {
+        let error = self.vm.root_at(self.exception_slot);
+        (!error.is_empty()).then(|| self.local(error))
+    }
+    pub fn reset(&mut self) {
+        self.vm.set_root(self.exception_slot, Raw::EMPTY);
+    }
+    pub fn rethrow(&mut self) -> Local<'s, Value> {
+        if let Some(outer) = self.parent_exception {
+            self.vm
+                .set_root(outer, self.vm.root_at(self.exception_slot));
+        }
+        undefined(self).into()
+    }
+    pub fn has_terminated(&self) -> bool {
+        self.is_execution_terminating()
+    }
+    pub fn is_execution_terminating(&self) -> bool {
+        self.state.terminated.get() || self.vm.budget_exhausted() || self.vm.interrupted_abort()
+    }
+    pub fn terminate_execution(&mut self) {
+        self.state.terminated.set(true);
+        if let Some(handle) = self.vm.interrupt_handle() {
+            handle.request_abort();
+        }
+        self.vm.set_deadline(Some(std::time::Instant::now()));
+    }
+    pub fn low_memory_notification(&mut self) {
+        self.state.flush_releases(self.vm);
+        if self.vm.collect_major().is_err() {
+            self.oom();
+        }
+    }
+    pub(crate) fn weak_root<T>(&mut self, value: Local<'_, T>) -> JsResult<HostRoot> {
+        let weak = self
+            .vm
+            .alloc_weak_ref(value.raw(self))
+            .map_err(|e| self.error(e))?;
+        Ok(self.vm.pin_host_root(weak, 0))
+    }
+    pub fn eval(&mut self, source: &str, filename: &str) -> JsResult<Local<'s, Value>> {
+        let result = run_script(self.vm, source, filename);
+        self.result(result)
+    }
+}
+
+pub(crate) fn run_script(vm: &mut Vm, source: &str, filename: &str) -> Result<Raw, Raw> {
+    let options = ibex_compile::CompileOptions {
+        filename: filename.into(),
+        is_script: true,
+        ..Default::default()
+    };
+    let bytes = ibex_compile::compile_source(source, &options).map_err(|error| {
+        let text = match error.diagnostics.first() {
+            Some(d) => format!("{}:{}:{}: {}", d.file, d.line, d.col, d.message),
+            None => error.message,
+        };
+        vm.make_syntax_error(&text)
+    })?;
+    let (_, entry) = vm.load_entry_closure(bytes).map_err(|err| {
+        if vm.memory_exhausted() {
+            Raw::UNDEFINED
+        } else {
+            vm.make_type_error(&err.to_string())
+        }
+    })?;
+    let receiver = Raw::from_object(vm.roots.intrinsics.global_obj);
+    vm.call_value(entry, receiver, &[])
+}
+
+/// Strong, generation-checked host root. The last owner may drop outside an
+/// entry. Queue its release for when we next have exclusive access to the VM.
+#[derive(Debug)]
+struct Pin {
+    root: Option<HostRoot>,
+    releases: Rc<std::cell::RefCell<Vec<HostRoot>>>,
+}
+impl Drop for Pin {
+    fn drop(&mut self) {
+        if let Some(root) = self.root.take() {
+            self.releases.borrow_mut().push(root);
+        }
+    }
+}
+#[derive(Debug)]
+pub struct Global<T>(Rc<Pin>, PhantomData<T>);
+impl<T> Clone for Global<T> {
+    fn clone(&self) -> Self {
+        Self(Rc::clone(&self.0), PhantomData)
+    }
+}
+impl<T> Global<T> {
+    pub fn new(s: &mut Scope<'_, '_>, value: Local<'_, T>) -> Self {
+        let root = s.vm.pin_host_root(value.raw(s), 0);
+        Self::pinned(s, root)
+    }
+    fn pinned(s: &Scope<'_, '_>, root: HostRoot) -> Self {
+        Self(
+            Rc::new(Pin {
+                root: Some(root),
+                releases: Rc::clone(&s.state.releases),
+            }),
+            PhantomData,
+        )
+    }
+    pub(crate) fn raw(&self, s: &Scope<'_, '_>) -> Raw {
+        assert!(
+            Rc::ptr_eq(&s.state.releases, &self.0.releases),
+            "foreign Ibex handle"
+        );
+        s.vm.read_host_root(self.0.root.as_ref().expect("pinned root"))
+            .expect("live Ibex root")
+    }
+}
+
+pub struct Weak<T>(Global<T>);
+impl<T> Weak<T> {
+    pub fn new(s: &mut Scope<'_, '_>, value: Local<'_, T>) -> Self {
+        let weak = s.weak_root(value).expect("weak root requires an object");
+        Self(Global::pinned(s, weak))
+    }
+    pub fn to_local<'s>(&self, s: &mut Scope<'s, '_>) -> Option<Local<'s, T>> {
+        let target = s.vm.deref_weak_ref(self.0.raw(s))?;
+        Some(s.bind(target))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct FunctionCallbackArguments<'s> {
+    pub(crate) this: Local<'s, Value>,
+    pub(crate) values: &'s [Local<'s, Value>],
+}
+impl<'s> FunctionCallbackArguments<'s> {
+    pub fn get(&self, index: i32) -> Local<'s, Value> {
+        self.values
+            .get(index as usize)
+            .copied()
+            .unwrap_or_else(|| Local::immediate(Raw::UNDEFINED))
+    }
+    pub fn length(&self) -> i32 {
+        self.values.len() as i32
+    }
+    pub fn this(&self) -> Local<'s, Value> {
+        self.this
+    }
+}
+pub struct ReturnValue<'s, T = Value>(pub(crate) &'s Cell<Local<'s, T>>);
+impl<'s> ReturnValue<'s, Value> {
+    pub fn set(&mut self, value: Local<'s, Value>) {
+        self.0.set(value);
+    }
+    pub fn set_double(&mut self, value: f64) {
+        self.set(Local::immediate(Raw::from_f64(value)));
+    }
+    pub fn set_uint32(&mut self, value: u32) {
+        self.set_double(f64::from(value));
+    }
+    pub fn set_bool(&mut self, value: bool) {
+        self.set(Local::immediate(Raw::from_bool(value)));
+    }
+}

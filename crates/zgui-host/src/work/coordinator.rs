@@ -12,13 +12,14 @@ use std::{
 };
 
 use js_runtime::{
-    JsResult, PendingException, v8,
-    v8_helpers::{alloc_string, new_resolver, reject, resolve, throw_range_error},
+    JsResult, PendingException,
+    helpers::{alloc_string, new_resolver, reject, resolve, throw_range_error},
+    js,
 };
 
 use super::{
-    Arguments, MAX_DIRECT_BYTES_PER_SESSION, MAX_DIRECT_IMAGES, Mode, OwnPropKind, Work,
-    error_data_string, inspect_own_prop, install_fn, service_error, set_prop,
+    Arguments, MAX_DIRECT_BYTES_PER_SESSION, MAX_DIRECT_IMAGES, Mode, Work, install_fn,
+    service_error, set_prop,
 };
 use crate::session::ResourceCounts;
 
@@ -307,12 +308,12 @@ impl SlotSpec {
 }
 
 pub(super) enum Settled<'s> {
-    Resolve(v8::Local<'s, v8::Value>),
+    Resolve(js::Local<'s, js::Value>),
     Reject { code: &'static str, message: String },
 }
 
 pub(super) struct SlotEntry {
-    resolver: v8::Global<v8::PromiseResolver>,
+    resolver: js::Global<js::PromiseResolver>,
     reject_only: bool,
     cancelled: Arc<AtomicBool>,
     accounting: SlotAccounting,
@@ -342,7 +343,7 @@ impl Default for PromiseSlots {
 }
 
 impl PromiseSlots {
-    fn next_slot(&self, s: &mut v8::PinScope<'_, '_>) -> JsResult<PromiseSlot> {
+    fn next_slot(&self, s: &mut js::Scope<'_, '_>) -> JsResult<PromiseSlot> {
         let id = self.next_id.get();
         let next = id
             .checked_add(1)
@@ -353,27 +354,27 @@ impl PromiseSlots {
 
     pub(super) fn alloc<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         spec: SlotSpec,
-    ) -> JsResult<(PromiseSlot, v8::Local<'s, v8::Promise>, Arc<AtomicBool>)> {
+    ) -> JsResult<(PromiseSlot, js::Local<'s, js::Promise>, Arc<AtomicBool>)> {
         self.alloc_entry(s, spec, false)
     }
 
     pub(super) fn alloc_reject_only<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         spec: SlotSpec,
-    ) -> JsResult<(PromiseSlot, v8::Local<'s, v8::Promise>)> {
+    ) -> JsResult<(PromiseSlot, js::Local<'s, js::Promise>)> {
         let (slot, promise, _) = self.alloc_entry(s, spec, true)?;
         Ok((slot, promise))
     }
 
     fn alloc_entry<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         spec: SlotSpec,
         reject_only: bool,
-    ) -> JsResult<(PromiseSlot, v8::Local<'s, v8::Promise>, Arc<AtomicBool>)> {
+    ) -> JsResult<(PromiseSlot, js::Local<'s, js::Promise>, Arc<AtomicBool>)> {
         let slot = self.next_slot(s)?;
         let resolver = new_resolver(s)?;
         let promise = resolver.get_promise(s);
@@ -384,7 +385,7 @@ impl PromiseSlots {
         self.entries.borrow_mut().insert(
             slot,
             SlotEntry {
-                resolver: v8::Global::new(s, resolver),
+                resolver: js::Global::new(s, resolver),
                 reject_only,
                 cancelled: Arc::clone(&cancelled),
                 accounting: spec.accounting,
@@ -492,7 +493,7 @@ impl PromiseSlots {
         }
     }
 
-    pub(super) fn clear_v8_handles(&self) {
+    pub(super) fn clear_js_handles(&self) {
         let entries = std::mem::take(&mut *self.entries.borrow_mut());
         self.counted_len.set(0);
         for entry in entries.into_values() {
@@ -521,44 +522,20 @@ pub(crate) enum StopStage {
 
 /// Recognize the runtime's quota error without invoking guest property accessors.
 pub(super) fn is_array_buffer_quota_error(
-    s: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
+    s: &mut js::Scope<'_, '_>,
+    value: js::Local<'_, js::Value>,
 ) -> bool {
-    if value.is_proxy() || !value.is_native_error() || s.is_execution_terminating() {
-        return false;
-    }
-    let Ok(error) = v8::Local::<v8::Object>::try_from(value) else {
-        return false;
-    };
-    let error = v8::Local::new(s, error);
-    let Some(key) = v8::String::new(s, "message") else {
-        return false;
-    };
-    let Ok(OwnPropKind::DataString(message)) = inspect_own_prop(s, error, key, None) else {
-        return false;
-    };
-    if !v8::String::new(s, "Array buffer allocation failed")
-        .is_some_and(|expected| message.string_equals(expected))
-    {
-        return false;
-    }
-    // V8's native RangeError has an own message but inherits its name.
-    error_data_string(s, error, "name")
-        .ok()
-        .flatten()
-        .is_some_and(|name| {
-            v8::String::new(s, "RangeError").is_some_and(|expected| name.string_equals(expected))
-        })
+    value.is_array_buffer_quota_error(s)
 }
 
 impl Work {
     /// Admit a one-shot `Host request` and construct its `{ promise, cancel }` JS object.
     pub(super) fn admit_slot_request<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         spec: SlotSpec,
         cancel_message: &'static str,
-    ) -> JsResult<(PromiseSlot, Arc<AtomicBool>, v8::Local<'s, v8::Object>)> {
+    ) -> JsResult<(PromiseSlot, Arc<AtomicBool>, js::Local<'s, js::Object>)> {
         let reservation = spec.image_reservation;
         let (slot, promise, cancelled) = match self.slots.alloc(s, spec) {
             Ok(allocated) => allocated,
@@ -569,28 +546,31 @@ impl Work {
                 return Err(err);
             }
         };
-        let object = v8::Object::new(s);
-        let weak = Rc::downgrade(self);
         let initialized = (|| {
+            let object = js::Object::new(s)?;
+            let weak = Rc::downgrade(self);
             set_prop(s, object, "promise", promise.into())?;
             install_fn(s, object, "cancel", move |s, _| {
                 if let Some(work) = weak.upgrade() {
                     work.cancel_slot(s, slot, cancel_message)?;
                 }
-                Ok(v8::undefined(s).into())
-            })
+                Ok(js::undefined(s).into())
+            })?;
+            Ok(object)
         })();
-        if let Err(error) = initialized {
-            self.slots.drop_silently(slot, &self.images);
-            return Err(error);
+        match initialized {
+            Ok(object) => Ok((slot, cancelled, object)),
+            Err(error) => {
+                self.slots.drop_silently(slot, &self.images);
+                Err(error)
+            }
         }
-        Ok((slot, cancelled, object))
     }
 
     /// Cancel a tracked slot with `code = "Cancelled"` if mounted; silent no-op during/after stop.
     pub(super) fn cancel_slot<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         slot: PromiseSlot,
         message: &str,
     ) -> JsResult<()> {
@@ -600,7 +580,7 @@ impl Work {
         self.cancel_slot_entry(&mut entry, CancelOrigin::Explicit);
         if matches!(self.mode.get(), Mode::Mounting | Mode::Mounted) {
             let error = service_error(s, "Cancelled", message)?;
-            let resolver = v8::Local::new(s, &entry.resolver);
+            let resolver = js::Local::new(s, &entry.resolver);
             reject(s, resolver, error.into())?;
         }
         Ok(())
@@ -609,7 +589,7 @@ impl Work {
     /// Cancel all pending slots in `group` with `code = "Cancelled"` when mounted.
     pub(super) fn cancel_slot_group<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         group: SlotGroup,
         message: &str,
     ) -> JsResult<()> {
@@ -629,7 +609,7 @@ impl Work {
         if mounted {
             let error = service_error(s, "Cancelled", message)?;
             for entry in removed {
-                let resolver = v8::Local::new(s, &entry.resolver);
+                let resolver = js::Local::new(s, &entry.resolver);
                 reject(s, resolver, error.into())?;
             }
         }
@@ -648,18 +628,18 @@ impl Work {
 
     pub(super) fn resolve_slot_value<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         slot: PromiseSlot,
-        value: v8::Local<'s, v8::Value>,
+        value: js::Local<'s, js::Value>,
     ) -> JsResult<bool> {
         self.resolve_slot_with(s, slot, |_| Ok(value))
     }
 
     pub(super) fn resolve_slot_with<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         slot: PromiseSlot,
-        build: impl FnOnce(&mut v8::PinScope<'s, '_>) -> JsResult<v8::Local<'s, v8::Value>>,
+        build: impl FnOnce(&mut js::Scope<'s, '_>) -> JsResult<js::Local<'s, js::Value>>,
     ) -> JsResult<bool> {
         let Some(entry) = self.take_settling_slot(slot) else {
             return Ok(false);
@@ -671,8 +651,7 @@ impl Work {
             return Ok(false);
         }
         let outcome = {
-            v8::tc_scope!(let tc, s);
-            tc.set_capture_message(false);
+            let tc = &mut s.catch_scope();
             let result = build(tc);
             if tc.has_terminated() {
                 tc.rethrow();
@@ -691,7 +670,7 @@ impl Work {
                 }
             }
         };
-        let resolver = v8::Local::new(s, &entry.resolver);
+        let resolver = js::Local::new(s, &entry.resolver);
         match outcome {
             Ok(value) => resolve(s, resolver, value)?,
             Err(caught) => reject(s, resolver, caught)?,
@@ -701,7 +680,7 @@ impl Work {
 
     pub(super) fn reject_slot_error<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         slot: PromiseSlot,
         code: &str,
         message: &str,
@@ -713,7 +692,7 @@ impl Work {
             self.images.refund_reservation(pool, bytes);
         }
         let error = service_error(s, code, message)?;
-        let resolver = v8::Local::new(s, &entry.resolver);
+        let resolver = js::Local::new(s, &entry.resolver);
         reject(s, resolver, error.into())?;
         Ok(true)
     }
@@ -736,11 +715,11 @@ impl Work {
     /// Settle a slot with automatic `ImageCommit` refund on error, `None`, or cancellation.
     pub(super) fn settle_slot_with<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         slot: PromiseSlot,
         settle: impl FnOnce(
             &Rc<Self>,
-            &mut v8::PinScope<'s, '_>,
+            &mut js::Scope<'s, '_>,
             &mut ImageCommit<'_>,
         ) -> JsResult<Settled<'s>>,
     ) -> JsResult<bool> {
@@ -748,8 +727,7 @@ impl Work {
             return Ok(false);
         };
         let outcome = {
-            v8::tc_scope!(let tc, s);
-            tc.set_capture_message(false);
+            let tc = &mut s.catch_scope();
             let mut commit = ImageCommit::new(&self.images, entry.image_reservation);
             let result = settle(self, tc, &mut commit);
             if tc.has_terminated() {
@@ -769,7 +747,7 @@ impl Work {
                 }
             }
         };
-        let resolver = v8::Local::new(s, &entry.resolver);
+        let resolver = js::Local::new(s, &entry.resolver);
         match outcome {
             Ok(Settled::Resolve(_)) if entry.reject_only => return Ok(false),
             Ok(Settled::Resolve(value)) => resolve(s, resolver, value)?,
@@ -785,10 +763,10 @@ impl Work {
     /// Mint an encoded `Image handle` charged to `pool` (`{ src, release }`).
     pub(super) fn lease_encoded_image<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         pool: ImagePool,
         bytes: Arc<[u8]>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let len = bytes.len();
         if !self.images.try_charge_live(pool, len) {
             return Err(throw_range_error(s, "session direct image budget exceeded"));
@@ -806,10 +784,10 @@ impl Work {
     /// falling back to `ImagePool::Direct` if the caller held no upfront reservation.
     pub(super) fn lease_committed_image<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         commit: &mut ImageCommit<'_>,
         bytes: Arc<[u8]>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let len = bytes.len();
         let Some((pool, committed_len)) = commit.commit(len) else {
             return self.lease_encoded_image(s, ImagePool::Direct, bytes);
@@ -826,13 +804,13 @@ impl Work {
     /// Mint a raw RGBA8 `Image handle` charged to `pool`.
     pub(super) fn lease_raw_rgba_image<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         pool: ImagePool,
         width: u32,
         height: u32,
         pixels: Arc<Vec<u8>>,
         premultiplied: bool,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let len = pixels.len();
         if !self.images.try_charge_live(pool, len) {
             return Err(throw_range_error(s, "session direct image budget exceeded"));
@@ -851,12 +829,12 @@ impl Work {
 
     fn mint_image_object<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         pool: ImagePool,
         charged_bytes: usize,
         register: impl FnOnce() -> std::io::Result<String>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
-        let object = v8::Object::new(s);
+    ) -> JsResult<js::Local<'s, js::Object>> {
+        let object = js::Object::new(s)?;
         let src = register().map_err(|error| throw_range_error(s, &error.to_string()))?;
         let initialized = (|| {
             let value = alloc_string(s, &src)?;
@@ -873,7 +851,7 @@ impl Work {
                         (owner.wake)();
                     }
                 }
-                Ok(v8::undefined(s).into())
+                Ok(js::undefined(s).into())
             })
         })();
         if let Err(error) = initialized {
@@ -907,7 +885,7 @@ impl Work {
     pub(crate) fn step_phase<'s>(
         self: &Rc<Self>,
         phase: WorkPhase,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
     ) -> JsResult<bool> {
         if self.mode.get() != Mode::Mounted {
             return Ok(false);
@@ -963,12 +941,12 @@ impl Work {
                     return Ok(false);
                 };
                 let id = call.id;
-                let callback = v8::Local::new(s, call.callback.as_ref());
-                let receiver = v8::undefined(s).into();
+                let callback = js::Local::new(s, call.callback.as_ref());
+                let receiver = js::undefined(s).into();
                 let result = match call.arguments {
                     Arguments::Timer => callback.call(s, receiver, &[]),
                     Arguments::Frame(timestamp) => {
-                        let timestamp = v8::Number::new(s, timestamp);
+                        let timestamp = js::Number::new(s, timestamp);
                         callback.call(s, receiver, &[timestamp.into()])
                     }
                 };
@@ -1051,7 +1029,7 @@ impl Work {
                 let _ = self.stop(StopStage::Begin);
                 self.fs.wait_for_shutdown();
                 let leaked = self.service_resources();
-                self.clear_v8_handles();
+                self.clear_js_handles();
                 self.frame_hosts.borrow_mut().clear();
                 self.clipboard.clear();
                 self.fonts.clear();
@@ -1074,7 +1052,7 @@ impl Work {
 pub(in crate::work) mod tests {
     use super::*;
     use crate::{assets::AssetSource, test_package::channel_waker, work::WorkSession};
-    use js_runtime::{DiagnosticKind, JsRuntime, v8_helpers::get_prop};
+    use js_runtime::{DiagnosticKind, JsRuntime, helpers::get_prop};
     use zgui::{
         platform::SurfaceId,
         view::{HostHandle, stub::StubHost},
@@ -1104,10 +1082,10 @@ pub(in crate::work) mod tests {
 
     fn finish<'s>(
         work: &Rc<Work>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         slot: PromiseSlot,
         settle: bool,
-        build: impl FnOnce(&mut v8::PinScope<'s, '_>) -> JsResult<v8::Local<'s, v8::Value>>,
+        build: impl FnOnce(&mut js::Scope<'s, '_>) -> JsResult<js::Local<'s, js::Value>>,
     ) -> JsResult<bool> {
         if settle {
             work.settle_slot_with(s, slot, |_, s, _| build(s).map(Settled::Resolve))
@@ -1128,6 +1106,7 @@ pub(in crate::work) mod tests {
             const getter = () => {{ probes++; return message; }};
             globalThis.ordinary = [
                 new Error(message),
+                new RangeError(message),
                 {{ name: "RangeError", message }},
                 Object.assign(new RangeError(), {{ __proto__: {{ name: "RangeError", message }} }}),
                 Object.defineProperty(new RangeError(), "message", {{ get: getter }}),
@@ -1140,27 +1119,27 @@ pub(in crate::work) mod tests {
             let spec = || SlotSpec::covered(ClockTag::Virtual);
             runtime
                 .with_context(|s| {
-                    let global = s.get_current_context().global(s);
+                    let global = s.global();
                     let errors =
-                        v8::Local::<v8::Array>::try_from(get_prop(s, global, "ordinary")?).unwrap();
-                    for index in 0..errors.length() {
+                        js::Local::<js::Array>::try_from(get_prop(s, global, "ordinary")?).unwrap();
+                    for index in 0..errors.length(s) {
                         let error = errors.get_index(s, index).unwrap();
                         let (slot, promise, _) = work.slots.alloc(s, spec())?;
-                        promise.mark_as_handled();
+                        promise.mark_as_handled(s);
                         assert!(finish(&work, s, slot, settle, |s| {
                             s.throw_exception(error);
                             Err(PendingException)
                         })?);
-                        assert_eq!(promise.state(), v8::PromiseState::Rejected);
-                        assert!(promise.result(s).strict_equals(error));
+                        assert_eq!(promise.state(s), js::PromiseState::Rejected);
+                        assert!(promise.result(s).strict_equals(s, error));
                     }
                     assert_eq!(get_prop(s, global, "probes")?.uint32_value(s), Some(0));
 
                     let (slot, promise, _) = work.slots.alloc(s, spec())?;
-                    let value = v8::Integer::new(s, 42).into();
+                    let value = js::Integer::new(s, 42).into();
                     assert!(finish(&work, s, slot, settle, |_| Ok(value))?);
-                    assert_eq!(promise.state(), v8::PromiseState::Fulfilled);
-                    assert!(promise.result(s).strict_equals(value));
+                    assert_eq!(promise.state(s), js::PromiseState::Fulfilled);
+                    assert!(promise.result(s).strict_equals(s, value));
 
                     let (slot, _, _) = work.slots.alloc(s, spec())?;
                     assert!(finish(&work, s, slot, settle, |_| Err(PendingException)).is_err());
@@ -1169,7 +1148,7 @@ pub(in crate::work) mod tests {
                 .unwrap();
             let diag = runtime
                 .with_context(|s| {
-                    let global = s.get_current_context().global(s);
+                    let global = s.global();
                     let quota = get_prop(s, global, "quota")?;
                     let (slot, _, _) = work.slots.alloc(s, spec())?;
                     finish(&work, s, slot, settle, |s| {
@@ -1187,11 +1166,9 @@ pub(in crate::work) mod tests {
             let diag = runtime
                 .with_context(|s| {
                     let (slot, _, _) = work.slots.alloc(s, spec())?;
-                    let source = alloc_string(s, "while (true) {}")?;
-                    let script = v8::Script::compile(s, source, None).ok_or(PendingException)?;
                     finish(&work, s, slot, settle, |s| {
                         s.terminate_execution();
-                        script.run(s).ok_or(PendingException)
+                        Err(PendingException)
                     })
                 })
                 .unwrap_err();

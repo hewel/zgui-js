@@ -7,6 +7,10 @@ packages version in lockstep using [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `zgui-host` now uses Ibex. Rebuild V8 bytecode packages as `.ibc` (`ibex-ibc-v1`). `zgui-js package` emits Ibex bytecode by default; use `package --source` for ES modules. Development and plain `build` still use ES modules, and `build --bytecode` explicitly emits IBC.
+
 ## [0.2.3] - 2026-12-06
 
 > Note: `0.2.2` was skipped prior to npm publication (`v0.2.3` includes all changes since `0.2.1`).

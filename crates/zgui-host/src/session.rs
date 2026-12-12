@@ -1,6 +1,4 @@
 pub(crate) mod activation;
-#[cfg(feature = "ibex")]
-mod ibex;
 pub(crate) mod window_control;
 
 use crate::dev_banner::BannerSeverity;
@@ -24,7 +22,7 @@ use crate::{
 use activation::ActivationTokens;
 use js_runtime::{
     JsResult, JsRuntime, PendingException, RejectionPolicy, RuntimeLimits, register_teardown_hook,
-    v8, v8_helpers,
+    js, helpers,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -44,13 +42,12 @@ use zgui::{
     view::{DocumentId, NodeId},
 };
 
-fn strict_v8_string(
-    s: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::String>,
+fn strict_js_string(
+    s: &mut js::Scope<'_, '_>,
+    value: js::Local<'_, js::String>,
 ) -> JsResult<String> {
-    let mut units = vec![0; value.length()];
-    value.write_v2(s, 0, &mut units, v8::WriteFlags::empty());
-    String::from_utf16(&units).map_err(|_| v8_helpers::throw_type_error(s, "invalid UTF-16 string"))
+    String::from_utf16(&value.to_utf16(s))
+        .map_err(|_| helpers::throw_type_error(s, "invalid UTF-16 string"))
 }
 
 /// Typed session failure: engine diagnostics, sticky provider contracts, and
@@ -191,11 +188,11 @@ impl SessionModule {
 
 type TeardownReporter = Rc<dyn Fn(&ResourceCounts)>;
 
-/// Bound strict rejection deferral while a slice leaves the V8 queue unexamined.
+/// Bound strict rejection deferral while a slice leaves the microtask queue unexamined.
 const MAX_DEFERRED_STRICT_REJECTION_SLICES: u8 = 8;
 
 /// Dual admission strategy for `Session::checkpoint`:
-/// Live runs use wall-clock admission cutoffs, never V8 interrupt deadlines.
+/// Live runs use wall-clock admission cutoffs, independently of the hard watchdog deadline.
 /// Virtual-time preview admits a fixed number of macro steps per slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CheckpointAdmission {
@@ -674,7 +671,7 @@ impl ProcessMemory {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RuntimeTelemetry {
     pub max_entry_duration: Duration,
-    /// Highest sampled engine memory before retirement GC, including rejected V8 bootstraps.
+    /// Highest sampled engine memory before retirement GC, including rejected bootstraps.
     pub js_heap_bytes: u64,
     /// Current engine memory; collected before disposers when retirement telemetry is enabled.
     pub js_heap_live_bytes: u64,
@@ -740,7 +737,7 @@ pub(crate) struct SessionRegion {
     pub(crate) bridge: Rc<UiBridge>,
     pub(crate) surface: SurfaceId,
     pub(crate) name: String,
-    disposer: RefCell<Option<v8::Global<v8::Function>>>,
+    disposer: RefCell<Option<js::Global<js::Function>>>,
     lock_claim: Option<std::sync::Weak<dyn Surface>>,
     font_validation: RefCell<FontValidationCache>,
 }
@@ -777,7 +774,7 @@ pub(crate) struct DevWarning {
 }
 
 pub(crate) struct Session {
-    disposer: RefCell<Option<v8::Global<v8::Function>>>,
+    disposer: RefCell<Option<js::Global<js::Function>>>,
     primary: Option<Rc<SessionRegion>>,
     layers: RefCell<BTreeMap<u32, Rc<SessionRegion>>>,
     shell_stylesheets: RefCell<Vec<(String, String)>>,
@@ -796,8 +793,6 @@ pub(crate) struct Session {
     effective_capabilities: Arc<crate::package::Capabilities>,
     platform_surfaces: RefCell<std::collections::HashMap<SurfaceId, std::sync::Weak<dyn Surface>>>,
     pub(crate) engine: RefCell<Option<JsRuntime>>,
-    #[cfg(feature = "ibex")]
-    ibex: RefCell<Option<ibex::Engine>>,
     pub(crate) mount_duration: Cell<Duration>,
     font_leases: RefCell<Vec<zgui::app::fonts::FontLease>>,
     reported_unregistered_fonts: RefCell<std::collections::BTreeSet<String>>,
@@ -1007,8 +1002,6 @@ impl Session {
                 });
             }
         }
-        #[cfg(feature = "ibex")]
-        ibex::validate(&startup, &module, &policy)?;
         let mut extension_module_provider: Option<Rc<dyn js_runtime::VerifiedModuleProvider>> =
             None;
         let session = Rc::new_cyclic(|weak: &Weak<Self>| {
@@ -1147,7 +1140,7 @@ impl Session {
             } else {
                 None
             };
-            let shell_host = module.as_package().filter(|_| !cfg!(feature = "ibex")).map(|package| {
+            let shell_host = module.as_package().map(|package| {
                 let extra_shared = active_overlay
                     .as_deref()
                     .map_or(&[][..], |o| o.shared_runtime_modules.as_slice());
@@ -1189,8 +1182,6 @@ impl Session {
                 effective_capabilities: Arc::clone(&effective_capabilities),
                 platform_surfaces: RefCell::new(std::collections::HashMap::new()),
                 engine: RefCell::new(None),
-                #[cfg(feature = "ibex")]
-                ibex: RefCell::new(None),
                 mount_duration: Cell::default(),
                 shell_surfaces: Cell::new(0),
                 retirement_reported: Cell::new(false),
@@ -1230,18 +1221,6 @@ impl Session {
                 notifications_after: Cell::new(0),
             }
         });
-        #[cfg(feature = "ibex")]
-        if let Some(primary) = session.primary() {
-            let result = ibex::Engine::load(&session, Rc::clone(&primary.bridge), effective_limits);
-            match session.mark_reported(result) {
-                Ok(engine) => *session.ibex.borrow_mut() = Some(engine),
-                Err(error) => {
-                    session.dispose([]);
-                    return Err(error);
-                }
-            }
-            return Ok(session);
-        }
         let mut engine = JsRuntime::new(effective_limits)?;
         engine.set_track_peak_memory(session.policy.dev_state_enabled() || session.policy.sample_peak_heap);
         if let Some(deadline) = &session.policy.deadline {
@@ -1293,10 +1272,10 @@ impl Session {
                     .install_region_frame_api(s, api, primary.region.host.clone())?;
                 self.window_controls
                     .install_region_window_api(s, api, primary.surface, true)?;
-                let globals = s.get_current_context().global(s);
-                v8_helpers::set_prop(s, globals, "__zgui", api.into())?;
+                let globals = s.global();
+                helpers::set_prop(s, globals, "__zgui", api.into())?;
                 let root = primary.bridge.root(s)?;
-                v8_helpers::set_prop(s, globals, "mountRoot", root.into())?;
+                helpers::set_prop(s, globals, "mountRoot", root.into())?;
             }
             let shell_api = self.shell.install(s)?;
             self.shell.install_stylesheet_api(s, shell_api, self)?;
@@ -1335,9 +1314,9 @@ impl Session {
         self.check_bootstrap_result(loaded)?;
         engine
             .with_module(|s, loaded| {
-                let version = v8_helpers::get_prop(s, loaded, "hostApiVersion")?;
+                let version = helpers::get_prop(s, loaded, "hostApiVersion")?;
                 if !version.is_int32() || version.int32_value(s) != Some(1) {
-                    return Err(v8_helpers::throw_type_error(
+                    return Err(helpers::throw_type_error(
                         s,
                         "module hostApiVersion must equal manifest version 1",
                     ));
@@ -1479,7 +1458,7 @@ impl Session {
 
     /// Deliver monitor changes in one structural turn, even with no current document.
     pub(crate) fn update_monitors(&self, monitors: &[Monitor]) -> Result<bool> {
-        if !self.shell.set_monitors(monitors) || self.shutdown_started.get() || cfg!(feature = "ibex") {
+        if !self.shell.set_monitors(monitors) || self.shutdown_started.get() {
             return Ok(false);
         }
         let mut engine = self.engine.borrow_mut();
@@ -1540,7 +1519,7 @@ impl Session {
         let Some(owned) = self.region_for_surface(surface) else {
             return Ok(false);
         };
-        if !self.mount_started.get() || cfg!(feature = "ibex") {
+        if !self.mount_started.get() {
             owned.bridge.seed_caps_lock(caps_lock);
             return Ok(false);
         }
@@ -1561,7 +1540,7 @@ impl Session {
         }
         self.reduced_motion.set(effective);
         self.shell.seed_reduced_motion(effective);
-        if !self.mount_started.get() || cfg!(feature = "ibex") {
+        if !self.mount_started.get() {
             for owned in self.primary.iter().chain(self.layers.borrow().values()) {
                 owned.bridge.seed_reduced_motion(effective);
             }
@@ -1602,7 +1581,7 @@ impl Session {
         for owned in self.primary.iter().chain(self.layers.borrow().values()) {
             owned.bridge.seed_background_blur_mode(mode);
         }
-        if !self.mount_started.get() || cfg!(feature = "ibex") {
+        if !self.mount_started.get() {
             return Ok(false);
         }
         let mut engine = self.engine.borrow_mut();
@@ -1633,7 +1612,7 @@ impl Session {
         if self.shutdown_started.get() {
             return close();
         }
-        // V8 shares one queue: settle active work before a disposer can enqueue into it.
+        // The session shares one queue: settle active work before a disposer can enqueue into it.
         self.settle_popup_jobs()?;
         close()?;
         self.settle_popup_jobs()?;
@@ -1699,7 +1678,7 @@ impl Session {
         result.map_err(SessionError::from)
     }
 
-    /// Leave staged lock commands queued until the current V8 checkpoint has settled.
+    /// Leave staged lock commands queued until the current checkpoint has settled.
     pub(crate) fn lock_commands_ready(&self) -> bool {
         !self.shutdown_started.get()
             && self.fault.borrow().is_none()
@@ -1796,7 +1775,7 @@ impl Session {
         let result = self.bridges.run(engine.turn(), |js| {
             js.with_context(|s| {
                 let callback = self.shell.attach(s, id).ok_or_else(|| {
-                    v8_helpers::throw_reference_error(
+                    helpers::throw_reference_error(
                         s,
                         "shell surface was closed before attachment",
                     )
@@ -1807,7 +1786,7 @@ impl Session {
                 self.window_controls
                     .install_region_window_api(s, api, surface, is_window)?;
                 let disposer = owned.bridge.mount_shell_region_with_api(s, callback, api)?;
-                Ok(v8::Global::new(s, disposer))
+                Ok(js::Global::new(s, disposer))
             })
         });
         match result {
@@ -1852,7 +1831,7 @@ impl Session {
     /// Invoke registered synchronous `onCloseRequest` guards for `surface`.
     /// Returns `Ok(true)` if any guard called `event.preventDefault()` (vetoing close).
     pub(crate) fn request_close(&self, surface: SurfaceId) -> Result<bool> {
-        if self.shutdown_started.get() || cfg!(feature = "ibex") {
+        if self.shutdown_started.get() {
             return Ok(false);
         }
         let mut engine = self.engine.borrow_mut();
@@ -1872,7 +1851,7 @@ impl Session {
         maximized: bool,
         minimized: Option<bool>,
     ) -> Result<bool> {
-        if self.shutdown_started.get() || !self.mount_started.get() || cfg!(feature = "ibex") {
+        if self.shutdown_started.get() || !self.mount_started.get() {
             return Ok(false);
         }
         let mut engine = self.engine.borrow_mut();
@@ -1916,7 +1895,7 @@ impl Session {
             .borrow()
             .as_ref()
             .is_some_and(JsRuntime::checkpoint_due);
-        // A queued bridge fault requires a checkpoint even with a clean V8 queue.
+        // A queued bridge fault requires a checkpoint even with a clean microtask queue.
         self.fault.borrow().is_some() || self.deliverable_work(checkpoint_due).unwrap_or(true)
     }
 
@@ -2007,7 +1986,7 @@ impl Session {
 
     pub(crate) fn resolve_node_and_surface(
         &self,
-        s: &mut v8::PinScope<'_, '_>,
+        s: &mut js::Scope<'_, '_>,
         node: &ui_bridge::NativeNode,
     ) -> JsResult<(SurfaceId, NodeId)> {
         for owned in self.primary.iter().chain(self.layers.borrow().values()) {
@@ -2015,7 +1994,7 @@ impl Session {
                 return Ok((owned.surface, native));
             }
         }
-        Err(v8_helpers::throw_reference_error(
+        Err(helpers::throw_reference_error(
             s,
             "drag source node does not belong to any live surface in this session",
         ))
@@ -2113,10 +2092,7 @@ impl Session {
             self.stylesheet_installed.set(true);
         }
         let mount_started = Instant::now();
-        #[cfg(feature = "ibex")]
-        self.ibex_turn(ibex::Engine::mount)?;
-        #[cfg(not(feature = "ibex"))]
-        self.mount_v8(self.engine.borrow_mut().as_mut().ok_or("session disposed")?)?;
+        self.mount_module(self.engine.borrow_mut().as_mut().ok_or("session disposed")?)?;
         let mount_elapsed = mount_started.elapsed();
         self.mount_duration.set(mount_elapsed);
         if let Some(primary) = self.primary() {
@@ -2148,12 +2124,11 @@ impl Session {
         Ok(())
     }
 
-    #[cfg(not(feature = "ibex"))]
-    fn mount_v8(&self, engine: &mut JsRuntime) -> Result<()> {
+    fn mount_module(&self, engine: &mut JsRuntime) -> Result<()> {
         let mounted = self.bridges.run(engine.turn(), |js| {
             js.with_mount_module(|s, module| {
                 let mount = module_function(s, module, "mount")?;
-                let receiver = v8::undefined(s).into();
+                let receiver = js::undefined(s).into();
                 let result = if let Some(primary) = self.primary() {
                     let root = primary.bridge.root(s)?;
                     mount.call(s, receiver, &[root.into()])
@@ -2161,10 +2136,10 @@ impl Session {
                     mount.call(s, receiver, &[])
                 }
                 .ok_or(PendingException)?;
-                let disposer = v8::Local::<v8::Function>::try_from(result).map_err(|_| {
-                    v8_helpers::throw_type_error(s, "module mount must return a disposer function")
+                let disposer = js::Local::<js::Function>::try_from(result).map_err(|_| {
+                    helpers::throw_type_error(s, "module mount must return a disposer function")
                 })?;
-                Ok(v8::Global::new(s, disposer))
+                Ok(js::Global::new(s, disposer))
             })
         });
         match mounted {
@@ -2336,9 +2311,9 @@ impl Session {
         let before_docs_mutated = self.bridges.work_counts().docs_mutated;
         let frame_streams_changed = self.frame_streams().take_changed();
         let mut worked = frame_streams_changed;
-        // Budget one V8 microtask checkpoint per possible macro step in the slice (sum of the
+        // Budget one microtask checkpoint per possible macro step in the slice (sum of the
         // other seven phases) so consecutive callbacks (e.g. >= 2 rAFs) settle inside one frame
-        // instead of breaking early on V8's conservative `checkpoint_due` flag.
+        // instead of breaking early on the runtime's `checkpoint_due` flag.
         let mut remaining = [32, 32, 32, 176, 32, 16, 16, 16];
         let mut idle_phases = 0usize;
         let mut steps_run = 0usize;
@@ -2356,7 +2331,7 @@ impl Session {
             CheckpointAdmission::Deterministic { .. } => hard_end,
         };
         // Interleave work classes and preserve the next class across slices.
-        // A V8 checkpoint drains the whole queue, not one reaction. If a later macro
+        // A checkpoint may drain multiple microtasks, not just one reaction. If a later macro
         // step dirties it again, yield at the next microtask phase and resume there.
         // An idle phase can acquire work from a later phase in the same slice.
         while idle_phases < remaining.len() && remaining.iter().any(|&count| count != 0) {
@@ -2793,16 +2768,12 @@ impl Session {
         if self.shutdown_started.get() {
             return Err("cannot invoke a retired session".into());
         }
-        #[cfg(feature = "ibex")]
-        if self.ibex.borrow().is_some() {
-            return self.ibex_turn(|engine| engine.invoke(export));
-        }
         let mut engine = self.engine.borrow_mut();
         let engine = engine.as_mut().ok_or("session disposed")?;
         let result = self.bridges.run(engine.turn(), |js| {
             js.with_module(|s, module| {
                 let callback = module_function(s, module, export)?;
-                let receiver = v8::undefined(s);
+                let receiver = js::undefined(s);
                 callback
                     .call(s, receiver.into(), &[])
                     .ok_or(PendingException)?;
@@ -2894,7 +2865,7 @@ impl Session {
     }
 
     /// Hot-swap packaged Stylo stylesheets across all mounted surfaces of this
-    /// live session without restarting V8. Preflights every stylesheet
+    /// live session without restarting JavaScript. Preflights every stylesheet
     /// fail-closed before mutating any installed sheet.
     pub(crate) fn replace_packaged_stylesheets(&self, candidate: &Rc<Package>) -> Result<()> {
         let mut font_families = std::collections::BTreeSet::new();
@@ -3230,11 +3201,6 @@ impl Session {
     pub(crate) fn counts(&self) -> ResourceCounts {
         let mut counts = self.counts_with_work(self.work.resources());
         counts.engine_alive = self.engine.borrow().is_some();
-        #[cfg(feature = "ibex")]
-        if let Some(engine) = self.ibex.borrow().as_ref() {
-            counts.engine_alive = true;
-            counts.callbacks += engine.callback_count();
-        }
         counts
     }
 
@@ -3262,7 +3228,7 @@ impl Session {
 
     fn cleanup(
         &self,
-        disposer: Option<v8::Global<v8::Function>>,
+        disposer: Option<js::Global<js::Function>>,
     ) -> std::result::Result<(), js_runtime::Diagnostic> {
         let Some(disposer) = disposer else {
             return Ok(());
@@ -3272,9 +3238,9 @@ impl Session {
             return Ok(());
         };
         self.with_cleanup(engine, |engine| {
-            let call = |s: &mut v8::PinScope<'_, '_>| {
-                let function = v8::Local::new(s, &disposer);
-                let receiver = v8::undefined(s);
+            let call = |s: &mut js::Scope<'_, '_>| {
+                let function = js::Local::new(s, &disposer);
+                let receiver = js::undefined(s);
                 function
                     .call(s, receiver.into(), &[])
                     .ok_or(PendingException)?;
@@ -3385,12 +3351,6 @@ impl Session {
         let _ = self.work.stop(StopStage::Begin);
         self.fault.borrow_mut().take();
         let mut cleanup_error = None;
-        #[cfg(feature = "ibex")]
-        if let Some(mut engine) = self.ibex.borrow_mut().take() {
-            let (snapshot, error) = engine.dispose(self, collect_retirement_memory);
-            self.telemetry.set(Some(snapshot));
-            cleanup_error = error;
-        }
         for id in popups_in_close_order {
             let disposer = self
                 .layers
@@ -3516,10 +3476,6 @@ impl Session {
 
     /// Current read-only runtime telemetry without mutating or evaluating JS.
     pub(crate) fn live_telemetry(&self) -> Option<RuntimeTelemetry> {
-        #[cfg(feature = "ibex")]
-        if let Some(engine) = self.ibex.borrow().as_ref() {
-            return Some(engine.telemetry());
-        }
         let Some(engine) = self
             .engine
             .borrow_mut()
@@ -3735,7 +3691,7 @@ impl Session {
                 DevHeapWatermark::Critical,
                 BannerSeverity::Error,
                 "critical",
-                "Critical V8 memory",
+                "Critical JavaScript memory",
             ))
         } else if retained.is_some_and(|live| live >= warning)
             && watermark < DevHeapWatermark::Warning
@@ -3744,7 +3700,7 @@ impl Session {
                 DevHeapWatermark::Warning,
                 BannerSeverity::Warning,
                 "warning",
-                "High V8 memory",
+                "High JavaScript memory",
             ))
         } else {
             None
@@ -3830,19 +3786,19 @@ impl Session {
 }
 
 pub(super) fn module_function<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    module: v8::Local<'s, v8::Object>,
+    s: &mut js::Scope<'s, '_>,
+    module: js::Local<'s, js::Object>,
     name: &str,
-) -> JsResult<v8::Local<'s, v8::Function>> {
-    let value = v8_helpers::get_prop(s, module, name)?;
+) -> JsResult<js::Local<'s, js::Function>> {
+    let value = helpers::get_prop(s, module, name)?;
     if value.is_undefined() {
-        return Err(v8_helpers::throw_type_error(
+        return Err(helpers::throw_type_error(
             s,
             &format!("missing module export {name}"),
         ));
     }
-    v8::Local::<v8::Function>::try_from(value).map_err(|_| {
-        v8_helpers::throw_type_error(s, &format!("module export {name} must be a function"))
+    js::Local::<js::Function>::try_from(value).map_err(|_| {
+        helpers::throw_type_error(s, &format!("module export {name} must be a function"))
     })
 }
 

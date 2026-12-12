@@ -297,7 +297,10 @@ try {
   await runCommand([zguiBin, "build"], { cwd: appDir, env: cleanEnv });
   const buildManifest = JSON.parse(
     await readFile(path.join(appDir, "dist/manifest.json"), "utf8"),
-  ) as { styles: string[] };
+  ) as { entry: string; styles: string[] };
+  if (buildManifest.entry !== "app.mjs") {
+    throw new Error(`Expected source build by default, got ${buildManifest.entry}`);
+  }
   if (!buildManifest.styles.includes("components.css")) {
     throw new Error(
       `Expected static components.css hoisting, got: ${JSON.stringify(buildManifest.styles)}`,
@@ -305,15 +308,16 @@ try {
   }
   console.log("PASS build + components.css static hoisting");
 
-  // 5. Package with --bytecode (zero explicit host flags) and verify licenses/ redistribution.
+  // 5. Verify default IBC packaging (zero explicit host flags) and license redistribution.
   const pkgOut = path.join(workDir, "packaged-demo");
-  await runCommand([zguiBin, "package", "--bytecode", "--desktop-entry", "--out", pkgOut], {
+  await runCommand([zguiBin, "package", "--desktop-entry", "--headless", "--out", pkgOut], {
     cwd: appDir,
     env: cleanEnv,
   });
   for (const rel of [
     "bin/zgui-host",
-    "bundle/app.v8bc",
+    "bundle/app.ibc",
+    "bundle/app.mjs.map",
     "bundle/manifest.json",
     "demo-app",
     "demo-app.desktop",
@@ -326,10 +330,27 @@ try {
       throw new Error(`Missing packaged artifact: ${rel}`);
     }
   }
-  console.log("PASS package --bytecode + licenses/ redistribution");
+  const manifest = JSON.parse(
+    await readFile(path.join(pkgOut, "bundle/manifest.json"), "utf8"),
+  ) as { entry: string; bytecodeFormat?: string };
+  if (
+    manifest.entry !== "app.ibc" ||
+    manifest.bytecodeFormat !== "ibex-ibc-v1" ||
+    existsSync(path.join(pkgOut, "bundle/app.mjs"))
+  ) {
+    throw new Error(
+      `Expected IBC-only modules in default package, got ${JSON.stringify(manifest)}`,
+    );
+  }
+  console.log("PASS default IBC package + licenses/ redistribution");
 
   // 6. Headless Vulkan preview capture (unless explicitly skipped).
   if (!skipPreview) {
+    await runCommand([path.join(pkgOut, "demo-app"), "--exit-after-ms", "100"], {
+      cwd: appDir,
+      env: cleanEnv,
+    });
+    console.log("PASS packaged IBC app launch");
     const previewOut = path.join(workDir, "preview-out");
     await runCommand([zguiBin, "preview", "--out", previewOut], { cwd: appDir, env: cleanEnv });
     const resultJson = JSON.parse(await readFile(path.join(previewOut, "result.json"), "utf8")) as {

@@ -154,10 +154,10 @@ pub struct Manifest {
     pub host_api_version: u32,
     pub entry: String,
     pub source_map: String,
-    /// Optional source-inclusive V8 code cache format (`"v8-codecache-v1"`).
+    /// Optional Ibex bytecode format (`"ibex-ibc-v1"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytecode_format: Option<String>,
-    /// Optional exact code cache ABI tag matching the linked V8 engine and its flags.
+    /// Optional exact bytecode ABI tag matching the linked engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_abi: Option<String>,
     /// Optional closed graph of additional JS chunks sealed into `artifactDigests`.
@@ -892,53 +892,11 @@ pub(crate) enum EntryPayload {
     Bytecode(Arc<[u8]>),
 }
 
-/// Logical `.mjs` origin embedded in a packaged V8 code cache.
+/// Logical `.mjs` origin embedded in packaged bytecode.
 pub(crate) fn logical_js_path(rel_path: &str) -> String {
     rel_path
-        .strip_suffix(".v8bc")
+        .strip_suffix(".ibc")
         .map_or_else(|| rel_path.to_owned(), |stem| format!("{stem}.mjs"))
-}
-
-// The runtime validates the cache payload; the package additionally binds its
-// ZGV8 origin to the manifest path used to resolve imports.
-fn sealed_bytecode_origin(bytes: &[u8]) -> Result<&str, &'static str> {
-    const HEADER_BYTES: usize = 28;
-    let header = bytes
-        .first_chunk::<HEADER_BYTES>()
-        .ok_or("invalid ZGV8 header")?;
-    let field = |offset| {
-        u32::from_le_bytes(
-            header[offset..offset + 4]
-                .try_into()
-                .expect("four-byte ZGV8 field"),
-        )
-    };
-    if &header[..4] != b"ZGV8" || field(4) != 1 || field(12) != 0 {
-        return Err("invalid ZGV8 header");
-    }
-    if field(8) != js_runtime::v8::script_compiler::cached_data_version_tag() {
-        return Err("incompatible ZGV8 ABI tag");
-    }
-    let (name_len, source_len, cache_len) = (field(16), field(20), field(24));
-    let name_end = HEADER_BYTES
-        .checked_add(name_len as usize)
-        .ok_or("invalid ZGV8 origin length")?;
-    if name_len == 0
-        || cache_len == 0
-        || cache_len > i32::MAX as u32
-        || name_end
-            .checked_add(source_len as usize)
-            .and_then(|end| end.checked_add(cache_len as usize))
-            != Some(bytes.len())
-    {
-        return Err("invalid ZGV8 field lengths");
-    }
-    let name = std::str::from_utf8(&bytes[HEADER_BYTES..name_end])
-        .map_err(|_| "invalid ZGV8 origin UTF-8")?;
-    if name.contains('\0') {
-        return Err("NUL in ZGV8 origin");
-    }
-    Ok(name)
 }
 
 pub struct Package {
@@ -1062,9 +1020,6 @@ impl Package {
         let is_bytecode = match (manifest.bytecode_format.as_deref(), manifest.engine_abi.as_deref()) {
             (None, None) => false,
             (Some(fmt), Some(abi)) => {
-                if cfg!(feature = "ibex") {
-                    return Err("Ibex requires source packages, not V8 bytecode".into());
-                }
                 if fmt != js_runtime::BYTECODE_FORMAT {
                     return Err(format!(
                         "unsupported bytecodeFormat {fmt:?}; expected {:?}",
@@ -1087,7 +1042,7 @@ impl Package {
                 );
             }
         };
-        let module_ext = if is_bytecode { ".v8bc" } else { ".mjs" };
+        let module_ext = if is_bytecode { ".ibc" } else { ".mjs" };
         if !valid_digest(&manifest.build_id) {
             return Err("invalid package buildId".into());
         }
@@ -1243,7 +1198,7 @@ impl Package {
                     return Err(format!("bytecode chunk {} must be non-empty", chunk.path).into());
                 }
             } else {
-                // Validate UTF-8 eagerly, then release bytes until V8 lazily loads this chunk.
+                // Validate UTF-8 eagerly, then release bytes until the runtime lazily loads this chunk.
                 let _ = std::str::from_utf8(&chunk_bytes)?;
             }
             drop(chunk_bytes);
@@ -1379,14 +1334,14 @@ impl Package {
         &self.generated_entry
     }
 
-    /// Returns whether this package ships `.v8bc` payloads for the host's engine ABI.
+    /// Returns whether this package ships `.ibc` payloads for the host's engine ABI.
     #[must_use]
     pub fn is_bytecode(&self) -> bool {
         self.manifest.bytecode_format.is_some()
     }
 
     /// Consume the initial entry payload buffer so steady-state sessions do not retain
-    /// full JS/bytecode buffers in Rust heap after V8 evaluation; retries reload from the
+    /// full JS/bytecode buffers in Rust heap after evaluation; retries reload from the
     /// verified immutable package directory on demand.
     pub(crate) fn take_or_load_entry(&self) -> Result<EntryPayload> {
         if let Some(cached) = self.entry_payload.borrow_mut().take() {
@@ -1471,7 +1426,7 @@ impl Package {
             .as_ref()
     }
 
-    /// Build a closed-graph V8 module provider backed strictly by verified
+    /// Build a closed-graph JS module provider backed strictly by verified
     /// package chunk digests (never reading mutable dist, cwd, or network).
     pub(crate) fn module_provider(self: &Rc<Self>) -> Rc<dyn js_runtime::VerifiedModuleProvider> {
         Rc::new(PackageModuleProvider {
@@ -1534,7 +1489,7 @@ impl Package {
         let artifact = if self.is_bytecode()
             && let Some(stem) = normalized.strip_suffix(".mjs")
         {
-            bytecode_path = format!("{stem}.v8bc");
+            bytecode_path = format!("{stem}.ibc");
             &bytecode_path
         } else {
             &normalized
@@ -1578,7 +1533,7 @@ impl Package {
             ));
         }
         if self.is_bytecode() {
-            let origin = sealed_bytecode_origin(&bytes)
+            let origin = js_runtime::bytecode_origin(&bytes)
                 .map_err(|error| format!("{}: {error}", chunk.relative_path))?;
             let expected = logical_js_path(&chunk.relative_path);
             if origin != expected {
@@ -1687,7 +1642,7 @@ impl Package {
         let mut remapped = None::<String>;
         let mut offset = 0;
         for frame in stack.split_inclusive('\n') {
-            // V8 uses bare and parenthesized locations (including async frames).
+            // Stack frames can have bare and parenthesized locations (including async frames).
             // Parse coordinates from the right: the location can contain colons.
             let location = (|| {
                 let body = frame.strip_suffix('\n').unwrap_or(frame).strip_prefix("    at ")?;
@@ -1919,7 +1874,7 @@ fn resource(root: &Path, name: &str) -> Result<Vec<u8>> {
 }
 
 fn module_resource_limit(name: &str, is_bytecode: bool) -> u64 {
-    if is_bytecode && name.ends_with(".v8bc") {
+    if is_bytecode && name.ends_with(".ibc") {
         js_runtime::MAX_CODE_CACHE_CONTAINER_BYTES as u64
     } else {
         MAX_RESOURCE_BYTES
@@ -2351,20 +2306,20 @@ mod tests {
 
         fx.publish(b"placeholder", &entry_map);
         let _ = fs::remove_file(fx.0.join("app.mjs"));
-        fs::write(fx.0.join("app.v8bc"), &entry_bc).unwrap();
+        fs::write(fx.0.join("app.ibc"), &entry_bc).unwrap();
         fs::create_dir_all(fx.0.join("chunks")).unwrap();
-        fs::write(fx.0.join("chunks/lazy.v8bc"), &chunk_bc).unwrap();
+        fs::write(fx.0.join("chunks/lazy.ibc"), &chunk_bc).unwrap();
         fs::write(fx.0.join("chunks/lazy.mjs.map"), EMPTY_MAP).unwrap();
         fs::create_dir_all(fx.0.join("workers")).unwrap();
-        fs::write(fx.0.join("workers/calc.v8bc"), &worker_bc).unwrap();
+        fs::write(fx.0.join("workers/calc.ibc"), &worker_bc).unwrap();
         fs::write(fx.0.join("workers/calc.mjs.map"), EMPTY_MAP).unwrap();
 
         let mut m = fx.manifest();
-        m["entry"] = serde_json::json!("app.v8bc");
+        m["entry"] = serde_json::json!("app.ibc");
         m["bytecodeFormat"] = serde_json::json!(js_runtime::BYTECODE_FORMAT);
         m["engineAbi"] = serde_json::json!(js_runtime::engine_abi_tag());
-        m["chunks"] = serde_json::json!([{"path":"chunks/lazy.v8bc","sourceMap":"chunks/lazy.mjs.map"}]);
-        m["workers"] = serde_json::json!([{"name":"calc","path":"workers/calc.v8bc","sourceMap":"workers/calc.mjs.map"}]);
+        m["chunks"] = serde_json::json!([{"path":"chunks/lazy.ibc","sourceMap":"chunks/lazy.mjs.map"}]);
+        m["workers"] = serde_json::json!([{"name":"calc","path":"workers/calc.ibc","sourceMap":"workers/calc.mjs.map"}]);
         fx.save(m.clone());
 
         let pkg = Rc::new(Package::load(&fx.0).unwrap());
@@ -2380,10 +2335,10 @@ mod tests {
         let EntryPayload::Bytecode(loaded_entry) = pkg.take_or_load_entry().unwrap() else { panic!("expected bytecode") };
         engine.load_named_bytecode_module(pkg.generated_entry(), "app.mjs", &loaded_entry).unwrap();
         let err = engine.with_module(|s, namespace| {
-            use js_runtime::{PendingException, v8, v8_helpers};
-            let fail = v8_helpers::get_prop(s, namespace, "fail")?;
-            let fail = v8::Local::<v8::Function>::try_from(fail).expect("fixture exports fail");
-            let receiver = v8::undefined(s);
+            use js_runtime::{PendingException, helpers, js};
+            let fail = helpers::get_prop(s, namespace, "fail")?;
+            let fail = js::Local::<js::Function>::try_from(fail).expect("fixture exports fail");
+            let receiver = js::undefined(s);
             fail.call(s, receiver.into(), &[]).ok_or(PendingException)?;
             Ok(())
         }).unwrap_err();
@@ -2396,10 +2351,9 @@ mod tests {
             let error = Package::load(&fx.0).err().unwrap().to_string();
             assert!(error.contains("manifest must specify both bytecodeFormat and engineAbi together"), "{error}");
         }
-        let previous_abi = m["engineAbi"].as_str().unwrap().strip_suffix(":ptrcomp").unwrap();
         for (field, invalid, expected) in [
             ("bytecodeFormat", "qjs-bytecode-v1", "unsupported bytecodeFormat"),
-            ("engineAbi", previous_abi, "incompatible engineAbi"),
+            ("engineAbi", "incompatible-engine-abi", "incompatible engineAbi"),
         ] {
             let mut bad = m.clone();
             bad[field] = serde_json::json!(invalid);
@@ -2410,7 +2364,7 @@ mod tests {
         fx.save(m);
         let mut corrupted = entry_bc;
         corrupted[0] ^= 0xff;
-        fs::write(fx.0.join("app.v8bc"), &corrupted).unwrap();
+        fs::write(fx.0.join("app.ibc"), &corrupted).unwrap();
         assert!(Package::load(&fx.0).err().unwrap().to_string().contains("integrity mismatch"));
     }
 
@@ -2421,14 +2375,14 @@ mod tests {
         fx.publish_empty();
         fs::remove_file(fx.0.join("app.mjs")).unwrap();
         let entry = js_runtime::compile_module_bytecode("app.mjs", "export {};").unwrap();
-        fs::write(fx.0.join("app.v8bc"), &entry).unwrap();
+        fs::write(fx.0.join("app.ibc"), &entry).unwrap();
         let mut manifest = fx.manifest();
-        manifest["entry"] = serde_json::json!("app.v8bc");
+        manifest["entry"] = serde_json::json!("app.ibc");
         manifest["bytecodeFormat"] = serde_json::json!(js_runtime::BYTECODE_FORMAT);
         manifest["engineAbi"] = serde_json::json!(js_runtime::engine_abi_tag());
-        // An asset does not get the larger limit merely by having a .v8bc suffix.
-        manifest["assets"] = serde_json::json!(["asset.v8bc"]);
-        fs::write(fx.0.join("asset.v8bc"), b"asset").unwrap();
+        // An asset does not get the larger limit merely by having a .ibc suffix.
+        manifest["assets"] = serde_json::json!(["asset.ibc"]);
+        fs::write(fx.0.join("asset.ibc"), b"asset").unwrap();
         fx.save(manifest);
         let pkg = Package::load(&fx.0).unwrap();
         pkg.take_or_load_entry().unwrap();
@@ -2442,20 +2396,20 @@ mod tests {
                 .unwrap();
         };
         for (size, expected) in [
-            (96 * MIB, "artifact integrity mismatch for app.v8bc"),
-            (96 * MIB + 1, "invalid or oversized resource: app.v8bc"),
+            (96 * MIB, "artifact integrity mismatch for app.ibc"),
+            (96 * MIB + 1, "invalid or oversized resource: app.ibc"),
         ] {
             // At the cap the tampered file reaches verification; beyond it no bytes are read.
-            resize("app.v8bc", size);
+            resize("app.ibc", size);
             let initial = Package::load(&fx.0).err().unwrap().to_string();
             let reload = pkg.take_or_load_entry().err().unwrap().to_string();
             assert!(initial.contains(expected), "{initial}");
             assert!(reload.contains(expected), "{reload}");
         }
-        resize("app.v8bc", entry.len() as u64);
-        resize("asset.v8bc", 64 * MIB + 1);
+        resize("app.ibc", entry.len() as u64);
+        resize("asset.ibc", 64 * MIB + 1);
         let error = Package::load(&fx.0).err().unwrap().to_string();
-        assert_eq!(error, "invalid or oversized resource: asset.v8bc");
+        assert_eq!(error, "invalid or oversized resource: asset.ibc");
     }
 
     #[test]
@@ -2464,23 +2418,23 @@ mod tests {
         fx.publish_empty();
         fs::remove_file(fx.0.join("app.mjs")).unwrap();
         let entry = js_runtime::compile_module_bytecode("app.mjs", "export {};").unwrap();
-        fs::write(fx.0.join("app.v8bc"), entry).unwrap();
+        fs::write(fx.0.join("app.ibc"), entry).unwrap();
         fs::create_dir(fx.0.join("chunks")).unwrap();
         fs::write(fx.0.join("chunks/lazy.mjs.map"), EMPTY_MAP).unwrap();
         let mut manifest = fx.manifest();
-        manifest["entry"] = serde_json::json!("app.v8bc");
+        manifest["entry"] = serde_json::json!("app.ibc");
         manifest["bytecodeFormat"] = serde_json::json!(js_runtime::BYTECODE_FORMAT);
         manifest["engineAbi"] = serde_json::json!(js_runtime::engine_abi_tag());
         manifest["chunks"] = serde_json::json!([
-            {"path": "chunks/lazy.v8bc", "sourceMap": "chunks/lazy.mjs.map"}
+            {"path": "chunks/lazy.ibc", "sourceMap": "chunks/lazy.mjs.map"}
         ]);
         let wrong_origin =
             js_runtime::compile_module_bytecode("chunks/other.mjs", "export {};").unwrap();
         for (bytes, expected) in [
             (wrong_origin.as_slice(), "bytecode origin mismatch"),
-            (&wrong_origin[..27], "invalid ZGV8 header"),
+            (b"truncated".as_slice(), "chunks/lazy.ibc:"),
         ] {
-            fs::write(fx.0.join("chunks/lazy.v8bc"), bytes).unwrap();
+            fs::write(fx.0.join("chunks/lazy.ibc"), bytes).unwrap();
             fx.save(manifest.clone());
             let package = Package::load(&fx.0).unwrap();
             let id = package.resolve_sealed_import("app.mjs", "./chunks/lazy.mjs").unwrap();

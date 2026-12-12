@@ -15,9 +15,9 @@ use js_runtime::{
     Brand, DiagnosticKind, JsRuntime, MAX_MEMORY_LIMIT_BYTES, MAX_STACK_LIMIT_BYTES,
     MIN_MEMORY_LIMIT_BYTES, MIN_STACK_LIMIT_BYTES, PendingException, RejectionPolicy,
     RuntimeLimits, STANDARD_MEMORY_LIMIT_BYTES, VerifiedModulePayload, VerifiedModuleProvider,
+    helpers::{alloc_string, get_prop, set_method, set_prop},
+    js::{self, Function, Global, Local},
     new_branded, new_closure, read_brand, register_teardown_hook, set_tracked_slot,
-    v8::{self, Function, Global, Local},
-    v8_helpers::{alloc_string, get_prop, set_method, set_prop},
 };
 
 use super::eval;
@@ -50,7 +50,7 @@ fn script_calls_native_function_and_preserves_exceptions() {
                 let value = args.get(0).to_rust_string_lossy(s);
                 *target.borrow_mut() = value;
             })?;
-            let global = s.get_current_context().global(s);
+            let global = s.global();
             set_method(s, global, "setNativeText", f)
         })
         .unwrap();
@@ -81,6 +81,43 @@ fn script_calls_native_function_and_preserves_exceptions() {
     assert_eq!(runtime.evaluate_script("'recovered'").unwrap(), "recovered");
     drop(runtime);
     assert_eq!(error.message, "script sentinel");
+}
+
+#[test]
+fn script_lexicals_survive_legacy_global_collisions_and_collection() {
+    let mut rt = runtime();
+    rt.evaluate_script(
+        "globalThis.counter = 'ordinary'; let counter = {value: 1}; const step = 2;
+         function advance() { counter.value += step; } 'ready'",
+    )
+    .unwrap();
+    rt.collect_memory_usage_bytes().unwrap();
+    assert_eq!(
+        rt.evaluate_script(
+            "'use strict'; counter = {value: counter.value + 1}; advance();
+             [counter.value, globalThis.counter, Object.hasOwn(globalThis, 'step')].join(':')",
+        )
+        .unwrap(),
+        "4:ordinary:false"
+    );
+    let assignment = rt.evaluate_script("step = 9").unwrap_err();
+    assert_eq!(assignment.kind, DiagnosticKind::Exception);
+    assert!(assignment.message.contains("constant"));
+    let redeclaration = rt
+        .evaluate_script("globalThis.counter = 'must not run'; let counter;")
+        .unwrap_err();
+    assert_eq!(redeclaration.kind, DiagnosticKind::Exception);
+    assert_eq!(
+        rt.evaluate_script("globalThis.counter").unwrap(),
+        "ordinary"
+    );
+    assert_eq!(
+        rt.evaluate_script(
+            "try { typeof later } catch (e) { globalThis.before = e.name; } let later; before"
+        )
+        .unwrap(),
+        "ReferenceError"
+    );
 }
 
 #[test]
@@ -177,7 +214,7 @@ fn nested_callback_drops_wait_for_outer_exit_and_release_guards_after_teardown()
                 );
                 during.borrow_mut().push("callback");
             })?;
-            let global = s.get_current_context().global(s);
+            let global = s.global();
             set_method(s, global, "retire", f)
         })
         .unwrap();
@@ -248,13 +285,13 @@ fn thread_local_runtime_runs_teardown_during_thread_exit() {
 }
 
 #[test]
-fn native_callback_panic_cannot_unwind_through_v8_and_teardown_continues_after_panic() {
+fn native_callback_panic_cannot_unwind_through_ibex_and_teardown_continues_after_panic() {
     let mut runtime = runtime();
     let cleaned = Rc::new(Cell::new(false));
     runtime
         .with_context(|s| {
             let f = new_closure(s, |_, _, _| panic!("private callback detail"))?;
-            let global = s.get_current_context().global(s);
+            let global = s.global();
             set_method(s, global, "fail", f)?;
             let root = Global::new(s, f);
             let cleaned = Rc::clone(&cleaned);
@@ -303,7 +340,7 @@ fn native_panic_during_diagnostic_formatting_faults_the_current_entry() {
     let mut rt = runtime();
     rt.with_context(|s| {
         let f = new_closure(s, |_, _, _| panic_any(PanickingPayload(2)))?;
-        let global = s.get_current_context().global(s);
+        let global = s.global();
         set_method(s, global, "failNative", f)
     })
     .unwrap();
@@ -356,7 +393,7 @@ fn panicking_capture_drops_cannot_skip_slots_or_strand_retired_runtimes() {
     .unwrap();
     retired
         .with_context(|s| {
-            let global = s.get_current_context().global(s);
+            let global = s.global();
             let callback = PanickingDrop(note("callback capture"));
             let f = new_closure(s, move |_, _, _| {
                 std::hint::black_box(&callback);
@@ -394,7 +431,7 @@ fn panicking_capture_drops_cannot_skip_slots_or_strand_retired_runtimes() {
 #[test]
 fn tracked_slots_and_superseded_pending_providers_drop_before_lifetime_leases() {
     struct ProviderRoot {
-        _root: v8::Weak<v8::Object>,
+        _root: js::Weak<js::Object>,
         _note: DropNote,
     }
     impl VerifiedModuleProvider for ProviderRoot {
@@ -410,16 +447,16 @@ fn tracked_slots_and_superseded_pending_providers_drop_before_lifetime_leases() 
     let mut rt = runtime();
     let (superseded, pending) = rt
         .with_context(|s| {
-            let object = v8::Object::new(s);
-            let weak = v8::Weak::new(s, object);
+            let object = js::Object::new(s)?;
+            let weak = js::Weak::new(s, object);
             set_tracked_slot(s, (weak, note("slot")))?;
             Ok((
                 Rc::new(ProviderRoot {
-                    _root: v8::Weak::new(s, object),
+                    _root: js::Weak::new(s, object),
                     _note: note("superseded"),
                 }),
                 Rc::new(ProviderRoot {
-                    _root: v8::Weak::new(s, object),
+                    _root: js::Weak::new(s, object),
                     _note: note("pending"),
                 }),
             ))
@@ -544,7 +581,7 @@ fn checkpoints_use_the_explicit_or_job_budget_not_the_entry_budget() {
     .unwrap();
     rt.with_context(|s| {
         let callback = new_closure(s, |_, _, _| std::thread::sleep(SHORT * 4))?;
-        let global = s.get_current_context().global(s);
+        let global = s.global();
         set_method(s, global, "slowNative", callback)
     })
     .unwrap();
@@ -696,9 +733,9 @@ fn mount_timeout_is_independent_from_entry_timeout() {
     rt.load_module("slow_mount.mjs", spin_module).unwrap();
     let mounted = rt
         .with_mount_module(|s, root| {
-            let key = v8::String::new(s, "mount").unwrap();
+            let key = js::String::new(s, "mount").unwrap();
             let func = Local::<Function>::try_from(root.get(s, key.into()).unwrap()).unwrap();
-            let undef = v8::undefined(s).into();
+            let undef = js::undefined(s).into();
             let val = func.call(s, undef, &[]).unwrap();
             Ok(val.to_rust_string_lossy(s))
         })
@@ -723,7 +760,7 @@ fn external_cancellation_interrupts_active_js_and_never_leaks_into_next_turn() {
         let start = new_closure(s, move |_, _, _| {
             tx.send(()).unwrap();
         })?;
-        let global = s.get_current_context().global(s);
+        let global = s.global();
         set_method(s, global, "start", start)
     })
     .unwrap();
@@ -781,7 +818,7 @@ fn watchdog_handles_bursts_of_turns_timeouts_and_cross_thread_cancels() {
     let (tx, rx) = mpsc::sync_channel(0);
     rt.with_context(|s| {
         let start = new_closure(s, move |_, _, _| tx.send(()).unwrap())?;
-        let global = s.get_current_context().global(s);
+        let global = s.global();
         set_method(s, global, "start", start)
     })
     .unwrap();
@@ -931,7 +968,7 @@ fn rejection_drain_reports_overflow_even_if_getter_handles_every_rejection() {
             RejectionPolicy::Log => {
                 let report = drain.unwrap();
                 assert_eq!(report.dropped_rejections, 1);
-                assert!(report.updates.is_empty());
+                assert!(report.updates.is_empty(), "{:?}", report.updates);
             }
             RejectionPolicy::Strict => {
                 let error = drain.unwrap_err();
@@ -1129,22 +1166,27 @@ fn standard_heap_and_array_buffers_share_one_memory_budget() {
     let mut rt = JsRuntime::new(limits.clone()).unwrap();
     assert_eq!(rt.memory_limit_bytes(), STANDARD_MEMORY_LIMIT_BYTES);
     let grow = "globalThis.kept = []; globalThis.grow = count => {
-        for (let i = 0; i < count; ++i) kept.push(Array(131072).fill(0.5));
+        for (let i = 0; i < count; ++i) kept.push(Array(262144).fill(42));
         return String(kept.length);
     };";
+    rt.evaluate_script(&format!("{grow} 'ready'")).unwrap();
+    for _ in 0..9 {
+        rt.evaluate_script("grow(8)").unwrap();
+    }
     assert_eq!(
-        rt.evaluate_script(&format!(
-            "{grow} grow(72);
-             try {{ new ArrayBuffer(72 * 1024 * 1024); throw Error('missing denial'); }}
-             catch (e) {{ if (!(e instanceof RangeError)) throw e; }}
+        rt.evaluate_script(
+            "try { new ArrayBuffer(72 * 1024 * 1024); throw Error('missing denial'); }
+             catch (e) { if (!(e instanceof RangeError)) throw e; }
              String(kept.length)"
-        ))
+        )
         .unwrap(),
         "72"
     );
     assert!(rt.collect_memory_usage_bytes().unwrap() >= 72 * MIB as u64);
     assert!(rt.array_buffer_limit_bytes() <= 56 * MIB);
-    assert_eq!(rt.evaluate_script("grow(24)").unwrap(), "96");
+    rt.evaluate_script("grow(8)").unwrap();
+    rt.evaluate_script("grow(8)").unwrap();
+    assert_eq!(rt.evaluate_script("grow(8)").unwrap(), "96");
     assert_eq!(rt.array_buffer_live_bytes(), 0);
     assert!(rt.collect_memory_usage_bytes().unwrap() >= 96 * MIB as u64);
     drop(rt);
@@ -1163,12 +1205,12 @@ fn standard_heap_and_array_buffers_share_one_memory_budget() {
         );
         assert_eq!(rt.array_buffer_live_bytes(), 96 * MIB as u64);
         assert!(rt.array_buffer_limit_bytes() <= 32 * MIB);
-        assert_eq!(
-            rt.evaluate_script(&format!("backing = null; {grow} grow(72)"))
-                .unwrap(),
-            "72",
-            "full GC must reclaim the dead backing store before terminating: {constructor}"
-        );
+        rt.evaluate_script(&format!("backing = null; {grow} 'released'"))
+            .unwrap();
+        for _ in 0..9 {
+            rt.evaluate_script("grow(8)").unwrap();
+        }
+        assert_eq!(rt.evaluate_script("String(kept.length)").unwrap(), "72");
         assert_eq!(rt.array_buffer_live_bytes(), 0);
     }
 
@@ -1177,9 +1219,9 @@ fn standard_heap_and_array_buffers_share_one_memory_budget() {
         "{grow} globalThis.backing = new ArrayBuffer(80 * 1024 * 1024); 'ready'"
     ))
     .unwrap();
-    let error = rt
-        .evaluate_script("grow(96)")
-        .unwrap_err();
+    let error = (0..12)
+        .find_map(|_| rt.evaluate_script("grow(8)").err())
+        .expect("retaining both allocations must exhaust their shared budget");
     assert_eq!(
         (error.kind, error.message.as_str()),
         (DiagnosticKind::Engine, "out of memory")
@@ -1207,7 +1249,10 @@ fn managed_only_large_object_cannot_exceed_the_shared_budget() {
         (error.kind, error.message.as_str()),
         (DiagnosticKind::Engine, "out of memory")
     );
-    assert_eq!(rt.evaluate_script("'poisoned'").unwrap_err().message, "out of memory");
+    assert_eq!(
+        rt.evaluate_script("'poisoned'").unwrap_err().message,
+        "out of memory"
+    );
 }
 
 #[test]
@@ -1267,7 +1312,7 @@ fn shared_budget_refunds_buffers_and_tracks_retained_memory_peak() {
         rt.stack_limit_bytes(),
         RuntimeLimits::standard().stack_limit_bytes
     );
-    // V8 retries the denial through last-resort GC without poisoning the isolate.
+    // Backing-store quota failures do not poison the runtime.
     let err = rt
         .evaluate_script("new ArrayBuffer(2 * 1024 * 1024)")
         .unwrap_err();
@@ -1424,7 +1469,7 @@ fn quota_diagnostics_cover_buffer_and_typed_array_allocation_operations() {
         );
     }
     let diag = rt
-        .with_context(|s| js_runtime::v8_helpers::alloc_bytes(s, &[0; REQUEST]).map(|_| ()))
+        .with_context(|s| js_runtime::helpers::alloc_bytes(s, &[0; REQUEST]).map(|_| ()))
         .unwrap_err();
     assert_eq!(
         (diag.kind, diag.message.as_str()),
@@ -1432,7 +1477,7 @@ fn quota_diagnostics_cover_buffer_and_typed_array_allocation_operations() {
     );
     let diag = rt
         .with_context(|s| {
-            js_runtime::v8_helpers::alloc_float32_array(s, &[0.0; REQUEST / 4]).map(|_| ())
+            js_runtime::helpers::alloc_float32_array(s, &[0.0; REQUEST / 4]).map(|_| ())
         })
         .unwrap_err();
     assert_eq!(
@@ -1471,27 +1516,22 @@ fn array_buffer_denial_recovers_above_eighty_percent_managed_heap_occupancy() {
     let too_big = rt.memory_limit_bytes();
     rt.evaluate_script("globalThis.kept = []; 'initialized'")
         .unwrap();
-    rt.with_context(|s| {
-        // Large objects avoid normal-page fragmentation masking live occupancy.
-        let source = alloc_string(s, "kept.push(Array(131_072).fill(42));")?;
-        let script = v8::Script::compile(s, source, None).ok_or(PendingException)?;
-        let limit = s.get_heap_statistics().heap_size_limit();
-        let target = limit * 81 / 100;
-        for _ in 0..512 {
-            if script.run(s).is_none() {
-                let used = s.get_heap_statistics().used_heap_size();
-                panic!("managed heap filled before the buffer test: {used} / {limit}");
-            }
-            if s.get_heap_statistics().used_heap_size() > target {
-                s.low_memory_notification();
-                if s.get_heap_statistics().used_heap_size() > target {
-                    return Ok(());
-                }
-            }
+    let target = (rt.memory_limit_bytes() * 81 / 100) as u64;
+    let mut occupied = false;
+    for _ in 0..32 {
+        rt.evaluate_script(
+            "for (let i = 0; i < 8; ++i) kept.push(Array(262_144).fill(42)); 'retained'",
+        )
+        .unwrap();
+        if rt.memory_usage_bytes() > target && rt.collect_memory_usage_bytes().unwrap() > target {
+            occupied = true;
+            break;
         }
-        panic!("failed to retain more than 80% of the managed heap");
-    })
-    .unwrap();
+    }
+    assert!(
+        occupied,
+        "failed to retain more than 80% of the memory budget"
+    );
     let diag = rt
         .evaluate_script(&format!("new ArrayBuffer({too_big})"))
         .unwrap_err();
@@ -1546,7 +1586,12 @@ fn page_backed_buffers_share_the_budget_and_release_committed_bytes() {
         r#"
         const target = new Proxy(function () {}, {
             get: function prototypeGetter() {
-                if (prototypeGetter.caller !== null) throw Error('private adapter exposed');
+                // Engines may omit Annex B caller introspection entirely; when
+                // available, native construction must not expose an adapter.
+                let caller = null;
+                try { caller = prototypeGetter.caller; }
+                catch (error) { if (!(error instanceof TypeError)) throw error; }
+                if (caller !== null) throw Error('private adapter exposed');
                 throw Error('prototype getter');
             }
         });
@@ -1677,7 +1722,10 @@ fn page_backed_buffers_share_the_budget_and_release_committed_bytes() {
 #[test]
 fn page_backed_allocation_and_growth_retry_after_collecting_a_dead_rab() {
     for (setup, allocate) in [
-        ("", "String(new ArrayBuffer(size, {maxByteLength: size}).byteLength)"),
+        (
+            "",
+            "String(new ArrayBuffer(size, {maxByteLength: size}).byteLength)",
+        ),
         (
             "const target = new ArrayBuffer(0, {maxByteLength: size});",
             "target.resize(size); String(target.byteLength)",
@@ -1690,19 +1738,46 @@ fn page_backed_allocation_and_growth_retry_after_collecting_a_dead_rab() {
         let mut rt = JsRuntime::new(RuntimeLimits {
             memory_limit_bytes: MIN_MEMORY_LIMIT_BYTES,
             ..RuntimeLimits::default()
-        }).unwrap();
+        })
+        .unwrap();
         let size = 9 * MIB;
         rt.evaluate_script(&format!(
             "const size = {size}; let dead = new ArrayBuffer(size, {{maxByteLength: size}}); {setup} 'ready'"
         )).unwrap();
         assert_eq!(rt.array_buffer_live_bytes(), size as u64);
         assert_eq!(
-            rt.evaluate_script(&format!("dead = null; {allocate}")).unwrap(),
+            rt.evaluate_script(&format!("dead = null; {allocate}"))
+                .unwrap(),
             size.to_string(),
             "{allocate}",
         );
         assert_eq!(rt.evaluate_script("'healthy'").unwrap(), "healthy");
     }
+}
+
+#[test]
+fn resizing_preserves_view_identity_and_clears_truncated_bytes() {
+    let mut rt = runtime();
+    assert_eq!(
+        rt.evaluate_script(
+            r#"
+            const buffer = new ArrayBuffer(8, {maxByteLength: 65536});
+            const auto = new Uint8Array(buffer);
+            const fixed = new Uint8Array(buffer, 0, 8);
+            auto[0] = 42;
+            auto[7] = 99;
+            buffer.resize(65536);
+            if (auto.length !== 65536 || fixed[0] !== 42 || fixed[7] !== 99)
+                throw new Error('growth detached a live view');
+            buffer.resize(1);
+            if (fixed.length !== 0) throw new Error('fixed view remained in bounds');
+            buffer.resize(8);
+            [auto.buffer === buffer, auto.length, fixed[0], fixed[7]].join(':')
+            "#,
+        )
+        .unwrap(),
+        "true:8:42:0"
+    );
 }
 
 #[test]
@@ -1750,9 +1825,9 @@ fn transfer_refunds_committed_pages_before_the_next_fixed_allocation() {
     // Native detachment leaves a stale charge until a scan. Growth at the cap
     // must reconcile and retry without a preceding telemetry sweep.
     rt.with_context(|s| {
-        let global = s.get_current_context().global(s);
-        let stale = Local::<v8::ArrayBuffer>::try_from(get_prop(s, global, "stale")?).unwrap();
-        assert_eq!(stale.detach(None), Some(true));
+        let global = s.global();
+        let stale = Local::<js::ArrayBuffer>::try_from(get_prop(s, global, "stale")?).unwrap();
+        assert_eq!(stale.detach(s), Some(true));
         Ok(())
     })
     .unwrap();
@@ -1767,10 +1842,10 @@ fn transfer_refunds_committed_pages_before_the_next_fixed_allocation() {
     );
 
     rt.with_context(|s| {
-        let global = s.get_current_context().global(s);
-        let detach = new_closure(s, |_, args, _| {
-            let buffer = Local::<v8::ArrayBuffer>::try_from(args.get(0)).unwrap();
-            assert_eq!(buffer.detach(None), Some(true));
+        let global = s.global();
+        let detach = new_closure(s, |s, args, _| {
+            let buffer = Local::<js::ArrayBuffer>::try_from(args.get(0)).unwrap();
+            assert_eq!(buffer.detach(s), Some(true));
         })?;
         set_method(s, global, "detach", detach)
     })
@@ -1827,9 +1902,13 @@ fn limits_reject_out_of_range_reservations_and_invalid_deadlines() {
     }
     for stack_limit_bytes in [MIN_STACK_LIMIT_BYTES, MAX_STACK_LIMIT_BYTES] {
         let mut rt = JsRuntime::with_cancel_handle(
-            RuntimeLimits { stack_limit_bytes, ..RuntimeLimits::default() },
+            RuntimeLimits {
+                stack_limit_bytes,
+                ..RuntimeLimits::default()
+            },
             Arc::new(AtomicBool::new(false)),
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(rt.evaluate_script("String(6 * 7)").unwrap(), "42");
     }
 }
@@ -1868,26 +1947,18 @@ fn managed_heap_oom_is_sticky_and_native_teardown_still_runs_in_child() {
     rt.with_context(|s| {
         let cleaned = Rc::clone(&cleaned);
         register_teardown_hook(s, move || cleaned.set(true))?;
-        let check_heap = new_closure(s, |s, _, _| {
-            let stats = s.get_heap_statistics();
-            assert!(stats.used_heap_size() < stats.heap_size_limit() / 2);
-        })?;
-        let global = s.get_current_context().global(s);
-        set_method(s, global, "checkLowHeapOccupancy", check_heap)
+        Ok(())
     })
     .unwrap();
-    let fill = "while (true) kept.push(Array(128).fill(42));";
-    let script = if case == "heap" {
-        format!("const kept = []; {fill}")
-    } else {
-        format!(
-            // V8 can admit the first large object into young space regardless of
-            // its capacity. Keep it live and allocate until V8 attempts promotion.
-            "for (let i = 0; i < 10; ++i) {{ try {{ new ArrayBuffer({}); throw Error('missing denial'); }} catch (e) {{ if (!(e instanceof RangeError)) throw e; }} }} checkLowHeapOccupancy(); const kept = [Array(900_000).fill(42)]; {fill}",
-            rt.memory_limit_bytes()
-        )
-    };
-    let err = rt.evaluate_script(&script).unwrap_err();
+    if case == "buffer-then-heap" {
+        rt.evaluate_script(&format!(
+            "for (let i = 0; i < 10; ++i) {{ try {{ new ArrayBuffer({}); throw Error('missing denial'); }} catch (e) {{ if (!(e instanceof RangeError)) throw e; }} }} 'recovered'",
+            rt.memory_limit_bytes(),
+        )).unwrap();
+        assert!(rt.collect_memory_usage_bytes().unwrap() < rt.memory_limit_bytes() as u64 / 2);
+    }
+    let script = "const kept = []; while (true) kept.push(Array(128).fill(42));";
+    let err = rt.evaluate_script(script).unwrap_err();
     assert_eq!(
         (err.kind, err.message.as_str()),
         (DiagnosticKind::Engine, "out of memory")
@@ -1933,10 +2004,10 @@ fn js_turn_exposes_entries_and_rejects_forged_and_wrong_brand_receivers() {
                 Brand::CanvasLease
             };
             if let Ok(value) = read_brand::<u64>(s, args.get(0), brand) {
-                rv.set(v8::Number::new(s, *value as f64).into());
+                rv.set(js::Number::new(s, *value as f64).into());
             }
         })?;
-        let global = s.get_current_context().global(s);
+        let global = s.global();
         set_prop(s, global, "wrapper", wrapper.into())?;
         set_method(s, global, "verify", verify)
     })
@@ -1965,7 +2036,7 @@ fn js_turn_exposes_entries_and_rejects_forged_and_wrong_brand_receivers() {
         rt.turn()
             .with_module(|s, root| {
                 let f = Local::<Function>::try_from(get_prop(s, root, "ping")?).unwrap();
-                let receiver = v8::undefined(s);
+                let receiver = js::undefined(s);
                 let result = f.call(s, receiver.into(), &[]).ok_or(PendingException)?;
                 Ok(result.to_rust_string_lossy(s))
             })
@@ -1997,14 +2068,14 @@ fn diagnostics_preserve_utf8_boundaries_and_embedded_nul() {
 
 #[test]
 fn native_binary_helpers_honor_subview_offsets_lengths_and_detachment() {
-    use js_runtime::v8_helpers::{
+    use js_runtime::helpers::{
         alloc_float32_array, read_float32_array, read_uint8_array, with_uint8_array,
     };
 
     let mut rt = runtime();
     rt.with_context(|s| {
         let view =
-            Local::<v8::Uint8Array>::try_from(eval(s, "Uint8Array.of(1, 2, 3, 4).subarray(1, 3)")?)
+            Local::<js::Uint8Array>::try_from(eval(s, "Uint8Array.of(1, 2, 3, 4).subarray(1, 3)")?)
                 .unwrap();
         assert_eq!(
             with_uint8_array(s, view, 2, "pixels", |data| Ok(u16::from_be_bytes(
@@ -2014,14 +2085,17 @@ fn native_binary_helpers_honor_subview_offsets_lengths_and_detachment() {
         );
         assert_eq!(read_uint8_array(s, view, 2, "pixels")?, [2, 3]);
         for len in [4096, 4097] {
-            let buffer = v8::ArrayBuffer::new(s, len);
-            let store = buffer.get_backing_store();
-            let view = v8::Uint8Array::new(s, buffer, 0, len).unwrap();
-            with_uint8_array(s, view, len, "snapshot", |bytes| {
-                store[0].set(7);
-                assert_eq!(bytes[0], 0, "snapshot aliases backing store at {len} bytes");
-                Ok(())
-            })?;
+            let buffer = js::ArrayBuffer::new(s, len)?;
+            let view = js::Uint8Array::new(s, buffer, 0, len).unwrap();
+            let snapshot = read_uint8_array(s, view, len, "snapshot")?;
+            buffer
+                .with_buffer_bytes_mut(s, 0, 1, |bytes| bytes[0] = 7)
+                .unwrap();
+            assert_eq!(
+                snapshot[0], 0,
+                "snapshot aliases backing store at {len} bytes"
+            );
+            assert_eq!(read_uint8_array(s, view, len, "snapshot")?[0], 7);
         }
         let floats = alloc_float32_array(s, &[3.25, -0.5])?;
         assert_eq!(
@@ -2039,7 +2113,7 @@ fn native_binary_helpers_honor_subview_offsets_lengths_and_detachment() {
     ] {
         let error = rt
             .with_context::<()>(|s| {
-                let view = Local::<v8::Uint8Array>::try_from(eval(s, text)?).unwrap();
+                let view = Local::<js::Uint8Array>::try_from(eval(s, text)?).unwrap();
                 with_uint8_array(s, view, 2, "pixels", |_| {
                     unreachable!("invalid view reached consumer")
                 })

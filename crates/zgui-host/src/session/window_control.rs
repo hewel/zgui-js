@@ -7,9 +7,9 @@ use std::{
 };
 
 use js_runtime::{
-    JsResult, PendingException, new_closure, register_teardown_hook, v8,
-    v8::{Function, FunctionCallbackArguments, Global, Local, Object, PinScope, Value},
-    v8_helpers::{
+    JsResult, PendingException, new_closure, register_teardown_hook, js,
+    js::{Function, FunctionCallbackArguments, Global, Local, Object, Scope, Value},
+    helpers::{
         alloc_string, set_method, set_prop, throw_range_error, throw_reference_error,
         throw_type_error,
     },
@@ -62,7 +62,7 @@ enum HandlerKind {
 }
 
 /// Holds per-surface window state, commands, reactive subscribers, and close-request guards.
-/// Callback roots are cleared on retirement and by the isolate teardown hook.
+/// Callback roots are cleared on retirement and by the runtime teardown hook.
 pub(crate) struct WindowControls {
     states: RefCell<HashMap<SurfaceId, WindowState>>,
     commands: RefCell<Vec<(SurfaceId, WindowCommand)>>,
@@ -84,7 +84,7 @@ impl WindowControls {
         })
     }
 
-    pub(super) fn install_teardown(self: &Rc<Self>, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+    pub(super) fn install_teardown(self: &Rc<Self>, s: &mut Scope<'_, '_>) -> JsResult<()> {
         let weak = Rc::downgrade(self);
         register_teardown_hook(s, move || {
             if let Some(controls) = weak.upgrade() {
@@ -135,7 +135,7 @@ impl WindowControls {
     /// Update platform-reported fullscreen/maximized/minimized flags and notify listeners if changed.
     pub(crate) fn sync_platform_flags(
         &self,
-        s: &mut PinScope<'_, '_>,
+        s: &mut Scope<'_, '_>,
         surface: SurfaceId,
         fullscreen: bool,
         maximized: bool,
@@ -166,7 +166,7 @@ impl WindowControls {
     /// Returns `Ok(true)` if any guard called `event.preventDefault()`.
     pub(crate) fn dispatch_close_request(
         &self,
-        s: &mut PinScope<'_, '_>,
+        s: &mut Scope<'_, '_>,
         surface: SurfaceId,
     ) -> JsResult<bool> {
         let handlers = local_handlers(s, &self.close_handlers, surface);
@@ -174,24 +174,17 @@ impl WindowControls {
             return Ok(false);
         }
         let prevented = Rc::new(Cell::new(false));
-        let event = Object::new(s);
+        let event = Object::new(s)?;
         let flag = prevented.clone();
         let prevent_default = new_closure(s, move |_, _, _| flag.set(true))?;
         set_method(s, event, "preventDefault", prevent_default)?;
         let flag_read = prevented.clone();
         let getter = new_closure(s, move |_, _, mut rv| rv.set_bool(flag_read.get()))?;
         let key = alloc_string(s, "defaultPrevented")?;
-        let mut descriptor =
-            v8::PropertyDescriptor::new_from_get_set(getter.into(), v8::undefined(s).into());
-        descriptor.set_enumerable(false);
-        descriptor.set_configurable(false);
-        if !event
-            .define_property(s, key.into(), &descriptor)
-            .ok_or(PendingException)?
-        {
+        if !event.define_getter(s, key, getter).ok_or(PendingException)? {
             return Err(throw_type_error(s, "cannot define defaultPrevented"));
         }
-        let receiver = v8::undefined(s).into();
+        let receiver = js::undefined(s).into();
         for handler in handlers {
             handler
                 .call(s, receiver, &[event.into()])
@@ -200,7 +193,7 @@ impl WindowControls {
         Ok(prevented.get())
     }
 
-    fn next_handler_id(&self, s: &mut PinScope<'_, '_>) -> JsResult<u64> {
+    fn next_handler_id(&self, s: &mut Scope<'_, '_>) -> JsResult<u64> {
         let id = self.next_id.get();
         let next = id
             .checked_add(1)
@@ -216,12 +209,12 @@ impl WindowControls {
 
     fn notify_subscribers(
         &self,
-        s: &mut PinScope<'_, '_>,
+        s: &mut Scope<'_, '_>,
         surface: SurfaceId,
         state: &WindowState,
     ) -> JsResult<()> {
         let subscribers = local_handlers(s, &self.state_subscribers, surface);
-        let receiver = v8::undefined(s).into();
+        let receiver = js::undefined(s).into();
         for subscriber in subscribers {
             let obj = state_to_js(s, state)?;
             subscriber
@@ -233,7 +226,7 @@ impl WindowControls {
 
     fn set_state<T: Clone + PartialEq>(
         &self,
-        s: &mut PinScope<'_, '_>,
+        s: &mut Scope<'_, '_>,
         surface: SurfaceId,
         field: impl FnOnce(&mut WindowState) -> &mut T,
         value: T,
@@ -260,7 +253,7 @@ impl WindowControls {
     /// Attach per-region window control methods onto a region's `__zgui` bridge object.
     pub(crate) fn install_region_window_api<'s>(
         self: &Rc<Self>,
-        s: &mut PinScope<'s, '_>,
+        s: &mut Scope<'s, '_>,
         api: Local<'s, Object>,
         surface: SurfaceId,
         is_window: bool,
@@ -270,15 +263,15 @@ impl WindowControls {
             is_window,
         };
         installer.method(s, api, "setWindowTitle", move |s, controls, args| {
-            let title = Local::<v8::String>::try_from(args.get(0))
+            let title = Local::<js::String>::try_from(args.get(0))
                 .map_err(|_| throw_type_error(s, "window title must be a string"))?;
-            if title.length() > MAX_TITLE_BYTES || title.utf8_length(s) > MAX_TITLE_BYTES {
+            if title.length(s) > MAX_TITLE_BYTES || title.utf8_length(s) > MAX_TITLE_BYTES {
                 return Err(throw_range_error(
                     s,
                     "window title exceeds 4096 UTF-8 bytes",
                 ));
             }
-            let title = super::strict_v8_string(s, title)?;
+            let title = super::strict_js_string(s, title)?;
             controls.set_state(
                 s,
                 surface,
@@ -286,7 +279,7 @@ impl WindowControls {
                 title,
                 WindowCommand::SetTitle,
             )?;
-            Ok(v8::undefined(s).into())
+            Ok(js::undefined(s).into())
         })?;
         installer.method(s, api, "setWindowFullscreen", move |s, controls, args| {
             let value = expect_bool(s, args.get(0), "fullscreen must be a boolean")?;
@@ -297,7 +290,7 @@ impl WindowControls {
                 value,
                 WindowCommand::SetFullscreen,
             )?;
-            Ok(v8::undefined(s).into())
+            Ok(js::undefined(s).into())
         })?;
         installer.method(s, api, "setWindowMaximized", move |s, controls, args| {
             let value = expect_bool(s, args.get(0), "maximized must be a boolean")?;
@@ -308,7 +301,7 @@ impl WindowControls {
                 value,
                 WindowCommand::SetMaximized,
             )?;
-            Ok(v8::undefined(s).into())
+            Ok(js::undefined(s).into())
         })?;
         installer.method(s, api, "setWindowMinimized", move |s, controls, args| {
             let value = expect_bool(s, args.get(0), "minimized must be a boolean")?;
@@ -319,10 +312,10 @@ impl WindowControls {
                 value,
                 WindowCommand::SetMinimized,
             )?;
-            Ok(v8::undefined(s).into())
+            Ok(js::undefined(s).into())
         })?;
         installer.method(s, api, "setWindowDecorations", move |s, controls, args| {
-            let value = Local::<v8::String>::try_from(args.get(0))
+            let value = Local::<js::String>::try_from(args.get(0))
                 .map_err(|_| throw_type_error(s, "window decorations must be a string"))?;
             let raw = value.to_rust_string_lossy(s);
             let decorations = parse_decorations(s, &raw)?;
@@ -333,11 +326,11 @@ impl WindowControls {
                 decorations,
                 WindowCommand::SetDecorations,
             )?;
-            Ok(v8::undefined(s).into())
+            Ok(js::undefined(s).into())
         })?;
         installer.method(s, api, "beginWindowMoveDrag", move |s, controls, _| {
             controls.push_command(surface, WindowCommand::BeginMoveDrag);
-            Ok(v8::undefined(s).into())
+            Ok(js::undefined(s).into())
         })?;
         installer.method(s, api, "closeWindow", move |s, controls, args| {
             let force = args.get(0);
@@ -347,7 +340,7 @@ impl WindowControls {
                 expect_bool(s, force, "closeWindow force option must be a boolean")?
             };
             controls.push_command(surface, WindowCommand::Close { force });
-            Ok(v8::undefined(s).into())
+            Ok(js::undefined(s).into())
         })?;
         installer.method(s, api, "getWindowState", move |s, controls, _| {
             let snapshot = controls
@@ -400,11 +393,11 @@ struct WindowApi {
 impl WindowApi {
     fn method<'s>(
         &self,
-        s: &mut PinScope<'s, '_>,
+        s: &mut Scope<'s, '_>,
         api: Local<'s, Object>,
         name: &str,
         f: impl for<'a, 'i> Fn(
-            &mut PinScope<'a, 'i>,
+            &mut Scope<'a, 'i>,
             &WindowControls,
             FunctionCallbackArguments<'a>,
         ) -> JsResult<Local<'a, Value>>
@@ -428,13 +421,14 @@ impl WindowApi {
                 rv.set(value);
             }
         })?;
-        callback.set_name(alloc_string(s, name)?);
+        let function_name = alloc_string(s, name)?;
+        callback.set_name(s, function_name)?;
         set_method(s, api, name, callback)
     }
 }
 
 fn local_handlers<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     handlers: &RefCell<HandlerMap>,
     surface: SurfaceId,
 ) -> Vec<Local<'s, Function>> {
@@ -448,7 +442,7 @@ fn local_handlers<'s>(
         })
 }
 
-fn expect_bool(s: &mut PinScope<'_, '_>, value: Local<'_, Value>, message: &str) -> JsResult<bool> {
+fn expect_bool(s: &mut Scope<'_, '_>, value: Local<'_, Value>, message: &str) -> JsResult<bool> {
     if !value.is_boolean() {
         return Err(throw_type_error(s, message));
     }
@@ -464,7 +458,7 @@ pub(crate) fn decorations_str(decorations: Decorations) -> &'static str {
     }
 }
 
-fn parse_decorations(s: &mut PinScope<'_, '_>, raw: &str) -> JsResult<Decorations> {
+fn parse_decorations(s: &mut Scope<'_, '_>, raw: &str) -> JsResult<Decorations> {
     match raw {
         "full" => Ok(Decorations::Full),
         "none" => Ok(Decorations::None),
@@ -473,8 +467,8 @@ fn parse_decorations(s: &mut PinScope<'_, '_>, raw: &str) -> JsResult<Decoration
     }
 }
 
-fn state_to_js<'s>(s: &mut PinScope<'s, '_>, state: &WindowState) -> JsResult<Local<'s, Object>> {
-    let obj = Object::new(s);
+fn state_to_js<'s>(s: &mut Scope<'s, '_>, state: &WindowState) -> JsResult<Local<'s, Object>> {
+    let obj = Object::new(s)?;
     let title = alloc_string(s, &state.title)?;
     set_prop(s, obj, "title", title.into())?;
     for (name, flag) in [
@@ -482,7 +476,7 @@ fn state_to_js<'s>(s: &mut PinScope<'s, '_>, state: &WindowState) -> JsResult<Lo
         ("maximized", state.maximized),
         ("minimized", state.minimized),
     ] {
-        let value = v8::Boolean::new(s, flag);
+        let value = js::Boolean::new(s, flag);
         set_prop(s, obj, name, value.into())?;
     }
     let decorations = alloc_string(s, decorations_str(state.decorations))?;

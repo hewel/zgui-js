@@ -11,8 +11,9 @@ use crate::{
     js::{self, L, Object, S, Value},
 };
 use js_runtime::{
-    JsResult, PendingException, v8,
-    v8_helpers::{throw_range_error, throw_type_error},
+    JsResult, PendingException,
+    helpers::{throw_range_error, throw_type_error},
+    js as engine,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
@@ -244,7 +245,7 @@ impl Mutation {
         if value.is_null_or_undefined() {
             return Ok(Ok(Self::Style(owner, Style::Empty)));
         }
-        if let Ok(text) = L::<v8::String>::try_from(value) {
+        if let Ok(text) = L::<engine::String>::try_from(value) {
             return if matches!(owner, StyleOwner::Application) {
                 Ok(Ok(Self::Style(
                     owner,
@@ -267,8 +268,9 @@ impl Mutation {
             )));
         }
         let keys = js::own_enumerable_keys(ctx, object)?;
-        let mut properties = Vec::with_capacity(keys.length() as usize);
-        for i in 0..keys.length() {
+        let len = keys.length(ctx);
+        let mut properties = Vec::with_capacity(len as usize);
+        for i in 0..len {
             let key = js::index(ctx, keys, i)?;
             let value = object.get(ctx, key).ok_or(PendingException)?;
             let key = js::string(ctx, key, "expected a style property name")?;
@@ -1191,7 +1193,7 @@ fn style_value(
             "STYLE_VALUE_INVALID: numeric {key} requires a finite custom or unitless value"
         )));
     }
-    let value = L::<v8::String>::try_from(value).map_err(|_| {
+    let value = L::<engine::String>::try_from(value).map_err(|_| {
         style_diagnostic(
             "STYLE_VALUE_INVALID: style values must be strings, finite unitless numbers, or empty",
         )

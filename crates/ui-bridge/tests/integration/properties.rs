@@ -1,6 +1,6 @@
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
-use js_runtime::v8_helpers::alloc_string;
+use js_runtime::helpers::alloc_string;
 use ui_bridge::{HostPort, UiBridge, registry::NodeRegistry};
 use zgui::{
     canvas::{self, CanvasToken},

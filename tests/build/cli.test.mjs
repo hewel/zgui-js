@@ -45,6 +45,8 @@ const createCli = path.join(workspaceRoot, "packages/create-zgui-js/src/cli.ts")
 const stageScript = path.join(workspaceRoot, "tools/stage-host-package.ts");
 const previewGate = path.join(workspaceRoot, "packages/build/src/preview-check.ts");
 const buildApiUrl = new URL("../../packages/build/src/index.ts", import.meta.url).href;
+const ibexRevision = readFileSync(path.join(workspaceRoot, "vendor/ibex/REVISION"), "utf8").trim();
+const fixtureEngineAbi = `ibex-ibc-v1:${ibexRevision}:fixture`;
 const { version: workspaceHostVersion } = JSON.parse(
   readFileSync(path.join(workspaceRoot, "packages/host-linux-x64/package.json"), "utf8"),
 );
@@ -69,9 +71,11 @@ function makeMockHostScript({
   hostApiVersion = 1,
   schemaVersion = 2,
   platform = `${process.platform}-${process.arch}`,
-  engine = "V8",
-  bytecodeFormat = "v8-codecache-v1",
-  engineAbi = "v8-codecache-v1:fixture",
+  engine = "Ibex",
+  engineVersion = ibexRevision,
+  bytecodeFormat = "ibex-ibc-v1",
+  engineAbi = fixtureEngineAbi,
+  bytecodeOutput = "ZGIBfixture bytecode",
   tag = "mock-host",
   preflight,
   preflightLog,
@@ -85,20 +89,26 @@ function makeMockHostScript({
     schemaVersion,
     platform,
     engine,
-    engineVersion: "158.0.0-fixture",
+    engineVersion,
     bytecodeFormat,
     engineAbi,
     styleProfile: "lightningcss-v1",
     preflight,
   };
   return `#!${process.execPath}
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 const args = process.argv.slice(2);
 if (args[0] === "--version" || args[0] === "-V") {
   console.log(args.includes("--json")
     ? ${JSON.stringify(JSON.stringify(abi))}
     : ${JSON.stringify(`zgui-host ${version} (hostApiVersion=${hostApiVersion} schemaVersion=${schemaVersion} platform=${platform})`)});
+  process.exit(0);
+}
+if (args[0] === "compile-bytecode") {
+  const output = args[args.indexOf("--output") + 1];
+  mkdirSync(path.dirname(output), { recursive: true });
+  writeFileSync(output, ${JSON.stringify(bytecodeOutput)});
   process.exit(0);
 }
 if (args[0] === "preflight") {
@@ -300,10 +310,10 @@ test("Cargo-built host resolution shares one build and ABI probe across resolve,
     hostApiVersion: 1,
     schemaVersion: 2,
     platform: `${process.platform}-${process.arch}`,
-    engine: "V8",
-    engineVersion: "158.0.0-fixture",
-    bytecodeFormat: "v8-codecache-v1",
-    engineAbi: "v8-codecache-v1:fixture",
+    engine: "Ibex",
+    engineVersion: ibexRevision,
+    bytecodeFormat: "ibex-ibc-v1",
+    engineAbi: fixtureEngineAbi,
   };
   const makeCheckout = async () => {
     const cwd = await makeTemp(t, "zgui-host-cargo-");
@@ -333,7 +343,7 @@ else if (args[0] === "compile-bytecode") {
   const f = n => args[args.indexOf(n) + 1];
   appendFileSync(${JSON.stringify(log)}, "compile:" + f("--module-name") + "\\n");
   mkdirSync(dirname(f("--output")), { recursive: true });
-  await Bun.write(f("--output"), "fixture bytecode");
+  await Bun.write(f("--output"), "ZGIBfixture bytecode");
 } else process.exit(64);
 `,
     );
@@ -379,40 +389,40 @@ else if (args[0] === "compile-bytecode") {
   const f2 = await makeCheckout();
   await f2.invoke([cli, "build", f2.appDir, "--bytecode", "--host-root", "host checkout"]);
   const bm = await readJson(path.join(f2.appDir, "dist/manifest.json"));
-  assert.equal(bm.entry, "app.v8bc");
+  assert.equal(bm.entry, "app.ibc");
   assert.equal(bm.bytecodeFormat, abi.bytecodeFormat);
   assert.equal(bm.engineAbi, abi.engineAbi);
   assert.equal(await readFile(f2.log, "utf8"), "build\nprobe\ncompile:app.mjs\n");
 
   const incompatibleHost = path.join(f2.cwd, "incompatible-host");
   for (const options of [
-    { engine: "other-engine" },
-    { bytecodeFormat: "v8-codecache-v2" },
+    { engine: "V8" },
+    { engineVersion: "incorrect-revision" },
+    { bytecodeFormat: "ibex-ibc-v2" },
     { engineAbi: "" },
   ]) {
     await writeExec(incompatibleHost, makeMockHostScript(options));
     await assert.rejects(
       f2.invoke([cli, "build", f2.appDir, "--bytecode", "--host-executable", incompatibleHost]),
-      /must report engine V8, bytecodeFormat v8-codecache-v1, and a non-empty engineAbi/,
+      /must report engine Ibex, engineVersion [a-f0-9]{40}, bytecodeFormat ibex-ibc-v1, and a matching engineAbi/,
     );
   }
 
+  await writeExec(incompatibleHost, makeMockHostScript({ bytecodeOutput: "not bytecode" }));
+  await assert.rejects(
+    f2.invoke([cli, "build", f2.appDir, "--bytecode", "--host-executable", incompatibleHost]),
+    /did not emit an IBC container for app\.mjs/,
+  );
+  assert.deepEqual(await readJson(path.join(f2.appDir, "dist/manifest.json")), bm);
+
   const f3 = await makeCheckout();
   const out = path.join(f3.cwd, "release");
-  await f3.invoke([
-    cli,
-    "package",
-    f3.appDir,
-    "--bytecode",
-    "--host-root",
-    "host checkout",
-    "--out",
-    out,
-  ]);
+  await f3.invoke([cli, "package", f3.appDir, "--host-root", "host checkout", "--out", out]);
   const pm = await readJson(path.join(out, "package-manifest.json"));
   assert.equal(pm.hostVersion, abi.version);
   assert.equal(pm.hostSource, "cargo");
-  assert.equal(await readFile(path.join(out, "bundle/app.v8bc"), "utf8"), "fixture bytecode");
+  assert.equal(await readFile(path.join(out, "bundle/app.ibc"), "utf8"), "ZGIBfixture bytecode");
+  assert.equal(existsSync(path.join(out, "bundle/app.mjs")), false);
   assert.equal(await readFile(f3.log, "utf8"), "build\nprobe\ncompile:app.mjs\n");
 });
 
@@ -506,6 +516,7 @@ test("CLI build/package preflight enforces ABI opt-in, atomic reject, --pure-she
     packageApplication("preflight-app", {
       appDirectory,
       hostExecutable: legacyHost,
+      bytecode: false,
       preflight: true,
       out: path.join(dir, "legacy-release"),
     }),
@@ -526,7 +537,11 @@ test("CLI build/package preflight enforces ABI opt-in, atomic reject, --pure-she
   const cliDir = await realpath(dist);
   await buildApplication("preflight-app", { ...options, preflight: true });
   const progDir = await realpath(dist);
-  await packageApplication("preflight-app", { ...options, out: path.join(dir, "release") });
+  await packageApplication("preflight-app", {
+    ...options,
+    bytecode: false,
+    out: path.join(dir, "release"),
+  });
   const activeDir = await realpath(dist);
   assert.deepEqual(
     await readJsonl(preflightLog),
@@ -545,6 +560,7 @@ test("CLI build/package preflight enforces ABI opt-in, atomic reject, --pure-she
     packageApplication("preflight-app", {
       ...options,
       hostExecutable: failingHost,
+      bytecode: false,
       preflight: "auto",
       out: rejectedOut,
     }),
@@ -801,6 +817,7 @@ test("zgui-js doctor --json reports structured checks and fails closed on ABI mi
     assert.ok(byId.has(id), id);
   assert.equal(byId.get("zgui-host").status, "ok");
   assert.match(byId.get("zgui-host").detail, /hostApiVersion=1 schemaVersion=2/);
+  assert.ok(byId.get("zgui-host").detail.includes(`Ibex ${ibexRevision}`));
 
   await assert.rejects(
     run([cli, "doctor", "--json", "--host-executable", badHost], { cwd: workspaceRoot }),
@@ -978,6 +995,7 @@ test(
     });
     assert.equal(packaged.out, outDir);
     assert.equal(packaged.host.source, "explicit");
+    assert.equal(packaged.manifest.entry, "app.ibc");
     assert.notEqual((await stat(packaged.launcher)).mode & 0o111, 0);
 
     const desktopText = await readFile(packaged.desktopEntry, "utf8");
@@ -1019,32 +1037,51 @@ test(
       ]);
     }
 
-    const realHost = path.join(workspaceRoot, "target/debug/zgui-host");
-    if (existsSync(realHost)) {
-      const bcOutDir = path.join(dir, "bytecode-release");
-      const { stdout } = await run(
-        [cli, "package", appDir, "--out", bcOutDir, "--bytecode", "--host-executable", realHost],
-        { cwd: dir, env: { ...process.env, PATH: path.dirname(process.execPath) } },
-      );
-      assert.match(stdout, /Packaged .* host=explicit/);
-      const abi = probeNativeHost(path.join(bcOutDir, "bin/zgui-host"));
-      const bm = await readJson(path.join(bcOutDir, "bundle/manifest.json"));
-      assert.equal(abi.hostApiVersion, 1);
-      assert.equal(abi.engine, "V8");
-      assert.match(abi.engineAbi ?? "", /^v8-codecache-v1:.*:ptrcomp$/);
-      assert.equal(bm.entry, "app.v8bc");
-      assert.equal(bm.bytecodeFormat, "v8-codecache-v1");
-      assert.equal(bm.bytecodeFormat, abi.bytecodeFormat);
-      assert.equal(bm.engineAbi, abi.engineAbi);
-      assert.equal(
-        (await readFile(path.join(bcOutDir, "bundle/app.v8bc"))).toString("ascii", 0, 4),
-        "ZGV8",
-      );
-      assert.equal(existsSync(path.join(bcOutDir, "bundle/app.mjs")), false);
-      assert.equal(existsSync(path.join(bcOutDir, "bundle/app.mjs.map")), true);
-    }
+    const sourceOut = path.join(dir, "source-release");
+    const sourceArgs = [cli, "package", appDir, "--out", sourceOut, "--host-executable", mockHost];
+    const staleHost = path.join(dir, "stale-v8-host");
+    await writeExec(staleHost, makeMockHostScript({ engine: "V8" }));
+    await assert.rejects(
+      run([...sourceArgs.slice(0, -1), staleHost, "--source"], { cwd: dir }),
+      /must report engine Ibex/,
+    );
+    assert.equal(existsSync(sourceOut), false);
+    await assert.rejects(
+      run([...sourceArgs, "--source", "--bytecode"], { cwd: dir }),
+      /cannot be combined/,
+    );
+    await run([...sourceArgs, "--source"], { cwd: dir });
+    const sourceManifest = await readJson(path.join(sourceOut, "bundle/manifest.json"));
+    assert.equal(sourceManifest.entry, "app.mjs");
+    assert.equal(sourceManifest.bytecodeFormat, undefined);
+    assert.equal(existsSync(path.join(sourceOut, "bundle/app.ibc")), false);
   },
 );
+
+test("zgui-js package seals the real Ibex host ABI with its compiled modules", async t => {
+  const realHost = path.join(workspaceRoot, "target/debug/zgui-host");
+  if (!existsSync(realHost)) return t.skip("debug zgui-host has not been built");
+  const dir = await makeTemp(t, "zgui-package-ibex-");
+  const appDir = await initLinkedApp(dir, "packaged-demo");
+  const out = path.join(dir, "release");
+  const { stdout } = await run(
+    [cli, "package", appDir, "--out", out, "--bytecode", "--host-executable", realHost],
+    { cwd: dir, env: { ...process.env, PATH: path.dirname(process.execPath) } },
+  );
+  assert.match(stdout, /Packaged .* host=explicit/);
+  const abi = probeNativeHost(path.join(out, "bin/zgui-host"));
+  const manifest = await readJson(path.join(out, "bundle/manifest.json"));
+  assert.equal(abi.hostApiVersion, 1);
+  assert.equal(abi.engine, "Ibex");
+  assert.equal(abi.engineVersion, ibexRevision);
+  assert.equal(manifest.entry, "app.ibc");
+  assert.equal(manifest.bytecodeFormat, "ibex-ibc-v1");
+  assert.equal(manifest.bytecodeFormat, abi.bytecodeFormat);
+  assert.equal(manifest.engineAbi, abi.engineAbi);
+  assert.equal((await readFile(path.join(out, "bundle/app.ibc"))).toString("ascii", 0, 4), "ZGIB");
+  assert.equal(existsSync(path.join(out, "bundle/app.mjs")), false);
+  assert.equal(existsSync(path.join(out, "bundle/app.mjs.map")), true);
+});
 
 test("installed @hewel/zgui-cli stages dereferenced prebuilt inspector-bundle and fails closed if missing", async t => {
   const dir = await makeTemp(t, "zgui-cli-inspector-pack-");

@@ -1,6 +1,6 @@
 use js_runtime::{
     JsRuntime, RuntimeLimits,
-    v8_helpers::{alloc_bytes, set_prop},
+    helpers::{alloc_bytes, set_prop},
 };
 
 use super::eval;
@@ -201,6 +201,13 @@ fn utf8_encoding_preserves_scalar_boundaries_and_decoder_stream_state() {
         const shared = new Uint8Array(new SharedArrayBuffer(4));
         shared.set([0, 65, 66, 0]);
         check(decoder.decode(shared.subarray(1, 3)), 'AB');
+        for (const buffer of [
+            new ArrayBuffer(4, { maxByteLength: 8 }),
+            new SharedArrayBuffer(4, { maxByteLength: 8 }),
+        ]) {
+            throws(() => decoder.decode(buffer), e => e instanceof TypeError);
+            throws(() => encoder.encodeInto('AB', new Uint8Array(buffer)), e => e instanceof TypeError);
+        }
         const detached = Uint8Array.of(65);
         detached.buffer.transfer();
         check(decoder.decode(detached), '');
@@ -220,7 +227,7 @@ fn text_decoder_decodes_multi_megabyte_utf8_within_tight_heap_and_turn_budget() 
     runtime
         .with_context(|s| {
             let ta = alloc_bytes(s, raw.as_bytes())?;
-            let global = s.get_current_context().global(s);
+            let global = s.global();
             set_prop(s, global, "largeUtf8", ta.into())
         })
         .unwrap();
@@ -332,8 +339,7 @@ fn dom_exception_events_and_abort_primitives_follow_web_contracts() {
 #[test]
 fn abort_signal_any_collects_unobserved_dependents_and_retains_observed_listeners() {
     let mut runtime = JsRuntime::new(RuntimeLimits {
-        // V8 retains WeakRef targets until the checkpoint; all 6000 are initially
-        // live in the managed partition rather than sharing the entire reservation.
+        // WeakRef targets stay alive until the first checkpoint.
         memory_limit_bytes: 48 * 1024 * 1024,
         ..RuntimeLimits::standard()
     })
@@ -404,59 +410,45 @@ fn crypto_get_random_values_enforces_buffer_bounds_and_preserves_subview_sentine
         for (const bad of [undefined, null, {}, new ArrayBuffer(16), new Uint8Array(new ArrayBuffer(16, { maxByteLength: 32 }))]) {
             throws(() => crypto.getRandomValues(bad), e => e instanceof TypeError);
         }
-        if (typeof SharedArrayBuffer === 'function') {
-            throws(() => crypto.getRandomValues(new Uint8Array(new SharedArrayBuffer(16))), e => e instanceof TypeError);
-        }
-        if (typeof ArrayBuffer.prototype.transfer === 'function') {
-            const ab = new ArrayBuffer(16);
-            const detached = new Uint8Array(ab);
-            ab.transfer();
-            throws(() => crypto.getRandomValues(detached), e => e instanceof TypeError);
-        }
+        throws(() => crypto.getRandomValues(new Uint8Array(new SharedArrayBuffer(16))), e => e instanceof TypeError);
+        const ab = new ArrayBuffer(16);
+        const detached = new Uint8Array(ab);
+        ab.transfer();
+        throws(() => crypto.getRandomValues(detached), e => e instanceof TypeError);
         "#,
     );
 }
 
 #[test]
 fn crypto_rejects_immutable_views_even_when_empty_without_blocking_reads() {
-    const CHILD: &str = "ZGUI_RUNTIME_IMMUTABLE_BUFFER_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "web_globals::crypto_rejects_immutable_views_even_when_empty_without_blocking_reads"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
-    }
-    // Keep the experimental V8 feature out of the process-wide default flags.
-    v8::V8::set_flags_from_string("--js-immutable-arraybuffer");
     let mut rt = run_web_js(
         RuntimeLimits::default(),
         r#"
-        globalThis.input = new TextEncoder().encode('hello').buffer.transferToImmutable();
+        const source = new TextEncoder().encode('hello');
+        globalThis.input = source.buffer.transferToImmutable();
+        check([source.byteLength, input.byteLength], [0, 5]);
         for (const size of [0, 5]) {
             throws(() => crypto.getRandomValues(new Uint8Array(input, 0, size)),
                 e => e instanceof TypeError && e.message.includes('immutable'));
         }
+        const data = new DataView(input);
+        throws(() => data.setUint8(0, 0), e => e instanceof TypeError);
         check(new TextDecoder().decode(input), 'hello');
         "#,
     );
     rt.with_context(|s| {
         use js_runtime::{
-            v8::{ArrayBuffer, Local, Uint8Array},
-            v8_helpers::{read_buffer_bytes, read_uint8_array, read_view_bytes},
+            helpers::{read_buffer_bytes, read_uint8_array, read_view_bytes},
+            js::{ArrayBuffer, ArrayBufferView, Local, Uint8Array},
         };
         let buffer = Local::<ArrayBuffer>::try_from(eval(s, "input")?).unwrap();
         let view = Local::<Uint8Array>::try_from(eval(s, "new Uint8Array(input)")?).unwrap();
+        let data_view =
+            Local::<ArrayBufferView>::try_from(eval(s, "new DataView(input, 1, 3)")?).unwrap();
         assert_eq!(read_buffer_bytes(s, buffer, 5, "input")?, b"hello");
         assert_eq!(read_uint8_array(s, view, 5, "input")?, b"hello");
         assert_eq!(read_view_bytes(s, view.into(), 5, "input")?, b"hello");
+        assert_eq!(read_view_bytes(s, data_view, 3, "input")?, b"ell");
         Ok(())
     })
     .unwrap();
@@ -518,8 +510,8 @@ fn crypto_deterministic_splitmix64_matches_pinned_vectors_and_default_uses_os_cs
 #[test]
 fn abort_timeout_scheduler_settles_only_when_the_host_fires() {
     use js_runtime::{
+        js::{self, Global, Local},
         register_teardown_hook, set_abort_timeout_scheduler,
-        v8::{Global, Local},
     };
     use std::{cell::RefCell, rc::Rc};
 
@@ -549,7 +541,7 @@ fn abort_timeout_scheduler_settles_only_when_the_host_fires() {
             let (millis, callback) = scheduled.borrow_mut().take().unwrap();
             assert_eq!(millis, 17.0);
             let callback = Local::new(s, &callback);
-            let recv = v8::undefined(s);
+            let recv = js::undefined(s);
             callback
                 .call(s, recv.into(), &[])
                 .ok_or(js_runtime::PendingException)?;

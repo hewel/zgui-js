@@ -2,10 +2,7 @@ use super::{Error, output::digest};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-#[cfg(not(feature = "ibex"))]
 const CARGO_LOCK: &str = include_str!("../../../../Cargo.lock");
-#[cfg(feature = "ibex")]
-const CARGO_LOCK: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.lock"));
 const BUN_LOCK: &str = include_str!("../../../../bun.lock");
 
 #[derive(Deserialize)]
@@ -40,9 +37,9 @@ pub(crate) fn snapshot() -> Result<Value, Error> {
             "resolvedCargoPackages": cargo.package,
             "resolvedJavascriptPackages": javascript,
             "javascriptIdentityKind": "exact bun lockfile v2 package resolution keys",
-            "jsEngine": crate::ENGINE.0,
-            "jsEngineVersion": crate::ENGINE.1,
-            "jsEngineAbi": crate::engine_abi(),
+            "jsEngine": crate::ENGINE,
+            "jsEngineVersion": js_runtime::engine_version(),
+            "jsEngineAbi": js_runtime::engine_abi_tag(),
             "solidAuditedSourceRevision": "82f71fddb1340cab46167db119da5702038e65ab",
             "solidSourceRevisionMeaning": "specification audit reference, not an assertion that registry bytes are that git checkout"
         }

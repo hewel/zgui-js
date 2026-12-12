@@ -11,11 +11,12 @@ use std::{
 };
 
 use js_runtime::{
-    JsResult, PendingException, v8,
-    v8_helpers::{
+    JsResult, PendingException,
+    helpers::{
         alloc_bytes, get_prop, throw_error, throw_range_error, throw_reference_error,
         throw_type_error,
     },
+    js,
 };
 use zgui::view::{DocumentId, NodeId};
 
@@ -141,8 +142,8 @@ impl Work {
 
     pub(super) fn install_node_capture<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        services: v8::Local<'s, v8::Object>,
+        s: &mut js::Scope<'s, '_>,
+        services: js::Local<'s, js::Object>,
     ) -> JsResult<()> {
         let weak = Rc::downgrade(self);
         install_fn(s, services, "captureNodePng", move |s, args| {
@@ -154,15 +155,14 @@ impl Work {
 
     fn start_capture_node_png<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        node: v8::Local<'s, v8::Value>,
-        options: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        s: &mut js::Scope<'s, '_>,
+        node: js::Local<'s, js::Value>,
+        options: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.require_creation(s)?;
 
         let decoded = {
-            v8::tc_scope!(let tc, s);
-            tc.set_capture_message(false);
+            let tc = &mut s.catch_scope();
             let decoded = ui_bridge::decode_native_node(tc, node);
             if tc.has_terminated() {
                 tc.rethrow();
@@ -274,7 +274,7 @@ impl Work {
 
     pub(crate) fn settle_node_capture<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         completion: NodeCaptureCompletion,
     ) -> JsResult<()> {
         let Some(slot) = self.node_capture.active.borrow_mut().remove(&completion.id) else {
@@ -293,13 +293,13 @@ impl Work {
 }
 
 fn parse_capture_options<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    options: v8::Local<'s, v8::Value>,
+    s: &mut js::Scope<'s, '_>,
+    options: js::Local<'s, js::Value>,
 ) -> JsResult<(Option<f64>, Option<bool>)> {
     if options.is_null_or_undefined() {
         return Ok((None, None));
     }
-    let obj = v8::Local::<v8::Object>::try_from(options)
+    let obj = js::Local::<js::Object>::try_from(options)
         .ok()
         .filter(|obj| !obj.is_array() && !obj.is_function())
         .ok_or_else(|| throw_type_error(s, "captureNodePng options must be an object"))?;
@@ -308,7 +308,7 @@ fn parse_capture_options<'s>(
     let scale = if scale_val.is_undefined() {
         None
     } else {
-        let num = v8::Local::<v8::Number>::try_from(scale_val)
+        let num = js::Local::<js::Number>::try_from(scale_val)
             .map_err(|_| throw_type_error(s, "captureNodePng options.scale must be a number"))?
             .value();
         if !(MIN_CAPTURE_SCALE..=MAX_CAPTURE_SCALE).contains(&num) {
@@ -324,7 +324,7 @@ fn parse_capture_options<'s>(
     let opaque = if opaque_val.is_undefined() {
         None
     } else {
-        let flag = v8::Local::<v8::Boolean>::try_from(opaque_val)
+        let flag = js::Local::<js::Boolean>::try_from(opaque_val)
             .map_err(|_| throw_type_error(s, "captureNodePng options.opaque must be a boolean"))?;
         Some(flag.is_true())
     };

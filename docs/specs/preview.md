@@ -1,6 +1,6 @@
 # Preview specification
 
-Headless preview executes the exact same sealed application package, V8 runtime, `ui-bridge`, Stylo cascade, Taffy layout, Parley text shaping, and `wgpu` GPU renderer as live desktop runs. It replaces only the display backend (`zgui-platform-headless`) and external service I/O (`Fixture runtime`).
+Headless preview executes the same sealed application package, Ibex runtime, `ui-bridge`, Stylo cascade, Taffy layout, Parley text shaping, and `wgpu` GPU renderer as live desktop runs. It replaces only the display backend (`zgui-platform-headless`) and external service I/O (`Fixture runtime`).
 
 ## CLI commands
 
@@ -37,7 +37,7 @@ Profile, fixture, and scenario JSON inputs each cap at 1 MiB (larger files fail 
 - **Surface bounds.** Logical dimensions must be 1 to 16,384, scale must be in `(0, 8]`, and rounded physical dimensions must fit 1 to 16,384 per axis and at most 16,777,216 pixels (64 MiB RGBA8).
 - **Shipped fonts.** `preview/fonts/fonts.json` registers unmodified `NotoSans-Regular.ttf` and `NotoSansCJKsc-Regular.otf` under `Preview Latin`, `Preview CJK`, and SDK fallback family aliases without enumerating system fonts. Alias entries referencing the same font file share one deduplicated `Arc` buffer in memory without changing `fontEvidence` or profile digests. See [`preview/fonts/PROVENANCE.md`](../../preview/fonts/PROVENANCE.md) for hashes and bounds.
 - **Dual clock model.** Virtual-time mode drives timers, `requestAnimationFrame`, animations, scroll physics, compute workers (lockstep quantum stepping), and seeded `splitmix64-v1` `crypto` deterministically without wall-clock jitter. Wall-clock mode uses OS time and OS CSPRNG.
-- **Heap and runtime budgets.** Profile `limits.maxJsHeapBytes` accepts 16 MiB to 1 GiB and `limits.maxJsStackBytes` accepts 32 KiB to 16 MiB (`limits.maxJobsPerPump` is optional legacy metadata under V8, which bounds microtask pumping via `maxPumpWallMs`). Optional `limits.maxJsHeapUsedBytes` and `limits.maxJsHeapPostDisposeBytes` (262,144 to 1,073,741,824 bytes) fail runs when the corresponding metric exceeds the limit. `jsHeapBytes` reports the sampled peak before retirement collection, including rejected bootstraps. `jsHeapLiveBytes` and `jsHeapPostDisposeBytes` report memory after garbage collection before and after disposal, respectively, while the JS context is still alive. References cleared by cleanup do not count toward the post-dispose budget; globals still reachable after cleanup do.
+- **Heap and runtime budgets.** Profile `limits.maxJsHeapBytes` accepts 16 MiB to 1 GiB and `limits.maxJsStackBytes` accepts 32 KiB to 16 MiB. `limits.maxPumpWallMs` bounds the job pump; `limits.maxJobsPerPump` is optional legacy metadata. Optional `limits.maxJsHeapUsedBytes` and `limits.maxJsHeapPostDisposeBytes` (262,144 to 1,073,741,824 bytes) fail runs when the corresponding metric exceeds the limit. `jsHeapBytes` reports the sampled peak before retirement collection, including rejected bootstraps. `jsHeapLiveBytes` and `jsHeapPostDisposeBytes` report memory after garbage collection before and after disposal, respectively, while the JS context is still alive. References cleared by cleanup do not count toward the post-dispose budget; globals still reachable after cleanup do.
 
 ## Fixtures
 
@@ -64,4 +64,4 @@ Every preview output directory writes `result.json`, `metrics.json` (including `
 
 `preview compare` verifies both inventories before inspecting pixels. It rejects mismatches in JS engine provenance (`jsEngine`, `jsEngineVersion`, `jsEngineAbi`), profile, font, root stylesheet, renderer adapter/alpha mode, or lockfile (`Cargo.lock`, `bun.lock`) provenance with `E_BASELINE_INCOMPATIBLE` and lists the incompatible fields. Comparison policies (`schemas/preview/comparison-policy.schema.json`) govern channel tolerances, changed-pixel ratios, optional masks, and subset matching. Rescaling mismatched image dimensions is forbidden.
 
-Run the repository's counter baseline gate with `bun run preview:check`. On Nix Linux hosts, enter `shell.nix` before running preview commands, and never overlap concurrent `tests/preview/*.test.mjs` processes on software `llvmpipe`.
+Run the repository's counter baseline gate with `bun run preview:check`. Record a fresh baseline on the matching runner after changing the JS engine; earlier captures are not compatible. On Nix Linux hosts, enter `shell.nix` before running preview commands, and never overlap concurrent `tests/preview/*.test.mjs` processes on software `llvmpipe`.

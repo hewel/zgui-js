@@ -5,11 +5,6 @@ use std::{error::Error, time::Instant};
 
 use ibex_value::Value;
 use ibex_vm::{Vm, VmConfig, object, promise};
-use js_runtime::{
-    JsRuntime, PendingException, RejectionPolicy, RuntimeLimits, STANDARD_MEMORY_LIMIT_BYTES,
-    V8PlatformMode, compile_module_bytecode, init_v8_platform, v8,
-    v8_helpers::{get_prop, throw_type_error},
-};
 
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
 #[global_allocator]
@@ -18,7 +13,6 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
 const COUNTER: &str = include_str!(concat!(env!("BENCH_DIR"), "/counter.mjs"));
-const WORKLOADS: &str = include_str!(concat!(env!("BENCH_DIR"), "/workloads.mjs"));
 const EXPORTS: &[&str] = &[
     "solidLifecycle",
     "signalFanout",
@@ -41,7 +35,7 @@ struct Ibex {
 impl Ibex {
     fn load(input: Input<'_>) -> Result<Self> {
         let mut vm = Vm::new(VmConfig {
-            max_heap_bytes: STANDARD_MEMORY_LIMIT_BYTES,
+            max_heap_bytes: 128 * 1024 * 1024,
             ..VmConfig::default()
         })?;
         ibex_web_core::install(&mut vm)?;
@@ -83,23 +77,6 @@ impl Ibex {
     }
 }
 
-fn run_v8(runtime: &mut JsRuntime, name: &str) -> Result<f64> {
-    let number = runtime.with_module(|s, namespace| {
-        let function = v8::Local::<v8::Function>::try_from(get_prop(s, namespace, name)?)
-            .map_err(|_| throw_type_error(s, "expected a function export"))?;
-        let receiver = v8::undefined(s);
-        let value = function
-            .call(s, receiver.into(), &[])
-            .ok_or(PendingException)?;
-        Ok(v8::Local::<v8::Number>::try_from(value)
-            .map_err(|_| throw_type_error(s, "expected numeric V8 result"))?
-            .value())
-    })?;
-    runtime.run_microtasks(runtime.limits().job_timeout)?;
-    runtime.drain_rejections(RejectionPolicy::Strict)?;
-    Ok(number)
-}
-
 struct Sample {
     value: f64,
     micros: f64,
@@ -121,7 +98,7 @@ fn compare<const N: usize>(
     runs: [&mut dyn FnMut() -> Result<Sample>; N],
 ) -> Result<()> {
     let mut times: [Vec<f64>; N] = std::array::from_fn(|_| Vec::with_capacity(samples));
-    let engines = ["V8", "Ibex VM", "Ibex AOT"];
+    let engines = ["Ibex VM", "Ibex AOT"];
     for i in 0..warmup + samples {
         let mut values = [0.0; N];
         // Rotate the first engine so no engine always follows the same pause.
@@ -152,23 +129,6 @@ fn compare<const N: usize>(
     Ok(())
 }
 
-fn start_v8(cache: Option<&[u8]>) -> Result<Sample> {
-    timed(|| {
-        let mut runtime = JsRuntime::new(RuntimeLimits::default())?;
-        if let Some(cache) = cache {
-            runtime.load_bytecode_module(cache)?;
-        } else {
-            runtime.load_module("counter.mjs", COUNTER)?;
-        }
-        let version = runtime.with_module(|s, ns| {
-            get_prop(s, ns, "hostApiVersion")?
-                .number_value(s)
-                .ok_or(PendingException)
-        })?;
-        Ok((version, runtime))
-    })
-}
-
 fn start_ibex(input: Input<'_>) -> Result<Sample> {
     timed(|| {
         let mut runtime = Ibex::load(input)?;
@@ -181,43 +141,31 @@ fn start_ibex(input: Input<'_>) -> Result<Sample> {
 }
 
 fn main() -> Result<()> {
-    init_v8_platform(V8PlatformMode::Protected)?;
-    let cache = compile_module_bytecode("counter.mjs", COUNTER)?;
     let counter = aot::counter();
     let workloads = aot::workloads();
-    println!(
-        "{} / Ibex VM & AOT + Web Core",
-        js_runtime::engine_abi_tag()
-    );
-    println!("Counter bytes: ESM {}, ZGV8 {}", COUNTER.len(), cache.len());
+    println!("Ibex VM & AOT + Web Core");
+    println!("Counter bytes: ESM {}", COUNTER.len());
     counter.report("Counter", &[])?;
     workloads.report("Workloads", EXPORTS)?;
 
-    println!(
-        "microseconds             V8 p50     V8 p95     VM p50     VM p95    AOT p50    AOT p95"
-    );
+    println!("microseconds             VM p50     VM p95    AOT p50    AOT p95");
     println!("Fresh VM + Counter module evaluation (no mount; 3 warmups, 21 samples)");
     compare(
         "source",
         3,
         21,
-        [&mut || start_v8(None), &mut || {
-            start_ibex(Input::Source("counter.mjs", COUNTER))
-        }],
+        [&mut || start_ibex(Input::Source("counter.mjs", COUNTER))],
     )?;
     compare(
         "precompiled",
         3,
         21,
         [
-            &mut || start_v8(Some(&cache)),
             &mut || start_ibex(Input::Bytecode(counter.bytes)),
             &mut || start_ibex(Input::Native(&counter)),
         ],
     )?;
 
-    let mut original = JsRuntime::new(RuntimeLimits::default())?;
-    original.load_module("workloads.mjs", WORKLOADS)?;
     let mut interpreter = Ibex::load(Input::Bytecode(workloads.bytes))?;
     let mut native = Ibex::load(Input::Native(&workloads))?;
     println!("Warm export + microtask checkpoint (64 warmups, 101 samples per workload)");
@@ -227,7 +175,6 @@ fn main() -> Result<()> {
             64,
             101,
             [
-                &mut || timed(|| Ok((run_v8(&mut original, name)?, ()))),
                 &mut || timed(|| Ok((interpreter.run(name)?, ()))),
                 &mut || timed(|| Ok((native.run(name)?, ()))),
             ],

@@ -29,7 +29,7 @@ use host_services::{
     },
     unix_socket::HandoffDescriptorRole,
 };
-use js_runtime::{JsResult, v8, v8_helpers::throw_range_error};
+use js_runtime::{JsResult, helpers::throw_range_error, js};
 
 use super::{
     Mode, Work,
@@ -84,9 +84,9 @@ pub(super) enum DescriptorSource {
 
 /// Minted handles and system entries returned for an accepted external drag-and-drop.
 pub(crate) struct DroppedEntries<'s> {
-    pub(crate) files: v8::Local<'s, v8::Array>,
-    pub(crate) directories: v8::Local<'s, v8::Array>,
-    pub(crate) system_entries: v8::Local<'s, v8::Array>,
+    pub(crate) files: js::Local<'s, js::Array>,
+    pub(crate) directories: js::Local<'s, js::Array>,
+    pub(crate) system_entries: js::Local<'s, js::Array>,
 }
 
 #[derive(Clone, Debug)]
@@ -104,7 +104,7 @@ enum WorkspaceWatcher {
 
 struct WorkspaceWatcherEntry {
     watcher: WorkspaceWatcher,
-    callback: Option<v8::Global<v8::Function>>,
+    callback: Option<js::Global<js::Function>>,
 }
 
 pub(super) struct GrantInfo {
@@ -147,20 +147,20 @@ pub(super) type SystemOutcome = Result<SystemCompleted, ServiceError>;
 
 struct PendingSystem {
     slot: PromiseSlot,
-    on_progress: Option<v8::Global<v8::Function>>,
-    on_conflict: Option<v8::Global<v8::Function>>,
+    on_progress: Option<js::Global<js::Function>>,
+    on_conflict: Option<js::Global<js::Function>>,
     control: Arc<Control>,
     job: bool,
 }
 
 struct SystemDirectoryWatch {
     directory: SystemDirId,
-    callback: Option<v8::Global<v8::Function>>,
+    callback: Option<js::Global<js::Function>>,
     watcher: SystemDirectoryWatcher,
 }
 
 struct VolumeWatch {
-    callback: Option<v8::Global<v8::Function>>,
+    callback: Option<js::Global<js::Function>>,
     control: Arc<Control>,
 }
 
@@ -264,7 +264,7 @@ impl FsCoordinator {
         }
     }
 
-    fn alloc_id(&self, s: &mut v8::PinScope<'_, '_>) -> JsResult<u64> {
+    fn alloc_id(&self, s: &mut js::Scope<'_, '_>) -> JsResult<u64> {
         let id = self.next_id.get();
         let next = id
             .checked_add(1)
@@ -577,7 +577,7 @@ impl FsCoordinator {
 
     fn system_scope(
         &self,
-        s: &mut v8::PinScope<'_, '_>,
+        s: &mut js::Scope<'_, '_>,
         id: SystemDirId,
         mode: FileMode,
         active: Arc<Vec<Root>>,
@@ -597,7 +597,7 @@ impl FsCoordinator {
         Ok(Scope::with_roots(root.clone(), active))
     }
 
-    fn require_system_mode(&self, s: &mut v8::PinScope<'_, '_>, mode: FileMode) -> JsResult<()> {
+    fn require_system_mode(&self, s: &mut js::Scope<'_, '_>, mode: FileMode) -> JsResult<()> {
         system::require_cap(s, self.system_caps.read, "read")?;
         if mode.can_write() {
             system::require_cap(s, self.system_caps.write, "write")?;
@@ -695,7 +695,7 @@ impl FsCoordinator {
     }
 
     /// Release isolate roots without touching the native registrations used by shutdown.
-    pub(super) fn clear_v8_handles(&self) {
+    pub(super) fn clear_js_handles(&self) {
         for watch in self.workspace_watchers.borrow_mut().values_mut() {
             watch.callback.take();
         }
@@ -712,7 +712,7 @@ impl FsCoordinator {
     }
 
     pub(super) fn clear(&self) {
-        self.clear_v8_handles();
+        self.clear_js_handles();
         let ws_watchers = std::mem::take(&mut *self.workspace_watchers.borrow_mut());
         for (_, entry) in ws_watchers {
             match entry.watcher {
@@ -738,8 +738,8 @@ impl FsCoordinator {
 impl Work {
     pub(super) fn install_fs<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        services: v8::Local<'s, v8::Object>,
+        s: &mut js::Scope<'s, '_>,
+        services: js::Local<'s, js::Object>,
     ) -> JsResult<()> {
         self.install_workspace_fs(s, services)?;
         self.install_system_fs(s, services)
@@ -753,7 +753,7 @@ impl Work {
 
     pub(super) fn settle_fs_event<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         event: FsEvent,
     ) -> JsResult<()> {
         if self.mode.get() != Mode::Mounted {

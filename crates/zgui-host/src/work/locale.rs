@@ -12,8 +12,9 @@ use host_services::locale::{
 use icu_locale_core::preferences::extensions::unicode::keywords::HourCycle;
 use jiff::{ZonedDateTime, civil::DateTime, tz::Disambiguation};
 use js_runtime::{
-    JsResult, PendingException, v8,
-    v8_helpers::{alloc_bytes, alloc_string, get_prop, throw_range_error, throw_type_error},
+    JsResult, PendingException,
+    helpers::{alloc_string, alloc_uint32_array, get_prop, throw_range_error, throw_type_error},
+    js,
 };
 
 use super::{
@@ -27,8 +28,8 @@ const MAX_COLLATION_BYTES: usize = 8 * 1024 * 1024;
 impl Work {
     pub(super) fn install_locale<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        services: v8::Local<'s, v8::Object>,
+        s: &mut js::Scope<'s, '_>,
+        services: js::Local<'s, js::Object>,
     ) -> JsResult<()> {
         let weak = Rc::downgrade(self);
         install_fn(s, services, "getSystemTimeZone", move |s, _| {
@@ -44,7 +45,7 @@ impl Work {
         install_fn(s, services, "isValidTimeZone", move |s, args| {
             let time_zone = expect_string(s, args.get(0))?;
             let valid = active(&weak, s)?.locale.is_valid_time_zone(&time_zone);
-            Ok(v8::Boolean::new(s, valid).into())
+            Ok(js::Boolean::new(s, valid).into())
         })?;
         let weak = Rc::downgrade(self);
         install_fn(s, services, "toZonedDateTime", move |s, args| {
@@ -69,7 +70,7 @@ impl Work {
                 .locale
                 .from_zoned(civil, time_zone.as_deref(), disambiguation)
                 .map_err(|error| range_error(s, &error))?;
-            Ok(v8::Number::new(s, epoch as f64).into())
+            Ok(js::Number::new(s, epoch as f64).into())
         })?;
         let weak = Rc::downgrade(self);
         install_fn(s, services, "addZonedDuration", move |s, args| {
@@ -93,7 +94,7 @@ impl Work {
                 .locale
                 .add_zoned_duration(epoch, duration, time_zone.as_deref(), disambiguation)
                 .map_err(|error| range_error(s, &error))?;
-            Ok(v8::Number::new(s, epoch as f64).into())
+            Ok(js::Number::new(s, epoch as f64).into())
         })?;
         let weak = Rc::downgrade(self);
         install_fn(s, services, "formatDateTime", move |s, args| {
@@ -138,14 +139,14 @@ impl Work {
                 .locale
                 .calendar_labels(locale.as_deref(), width)
                 .map_err(|error| range_error(s, &error))?;
-            let result = v8::Object::new(s);
+            let result = js::Object::new(s)?;
             let locale = alloc_string(s, &labels.locale)?;
             set_prop(s, result, "locale", locale.into())?;
             let months = label_array(s, &labels.months)?;
             set_prop(s, result, "months", months.into())?;
             let weekdays = label_array(s, &labels.weekdays)?;
             set_prop(s, result, "weekdays", weekdays.into())?;
-            let first = v8::Integer::new(s, i32::from(labels.first_day_of_week));
+            let first = js::Integer::new(s, i32::from(labels.first_day_of_week));
             set_prop(s, result, "firstDayOfWeek", first.into())?;
             Ok(result.into())
         })?;
@@ -156,7 +157,7 @@ impl Work {
             let options = optional_options(s, args.get(2))?;
             let work = active(&weak, s)?;
             let collator = collator(&work, s, options)?;
-            Ok(v8::Integer::new(s, collator.compare(&left, &right) as i32).into())
+            Ok(js::Integer::new(s, collator.compare(&left, &right) as i32).into())
         })?;
         let weak = Rc::downgrade(self);
         install_fn(s, services, "collatorSortIndices", move |s, args| {
@@ -164,7 +165,7 @@ impl Work {
             let options = optional_options(s, args.get(1))?;
             let work = active(&weak, s)?;
             let collator = collator(&work, s, options)?;
-            let count = values.length();
+            let count = values.length(s);
             if count > MAX_COLLATION_VALUES {
                 return Err(throw_range_error(
                     s,
@@ -174,41 +175,26 @@ impl Work {
             let mut remaining = MAX_COLLATION_BYTES;
             let indices = collator.sort_indices(count, |index| {
                 let value = values.get_index(s, index).ok_or(PendingException)?;
-                let text = v8::Local::<v8::String>::try_from(value)
+                let text = js::Local::<js::String>::try_from(value)
                     .map_err(|_| throw_type_error(s, "expected a string"))?;
                 let len = text.utf8_length(s);
                 remaining = remaining.checked_sub(len).ok_or_else(|| {
                     throw_range_error(s, "collation batch exceeds 8 MiB of UTF-8")
                 })?;
-                string_to_utf8(s, text, len)
+                string_to_utf8(s, text)
             })?;
-            Ok(alloc_indices(s, &indices)?.into())
+            Ok(alloc_uint32_array(s, &indices)?.into())
         })
     }
 }
 
-fn alloc_indices<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    indices: &[u32],
-) -> JsResult<v8::Local<'s, v8::Uint32Array>> {
-    let byte_len = indices
-        .len()
-        .checked_mul(size_of::<u32>())
-        .ok_or_else(|| throw_range_error(s, "collation indices are too large"))?;
-    let mut bytes = Vec::with_capacity(byte_len);
-    bytes.extend(indices.iter().flat_map(|i| i.to_ne_bytes()));
-    let u8_array = alloc_bytes(s, &bytes)?;
-    let buffer = u8_array.buffer(s).ok_or(PendingException)?;
-    v8::Uint32Array::new(s, buffer, 0, indices.len()).ok_or(PendingException)
-}
-
 fn label_array<'s>(
-    s: &mut v8::PinScope<'s, '_>,
+    s: &mut js::Scope<'s, '_>,
     labels: &[String],
-) -> JsResult<v8::Local<'s, v8::Array>> {
+) -> JsResult<js::Local<'s, js::Array>> {
     let len = i32::try_from(labels.len())
         .map_err(|_| throw_range_error(s, "too many calendar labels"))?;
-    let array = v8::Array::new(s, len);
+    let array = js::Array::new(s, len)?;
     for (index, label) in (0..).zip(labels) {
         let label = alloc_string(s, label)?;
         set_array_index(s, array, index, label.into())?;
@@ -216,20 +202,20 @@ fn label_array<'s>(
     Ok(array)
 }
 
-fn active(weak: &Weak<Work>, s: &mut v8::PinScope<'_, '_>) -> JsResult<Rc<Work>> {
+fn active(weak: &Weak<Work>, s: &mut js::Scope<'_, '_>) -> JsResult<Rc<Work>> {
     let work = owner(weak, s)?;
     work.require_creation(s)?;
     Ok(work)
 }
 
-fn range_error(s: &mut v8::PinScope<'_, '_>, error: &impl Display) -> PendingException {
+fn range_error(s: &mut js::Scope<'_, '_>, error: &impl Display) -> PendingException {
     throw_range_error(s, &error.to_string())
 }
 
 fn optional_options<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    value: v8::Local<'s, v8::Value>,
-) -> JsResult<Option<v8::Local<'s, v8::Object>>> {
+    s: &mut js::Scope<'s, '_>,
+    value: js::Local<'s, js::Value>,
+) -> JsResult<Option<js::Local<'s, js::Object>>> {
     if value.is_null_or_undefined() {
         Ok(None)
     } else {
@@ -238,8 +224,8 @@ fn optional_options<'s>(
 }
 
 fn option_string<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    options: Option<v8::Local<'s, v8::Object>>,
+    s: &mut js::Scope<'s, '_>,
+    options: Option<js::Local<'s, js::Object>>,
     key: &str,
 ) -> JsResult<Option<String>> {
     let Some(options) = options else {
@@ -250,8 +236,8 @@ fn option_string<'s>(
 }
 
 fn style<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    options: Option<v8::Local<'s, v8::Object>>,
+    s: &mut js::Scope<'s, '_>,
+    options: Option<js::Local<'s, js::Object>>,
     name: &str,
 ) -> JsResult<Option<DateTimeStyle>> {
     match option_string(s, options, name)?.as_deref() {
@@ -266,8 +252,8 @@ fn style<'s>(
 
 fn collator<'s>(
     work: &Work,
-    s: &mut v8::PinScope<'s, '_>,
-    options: Option<v8::Local<'s, v8::Object>>,
+    s: &mut js::Scope<'s, '_>,
+    options: Option<js::Local<'s, js::Object>>,
 ) -> JsResult<LocaleCollator> {
     let locale = option_string(s, options, "locale")?;
     let numeric = if let Some(options) = options {
@@ -294,8 +280,8 @@ fn collator<'s>(
 }
 
 fn disambiguation<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    options: Option<v8::Local<'s, v8::Object>>,
+    s: &mut js::Scope<'s, '_>,
+    options: Option<js::Local<'s, js::Object>>,
 ) -> JsResult<Disambiguation> {
     match option_string(s, options, "disambiguation")?.as_deref() {
         None | Some("compatible") => Ok(Disambiguation::Compatible),
@@ -307,12 +293,12 @@ fn disambiguation<'s>(
 }
 
 fn integer(
-    s: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
+    s: &mut js::Scope<'_, '_>,
+    value: js::Local<'_, js::Value>,
     name: &str,
 ) -> JsResult<i64> {
     const MAX_SAFE: f64 = crate::assets::MAX_SAFE_ID as f64;
-    let value = v8::Local::<v8::Number>::try_from(value)
+    let value = js::Local::<js::Number>::try_from(value)
         .ok()
         .map(|number| number.value())
         .filter(|value| value.fract() == 0.0 && value.abs() <= MAX_SAFE)
@@ -321,8 +307,8 @@ fn integer(
 }
 
 fn integer_field<'s, T: TryFrom<i64>>(
-    s: &mut v8::PinScope<'s, '_>,
-    input: v8::Local<'s, v8::Object>,
+    s: &mut js::Scope<'s, '_>,
+    input: js::Local<'s, js::Object>,
     name: &str,
     default: Option<i64>,
 ) -> JsResult<T> {
@@ -335,8 +321,8 @@ fn integer_field<'s, T: TryFrom<i64>>(
 }
 
 fn civil_datetime<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    parts: v8::Local<'s, v8::Object>,
+    s: &mut js::Scope<'s, '_>,
+    parts: js::Local<'s, js::Object>,
 ) -> JsResult<DateTime> {
     let millisecond: i16 = integer_field(s, parts, "millisecond", Some(0))?;
     if !(0..=999).contains(&millisecond) {
@@ -355,10 +341,10 @@ fn civil_datetime<'s>(
 }
 
 fn zoned_parts<'s>(
-    s: &mut v8::PinScope<'s, '_>,
+    s: &mut js::Scope<'s, '_>,
     zoned: &ZonedDateTime,
-) -> JsResult<v8::Local<'s, v8::Object>> {
-    let result = v8::Object::new(s);
+) -> JsResult<js::Local<'s, js::Object>> {
+    let result = js::Object::new(s)?;
     let zone = zoned.time_zone();
     let offset = zone.to_offset_info(zoned.timestamp());
     for (key, number) in [
@@ -375,16 +361,16 @@ fn zoned_parts<'s>(
         ),
         ("offsetSeconds", offset.offset().seconds()),
     ] {
-        let number = v8::Integer::new(s, number);
+        let number = js::Integer::new(s, number);
         set_prop(s, result, key, number.into())?;
     }
-    let in_dst = v8::Boolean::new(s, offset.dst().is_dst());
+    let in_dst = js::Boolean::new(s, offset.dst().is_dst());
     set_prop(s, result, "inDst", in_dst.into())?;
     let zone = alloc_string(s, zone_name(zone))?;
     set_prop(s, result, "timeZone", zone.into())?;
     let abbreviation = alloc_string(s, offset.abbreviation())?;
     set_prop(s, result, "zoneAbbreviation", abbreviation.into())?;
-    let days = v8::Integer::new(s, i32::from(zoned.days_in_month()));
+    let days = js::Integer::new(s, i32::from(zoned.days_in_month()));
     set_prop(s, result, "daysInMonth", days.into())?;
     Ok(result)
 }
@@ -403,12 +389,15 @@ mod tests {
         .unwrap();
         runtime
             .with_context(|s| {
-                assert_eq!(alloc_indices(s, &[])?.length(), 0);
-                let array = alloc_indices(s, &[7, u32::MAX])?;
-                assert_eq!(array.length(), 2);
-                assert_eq!(array.get_index(s, 0).unwrap().uint32_value(s), Some(7));
+                let empty = alloc_uint32_array(s, &[])?;
+                assert_eq!(empty.byte_length(s), 0);
+                let array = alloc_uint32_array(s, &[7, u32::MAX])?;
+                let value: js::Local<'_, js::Value> = array.into();
+                let object = js::Local::<js::Object>::try_from(value).unwrap();
+                assert_eq!(get_prop(s, object, "length")?.uint32_value(s), Some(2));
+                assert_eq!(object.get_index(s, 0).unwrap().uint32_value(s), Some(7));
                 assert_eq!(
-                    array.get_index(s, 1).unwrap().uint32_value(s),
+                    object.get_index(s, 1).unwrap().uint32_value(s),
                     Some(u32::MAX)
                 );
                 Ok(())
@@ -422,7 +411,7 @@ mod tests {
             ))
             .unwrap();
         let diag = runtime
-            .with_context(|s| alloc_indices(s, &vec![0; 512 * 1024]).map(|_| ()))
+            .with_context(|s| alloc_uint32_array(s, &vec![0; 512 * 1024]).map(|_| ()))
             .unwrap_err();
         assert_eq!(diag.kind, DiagnosticKind::Engine);
         assert_eq!(

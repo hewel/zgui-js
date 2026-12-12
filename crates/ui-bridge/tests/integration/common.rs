@@ -4,8 +4,8 @@ use std::{
     rc::Rc,
 };
 
-use js_runtime::v8_helpers::{alloc_string, set_prop};
-use js_runtime::{JsResult, JsRuntime, PendingException, RuntimeLimits, v8};
+use js_runtime::helpers::set_prop;
+use js_runtime::{JsResult, JsRuntime, RuntimeLimits, js};
 use ui_bridge::{
     BridgeOptions, BridgeStep, DispatchOutcome, HostPort, UiBridge,
     registry::{Handle, NodeRegistry},
@@ -22,20 +22,16 @@ use zgui_dom::{Document, side::listeners::Listener};
 use zgui_view_dom::DocumentDom;
 
 pub fn set_global<'s>(
-    s: &mut v8::PinScope<'s, '_>,
+    s: &mut js::Scope<'s, '_>,
     key: &str,
-    value: v8::Local<'s, v8::Value>,
+    value: js::Local<'s, js::Value>,
 ) -> JsResult<()> {
-    let global = s.get_current_context().global(s);
+    let global = s.global();
     set_prop(s, global, key, value)
 }
 
-pub fn eval<'s>(s: &mut v8::PinScope<'s, '_>, source: &str) -> JsResult<v8::Local<'s, v8::Value>> {
-    let source = alloc_string(s, source)?;
-    v8::Script::compile(s, source, None)
-        .ok_or(PendingException)?
-        .run(s)
-        .ok_or(PendingException)
+pub fn eval<'s>(s: &mut js::Scope<'s, '_>, source: &str) -> JsResult<js::Local<'s, js::Value>> {
+    s.eval(source, "ui-bridge-test.js")
 }
 
 pub struct BridgeFixture {

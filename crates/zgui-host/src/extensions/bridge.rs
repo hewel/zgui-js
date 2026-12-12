@@ -8,8 +8,8 @@ use std::{
 
 use js_runtime::{
     JsResult, PendingException, new_closure, register_teardown_hook,
-    v8::{self, Function, FunctionCallbackArguments, Global, Local, Object, PinScope, Value},
-    v8_helpers::{
+    js::{self, Function, FunctionCallbackArguments, Global, Local, Object, Scope, Value},
+    helpers::{
         alloc_string, caller_module_names, import_module, parse_json_bytes, set_method, set_prop,
         set_readonly_prop, throw_error, throw_range_error, throw_reference_error, throw_type_error,
     },
@@ -24,7 +24,7 @@ use crate::handoff::{SessionHandoffSnapshot, SessionHandoffStore};
 const MAX_CALLER_FRAMES: usize = 256;
 
 /// A missing or truncated frame could hide an extension caller in an overlay generation.
-pub(crate) fn base_shell_referrer(s: &mut PinScope<'_, '_>, overlay_active: bool) -> Option<String> {
+pub(crate) fn base_shell_referrer(s: &mut Scope<'_, '_>, overlay_active: bool) -> Option<String> {
     let names = caller_module_names(s, MAX_CALLER_FRAMES);
     if (overlay_active
         && (names.is_empty() || names.len() >= MAX_CALLER_FRAMES || names.iter().any(Option::is_none)))
@@ -174,15 +174,15 @@ impl ShellHostBridge {
         self.handoff.set_incoming(snapshot);
     }
 
-    pub(crate) fn capture_handoff(&self, s: &mut PinScope<'_, '_>) -> Option<SessionHandoffSnapshot> {
+    pub(crate) fn capture_handoff(&self, s: &mut Scope<'_, '_>) -> Option<SessionHandoffSnapshot> {
         self.handoff.capture(s)
     }
 
-    pub(crate) fn invoke_before_commit(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+    pub(crate) fn invoke_before_commit(&self, s: &mut Scope<'_, '_>) -> JsResult<()> {
         invoke_callbacks(s, &self.before_commit_callbacks, &[])
     }
 
-    pub(crate) fn invoke_session_committed(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+    pub(crate) fn invoke_session_committed(&self, s: &mut Scope<'_, '_>) -> JsResult<()> {
         if self.notified_committed.replace(true) {
             return Ok(());
         }
@@ -205,7 +205,7 @@ impl ShellHostBridge {
         self.committed_callbacks.borrow_mut().clear();
     }
 
-    pub(crate) fn install(self: &Rc<Self>, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+    pub(crate) fn install(self: &Rc<Self>, s: &mut Scope<'_, '_>) -> JsResult<()> {
         self.handoff.register_teardown(s)?;
         let weak = Rc::downgrade(self);
         register_teardown_hook(s, move || {
@@ -214,7 +214,7 @@ impl ShellHostBridge {
             }
         })?;
 
-        let obj = Object::new(s);
+        let obj = Object::new(s)?;
         self.shell_method(s, obj, "listApprovedEntries", |s, bridge, _, _| {
             list_entries(s, bridge).map(Into::into)
         })?;
@@ -228,7 +228,7 @@ impl ShellHostBridge {
                 .map_err(|_| throw_type_error(s, "shared runtime table must be an object"))?;
             let bridge = require_bridge(s, bridge)?;
             register_shared_runtime_modules(s, bridge, table)?;
-            Ok(v8::undefined(s).into())
+            Ok(js::undefined(s).into())
         })?;
         self.shell_method(s, obj, "registerSessionHandoff", |s, bridge, args, _| {
             let cb = function_arg(s, args.get(0))?;
@@ -246,7 +246,7 @@ impl ShellHostBridge {
         self.shell_method(s, obj, "takeSessionHandoff", |s, bridge, _, _| {
             match bridge {
                 Some(bridge) => bridge.handoff.take_incoming(s),
-                None => Ok(v8::null(s).into()),
+                None => Ok(js::null(s).into()),
             }
         })?;
         for (name, event) in [
@@ -262,13 +262,13 @@ impl ShellHostBridge {
         self.shell_method(s, obj, "getOverlayStatus", |s, bridge, _, _| {
             match bridge {
                 Some(bridge) => status_to_js(s, &bridge.status.borrow()),
-                None => Ok(v8::null(s).into()),
+                None => Ok(js::null(s).into()),
             }
         })?;
 
-        let frozen = obj.set_integrity_level(s, v8::IntegrityLevel::Frozen);
+        let frozen = obj.set_integrity_level(s, js::IntegrityLevel::Frozen);
         property_result(s, frozen)?;
-        let globals = s.get_current_context().global(s);
+        let globals = s.global();
         set_readonly_prop(s, globals, "__zguiShellHost", obj.into())?;
 
         let weak = Rc::downgrade(self);
@@ -288,20 +288,20 @@ impl ShellHostBridge {
             s,
             key.into(),
             shared_get.into(),
-            v8::PropertyAttribute::READ_ONLY
-                | v8::PropertyAttribute::DONT_DELETE
-                | v8::PropertyAttribute::DONT_ENUM,
+            js::PropertyAttribute::READ_ONLY
+                | js::PropertyAttribute::DONT_DELETE
+                | js::PropertyAttribute::DONT_ENUM,
         );
         property_result(s, defined)
     }
 
     fn shell_method<'s>(
         self: &Rc<Self>,
-        s: &mut PinScope<'s, '_>,
+        s: &mut Scope<'s, '_>,
         obj: Local<'s, Object>,
         name: &str,
         f: impl for<'a, 'i> Fn(
-            &mut PinScope<'a, 'i>,
+            &mut Scope<'a, 'i>,
             Option<&Rc<Self>>,
             FunctionCallbackArguments<'a>,
             &str,
@@ -326,23 +326,23 @@ impl ShellHostBridge {
 }
 
 fn require_bridge<'a>(
-    s: &mut PinScope<'_, '_>,
+    s: &mut Scope<'_, '_>,
     bridge: Option<&'a Rc<ShellHostBridge>>,
 ) -> JsResult<&'a Rc<ShellHostBridge>> {
     bridge.ok_or_else(|| throw_reference_error(s, "session disposed"))
 }
 
-fn string_arg(s: &mut PinScope<'_, '_>, value: Local<'_, Value>, label: &str) -> JsResult<String> {
-    let value = Local::<v8::String>::try_from(value)
+fn string_arg(s: &mut Scope<'_, '_>, value: Local<'_, Value>, label: &str) -> JsResult<String> {
+    let value = Local::<js::String>::try_from(value)
         .map_err(|_| throw_type_error(s, &format!("{label} must be a string")))?;
     Ok(value.to_rust_string_lossy(s))
 }
 
-fn function_arg<'s>(s: &mut PinScope<'s, '_>, value: Local<'s, Value>) -> JsResult<Local<'s, Function>> {
+fn function_arg<'s>(s: &mut Scope<'s, '_>, value: Local<'s, Value>) -> JsResult<Local<'s, Function>> {
     Local::try_from(value).map_err(|_| throw_type_error(s, "callback must be a function"))
 }
 
-fn property_result(s: &mut PinScope<'_, '_>, result: Option<bool>) -> JsResult<()> {
+fn property_result(s: &mut Scope<'_, '_>, result: Option<bool>) -> JsResult<()> {
     match result {
         Some(true) => Ok(()),
         Some(false) => Err(throw_type_error(s, "cannot define shell-host property")),
@@ -351,15 +351,15 @@ fn property_result(s: &mut PinScope<'_, '_>, result: Option<bool>) -> JsResult<(
 }
 
 fn list_entries<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     bridge: Option<&Rc<ShellHostBridge>>,
-) -> JsResult<Local<'s, v8::Array>> {
+) -> JsResult<Local<'s, js::Array>> {
     let Some(overlay) = bridge.and_then(|bridge| bridge.overlay.as_deref()) else {
-        return Ok(v8::Array::new(s, 0));
+        return js::Array::new(s, 0);
     };
     let mut items = Vec::with_capacity(overlay.entries_by_id.len());
     for entry in overlay.entries_by_id.values() {
-        let item = Object::new(s);
+        let item = Object::new(s)?;
         for (key, text) in [
             ("entryId", &entry.entry_id),
             ("extensionId", &entry.extension_id),
@@ -373,11 +373,11 @@ fn list_entries<'s>(
         }
         items.push(item.into());
     }
-    Ok(v8::Array::new_with_elements(s, &items))
+    js::Array::new_with_elements(s, &items)
 }
 
 fn load_approved_entry<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     bridge: &ShellHostBridge,
     referrer: &str,
     entry_id: &str,
@@ -393,29 +393,19 @@ fn load_approved_entry<'s>(
     import_module(s, referrer, &entry.canonical_specifier).map(Into::into)
 }
 
-fn own_enumerable_keys<'s>(s: &mut PinScope<'s, '_>, obj: Local<'s, Object>) -> JsResult<Local<'s, v8::Array>> {
-    let args = v8::GetPropertyNamesArgsBuilder::new()
-        .mode(v8::KeyCollectionMode::OwnOnly)
-        .property_filter(v8::PropertyFilter::ONLY_ENUMERABLE | v8::PropertyFilter::SKIP_SYMBOLS)
-        .index_filter(v8::IndexFilter::IncludeIndices)
-        .key_conversion(v8::KeyConversionMode::ConvertToString)
-        .build();
-    obj.get_own_property_names(s, args).ok_or(PendingException)
-}
-
-fn key_at<'s>(s: &mut PinScope<'s, '_>, keys: Local<'s, v8::Array>, index: u32) -> JsResult<Local<'s, v8::String>> {
+fn key_at<'s>(s: &mut Scope<'s, '_>, keys: Local<'s, js::Array>, index: u32) -> JsResult<Local<'s, js::String>> {
     let key = keys.get_index(s, index).ok_or(PendingException)?;
-    Ok(Local::try_from(key).expect("V8 returned own property keys as strings"))
+    Ok(Local::try_from(key).expect("own_keys returns only string keys"))
 }
 
 fn register_shared_runtime_modules<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     bridge: &ShellHostBridge,
     table: Local<'s, Object>,
 ) -> JsResult<()> {
-    let specifiers = own_enumerable_keys(s, table)?;
+    let specifiers = table.own_keys(s).ok_or(PendingException)?;
     let mut staged = Vec::new();
-    for i in 0..specifiers.length() {
+    for i in 0..specifiers.length(s) {
         let key = key_at(s, specifiers, i)?;
         let specifier = key.to_rust_string_lossy(s);
         let module_obj = table.get(s, key.into()).ok_or(PendingException)?;
@@ -426,10 +416,10 @@ fn register_shared_runtime_modules<'s>(
                 "cannot register forbidden shared module specifier {specifier:?}"
             )));
         }
-        let exports = own_enumerable_keys(s, module_obj)?;
-        let sanitized = Object::new(s);
+        let exports = module_obj.own_keys(s).ok_or(PendingException)?;
+        let sanitized = Object::new(s)?;
         let mut names = Vec::new();
-        for i in 0..exports.length() {
+        for i in 0..exports.length(s) {
             let key = key_at(s, exports, i)?;
             let name = key.to_rust_string_lossy(s);
             let value = module_obj.get(s, key.into()).ok_or(PendingException)?;
@@ -455,7 +445,7 @@ fn register_shared_runtime_modules<'s>(
 }
 
 fn subscribe_commit<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     bridge: &Rc<ShellHostBridge>,
     event: CommitEvent,
     cb: Local<'s, Function>,
@@ -466,7 +456,7 @@ fn subscribe_commit<'s>(
     bridge.next_cb_id.set(next);
     if matches!(event, CommitEvent::Committed) && bridge.committed.get() {
         let status = status_to_js(s, &bridge.status.borrow())?;
-        let receiver = v8::undefined(s);
+        let receiver = js::undefined(s);
         cb.call(s, receiver.into(), &[status]).ok_or(PendingException)?;
     }
     let weak = Rc::downgrade(bridge);
@@ -481,13 +471,13 @@ fn subscribe_commit<'s>(
 }
 
 fn invoke_callbacks<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     callbacks: &CommitCallbacks,
     args: &[Local<'s, Value>],
 ) -> JsResult<()> {
     // Callbacks can unsubscribe or register more callbacks; take a local snapshot.
     let callbacks: Vec<_> = callbacks.borrow().iter().map(|(_, cb)| Local::new(s, cb)).collect();
-    let receiver = v8::undefined(s);
+    let receiver = js::undefined(s);
     for cb in callbacks {
         cb.call(s, receiver.into(), args).ok_or(PendingException)?;
     }
@@ -495,7 +485,7 @@ fn invoke_callbacks<'s>(
 }
 
 fn get_shared_runtime_module<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     bridge: &ShellHostBridge,
     specifier: &str,
 ) -> JsResult<Local<'s, Object>> {
@@ -509,7 +499,7 @@ fn get_shared_runtime_module<'s>(
     Ok(Local::new(s, saved))
 }
 
-fn status_to_js<'s>(s: &mut PinScope<'s, '_>, status: &OverlayStatusSnapshot) -> JsResult<Local<'s, Value>> {
+fn status_to_js<'s>(s: &mut Scope<'s, '_>, status: &OverlayStatusSnapshot) -> JsResult<Local<'s, Value>> {
     let json = serde_json::to_vec(status)
         .map_err(|err| throw_error(s, &format!("serialize overlay status: {err}")))?;
     parse_json_bytes(s, &json)
@@ -519,7 +509,7 @@ fn status_to_js<'s>(s: &mut PinScope<'s, '_>, status: &OverlayStatusSnapshot) ->
 mod tests {
     use super::*;
     use js_runtime::{JsRuntime, RuntimeLimits, VerifiedModulePayload, VerifiedModuleProvider};
-    use js_runtime::v8_helpers::get_prop;
+    use js_runtime::helpers::get_prop;
     use std::fs;
 
     struct ShimBaseProvider;
@@ -646,10 +636,11 @@ globalThis.__zguiShellHost.loadApprovedEntry("acme/widget:named-lock").catch(e =
         let (has_lock, has_req_lock, has_render, named_lock_err, direct_import_err) = rt
             .with_module(|s, m| {
                 let loaded = Local::<Object>::try_from(get_prop(s, m, "loadedMod")?).unwrap();
-                let same = get_prop(s, loaded, "sameRender")?.strict_equals(get_prop(s, m, "refRender")?);
-                assert!(same, "shared runtime reference identity must be preserved");
+                let imported = get_prop(s, loaded, "sameRender")?;
+                let reference = get_prop(s, m, "refRender")?;
+                assert!(imported.strict_equals(s, reference), "shared runtime reference identity must be preserved");
                 let mut text = |obj, name| -> JsResult<String> {
-                    let value = Local::<v8::String>::try_from(get_prop(s, obj, name)?).unwrap();
+                    let value = Local::<js::String>::try_from(get_prop(s, obj, name)?).unwrap();
                     Ok(value.to_rust_string_lossy(s))
                 };
                 Ok((
@@ -672,7 +663,7 @@ globalThis.__zguiShellHost.loadApprovedEntry("acme/widget:named-lock").catch(e =
                 .with_module(|s, m| {
                     let loaded = Local::<Object>::try_from(get_prop(s, m, "loadedMod")?).unwrap();
                     let probe = Local::<Function>::try_from(get_prop(s, loaded, export)?).unwrap();
-                    let receiver = v8::undefined(s);
+                    let receiver = js::undefined(s);
                     probe.call(s, receiver.into(), &[]).ok_or(PendingException)?;
                     Ok(())
                 })
@@ -682,8 +673,8 @@ globalThis.__zguiShellHost.loadApprovedEntry("acme/widget:named-lock").catch(e =
 
         let err = rt.with_module(|s, m| {
             let probe = Local::<Function>::try_from(get_prop(s, m, "probeDepth")?).unwrap();
-            let receiver = v8::undefined(s);
-            let depth = v8::Integer::new(s, MAX_CALLER_FRAMES as i32 - 1);
+            let receiver = js::undefined(s);
+            let depth = js::Integer::new(s, MAX_CALLER_FRAMES as i32 - 1);
             probe.call(s, receiver.into(), &[depth.into()]).ok_or(PendingException)?;
             Ok(())
         }).expect_err("a saturated stack must fail closed");
@@ -693,7 +684,7 @@ globalThis.__zguiShellHost.loadApprovedEntry("acme/widget:named-lock").catch(e =
             .expect_err("an unverified script must fail closed");
         assert!(err.message.contains("E_CAPABILITY"), "{}", err.message);
         let err = rt.with_context(|s| {
-            let global = s.get_current_context().global(s);
+            let global = s.global();
             let host = Local::<Object>::try_from(get_prop(s, global, "__zguiShellHost")?).unwrap();
             let list = Local::<Function>::try_from(get_prop(s, host, "listApprovedEntries")?).unwrap();
             list.call(s, host.into(), &[]).ok_or(PendingException)?;

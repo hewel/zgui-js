@@ -1632,7 +1632,7 @@ impl SessionHost {
         let previous = self.sessions.get(&document).cloned();
 
         // Fast path (dev mode): CSS-only live reload swaps Stylo stylesheets in
-        // place without restarting V8 or losing local component state.
+        // place without restarting JavaScript or losing local component state.
         if self.policy.dev_state_enabled()
             && let Some(prev_session) = &previous
             && !self.fallbacks.contains_key(&document)

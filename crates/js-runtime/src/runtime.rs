@@ -1,6 +1,6 @@
 use std::{
     any::Any,
-    cell::Cell,
+    cell::{Cell, RefCell},
     fmt,
     path::Path,
     rc::Rc,
@@ -11,50 +11,42 @@ use std::{
     time::{Duration, Instant},
 };
 
-use v8::{Context, Function, Global, Local, Object, PinScope, PromiseState};
+use ibex_vm::{Vm, VmConfig, VmError, interrupt::InterruptHandle};
 
 use crate::{
     CheckpointReport, Diagnostic, DiagnosticKind, JsResult, MAX_MEMORY_LIMIT_BYTES,
     MAX_STACK_LIMIT_BYTES, MIN_MEMORY_LIMIT_BYTES, MIN_STACK_LIMIT_BYTES, PendingException,
-    RejectionDrain, RejectionPolicy, RuntimeLimits, SmokeResult, VerifiedModuleProvider,
-    brands::BrandRegistry,
-    buffer_accounting::{self, QuotaErrorRegistry, ResizableBufferTracker},
-    callbacks::{CallbackArena, MicrotaskErrors, TeardownRegistry, TrackedSlots},
+    RejectionDrain, RejectionPolicy, RuntimeLimits, SmokeResult, State, VerifiedModuleProvider,
     code_cache::{self, Container},
-    ensure_v8_initialized,
-    isolate_owner::{self, ParkedIsolate, ThreadBusyGuard},
-    memory::{BoundedArrayBufferAllocator, HeapGuard},
-    modules::{self, Input, ModuleRegistry},
+    helpers::{get_prop, string_value, throw_type_error},
+    isolate_owner::{self, ThreadBusyGuard},
+    js::{self, Function, Global, Local, Object, PromiseState, Scope},
+    memory,
+    modules::{self, Input},
     panic_boundary::catch_and_absorb,
-    rejections,
-    v8_helpers::{self, get_prop, string_value, throw_type_error},
-    watchdog::{Arm, Execution, FireReason, Watchdog},
-    web_globals::{self, WebGlobalsSlot},
+    rejections::{self, RejectionTracker},
+    watchdog, web_globals,
 };
 
-/// Owner-thread V8 isolate. Each entry is scoped; dropping another runtime during
-/// an entry defers its destruction until this isolate has exited.
-pub struct JsRuntime {
-    inner: Option<Box<RuntimeInner>>,
-}
+/// Owner-thread Ibex realm. Entries never nest, even across separate runtimes.
+pub struct JsRuntime(Option<Box<RuntimeInner>>);
 
 pub(crate) struct RuntimeInner {
-    limits: RuntimeLimits,
+    vm: Option<Vm>,
+    state: Option<Rc<State>>,
     cancel: Arc<AtomicBool>,
+    interrupt: InterruptHandle,
+    rejections: Rc<RefCell<RejectionTracker>>,
     enclosing_deadline: Option<Rc<Cell<Instant>>>,
     max_entry_duration: Duration,
     track_peak_memory: bool,
     peak_memory_bytes: u64,
     checkpoint_due: bool,
-    rejections_dirty: Rc<Cell<bool>>,
-    stack_low: usize,
-    allocator: Arc<BoundedArrayBufferAllocator>,
-    watchdog: Option<Watchdog>,
-    heap: Option<Rc<HeapGuard>>,
+    finalizers: Option<isolate_owner::Finalizers>,
+    poisoned: bool,
     pending_providers: Vec<Rc<dyn VerifiedModuleProvider>>,
     retained_guards: Vec<Box<dyn Any>>,
-    context: Option<Global<Context>>,
-    isolate: ParkedIsolate,
+    stack_low: usize,
 }
 
 impl fmt::Debug for JsRuntime {
@@ -73,32 +65,31 @@ pub struct JsTurn<'a>(&'a mut JsRuntime);
 impl JsTurn<'_> {
     pub fn with_context<T>(
         &mut self,
-        f: impl for<'s, 'i> FnOnce(&mut PinScope<'s, 'i>) -> JsResult<T>,
+        f: impl for<'s, 'i> FnOnce(&mut Scope<'s, 'i>) -> JsResult<T>,
     ) -> Result<T, Diagnostic> {
         self.0.with_context(f)
     }
     pub fn with_cleanup_context<T>(
         &mut self,
-        f: impl for<'s, 'i> FnOnce(&mut PinScope<'s, 'i>) -> JsResult<T>,
+        f: impl for<'s, 'i> FnOnce(&mut Scope<'s, 'i>) -> JsResult<T>,
     ) -> Result<T, Diagnostic> {
         self.0.with_cleanup_context(f)
     }
     pub fn with_module<T>(
         &mut self,
-        f: impl for<'s, 'i> FnOnce(&mut PinScope<'s, 'i>, Local<'s, Object>) -> JsResult<T>,
+        f: impl for<'s, 'i> FnOnce(&mut Scope<'s, 'i>, Local<'s, Object>) -> JsResult<T>,
     ) -> Result<T, Diagnostic> {
         self.0.with_module(f)
     }
     pub fn with_mount_module<T>(
         &mut self,
-        f: impl for<'s, 'i> FnOnce(&mut PinScope<'s, 'i>, Local<'s, Object>) -> JsResult<T>,
+        f: impl for<'s, 'i> FnOnce(&mut Scope<'s, 'i>, Local<'s, Object>) -> JsResult<T>,
     ) -> Result<T, Diagnostic> {
         self.0.with_mount_module(f)
     }
     pub fn run_microtasks(&mut self, budget: Duration) -> Result<bool, Diagnostic> {
         self.0.run_microtasks(budget)
     }
-    /// Pump ready foreground tasks within the host turn deadline.
     pub fn pump_platform_tasks(&mut self, deadline: Instant) -> Result<bool, Diagnostic> {
         self.0.pump_platform_tasks_until(deadline)
     }
@@ -110,145 +101,32 @@ impl JsTurn<'_> {
     }
 }
 
-/// Own the already-entered isolate during fallible bootstrap, including unwinding.
-struct Bootstrap {
-    raw: Option<v8::OwnedIsolate>,
-    heap: Option<Rc<HeapGuard>>,
-    context: Option<Global<Context>>,
-}
-
-impl Drop for Bootstrap {
-    fn drop(&mut self) {
-        if let Some(mut raw) = self.raw.take() {
-            dispose_entered(&mut raw, self.context.take(), self.heap.take(), Vec::new());
-        }
-    }
-}
-
-fn dispose_entered(
-    raw: &mut v8::OwnedIsolate,
-    context: Option<Global<Context>>,
-    heap: Option<Rc<HeapGuard>>,
-    pending_providers: Vec<Rc<dyn VerifiedModuleProvider>>,
-) {
-    if let Some(heap) = heap {
-        heap.uninstall(raw);
-    }
-    raw.cancel_terminate_execution();
-    TeardownRegistry::run(raw);
-    TrackedSlots::uninstall(raw);
-    for provider in pending_providers {
-        catch_and_absorb(|| drop(provider));
-    }
-    catch_and_absorb(|| drop(context));
-    catch_and_absorb(|| CallbackArena::uninstall(raw));
-    catch_and_absorb(|| BrandRegistry::uninstall(raw));
-    catch_and_absorb(|| drop(raw.remove_slot::<ModuleRegistry>()));
-    rejections::uninstall(raw);
-    catch_and_absorb(|| drop(raw.remove_slot::<MicrotaskErrors>()));
-    catch_and_absorb(|| drop(raw.remove_slot::<WebGlobalsSlot>()));
-    catch_and_absorb(|| ResizableBufferTracker::uninstall(raw));
-    drop(raw.remove_slot::<QuotaErrorRegistry>());
-}
-
 #[derive(Clone, Copy)]
 enum Entry {
-    Module,
     Dirty,
+    Module,
     Checkpoint,
-    Drain,
-    ForegroundTask(Instant),
+    Formatting,
+    Foreground,
     Native,
 }
 
-fn entry_deadline(now: Instant, budget: Duration, outer: Option<&Cell<Instant>>) -> Instant {
-    let end = now.checked_add(budget);
-    match (end, outer.map(Cell::get)) {
-        (Some(end), Some(outer)) => end.min(outer),
-        (Some(end), None) => end,
-        (None, Some(outer)) => outer,
-        (None, None) => now,
-    }
+struct EntryState<'a> {
+    checkpoint_due: &'a mut bool,
+    formatting: bool,
 }
 
-fn termination(
-    phase: &'static str,
-    poisoned: bool,
-    reason: Option<FireReason>,
-    terminated: bool,
-) -> Option<Diagnostic> {
-    if poisoned {
-        Some(Diagnostic::new(
-            DiagnosticKind::Engine,
-            phase,
-            "out of memory",
-        ))
-    } else {
-        match reason {
-            Some(FireReason::Cancelled) => Some(Diagnostic::new(
-                DiagnosticKind::Interrupted,
-                phase,
-                "execution interrupted: cancelled",
-            )),
-            Some(FireReason::Timeout) => Some(Diagnostic::new(
-                DiagnosticKind::Interrupted,
-                phase,
-                "execution interrupted: timeout",
-            )),
-            Some(FireReason::Formatting) => None,
-            None if terminated => Some(Diagnostic::new(
-                DiagnosticKind::Interrupted,
-                phase,
-                "execution interrupted",
-            )),
-            None => None,
-        }
+impl EntryState<'_> {
+    fn begin_formatting(&mut self, s: &mut Scope<'_, '_>) {
+        self.formatting = true;
+        watchdog::shorten(s.vm, s.state.limits.diagnostic_timeout);
     }
-}
-
-fn initialize_params(
-    limits: &RuntimeLimits,
-    allocator: &Arc<BoundedArrayBufferAllocator>,
-    stack_limit: usize,
-) -> v8::CreateParams {
-    let memory_budget = limits.memory_limit_bytes;
-    const MIB: usize = 1024 * 1024;
-    // V8's Scavenger rounds each semi-space to a power of two. The
-    // young generation reserves two semi-spaces and one large-object space.
-    let semi_space = match memory_budget {
-        n if n <= 24 * MIB => MIB,
-        n if n <= 64 * MIB => 2 * MIB,
-        n if n <= 192 * MIB => 4 * MIB,
-        _ => 8 * MIB,
-    };
-    let young = 3 * semi_space;
-    let max_old = memory_budget - young;
-    let params = v8::CreateParams::default()
-        .allow_atomics_wait(false)
-        .heap_limits(0, memory_budget)
-        // The first isolate sets the shared code range. Use V8's platform default,
-        // not a reservation derived from whichever heap budget starts first.
-        .set_code_range_size_in_bytes(0)
-        .array_buffer_allocator(BoundedArrayBufferAllocator::v8_allocator(allocator))
-        .set_max_young_generation_size_in_bytes(young)
-        .set_max_old_generation_size_in_bytes(max_old)
-        .set_initial_old_generation_size_in_bytes((max_old / 4).min(32 * MIB));
-    #[allow(unsafe_code)]
-    // SAFETY: The pointer is a downward stack limit, not dereferenced; the owner
-    // computed it within this thread's usable stack above the native reserve.
-    unsafe {
-        params.set_stack_limit(stack_limit as *mut u32)
-    }
-}
-
-extern "C" fn deny_wasm_codegen(_: Local<'_, Context>, _: Local<'_, v8::String>) -> bool {
-    false
 }
 
 impl JsRuntime {
     /// Construct a runtime with its own cancellation flag.
     pub fn new(limits: RuntimeLimits) -> Result<Self, Diagnostic> {
-        Self::bootstrap(limits, None, web_globals::install)
+        Self::with_cancel_handle(limits, Arc::new(AtomicBool::new(false)))
     }
 
     /// Construct a runtime with a caller-owned, cross-thread cancellation flag.
@@ -256,282 +134,144 @@ impl JsRuntime {
         limits: RuntimeLimits,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, Diagnostic> {
-        Self::bootstrap(limits, Some(cancel), web_globals::install)
+        Self::bootstrap(limits, cancel, web_globals::install)
     }
 
     fn bootstrap(
         limits: RuntimeLimits,
-        cancel: Option<Arc<AtomicBool>>,
-        install: impl for<'s, 'i> FnOnce(&mut PinScope<'s, 'i>) -> JsResult<()>,
+        cancel: Arc<AtomicBool>,
+        install: impl for<'s, 'i> FnOnce(&mut Scope<'s, 'i>) -> JsResult<()>,
     ) -> Result<Self, Diagnostic> {
-        let _owner = ThreadBusyGuard::acquire()?;
-        ensure_v8_initialized();
-        let now = Instant::now();
-        if [
-            limits.entry_timeout,
-            limits.mount_timeout,
-            limits.bootstrap_timeout,
-            limits.cleanup_timeout,
-            limits.job_timeout,
-            limits.diagnostic_timeout,
-        ]
-        .into_iter()
-        .any(|d| d.is_zero() || now.checked_add(d).is_none())
-            || limits.max_tracked_rejections == 0
-            || limits.max_diagnostic_bytes == 0
-        {
-            return Err(Diagnostic::new(
-                DiagnosticKind::InvalidLimits,
-                "configuration",
-                "limits and durations must be nonzero and finite",
-            ));
-        }
-        for (name, value, min, max) in [
-            ("memory", limits.memory_limit_bytes, MIN_MEMORY_LIMIT_BYTES, MAX_MEMORY_LIMIT_BYTES),
-            ("stack", limits.stack_limit_bytes, MIN_STACK_LIMIT_BYTES, MAX_STACK_LIMIT_BYTES),
-        ] {
-            if !(min..=max).contains(&value) {
-                return Err(Diagnostic::new(
-                    DiagnosticKind::InvalidLimits,
-                    "configuration",
-                    format!("V8 {name} limit must be between {min} and {max} bytes"),
-                ));
-            }
-        }
         const PHASE: &str = "runtime bootstrap";
-        let cancel_observable = cancel.is_some();
-        let cancel = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let _owner = ThreadBusyGuard::acquire()?;
+        let start = Instant::now();
+        validate_limits(&limits, start)?;
         if cancel.load(Ordering::Acquire) {
-            return Err(Diagnostic::new(
-                DiagnosticKind::Interrupted,
-                PHASE,
-                "execution interrupted: cancelled",
-            ));
+            return Err(watchdog::cancelled(PHASE));
         }
-        let low = isolate_owner::stack_low()?;
-        let marker = 0u8;
-        let stack_limit = isolate_owner::entry_stack_limit(
-            low,
-            limits.stack_limit_bytes,
-            (&raw const marker) as usize,
-        )?;
-        let allocator = Arc::new(BoundedArrayBufferAllocator::new(limits.memory_limit_bytes));
-        let params = initialize_params(&limits, &allocator, stack_limit);
-        let mut bootstrap = Bootstrap {
-            raw: Some(v8::Isolate::new(params)),
-            heap: None,
-            context: None,
-        };
-        let raw = bootstrap
-            .raw
-            .as_mut()
-            .expect("bootstrap owns entered isolate");
-        let initial = raw.get_heap_statistics();
-        if initial.heap_size_limit() > limits.memory_limit_bytes {
-            return Err(Diagnostic::new(
-                DiagnosticKind::InvalidLimits,
-                PHASE,
-                "V8 rounded heap limit exceeds the memory budget",
-            ));
-        }
-        allocator.set_managed_used(initial.used_heap_size());
-        let watchdog = Watchdog::new(
-            raw.thread_safe_handle(),
-            Arc::clone(&cancel),
-            cancel_observable,
-        )
-        .map_err(|err| {
-            Diagnostic::new(
-                DiagnosticKind::Engine,
-                PHASE,
-                format!("could not spawn watchdog: {err}"),
-            )
-        })?;
-        bootstrap.heap = Some(HeapGuard::install(raw, Arc::clone(&allocator)));
-        let heap = bootstrap.heap.as_ref().expect("heap callback registered");
-        raw.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
-        raw.set_allow_wasm_code_generation_callback(deny_wasm_codegen);
-        raw.set_promise_reject_callback(rejections::on_promise_reject);
-        raw.set_host_import_module_dynamically_callback(modules::dynamic_import);
-        raw.set_host_initialize_import_meta_object_callback(modules::import_meta);
-        CallbackArena::install(raw, heap.gc_epoch());
-        raw.set_slot(TeardownRegistry::default());
-        raw.set_slot(TrackedSlots::default());
-        BrandRegistry::install(raw, heap.gc_epoch());
-        raw.set_slot(ModuleRegistry::default());
-        let rejections_dirty = rejections::install(raw, limits.max_tracked_rejections);
-        raw.set_slot(QuotaErrorRegistry::default());
-        raw.set_slot(WebGlobalsSlot::default());
-        let end = Instant::now() + limits.bootstrap_timeout;
-        let mut execution = Execution::new(raw, watchdog.arm(end, FireReason::Timeout));
-        let result = {
-            v8::scope!(let hs, &mut *execution.raw);
-            let context = Context::new(hs, Default::default());
-            let scope = &mut v8::ContextScope::new(hs, context);
-            v8::tc_scope!(let tc, scope);
-            let result = MicrotaskErrors::install(tc, limits.max_tracked_rejections)
-                .and_then(|()| buffer_accounting::install(tc, Arc::clone(&allocator)))
-                .and_then(|()| install(tc));
-            let result = if let Some(diag) = termination(
-                PHASE,
-                heap.poisoned(),
-                execution.arm.fired(),
-                tc.has_terminated(),
-            ) {
-                Err(diag)
-            } else if result.is_err() {
-                execution.arm.begin_formatting(limits.diagnostic_timeout);
-                Err(tc.exception().map_or_else(
-                    || {
-                        Diagnostic::new(
-                            DiagnosticKind::Engine,
-                            PHASE,
-                            "could not install web globals",
-                        )
-                    },
-                    |value| {
-                        let message = tc.message();
-                        rejections::caught_diagnostic(
-                            tc,
-                            PHASE,
-                            value,
-                            message,
-                            limits.max_diagnostic_bytes,
-                        )
-                    },
-                ))
-            } else {
-                Ok(())
-            };
-            if CallbackArena::take_fault(tc) {
-                Err(Diagnostic::new(
-                    DiagnosticKind::Engine,
-                    PHASE,
-                    "internal native callback panic",
-                ))
-            } else {
-                result.map(|()| bootstrap.context = Some(Global::new(tc, context)))
-            }
-        };
-        let fired = execution.finish();
-        heap.check_budget(execution.raw);
-        if let Some(diag) = termination(PHASE, heap.poisoned(), fired, false) {
-            return Err(diag);
-        }
-        result?;
-        drop(execution);
-        let heap = bootstrap.heap.take();
-        let isolate = ParkedIsolate::park(
-            bootstrap
-                .raw
-                .take()
-                .expect("bootstrap owns entered isolate"),
-        );
-        Ok(Self {
-            inner: Some(Box::new(RuntimeInner {
-                limits,
-                cancel,
-                enclosing_deadline: None,
-                max_entry_duration: Duration::ZERO,
-                track_peak_memory: false,
-                peak_memory_bytes: 0,
-                checkpoint_due: false,
-                rejections_dirty,
-                stack_low: low,
-                allocator,
-                watchdog: Some(watchdog),
-                heap,
-                pending_providers: Vec::new(),
-                retained_guards: Vec::new(),
-                context: bootstrap.context.take(),
-                isolate,
-            })),
+        let stack_low = isolate_owner::stack_low()?;
+        let vm = Vm::new(VmConfig {
+            max_heap_bytes: limits.memory_limit_bytes,
+            max_frames: isolate_owner::stack_frames(limits.stack_limit_bytes),
+            lockdown: false,
+            allow_eval: true,
+            ..VmConfig::default()
         })
+        .map_err(|error| Diagnostic::new(DiagnosticKind::Engine, PHASE, error.to_string()))?;
+        let mut inner = Box::new(RuntimeInner {
+            vm: Some(vm),
+            rejections: Rc::new(RefCell::new(RejectionTracker::new(
+                limits.max_tracked_rejections,
+            ))),
+            state: Some(Rc::new(State::new(limits))),
+            interrupt: InterruptHandle::with_cancel_flag(Arc::clone(&cancel)),
+            cancel,
+            enclosing_deadline: None,
+            max_entry_duration: Duration::ZERO,
+            track_peak_memory: false,
+            peak_memory_bytes: 0,
+            checkpoint_due: false,
+            finalizers: None,
+            poisoned: false,
+            pending_providers: Vec::new(),
+            retained_guards: Vec::new(),
+            stack_low,
+        });
+        let state = inner.state.as_ref().expect("new runtime owns state");
+        let vm = inner.vm.as_mut().expect("new runtime owns a VM");
+        vm.set_weak_collection_enabled(true);
+        vm.set_interrupt_handle(Some(inner.interrupt.clone()));
+        vm.set_microtask_error_limit(state.limits.max_tracked_rejections);
+        rejections::install(vm, Rc::clone(&inner.rejections));
+        state.install(vm);
+        let end = start + state.limits.bootstrap_timeout;
+        inner.finalizers = Some(inner.run(PHASE, end, Entry::Native, |s, _| {
+            let finalizers = isolate_owner::Finalizers::install(s)?;
+            install(s)?;
+            Ok(finalizers)
+        })?);
+        inner.checkpoint_due = inner.vm().has_pending_microtasks();
+        inner.max_entry_duration = Duration::ZERO;
+        Ok(Self(Some(inner)))
     }
 
     fn inner(&self) -> &RuntimeInner {
-        self.inner.as_deref().expect("runtime owns an isolate")
-    }
-    fn inner_mut(&mut self) -> &mut RuntimeInner {
-        self.inner.as_deref_mut().expect("runtime owns an isolate")
+        self.0.as_deref().expect("runtime owns a VM")
     }
 
-    /// Retain a V8-free resource lease until after isolate disposal. Never pass
-    /// V8 handles here; use [`crate::set_tracked_slot`] for isolate-owned roots.
+    fn inner_mut(&mut self) -> &mut RuntimeInner {
+        self.0.as_deref_mut().expect("runtime owns a VM")
+    }
+
+    /// Retain a JS-free resource lease until after VM disposal.
     pub fn attach_lifetime_guard<T: 'static>(&mut self, guard: T) {
         self.inner_mut().retained_guards.push(Box::new(guard));
     }
 
     pub fn cancel_handle(&self) -> Arc<AtomicBool> {
-        let inner = self.inner();
-        inner
-            .watchdog
-            .as_ref()
-            .expect("watchdog installed")
-            .observe_cancel();
-        Arc::clone(&inner.cancel)
+        Arc::clone(&self.inner().cancel)
     }
+
     pub fn is_cancelled(&self) -> bool {
         self.inner().cancel.load(Ordering::Acquire)
     }
+
     pub fn limits(&self) -> &RuntimeLimits {
-        &self.inner().limits
+        &self.inner().state().limits
     }
+
     pub fn turn(&mut self) -> JsTurn<'_> {
         JsTurn(self)
     }
+
     pub fn set_enclosing_deadline(&mut self, deadline: Rc<Cell<Instant>>) {
         self.inner_mut().enclosing_deadline = Some(deadline);
     }
+
     pub fn clear_enclosing_deadline(&mut self) {
         self.inner_mut().enclosing_deadline = None;
     }
 
     pub fn set_module_provider(&mut self, provider: Rc<dyn VerifiedModuleProvider>) {
-        // The provider can be selected independently of a JS entry and its deadline.
-        // No access to another isolate is needed until this runtime next enters.
-        // Retain superseded requests so their handles also drop while entered.
         self.inner_mut().pending_providers.push(provider);
     }
 
     /// Enter with the normal synchronous deadline. Results must not borrow the scope.
     pub fn with_context<T>(
         &mut self,
-        f: impl for<'s, 'i> FnOnce(&mut PinScope<'s, 'i>) -> JsResult<T>,
+        f: impl for<'s, 'i> FnOnce(&mut Scope<'s, 'i>) -> JsResult<T>,
     ) -> Result<T, Diagnostic> {
         self.enter(
             "context entry",
             self.limits().entry_timeout,
             Entry::Dirty,
-            |s, _, _| f(s),
+            |s, _| f(s),
         )
     }
 
     /// Enter for explicit JS cleanup under its independent timeout.
     pub fn with_cleanup_context<T>(
         &mut self,
-        f: impl for<'s, 'i> FnOnce(&mut PinScope<'s, 'i>) -> JsResult<T>,
+        f: impl for<'s, 'i> FnOnce(&mut Scope<'s, 'i>) -> JsResult<T>,
     ) -> Result<T, Diagnostic> {
         self.enter(
             "cleanup",
             self.limits().cleanup_timeout,
             Entry::Dirty,
-            |s, _, _| f(s),
+            |s, _| f(s),
         )
     }
 
-    /// Operate on the namespace of the last successfully loaded application module under `entry_timeout`.
     pub fn with_module<T>(
         &mut self,
-        f: impl for<'s, 'i> FnOnce(&mut PinScope<'s, 'i>, Local<'s, Object>) -> JsResult<T>,
+        f: impl for<'s, 'i> FnOnce(&mut Scope<'s, 'i>, Local<'s, Object>) -> JsResult<T>,
     ) -> Result<T, Diagnostic> {
         self.with_module_budget(self.limits().entry_timeout, f)
     }
 
-    /// Operate on the loaded application module under `mount_timeout` for initial mounting.
     pub fn with_mount_module<T>(
         &mut self,
-        f: impl for<'s, 'i> FnOnce(&mut PinScope<'s, 'i>, Local<'s, Object>) -> JsResult<T>,
+        f: impl for<'s, 'i> FnOnce(&mut Scope<'s, 'i>, Local<'s, Object>) -> JsResult<T>,
     ) -> Result<T, Diagnostic> {
         self.with_module_budget(self.limits().mount_timeout, f)
     }
@@ -539,21 +279,21 @@ impl JsRuntime {
     fn with_module_budget<T>(
         &mut self,
         budget: Duration,
-        f: impl for<'s, 'i> FnOnce(&mut PinScope<'s, 'i>, Local<'s, Object>) -> JsResult<T>,
+        f: impl for<'s, 'i> FnOnce(&mut Scope<'s, 'i>, Local<'s, Object>) -> JsResult<T>,
     ) -> Result<T, Diagnostic> {
-        self.enter("module export", budget, Entry::Dirty, |s, _, _| {
-            let registry = s
-                .get_slot::<ModuleRegistry>()
-                .expect("module registry installed");
-            let Some(root) = registry.root.as_ref() else {
-                return Ok(Err(Diagnostic::new(
+        self.enter("module export", budget, Entry::Dirty, |s, _| {
+            let root = {
+                let registry = s.state.modules.borrow();
+                registry.root.as_ref().map(|root| Local::new(s, root))
+            };
+            match root {
+                Some(root) => f(s, root).map(Ok),
+                None => Ok(Err(Diagnostic::new(
                     DiagnosticKind::Engine,
                     "module",
                     "no application module loaded",
-                )));
-            };
-            let root = Local::new(s, root);
-            f(s, root).map(Ok)
+                ))),
+            }
         })?
     }
 
@@ -563,25 +303,24 @@ impl JsRuntime {
             "script",
             self.limits().entry_timeout,
             Entry::Dirty,
-            |s, _, _| {
-                let result = v8_helpers::eval(s, source)?;
+            |s, _| {
+                let result = s.eval(source, "<script>")?;
                 string_value(s, result)
             },
         )
     }
 
     pub fn load_module(&mut self, name: &str, source: &str) -> Result<(), Diagnostic> {
-        self.load(name, Input::Source(source), false).map(|_| ())
+        self.load(name, Input::Source(source), false).map(drop)
     }
 
-    /// Load a cache from a trusted package after manifest, ABI and digest verification.
+    /// Load bytecode from a trusted package after manifest, ABI and digest verification.
     pub fn load_bytecode_module(&mut self, bytes: &[u8]) -> Result<(), Diagnostic> {
         let container = decode(bytes)?;
         self.load(container.name, Input::Bytecode(container), false)
-            .map(|_| ())
+            .map(drop)
     }
 
-    /// Load trusted bytecode with distinct authority and display names.
     pub fn load_named_bytecode_module(
         &mut self,
         canonical_name: &str,
@@ -593,11 +332,11 @@ impl JsRuntime {
             return Err(Diagnostic::new(
                 DiagnosticKind::Engine,
                 "module evaluation",
-                "ZGV8 logical origin does not match the expected origin",
+                "Ibex bytecode logical origin does not match the expected origin",
             ));
         }
         self.load(canonical_name, Input::Bytecode(container), false)
-            .map(|_| ())
+            .map(drop)
     }
 
     pub fn preflight_module(
@@ -609,14 +348,8 @@ impl JsRuntime {
             "module preflight",
             self.limits().bootstrap_timeout,
             Entry::Native,
-            |s, _, _| {
-                // Keep the instantiated graph live through the post-entry budget
-                // check. Otherwise full GC can reclaim it before measuring it.
-                let root = modules::compile_preflight_graph(s, canonical_name, source)?;
-                Ok(Global::new(s, root))
-            },
+            |s, _| modules::compile_preflight_graph(s, canonical_name, source),
         )
-        .map(drop)
     }
 
     pub(crate) fn compile_cache(
@@ -629,7 +362,7 @@ impl JsRuntime {
             "bytecode compile",
             self.limits().bootstrap_timeout,
             Entry::Native,
-            |s, _, _| code_cache::compile(s, name, source, link),
+            |s, _| code_cache::compile(s, name, source, link),
         )
     }
 
@@ -639,58 +372,54 @@ impl JsRuntime {
         input: Input<'_>,
         smoke: bool,
     ) -> Result<Option<String>, Diagnostic> {
-        let entry_timeout = self.limits().entry_timeout;
-        let mount_timeout = self.limits().mount_timeout;
-        let diagnostic_timeout = self.limits().diagnostic_timeout;
-        let max = self.limits().max_diagnostic_bytes;
-        let running_smoke = Cell::new(false);
-        self.enter("module evaluation", self.limits().bootstrap_timeout, Entry::Module, |s, arm, dirty| {
+        let phase = Cell::new("module evaluation");
+        self.enter(phase.get(), self.limits().bootstrap_timeout, Entry::Module, |s, entry| {
             let module = modules::prepare(s, name, input)?;
-            let evaluation = {
-                let _budget = arm.limit_execution(mount_timeout);
-                modules::evaluate(s, module)?
-            };
-            if evaluation.state() == PromiseState::Pending {
-                *dirty = false;
-                s.perform_microtask_checkpoint();
-                ResizableBufferTracker::sweep(s);
-                drop_on_termination(s, arm)?;
-                if let Some(error) = MicrotaskErrors::take(s).first() {
-                    let value = Local::new(s, error);
-                    *dirty = true;
-                    arm.begin_formatting(diagnostic_timeout);
-                    return Ok(Err(rejections::diagnostic(s, "pending job", value, max)));
+            let mount_timeout = s.state.limits.mount_timeout;
+            let evaluation = watchdog::with_limit(s, mount_timeout, |s| modules::evaluate(s, module))?;
+            if evaluation.state(s) == PromiseState::Pending {
+                phase.set("pending job");
+                *entry.checkpoint_due = false;
+                let outer = s.vm.deadline();
+                watchdog::shorten(s.vm, s.state.limits.job_timeout);
+                let mut diagnostics = checkpoint_errors(s, entry, false)?;
+                if let Some(diag) = diagnostics.pop() {
+                    return Ok(Err(diag));
                 }
+                if s.vm.check_deadline() || s.vm.budget_exhausted() {
+                    return Err(PendingException);
+                }
+                s.vm.set_deadline(outer);
+                phase.set("module evaluation");
             }
-            match evaluation.state() {
+            match evaluation.state(s) {
                 PromiseState::Rejected => {
                     let reason = evaluation.result(s);
-                    s.throw_exception(reason);
-                    Err(PendingException)
+                    Err(s.error(reason.raw(s)))
                 }
                 PromiseState::Pending => Ok(Err(Diagnostic::new(DiagnosticKind::PendingModule, "module settlement", "module Promise remains pending without runnable jobs; host I/O is unsupported"))),
                 PromiseState::Fulfilled => {
                     let root = modules::namespace(s, module)?;
                     if smoke {
-                        running_smoke.set(true);
-                        *dirty = true;
-                        let _budget = arm.limit_execution(entry_timeout);
-                        let function = Local::<Function>::try_from(get_prop(s, root, "runSmoke")?)
-                            .map_err(|_| throw_type_error(s, "module must export a runSmoke function"))?;
-                        let receiver = v8::undefined(s);
-                        let result = function.call(s, receiver.into(), &[]).ok_or(PendingException)?;
-                        string_value(s, result).map(|text| Ok(Some(text)))
+                        phase.set("runSmoke");
+                        *entry.checkpoint_due = true;
+                        let entry_timeout = s.state.limits.entry_timeout;
+                        watchdog::with_limit(s, entry_timeout, |s| {
+                            let function = Local::<Function>::try_from(get_prop(s, root, "runSmoke")?)
+                                .map_err(|_| throw_type_error(s, "module must export a runSmoke function"))?;
+                            let receiver = js::undefined(s);
+                            let result = function.call(s, receiver.into(), &[]).ok_or(PendingException)?;
+                            string_value(s, result).map(|text| Ok(Some(text)))
+                        })
                     } else {
                         let root = Global::new(s, root);
-                        s.get_slot_mut::<ModuleRegistry>().expect("module registry installed").pending_root = Some(root);
+                        s.state.modules.borrow_mut().pending_root = Some(root);
                         Ok(Ok(None))
                     }
                 }
             }
         }).map_err(|mut diag| {
-            if running_smoke.get() {
-                diag.phase = "runSmoke";
-            }
+            diag.phase = phase.get();
             diag
         })?
     }
@@ -739,32 +468,10 @@ impl JsRuntime {
         if !self.checkpoint_due() {
             return CheckpointReport::default();
         }
-        let format = self.limits().diagnostic_timeout;
-        let max = self.limits().max_diagnostic_bytes;
         let mut ran_checkpoint = false;
-        let diagnostics = self.enter("pending job", budget, Entry::Checkpoint, |s, arm, dirty| {
+        let diagnostics = self.enter("pending job", budget, Entry::Checkpoint, |s, entry| {
             ran_checkpoint = true;
-            s.perform_microtask_checkpoint();
-            ResizableBufferTracker::sweep(s);
-            let errors = MicrotaskErrors::take(s);
-            if s.is_execution_terminating() || arm.fired().is_some() {
-                return Err(PendingException);
-            }
-            CallbackArena::sweep(s);
-            BrandRegistry::sweep(s);
-            if !errors.is_empty() {
-                arm.begin_formatting(format);
-                *dirty = true;
-            }
-            Ok(errors
-                .into_iter()
-                .take(if all_errors { usize::MAX } else { 1 })
-                .map(|error| {
-                    v8::scope!(let s, s);
-                    let error = Local::new(s, error);
-                    rejections::diagnostic(s, "pending job", error, max)
-                })
-                .collect())
+            checkpoint_errors(s, entry, all_errors)
         });
         CheckpointReport {
             ran_checkpoint,
@@ -776,111 +483,87 @@ impl JsRuntime {
         &mut self,
         policy: RejectionPolicy,
     ) -> Result<RejectionDrain, Diagnostic> {
-        const PHASE: &str = "promise rejection";
-        if !self.inner().rejections_dirty.get() {
-            self.check_health(PHASE)?;
+        let inner = self.inner();
+        if !inner.rejections.borrow().dirty() {
+            inner.check_health(rejections::PHASE)?;
             return Ok(RejectionDrain::default());
         }
-        let cap = self.limits().max_tracked_rejections;
-        let max = self.limits().max_diagnostic_bytes;
-        let end = entry_deadline(
-            Instant::now(),
-            self.limits().diagnostic_timeout,
-            self.inner().enclosing_deadline.as_deref(),
-        );
+        let tracker = Rc::clone(&inner.rejections);
         self.enter(
-            PHASE,
+            rejections::PHASE,
             self.limits().diagnostic_timeout,
-            Entry::Drain,
-            |s, _, dirty| {
-                let format = Instant::now() < end;
-                *dirty |= format;
-                Ok(rejections::drain(s, cap, max, policy, format))
+            Entry::Formatting,
+            |s, entry| {
+                *entry.checkpoint_due |= watchdog::has_time(s.vm);
+                Ok(rejections::drain(s, &tracker, policy))
             },
         )?
     }
 
-    /// Run at most 16 ready V8 foreground tasks without waiting or draining microtasks.
-    ///
-    /// Tasks can invoke JavaScript (for example, FinalizationRegistry cleanup).
-    /// Returns whether any work ran. Call on the owner thread outside JS entries.
-    ///
-    /// # Errors
-    /// Returns a diagnostic on nested entry, interruption, or a poisoned heap.
+    /// Run at most 16 ready finalization tasks without waiting or draining microtasks.
     pub fn pump_platform_tasks(&mut self) -> Result<bool, Diagnostic> {
         self.pump_platform_tasks_until(Instant::now() + self.limits().job_timeout)
     }
 
     fn pump_platform_tasks_until(&mut self, deadline: Instant) -> Result<bool, Diagnostic> {
-        const PHASE: &str = "V8 foreground tasks";
-        let end = deadline.min(entry_deadline(
-            Instant::now(),
-            self.limits().job_timeout,
-            self.inner().enclosing_deadline.as_deref(),
-        ));
-        let platform = v8::V8::get_current_platform();
+        const PHASE: &str = "foreground tasks";
+        let _owner = ThreadBusyGuard::acquire()?;
+        let inner = self.inner_mut();
+        inner.check_health(PHASE)?;
+        let end = deadline.min(inner.deadline(Instant::now(), inner.state().limits.job_timeout));
         let mut ran = false;
-        for _ in 0..16 {
-            if ran && Instant::now() >= end {
-                break;
-            }
-            let did_run = self.enter(
-                PHASE,
-                self.limits().entry_timeout,
-                Entry::ForegroundTask(end),
-                |scope, _, dirty| {
-                    let did_run = v8::Platform::pump_message_loop(&platform, scope, false);
-                    // No public queue-length API; a foreground task may enqueue jobs.
-                    *dirty |= did_run;
+        let Some(mut finalizers) = inner.finalizers.take() else {
+            return Ok(false);
+        };
+        let result = (|| {
+            for _ in 0..16 {
+                if !finalizers.may_have_work(inner.vm()) {
+                    break;
+                }
+                let now = Instant::now();
+                if ran && now >= end {
+                    break;
+                }
+                let end = end.min(now + inner.state().limits.entry_timeout);
+                if !inner.run(PHASE, end, Entry::Foreground, |s, entry| {
+                    let did_run = finalizers.run_one(s)?;
+                    *entry.checkpoint_due |= did_run;
                     Ok(did_run)
-                },
-            )?;
-            if !did_run {
-                break;
+                })? {
+                    break;
+                }
+                ran = true;
             }
-            ran = true;
-        }
-        self.check_health(PHASE)?;
-        Ok(ran)
+            Ok(ran)
+        })();
+        inner.finalizers = Some(finalizers);
+        result
     }
 
     pub fn memory_limit_bytes(&self) -> usize {
         self.limits().memory_limit_bytes
     }
-
-    /// Bytes available for new backing stores, based on the latest heap sample.
     pub fn array_buffer_limit_bytes(&self) -> usize {
-        self.inner().allocator.remaining()
+        self.memory_limit_bytes()
+            .saturating_sub(memory::usage(self.inner().vm()))
     }
-
-    /// Samples V8 heap and backing-store usage without requesting garbage collection.
     pub fn memory_usage_bytes(&mut self) -> u64 {
-        let inner = self.inner_mut();
-        if let Some(_owner) = ThreadBusyGuard::try_acquire() {
-            let entered = inner.isolate.enter();
-            inner.allocator.sample_heap(entered.raw);
-            v8::scope!(let scope, entered.raw);
-            ResizableBufferTracker::sweep(scope);
-        }
-        inner.allocator.usage()
+        memory::usage(self.inner().vm()) as u64
     }
-
-    /// Collects garbage and samples memory on the owner thread without running
-    /// pending microtasks or changing the recorded peak. Returns `None` during
-    /// another runtime entry on this thread.
     pub fn collect_memory_usage_bytes(&mut self) -> Option<u64> {
         let _owner = ThreadBusyGuard::try_acquire()?;
         let inner = self.inner_mut();
-        let entered = inner.isolate.enter();
-        entered.raw.low_memory_notification();
-        {
-            v8::scope!(let scope, entered.raw);
-            ResizableBufferTracker::sweep(scope);
+        let state = inner.state.as_ref().expect("runtime owns state");
+        let vm = inner.vm.as_mut().expect("runtime owns a VM");
+        if !inner.poisoned {
+            state.sweep(vm);
+            if vm.collect_major().is_err() || memory::usage(vm) > state.limits.memory_limit_bytes {
+                inner.poisoned = true;
+            }
+            state.sweep(vm);
         }
-        inner.allocator.sample_heap(entered.raw);
-        Some(inner.allocator.usage())
+        Some(memory::usage(vm) as u64)
     }
-
     pub fn set_track_peak_memory(&mut self, enabled: bool) {
         self.inner_mut().track_peak_memory = enabled;
     }
@@ -888,16 +571,10 @@ impl JsRuntime {
         self.inner().peak_memory_bytes
     }
     pub fn array_buffer_live_bytes(&mut self) -> u64 {
-        let inner = self.inner_mut();
-        if let Some(_owner) = ThreadBusyGuard::try_acquire() {
-            let entered = inner.isolate.enter();
-            v8::scope!(let scope, entered.raw);
-            ResizableBufferTracker::sweep(scope);
-        }
-        inner.allocator.live()
+        memory::buffer_bytes(self.inner().vm()) as u64
     }
     pub fn array_buffer_peak_bytes(&self) -> u64 {
-        self.inner().allocator.peak()
+        memory::peak_buffer_bytes(self.inner().vm()) as u64
     }
     pub fn stack_limit_bytes(&self) -> usize {
         self.limits().stack_limit_bytes
@@ -909,183 +586,262 @@ impl JsRuntime {
         self.inner_mut().max_entry_duration = Duration::ZERO;
     }
 
-    fn check_health(&self, phase: &'static str) -> Result<(), Diagnostic> {
-        let heap = self
-            .inner()
-            .heap
-            .as_ref()
-            .expect("heap callback registered");
-        let cancelled = self.is_cancelled().then_some(FireReason::Cancelled);
-        match termination(phase, heap.poisoned(), cancelled, false) {
-            Some(diag) => Err(diag),
-            None => Ok(()),
-        }
-    }
-
     fn enter<T>(
         &mut self,
         phase: &'static str,
         budget: Duration,
         entry: Entry,
-        f: impl for<'s, 'i> FnOnce(&mut PinScope<'s, 'i>, &Arm<'_>, &mut bool) -> JsResult<T>,
+        f: impl for<'s, 'i> FnOnce(&mut Scope<'s, 'i>, &mut EntryState<'_>) -> JsResult<T>,
     ) -> Result<T, Diagnostic> {
         let _owner = ThreadBusyGuard::acquire()?;
-        self.inner().allocator.reset_entry();
-        self.check_health(phase)?;
         let inner = self.inner_mut();
-        let heap = inner.heap.as_ref().expect("heap callback registered");
+        let end = inner.deadline(Instant::now(), budget);
+        inner.run(phase, end, entry, f)
+    }
+}
+
+impl RuntimeInner {
+    fn state(&self) -> &State {
+        self.state.as_deref().expect("runtime owns state")
+    }
+
+    fn vm(&self) -> &Vm {
+        self.vm.as_ref().expect("runtime owns a VM")
+    }
+
+    fn check_health(&self, phase: &'static str) -> Result<(), Diagnostic> {
+        if self.poisoned || self.vm().memory_exhausted() {
+            Err(memory::oom(phase))
+        } else if self.cancel.load(Ordering::Acquire) {
+            Err(watchdog::cancelled(phase))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn deadline(&self, now: Instant, budget: Duration) -> Instant {
+        match (
+            now.checked_add(budget),
+            self.enclosing_deadline.as_deref().map(Cell::get),
+        ) {
+            (Some(end), Some(outer)) => end.min(outer),
+            (Some(end), None) => end,
+            (None, Some(outer)) => outer,
+            (None, None) => now,
+        }
+    }
+
+    fn run<T>(
+        &mut self,
+        phase: &'static str,
+        end: Instant,
+        kind: Entry,
+        f: impl for<'s, 'i> FnOnce(&mut Scope<'s, 'i>, &mut EntryState<'_>) -> JsResult<T>,
+    ) -> Result<T, Diagnostic> {
+        self.check_health(phase)?;
         let start = Instant::now();
-        let end = entry_deadline(start, budget, inner.enclosing_deadline.as_deref());
-        let end = match entry {
-            Entry::ForegroundTask(deadline) => end.min(deadline),
-            _ => end,
-        };
-        if end <= start && !matches!(entry, Entry::Drain) {
+        if end <= start && !matches!(kind, Entry::Formatting) {
             return Err(Diagnostic::new(
                 DiagnosticKind::BudgetExceeded,
                 phase,
                 "entry deadline exceeded",
             ));
         }
+        let state = self.state.as_ref().expect("runtime owns state");
         let marker = 0u8;
-        let stack_limit = isolate_owner::entry_stack_limit(
-            inner.stack_low,
-            inner.limits.stack_limit_bytes,
-            (&raw const marker) as usize,
-        )?;
-        let entered = inner.isolate.enter();
-        isolate_owner::set_stack_limit(entered.raw, stack_limit);
-        if !inner.pending_providers.is_empty() {
-            let mut pending = std::mem::take(&mut inner.pending_providers);
-            let changes = pending.len();
-            let provider = pending.pop().expect("pending provider exists");
-            let previous = entered
-                .raw
-                .get_slot_mut::<ModuleRegistry>()
-                .expect("module registry installed")
+        let sp = (&raw const marker) as usize;
+        let stack_limit =
+            isolate_owner::entry_stack_bytes(self.stack_low, state.limits.stack_limit_bytes, sp)?;
+        let vm = self.vm.as_mut().expect("runtime owns a VM");
+        self.interrupt.clear();
+        state.terminated.set(false);
+        state.take_callback_fault();
+        vm.begin_host_entry(
+            end,
+            isolate_owner::stack_frames(stack_limit),
+            sp - stack_limit,
+        );
+        if let Some(provider) = self.pending_providers.pop() {
+            let changes = self.pending_providers.len() + 1;
+            let previous = state
+                .modules
+                .borrow_mut()
                 .replace_provider(provider, changes);
             catch_and_absorb(|| drop(previous));
-            for superseded in pending {
+            for superseded in self.pending_providers.drain(..) {
                 catch_and_absorb(|| drop(superseded));
             }
         }
-        let reason = if matches!(entry, Entry::Drain) {
-            FireReason::Formatting
-        } else {
-            FireReason::Timeout
-        };
-        let mut execution = Execution::new(
-            entered.raw,
-            inner
-                .watchdog
-                .as_ref()
-                .expect("watchdog installed")
-                .arm(end, reason),
-        );
-        match entry {
-            Entry::Dirty | Entry::Module => inner.checkpoint_due = true,
-            Entry::Checkpoint => inner.checkpoint_due = false,
+        match kind {
+            Entry::Dirty | Entry::Module => self.checkpoint_due = true,
+            Entry::Checkpoint => self.checkpoint_due = false,
             _ => {}
         }
+        let mut entry = EntryState {
+            checkpoint_due: &mut self.checkpoint_due,
+            formatting: matches!(kind, Entry::Formatting),
+        };
         let result = {
-            v8::scope!(let hs, &mut *execution.raw);
-            let context = Local::new(
-                hs,
-                inner.context.as_ref().expect("runtime context installed"),
-            );
-            let scope = &mut v8::ContextScope::new(hs, context);
-            v8::tc_scope!(let tc, scope);
-            let result = f(tc, &execution.arm, &mut inner.checkpoint_due);
-            let result = if let Some(diag) = termination(
-                phase,
-                heap.poisoned(),
-                execution.arm.fired(),
-                tc.has_terminated(),
-            ) {
-                drop(MicrotaskErrors::take(tc));
+            let mut s = Scope::new(state, vm);
+            let result = f(&mut s, &mut entry);
+            if let Some(diag) = watchdog::interruption(&s, &self.cancel, phase, entry.formatting) {
                 Err(diag)
             } else {
-                result.map_err(|_| {
-                    if let Some(value) = tc.exception() {
-                        inner.checkpoint_due = true;
-                        let message = tc.message();
-                        execution
-                            .arm
-                            .begin_formatting(inner.limits.diagnostic_timeout);
-                        rejections::caught_diagnostic(
-                            tc,
-                            phase,
-                            value,
-                            message,
-                            inner.limits.max_diagnostic_bytes,
-                        )
-                    } else {
-                        Diagnostic::new(
-                            DiagnosticKind::Engine,
-                            phase,
-                            "V8 returned no result and no exception",
-                        )
+                result.map_err(|_| match s.exception() {
+                    Some(value) => {
+                        *entry.checkpoint_due = true;
+                        entry.begin_formatting(&mut s);
+                        rejections::diagnostic(&mut s, phase, value)
                     }
+                    None => Diagnostic::new(
+                        DiagnosticKind::Engine,
+                        phase,
+                        "Ibex returned no result and no exception",
+                    ),
                 })
-            };
-            if CallbackArena::take_fault(tc) {
-                Err(Diagnostic::new(
-                    DiagnosticKind::Engine,
-                    phase,
-                    "internal native callback panic",
-                ))
-            } else {
-                result
             }
         };
-        let fired = execution.finish();
         let elapsed = start.elapsed();
-        heap.check_budget(execution.raw);
-        let interruption = termination(phase, heap.poisoned(), fired, false);
-        if matches!(entry, Entry::Module) {
-            let modules = execution
-                .raw
-                .get_slot_mut::<ModuleRegistry>()
-                .expect("module registry installed");
+        let timed_out = !entry.formatting && !state.terminated.get() && watchdog::expired(vm);
+        let cancelled = self.cancel.load(Ordering::Acquire)
+            || vm.interrupted_abort() && !state.terminated.get();
+        let terminated = state.terminated.get() || !entry.formatting && vm.budget_exhausted();
+        self.poisoned |= vm.memory_exhausted();
+        if cancelled || terminated || timed_out || self.poisoned {
+            vm.clear_pending_microtasks();
+            *entry.checkpoint_due = false;
+        }
+        vm.finish_host_entry();
+        self.interrupt.clear();
+        state.terminated.set(false);
+        state.sweep(vm);
+        self.poisoned |= !memory::check_budget(vm, state.limits.memory_limit_bytes);
+        let result = if self.poisoned {
+            Err(memory::oom(phase))
+        } else if state.take_callback_fault() {
+            Err(Diagnostic::new(
+                DiagnosticKind::Engine,
+                phase,
+                "internal native callback panic",
+            ))
+        } else if cancelled {
+            Err(watchdog::cancelled(phase))
+        } else if timed_out {
+            Err(watchdog::timeout(phase))
+        } else if terminated {
+            Err(watchdog::terminated(phase))
+        } else {
+            result
+        };
+        if matches!(kind, Entry::Module) {
+            let mut modules = state.modules.borrow_mut();
             let pending = modules.pending_root.take();
-            if interruption.is_none()
-                && result.is_ok()
+            if result.is_ok()
                 && let Some(root) = pending
             {
                 modules.root = Some(root);
             }
         }
-        if inner.track_peak_memory {
-            v8::scope!(let scope, &mut *execution.raw);
-            ResizableBufferTracker::sweep(scope);
-            inner.peak_memory_bytes = inner.peak_memory_bytes.max(inner.allocator.usage());
+        if self.track_peak_memory {
+            self.peak_memory_bytes = self.peak_memory_bytes.max(memory::usage(vm) as u64);
         }
-        inner.max_entry_duration = inner.max_entry_duration.max(elapsed);
-        if let Some(diag) = interruption {
-            Err(diag)
-        } else {
-            result
-        }
+        self.max_entry_duration = self.max_entry_duration.max(elapsed);
+        result
     }
 }
 
-fn drop_on_termination(s: &mut PinScope<'_, '_>, arm: &Arm<'_>) -> JsResult<()> {
-    if s.is_execution_terminating() || arm.fired().is_some() {
-        drop(MicrotaskErrors::take(s));
-        Err(PendingException)
-    } else {
-        Ok(())
+fn checkpoint_errors(
+    s: &mut Scope<'_, '_>,
+    entry: &mut EntryState<'_>,
+    all_errors: bool,
+) -> JsResult<Vec<Diagnostic>> {
+    if let Err(error) = ibex_vm::promise::drain_microtasks(s.vm) {
+        return Err(vm_failure(s, error));
+    }
+    let errors = s.vm.take_microtask_errors();
+    if errors.is_empty() {
+        return Ok(Vec::new());
+    }
+    entry.begin_formatting(s);
+    *entry.checkpoint_due = true;
+    let mut diagnostics = Vec::with_capacity(if all_errors { errors.len() } else { 1 });
+    for root in errors {
+        if (all_errors || diagnostics.is_empty())
+            && let Some(value) = s.vm.read_host_root(&root)
+        {
+            let child = &mut s.child();
+            let value = child.local(value);
+            diagnostics.push(rejections::diagnostic(child, "pending job", value));
+        }
+        s.vm.unpin_host_root(root);
+    }
+    Ok(diagnostics)
+}
+
+fn vm_failure(s: &mut Scope<'_, '_>, error: VmError) -> PendingException {
+    match error {
+        VmError::Thrown(_) => {
+            let raw = s.vm.roots.pending_exception;
+            s.error(raw)
+        }
+        VmError::BudgetExceeded | VmError::OutOfMemory => PendingException,
+        other => crate::helpers::throw_error(s, &other.to_string()),
     }
 }
+
+fn validate_limits(limits: &RuntimeLimits, now: Instant) -> Result<(), Diagnostic> {
+    if [
+        limits.entry_timeout,
+        limits.mount_timeout,
+        limits.bootstrap_timeout,
+        limits.cleanup_timeout,
+        limits.job_timeout,
+        limits.diagnostic_timeout,
+    ]
+    .into_iter()
+    .any(|d| d.is_zero() || now.checked_add(d).is_none())
+        || limits.max_tracked_rejections == 0
+        || limits.max_diagnostic_bytes == 0
+    {
+        return Err(Diagnostic::new(
+            DiagnosticKind::InvalidLimits,
+            "configuration",
+            "limits and durations must be nonzero and finite",
+        ));
+    }
+    for (name, value, min, max) in [
+        (
+            "memory",
+            limits.memory_limit_bytes,
+            MIN_MEMORY_LIMIT_BYTES,
+            MAX_MEMORY_LIMIT_BYTES,
+        ),
+        (
+            "stack",
+            limits.stack_limit_bytes,
+            MIN_STACK_LIMIT_BYTES,
+            MAX_STACK_LIMIT_BYTES,
+        ),
+    ] {
+        if !(min..=max).contains(&value) {
+            return Err(Diagnostic::new(
+                DiagnosticKind::InvalidLimits,
+                "configuration",
+                format!("JavaScript {name} limit must be between {min} and {max} bytes"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn decode(bytes: &[u8]) -> Result<Container<'_>, Diagnostic> {
-    ensure_v8_initialized();
     Container::decode(bytes)
         .map_err(|err| Diagnostic::new(DiagnosticKind::Engine, "module evaluation", err))
 }
 
 impl Drop for JsRuntime {
     fn drop(&mut self) {
-        if let Some(inner) = self.inner.take() {
+        if let Some(inner) = self.0.take() {
             isolate_owner::retire(inner);
         }
     }
@@ -1093,15 +849,17 @@ impl Drop for JsRuntime {
 
 impl Drop for RuntimeInner {
     fn drop(&mut self) {
-        drop(self.watchdog.take());
-        if let Some(mut raw) = self.isolate.take_entered() {
-            dispose_entered(
-                &mut raw,
-                self.context.take(),
-                self.heap.take(),
-                std::mem::take(&mut self.pending_providers),
-            );
-            drop(raw);
+        if let Some(mut vm) = self.vm.take() {
+            vm.finish_host_entry();
+            drop(self.finalizers.take());
+            if let Some(state) = self.state.take() {
+                state.teardown(&mut vm);
+                catch_and_absorb(|| drop(state));
+            }
+            for provider in self.pending_providers.drain(..) {
+                catch_and_absorb(|| drop(provider));
+            }
+            catch_and_absorb(|| drop(vm));
         }
         for guard in self.retained_guards.drain(..) {
             catch_and_absorb(|| drop(guard));
@@ -1114,69 +872,29 @@ mod tests {
     use super::*;
     use crate::{new_closure, register_teardown_hook};
 
-    #[test]
-    fn v8_heap_budget_matrix() {
-        const MIB: usize = 1024 * 1024;
-        ensure_v8_initialized();
-        let _owner = ThreadBusyGuard::acquire().unwrap();
-        let stack_low = isolate_owner::stack_low().unwrap();
-        let marker = 0u8;
-        let mut observed_old = [0; 9];
-        for (i, (budget, old, initial_old)) in [
-            (16, 13, 13 * MIB / 4),
-            (32, 26, 26 * MIB / 4),
-            (64, 58, 58 * MIB / 4),
-            (65, 53, 53 * MIB / 4),
-            (128, 116, 29 * MIB),
-            (129, 117, 117 * MIB / 4),
-            (256, 232, 32 * MIB),
-            (512, 488, 32 * MIB),
-            (1024, 1000, 32 * MIB),
-        ]
-        .into_iter()
-        .enumerate() {
-            let limits = RuntimeLimits {
-                memory_limit_bytes: budget * MIB,
-                ..RuntimeLimits::standard()
-            };
-            let allocator = Arc::new(BoundedArrayBufferAllocator::new(limits.memory_limit_bytes));
-            let stack = isolate_owner::entry_stack_limit(
-                stack_low,
-                limits.stack_limit_bytes,
-                (&raw const marker) as usize,
-            )
-            .unwrap();
-            let params = initialize_params(&limits, &allocator, stack);
-            observed_old[i] = params.max_old_generation_size_in_bytes();
-            assert_eq!(observed_old[i], old * MIB, "budget {budget} MiB");
-            assert_eq!(
-                params.initial_old_generation_size_in_bytes(),
-                initial_old,
-                "budget {budget} MiB"
-            );
-            let mut isolate = v8::Isolate::new(params);
-            let effective = isolate.get_heap_statistics().heap_size_limit();
-            println!("{budget} MiB: effective_heap_limit={effective}, max_old={}", observed_old[i]);
-            assert_eq!(effective, limits.memory_limit_bytes, "budget {budget} MiB");
-        }
-        // The specified 6 → 12 MiB young-space step costs 6 MiB at 65 MiB.
-        assert_eq!(observed_old[2] - observed_old[3], 5 * MIB);
-        assert!(observed_old[4] < observed_old[5]);
+    fn boot(
+        install: impl for<'s, 'i> FnOnce(&mut Scope<'s, 'i>) -> JsResult<()>,
+    ) -> Result<JsRuntime, Diagnostic> {
+        JsRuntime::bootstrap(
+            RuntimeLimits::default(),
+            Arc::new(AtomicBool::new(false)),
+            install,
+        )
     }
 
     #[test]
-    fn failed_bootstrap_releases_entered_roots_and_allows_another_runtime() {
+    fn failed_bootstrap_releases_roots_and_allows_another_runtime() {
         let mut parked = JsRuntime::new(RuntimeLimits::default()).unwrap();
         let released = Rc::new(Cell::new(false));
         let observed = Rc::clone(&released);
-        let error = JsRuntime::bootstrap(RuntimeLimits::default(), None, |s| {
+        let error = boot(|s| {
             let callback = new_closure(s, |_, _, _| {})?;
             let root = Global::new(s, callback);
             register_teardown_hook(s, move || {
                 drop(root);
                 observed.set(true);
             })?;
-            Err(v8_helpers::throw_error(s, "bootstrap rollback"))
+            Err(crate::helpers::throw_error(s, "bootstrap rollback"))
         })
         .unwrap_err();
         assert_eq!(error.message, "bootstrap rollback");
@@ -1196,11 +914,14 @@ mod tests {
 
     #[test]
     fn bootstrap_rejects_a_native_callback_panic_caught_by_js() {
-        let error = JsRuntime::bootstrap(RuntimeLimits::default(), None, |s| {
+        let error = boot(|s| {
             let callback = new_closure(s, |_, _, _| panic!("bootstrap callback failed"))?;
-            let global = s.get_current_context().global(s);
-            v8_helpers::set_method(s, global, "callback", callback)?;
-            let result = v8_helpers::eval(s, "try { callback(); false } catch { true }")?;
+            let global = s.global();
+            crate::helpers::set_method(s, global, "callback", callback)?;
+            let result = s.eval(
+                "try { callback(); false } catch { true }",
+                "<bootstrap test>",
+            )?;
             assert!(result.is_true(), "JS did not catch the callback exception");
             Ok(())
         })

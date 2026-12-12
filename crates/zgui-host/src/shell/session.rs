@@ -3,8 +3,8 @@ use std::{cell::{Cell, RefCell}, collections::BTreeMap, rc::{Rc, Weak}, sync::{A
 
 use js_runtime::{
     JsResult, PendingException, new_closure, register_teardown_hook,
-    v8::{self, Array, Function, Global, Local, Object, PinScope, Value},
-    v8_helpers::{alloc_string, get_prop, parse_json_bytes, set_method, set_prop, set_readonly_prop,
+    js::{self, Array, Function, Global, Local, Object, Scope, Value},
+    helpers::{alloc_string, get_prop, parse_json_bytes, set_method, set_prop, set_readonly_prop,
         throw_range_error, throw_reference_error, throw_type_error},
 };
 use serde::{Deserialize, Serialize};
@@ -235,7 +235,7 @@ pub(crate) struct Shell {
 type Subscribers<Id> = RefCell<BTreeMap<Id, Global<Function>>>;
 
 fn scoped_callback<'s, Id: Ord>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     subscribers: &Subscribers<Id>,
     id: Id,
 ) -> Option<Local<'s, Function>> {
@@ -243,17 +243,17 @@ fn scoped_callback<'s, Id: Ord>(
 }
 
 fn call<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     callback: Local<'s, Function>,
     args: &[Local<'s, Value>],
 ) -> JsResult<()> {
-    let receiver = v8::undefined(s).into();
+    let receiver = js::undefined(s).into();
     callback.call(s, receiver, args).ok_or(PendingException)?;
     Ok(())
 }
 
 fn notify_preference<'s, Id: Copy + Ord>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     subscribers: &Subscribers<Id>,
     value: Local<'s, Value>,
 ) -> JsResult<()> {
@@ -267,13 +267,13 @@ fn notify_preference<'s, Id: Copy + Ord>(
 }
 
 fn host_method<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     api: Local<'s, Object>,
     name: &str,
     f: impl for<'a, 'i> Fn(
-        &mut PinScope<'a, 'i>,
-        v8::FunctionCallbackArguments<'a>,
-        v8::ReturnValue<'a, Value>,
+        &mut Scope<'a, 'i>,
+        js::FunctionCallbackArguments<'a>,
+        js::ReturnValue<'a, Value>,
     ) -> JsResult<()> + 'static,
 ) -> JsResult<()> {
     let callback = new_closure(s, move |s, args, rv| {
@@ -283,14 +283,14 @@ fn host_method<'s>(
 }
 
 fn function<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     value: Local<'s, Value>,
     message: &str,
 ) -> JsResult<Local<'s, Function>> {
     Local::<Function>::try_from(value).map_err(|_| throw_type_error(s, message))
 }
 
-fn throw_service<T>(s: &mut PinScope<'_, '_>, code: &str, message: &str) -> JsResult<T> {
+fn throw_service<T>(s: &mut Scope<'_, '_>, code: &str, message: &str) -> JsResult<T> {
     let error = service_error(s, code, message)?;
     s.throw_exception(error.into());
     Err(PendingException)
@@ -382,7 +382,7 @@ impl Shell {
         !self.lock_fenced.get() && !self.lock_subscriptions.borrow().is_empty()
     }
 
-    pub(crate) fn dispatch_lock_state(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+    pub(crate) fn dispatch_lock_state(&self, s: &mut Scope<'_, '_>) -> JsResult<()> {
         let state = alloc_string(s, self.lock_state.get().as_str())?;
         notify_preference(s, &self.lock_subscriptions, state.into())
     }
@@ -401,7 +401,7 @@ impl Shell {
 
     pub(crate) fn attach<'s>(
         &self,
-        s: &mut PinScope<'s, '_>,
+        s: &mut Scope<'s, '_>,
         id: u32,
     ) -> Option<Local<'s, Function>> {
         self.layers.borrow().get(&id).map(|layer| Local::new(s, &layer.attach))
@@ -484,8 +484,8 @@ impl Shell {
         self.reduced_motion.set(reduced);
     }
 
-    pub(crate) fn dispatch_reduced_motion(&self, s: &mut PinScope<'_, '_>, reduced: bool) -> JsResult<()> {
-        let value = v8::Boolean::new(s, reduced);
+    pub(crate) fn dispatch_reduced_motion(&self, s: &mut Scope<'_, '_>, reduced: bool) -> JsResult<()> {
+        let value = js::Boolean::new(s, reduced);
         notify_preference(s, &self.motion_subscribers, value.into())
     }
 
@@ -493,13 +493,13 @@ impl Shell {
         self.background_blur_mode.set(mode);
     }
 
-    pub(crate) fn dispatch_background_blur_mode(&self, s: &mut PinScope<'_, '_>, previous: BackgroundBlurMode) -> JsResult<()> {
+    pub(crate) fn dispatch_background_blur_mode(&self, s: &mut Scope<'_, '_>, previous: BackgroundBlurMode) -> JsResult<()> {
         let mode = self.background_blur_mode.get();
         if mode != previous {
             let value = alloc_string(s, mode.as_str())?;
             notify_preference(s, &self.blur_mode_subscribers, value.into())?;
             if mode.is_supported() != previous.is_supported() {
-                let value = v8::Boolean::new(s, mode.is_supported());
+                let value = js::Boolean::new(s, mode.is_supported());
                 notify_preference(s, &self.blur_support_subscribers, value.into())?;
             }
         }
@@ -513,7 +513,7 @@ impl Shell {
         }
     }
 
-    pub(crate) fn dispatch_monitors(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+    pub(crate) fn dispatch_monitors(&self, s: &mut Scope<'_, '_>) -> JsResult<()> {
         let ids: Vec<_> = self.subscriptions.borrow().keys().copied().collect();
         for id in ids {
             if let Some(callback) = scoped_callback(s, &self.subscriptions, id) {
@@ -524,57 +524,57 @@ impl Shell {
         Ok(())
     }
 
-    fn monitor_array<'s>(&self, s: &mut PinScope<'s, '_>) -> JsResult<Local<'s, Value>> {
+    fn monitor_array<'s>(&self, s: &mut Scope<'s, '_>) -> JsResult<Local<'s, Value>> {
         let json = serde_json::to_vec(&*self.monitors.borrow()).expect("monitor snapshots serialize");
         parse_json_bytes(s, &json)
     }
 
-    fn require_authority(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+    fn require_authority(&self, s: &mut Scope<'_, '_>) -> JsResult<()> {
         if self.authority == Authority::Allowed { return Ok(()); }
         self.capability_error(s, "shell surfaces require capabilities.shellSurfaces")
     }
 
-    fn require_window_authority(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+    fn require_window_authority(&self, s: &mut Scope<'_, '_>) -> JsResult<()> {
         if self.window_authority == Authority::Allowed { return Ok(()); }
         self.capability_error(s, "window surfaces require a primary window or capabilities.shellSurfaces")
     }
 
-    fn require_lock_authority(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+    fn require_lock_authority(&self, s: &mut Scope<'_, '_>) -> JsResult<()> {
         if self.lock_authority == Authority::Allowed { return Ok(()); }
         self.capability_error(s, "session lock requires capabilities.sessionLock and backend support")
     }
 
-    fn require_lock_caller(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+    fn require_lock_caller(&self, s: &mut Scope<'_, '_>) -> JsResult<()> {
         if base_shell_referrer(s, self.overlay_active).is_some() { return Ok(()); }
         self.capability_error(s, "session lock APIs are restricted to the base shell")
     }
 
-    fn capability_error(&self, s: &mut PinScope<'_, '_>, message: &str) -> JsResult<()> {
+    fn capability_error(&self, s: &mut Scope<'_, '_>, message: &str) -> JsResult<()> {
         if self.contract == ContractPolicy::Sticky {
             self.failure.borrow_mut().get_or_insert_with(|| ContractFailure { code: "E_CAPABILITY", message: message.into() });
         }
         throw_service(s, "E_CAPABILITY", message)
     }
 
-    fn require_active(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+    fn require_active(&self, s: &mut Scope<'_, '_>) -> JsResult<()> {
         if self.life.get() == Lifecycle::Active { Ok(()) }
         else { Err(throw_type_error(s, "shell work is unavailable during preflight or disposal")) }
     }
 
-    fn require_creation(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+    fn require_creation(&self, s: &mut Scope<'_, '_>) -> JsResult<()> {
         self.require_active(s)?;
         if self.cleanup_in_progress() { return Err(throw_type_error(s, "shell work is unavailable during disposal")); }
         Ok(())
     }
 
-    fn require_lock_command(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+    fn require_lock_command(&self, s: &mut Scope<'_, '_>) -> JsResult<()> {
         self.require_lock_caller(s)?;
         self.require_lock_authority(s)?;
         if self.lock_fenced.get() { return self.capability_error(s, "session lock authority has been revoked"); }
         self.require_creation(s)
     }
 
-    fn id(&self, s: &mut PinScope<'_, '_>) -> JsResult<u32> {
+    fn id(&self, s: &mut Scope<'_, '_>) -> JsResult<u32> {
         let id = self.next_id.get();
         self.next_id.set(id.checked_add(1).ok_or_else(|| throw_range_error(s, "shell identifiers exhausted"))?);
         Ok(id)
@@ -585,20 +585,20 @@ impl Shell {
     }
 
     /// Install the session-level bridge independently of all native documents.
-    pub(crate) fn install<'s>(self: &Rc<Self>, s: &mut PinScope<'s, '_>) -> JsResult<Local<'s, Object>> {
+    pub(crate) fn install<'s>(self: &Rc<Self>, s: &mut Scope<'s, '_>) -> JsResult<Local<'s, Object>> {
         let weak = Rc::downgrade(self);
         register_teardown_hook(s, move || {
             if let Some(shell) = weak.upgrade() {
                 shell.clear();
             }
         })?;
-        let api = Object::new(s);
+        let api = Object::new(s)?;
         let generation = self.generation as f64;
-        let get_generation = new_closure(s, move |s, _, mut rv| rv.set(v8::Number::new(s, generation).into()))?;
+        let get_generation = new_closure(s, move |s, _, mut rv| rv.set(js::Number::new(s, generation).into()))?;
         // This entry was defined as non-enumerable, non-writable, and non-configurable.
         let key = alloc_string(s, "getSessionGeneration")?;
         if !api.define_own_property(s, key.into(), get_generation.into(),
-            v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_DELETE | v8::PropertyAttribute::DONT_ENUM,
+            js::PropertyAttribute::READ_ONLY | js::PropertyAttribute::DONT_DELETE | js::PropertyAttribute::DONT_ENUM,
         ).ok_or(PendingException)? {
             return Err(throw_type_error(s, "cannot define getSessionGeneration"));
         }
@@ -628,7 +628,7 @@ impl Shell {
         let weak = Rc::downgrade(self);
         host_method(s, api, "getReducedMotion", move |s, _, mut rv| {
             let reduced = owner(&weak, s)?.reduced_motion.get();
-            rv.set(v8::Boolean::new(s, reduced).into());
+            rv.set(js::Boolean::new(s, reduced).into());
             Ok(())
         })?;
         let weak = Rc::downgrade(self);
@@ -653,7 +653,7 @@ impl Shell {
         let weak = Rc::downgrade(self);
         host_method(s, api, "getBackgroundBlurSupported", move |s, _, mut rv| {
             let supported = owner(&weak, s)?.background_blur_mode.get().is_supported();
-            rv.set(v8::Boolean::new(s, supported).into());
+            rv.set(js::Boolean::new(s, supported).into());
             Ok(())
         })?;
         let weak = Rc::downgrade(self);
@@ -703,7 +703,7 @@ impl Shell {
             let id = shell.id(s)?;
             shell.layers.borrow_mut().insert(id, WantedLayer { spec: LayerSpec { name, placement, size, input: InputRegion::Full, blur: DesiredBlur::None }, attach: Global::new(s, attach) });
             shell.changed();
-            rv.set(v8::Integer::new_from_unsigned(s, id).into());
+            rv.set(js::Integer::new_from_unsigned(s, id).into());
             Ok(())
         })?;
         let weak = Rc::downgrade(self);
@@ -838,7 +838,7 @@ impl Shell {
         self.install_popup(s, api)?;
         self.install_window(s, api)?;
         self.install_lock(s, api)?;
-        let global = s.get_current_context().global(s);
+        let global = s.global();
         set_prop(s, global, "__zguiShell", api.into())?;
         Ok(api)
     }
@@ -846,7 +846,7 @@ impl Shell {
     /// Exposes generation-wide stylesheet operations without looking up a mount region.
     pub(crate) fn install_stylesheet_api<'s>(
         self: &Rc<Self>,
-        s: &mut PinScope<'s, '_>,
+        s: &mut Scope<'s, '_>,
         api: Local<'s, Object>,
         session: &Rc<Session>,
     ) -> JsResult<()> {
@@ -878,13 +878,13 @@ impl Shell {
         })
     }
 
-    fn stylesheet_key(&self, s: &mut PinScope<'_, '_>, name: &str) -> JsResult<String> {
+    fn stylesheet_key(&self, s: &mut Scope<'_, '_>, name: &str) -> JsResult<String> {
         ui_bridge::validate_stylesheet_name(s, name)?;
         // A staged successor can share the primary window with its predecessor.
         Ok(format!("shell:{}:{name}", self.generation))
     }
 
-    fn install_lock<'s>(self: &Rc<Self>, s: &mut PinScope<'s, '_>, api: Local<'s, Object>) -> JsResult<()> {
+    fn install_lock<'s>(self: &Rc<Self>, s: &mut Scope<'s, '_>, api: Local<'s, Object>) -> JsResult<()> {
         let weak = Rc::downgrade(self);
         host_method(s, api, "requestSessionLock", move |s, args, mut rv| {
             let shell = owner(&weak, s)?;
@@ -895,8 +895,8 @@ impl Shell {
             }
             let id = allocate_lock_id(&NEXT_LOCK_ID)
                 .ok_or_else(|| throw_range_error(s, "session lock request identifiers exhausted"))?;
-            let handle = Object::new(s);
-            let id_value = v8::Number::new(s, id as f64);
+            let handle = Object::new(s)?;
+            let id_value = js::Number::new(s, id as f64);
             set_readonly_prop(s, handle, "id", id_value.into())?;
             let unlock = weak.clone();
             host_method(s, handle, "unlock", move |s, _, _| {
@@ -946,7 +946,7 @@ impl Shell {
             let id = shell.id(s)?;
             surfaces.insert(id, WantedLock { spec: LockSpec { name, monitor }, attach: Global::new(s, attach) });
             if !shell.lock_dirty.replace(true) { shell.waker.wake(WakeReason::AppWork); }
-            rv.set(v8::Integer::new_from_unsigned(s, id).into());
+            rv.set(js::Integer::new_from_unsigned(s, id).into());
             Ok(())
         })?;
         let weak = Rc::downgrade(self);
@@ -964,7 +964,7 @@ impl Shell {
     }
 }
 
-fn owner(weak: &Weak<Shell>, s: &mut PinScope<'_, '_>) -> JsResult<Rc<Shell>> {
+fn owner(weak: &Weak<Shell>, s: &mut Scope<'_, '_>) -> JsResult<Rc<Shell>> {
     weak.upgrade().ok_or_else(|| throw_reference_error(s, "shell session is disposed"))
 }
 
@@ -978,7 +978,7 @@ pub(crate) fn valid_name(name: &str) -> bool {
         && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
-fn layer_id(s: &mut PinScope<'_, '_>, value: Local<'_, Value>) -> JsResult<u32> {
+fn layer_id(s: &mut Scope<'_, '_>, value: Local<'_, Value>) -> JsResult<u32> {
     let id = number(s, value, "shell surface ID")?;
     if id.fract() != 0.0 || !(1.0..=f64::from(u32::MAX)).contains(&id) {
         return Err(throw_range_error(s, "invalid shell surface ID"));
@@ -986,7 +986,7 @@ fn layer_id(s: &mut PinScope<'_, '_>, value: Local<'_, Value>) -> JsResult<u32> 
     Ok(id as u32)
 }
 
-fn placement<'s>(s: &mut PinScope<'s, '_>, value: Local<'s, Value>) -> JsResult<(LayerPlacement, Size<CssPx, Css>)> {
+fn placement<'s>(s: &mut Scope<'s, '_>, value: Local<'s, Value>) -> JsResult<(LayerPlacement, Size<CssPx, Css>)> {
     let value = object(s, value, "layer placement requires an object")?;
     let output = get_prop(s, value, "output")?;
     let monitor = if output.is_undefined() { None } else {
@@ -1062,7 +1062,7 @@ fn placement<'s>(s: &mut PinScope<'s, '_>, value: Local<'s, Value>) -> JsResult<
     Ok((placement, Size::new(width, height)))
 }
 
-fn distance<'s>(s: &mut PinScope<'s, '_>, value: Local<'s, Object>, key: &str, default: f64, min: f64) -> JsResult<CssPx> {
+fn distance<'s>(s: &mut Scope<'s, '_>, value: Local<'s, Object>, key: &str, default: f64, min: f64) -> JsResult<CssPx> {
     let value = get_prop(s, value, key)?;
     let n = if value.is_undefined() { default } else { number(s, value, key)? };
     if !(min..=16384.0).contains(&n) || n.fract() != 0.0 {
@@ -1071,7 +1071,7 @@ fn distance<'s>(s: &mut PinScope<'s, '_>, value: Local<'s, Object>, key: &str, d
     Ok(CssPx(n as f32))
 }
 
-fn input_region<'s>(s: &mut PinScope<'s, '_>, value: Local<'s, Value>) -> JsResult<InputRegion> {
+fn input_region<'s>(s: &mut Scope<'s, '_>, value: Local<'s, Value>) -> JsResult<InputRegion> {
     if value.is_string() {
         return match string(s, value, "input region")?.as_str() {
             "full" => Ok(InputRegion::Full), "empty" => Ok(InputRegion::Empty),
@@ -1102,7 +1102,7 @@ fn input_region<'s>(s: &mut PinScope<'s, '_>, value: Local<'s, Value>) -> JsResu
     Ok(if rects.is_empty() { InputRegion::Empty } else { InputRegion::Rects(rects) })
 }
 
-fn region_int(s: &mut PinScope<'_, '_>, value: f64) -> JsResult<i32> {
+fn region_int(s: &mut Scope<'_, '_>, value: f64) -> JsResult<i32> {
     if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&value) {
         return Err(throw_range_error(s, "input rectangle exceeds protocol coordinate range"));
     }
@@ -1110,7 +1110,7 @@ fn region_int(s: &mut PinScope<'_, '_>, value: f64) -> JsResult<i32> {
 }
 
 fn blur_region<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     value: Local<'s, Value>,
     target: Option<&AttachedBlurTarget>,
 ) -> JsResult<DesiredBlur> {
@@ -1156,11 +1156,11 @@ fn blur_region<'s>(
     parse_blur_nodes(s, items, min_opacity, target)
 }
 
-fn snapshot_array<'s>(s: &mut PinScope<'s, '_>, array: Local<'s, Array>, len: u32) -> JsResult<Vec<Local<'s, Value>>> {
+fn snapshot_array<'s>(s: &mut Scope<'s, '_>, array: Local<'s, Array>, len: u32) -> JsResult<Vec<Local<'s, Value>>> {
     (0..len).map(|index| array.get_index(s, index).ok_or(PendingException)).collect()
 }
 
-fn parse_min_opacity(s: &mut PinScope<'_, '_>, value: Local<'_, Value>) -> JsResult<f64> {
+fn parse_min_opacity(s: &mut Scope<'_, '_>, value: Local<'_, Value>) -> JsResult<f64> {
     if value.is_undefined() {
         return Ok(0.5);
     }
@@ -1172,7 +1172,7 @@ fn parse_min_opacity(s: &mut PinScope<'_, '_>, value: Local<'_, Value>) -> JsRes
 }
 
 fn parse_blur_nodes<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     items: Vec<Local<'s, Value>>,
     min_opacity: f64,
     target: Option<&AttachedBlurTarget>,
@@ -1203,7 +1203,7 @@ fn parse_blur_nodes<'s>(
 }
 
 fn parse_blur_rects<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     items: Vec<Local<'s, Value>>,
 ) -> JsResult<DesiredBlur> {
     let mut rects = Vec::with_capacity(items.len());
@@ -1265,38 +1265,38 @@ fn parse_blur_rects<'s>(
     })
 }
 
-fn array_length(s: &mut PinScope<'_, '_>, array: Local<'_, Array>, max: u32, error: &str) -> JsResult<u32> {
-    let len = array.length();
+fn array_length(s: &mut Scope<'_, '_>, array: Local<'_, Array>, max: u32, error: &str) -> JsResult<u32> {
+    let len = array.length(s);
     if len > max { return Err(throw_range_error(s, error)); }
     Ok(len)
 }
 
-fn array<'s>(s: &mut PinScope<'s, '_>, value: Local<'s, Value>, message: &str) -> JsResult<Local<'s, Array>> {
+fn array<'s>(s: &mut Scope<'s, '_>, value: Local<'s, Value>, message: &str) -> JsResult<Local<'s, Array>> {
     Local::<Array>::try_from(value).map_err(|_| throw_type_error(s, message))
 }
 
-fn object<'s>(s: &mut PinScope<'s, '_>, value: Local<'s, Value>, message: &str) -> JsResult<Local<'s, Object>> {
+fn object<'s>(s: &mut Scope<'s, '_>, value: Local<'s, Value>, message: &str) -> JsResult<Local<'s, Object>> {
     Local::<Object>::try_from(value).map_err(|_| throw_type_error(s, message))
 }
 
-fn number(s: &mut PinScope<'_, '_>, value: Local<'_, Value>, key: &str) -> JsResult<f64> {
-    Local::<v8::Number>::try_from(value).ok().map(|value| value.value())
+fn number(s: &mut Scope<'_, '_>, value: Local<'_, Value>, key: &str) -> JsResult<f64> {
+    Local::<js::Number>::try_from(value).ok().map(|value| value.value())
         .filter(|value| value.is_finite())
         .ok_or_else(|| throw_type_error(s, &format!("{key} must be a finite number")))
 }
 
-fn number_prop<'s>(s: &mut PinScope<'s, '_>, obj: Local<'s, Object>, key: &str, label: &str) -> JsResult<f64> {
+fn number_prop<'s>(s: &mut Scope<'s, '_>, obj: Local<'s, Object>, key: &str, label: &str) -> JsResult<f64> {
     let value = get_prop(s, obj, key)?;
     number(s, value, label)
 }
 
-fn string(s: &mut PinScope<'_, '_>, value: Local<'_, Value>, key: &str) -> JsResult<String> {
-    let value = Local::<v8::String>::try_from(value)
+fn string(s: &mut Scope<'_, '_>, value: Local<'_, Value>, key: &str) -> JsResult<String> {
+    let value = Local::<js::String>::try_from(value)
         .map_err(|_| throw_type_error(s, &format!("{key} must be a string")))?;
     Ok(value.to_rust_string_lossy(s))
 }
 
-fn optional_string<'s>(s: &mut PinScope<'s, '_>, value: Local<'s, Object>, key: &str, default: &str) -> JsResult<String> {
+fn optional_string<'s>(s: &mut Scope<'s, '_>, value: Local<'s, Object>, key: &str, default: &str) -> JsResult<String> {
     let value = get_prop(s, value, key)?;
     if value.is_undefined() { Ok(default.into()) } else { string(s, value, key) }
 }
@@ -1312,34 +1312,32 @@ mod tests {
         shell
     }
 
-    fn with_shell<R>(shell: &Rc<Shell>, f: impl for<'s, 'i> FnOnce(&mut PinScope<'s, 'i>) -> JsResult<R>) -> R {
+    fn with_shell<R>(shell: &Rc<Shell>, f: impl for<'s, 'i> FnOnce(&mut Scope<'s, 'i>) -> JsResult<R>) -> R {
         let mut rt = js_runtime::JsRuntime::new(js_runtime::RuntimeLimits::default()).unwrap();
         let result = rt.with_context(|s| {
             shell.install(s)?;
             f(s)
         });
         drop(rt);
-        assert_eq!(shell.callback_count(), 0, "isolate teardown left shell callbacks rooted");
+        assert_eq!(shell.callback_count(), 0, "runtime teardown left shell callbacks rooted");
         result.unwrap_or_else(|diagnostic| panic!("{diagnostic}"))
     }
 
-    fn eval<'s>(s: &mut PinScope<'s, '_>, source: impl AsRef<str>) -> JsResult<Local<'s, Value>> {
-        let source = alloc_string(s, source.as_ref())?;
-        let script = v8::Script::compile(s, source, None).ok_or(PendingException)?;
-        script.run(s).ok_or(PendingException)
+    fn eval<'s>(s: &mut Scope<'s, '_>, source: impl AsRef<str>) -> JsResult<Local<'s, Value>> {
+        s.eval(source.as_ref(), "<shell-test>")
     }
 
-    fn eval_id(s: &mut PinScope<'_, '_>, source: &str) -> JsResult<u32> {
+    fn eval_id(s: &mut Scope<'_, '_>, source: &str) -> JsResult<u32> {
         let id = eval(s, source)?;
         layer_id(s, id)
     }
 
-    fn eval_string(s: &mut PinScope<'_, '_>, source: impl AsRef<str>) -> JsResult<String> {
+    fn eval_string(s: &mut Scope<'_, '_>, source: impl AsRef<str>) -> JsResult<String> {
         let value = eval(s, source)?;
         string(s, value, "script result")
     }
 
-    fn expect_exception(s: &mut PinScope<'_, '_>, code: &str, name: &str) -> JsResult<()> {
+    fn expect_exception(s: &mut Scope<'_, '_>, code: &str, name: &str) -> JsResult<()> {
         let result = eval_string(s, format!("try {{ {code}; 'ok' }} catch (e) {{ e.code ?? e.name }}"))?;
         assert_eq!(result, name, "{code}");
         Ok(())
@@ -1628,15 +1626,15 @@ mod tests {
         let (doc_b, bridge_b, slot_b) = make_region(11);
 
         with_shell(&sh, |s| {
-            let global = s.get_current_context().global(s);
+            let global = s.global();
             let node_a = bridge_a.root(s)?;
             let node_b = bridge_b.root(s)?;
             set_prop(s, global, "nodeA", node_a.into())?;
             set_prop(s, global, "nodeB", node_b.into())?;
             let layer_a = eval_id(s, "__zguiShell.openLayer('bar-a', { width: 200, height: 40 }, () => {})")?;
             let layer_b = eval_id(s, "__zguiShell.openLayer('bar-b', { width: 200, height: 40 }, () => {})")?;
-            let id_a = v8::Integer::new_from_unsigned(s, layer_a);
-            let id_b = v8::Integer::new_from_unsigned(s, layer_b);
+            let id_a = js::Integer::new_from_unsigned(s, layer_a);
+            let id_b = js::Integer::new_from_unsigned(s, layer_b);
             set_prop(s, global, "layerA", id_a.into())?;
             set_prop(s, global, "layerB", id_b.into())?;
 

@@ -20,8 +20,9 @@ use host_services::{
     },
 };
 use js_runtime::{
-    Brand, JsResult, PendingException, new_branded, new_closure, read_brand, v8,
-    v8_helpers::{alloc_bytes, alloc_string, get_prop, throw_range_error, throw_type_error},
+    Brand, JsResult, PendingException,
+    helpers::{alloc_bytes, alloc_string, get_prop, throw_range_error, throw_type_error},
+    js, new_branded, new_closure, read_brand,
 };
 
 use super::{
@@ -64,8 +65,8 @@ impl GrantInventory {
 impl Work {
     pub(super) fn install_workspace_fs<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        services: v8::Local<'s, v8::Object>,
+        s: &mut js::Scope<'s, '_>,
+        services: js::Local<'s, js::Object>,
     ) -> JsResult<()> {
         for (name, kind) in [
             ("openFileDialog", PortalDialogKind::OpenFile),
@@ -125,7 +126,7 @@ impl Work {
         })
     }
 
-    fn require_file_gesture(&self, ctx: &mut v8::PinScope<'_, '_>) -> JsResult<()> {
+    fn require_file_gesture(&self, ctx: &mut js::Scope<'_, '_>) -> JsResult<()> {
         self.require_creation(ctx)?;
         if self.in_user_gesture() {
             return Ok(());
@@ -139,8 +140,8 @@ impl Work {
 
     fn create_workspace_request<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
-    ) -> JsResult<(u64, Arc<AtomicBool>, v8::Local<'s, v8::Object>)> {
+        ctx: &mut js::Scope<'s, '_>,
+    ) -> JsResult<(u64, Arc<AtomicBool>, js::Local<'s, js::Object>)> {
         self.require_creation(ctx)?;
         if self.fs.workspace_pending.borrow().len() >= MAX_PENDING_WORKSPACE_OPS {
             return Err(throw_range_error(
@@ -168,10 +169,10 @@ impl Work {
 
     fn start_dialog<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
+        ctx: &mut js::Scope<'s, '_>,
         kind: PortalDialogKind,
-        options_val: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        options_val: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.require_file_gesture(ctx)?;
         let (options, read_only) = parse_dialog_options(ctx, options_val)?;
         let mode = if kind == PortalDialogKind::SaveFile || !read_only {
@@ -242,9 +243,9 @@ impl Work {
 
     fn open_authorized_directory<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
-        path_val: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        ctx: &mut js::Scope<'s, '_>,
+        path_val: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.require_creation(ctx)?;
         let requested = read_bounded_utf8(ctx, path_val, 4096, "directory path")?;
         let grant = self
@@ -308,8 +309,8 @@ impl Work {
 
     pub(super) fn dropped_directory_path(
         &self,
-        ctx: &mut v8::PinScope<'_, '_>,
-        handle: v8::Local<'_, v8::Value>,
+        ctx: &mut js::Scope<'_, '_>,
+        handle: js::Local<'_, js::Value>,
     ) -> JsResult<String> {
         let id = self.extract_workspace_brand(ctx, handle, Some(HandleKind::Dir))?;
         let handle = self.lookup_workspace_handle(ctx, id)?;
@@ -325,12 +326,11 @@ impl Work {
 
     pub(super) fn workspace_descriptor_id(
         &self,
-        s: &mut v8::PinScope<'_, '_>,
-        value: v8::Local<'_, v8::Value>,
+        s: &mut js::Scope<'_, '_>,
+        value: js::Local<'_, js::Value>,
     ) -> JsResult<Option<WorkspaceHandleId>> {
         let brand = {
-            v8::tc_scope!(let tc, s);
-            tc.set_capture_message(false);
+            let tc = &mut s.catch_scope();
             let result = read_brand::<FileHandleBrand>(tc, value, Brand::FileHandle);
             if tc.has_terminated() {
                 tc.rethrow();
@@ -350,7 +350,7 @@ impl Work {
 
     pub(super) fn lookup_workspace_handle(
         &self,
-        ctx: &mut v8::PinScope<'_, '_>,
+        ctx: &mut js::Scope<'_, '_>,
         handle_id: WorkspaceHandleId,
     ) -> JsResult<OpenHandle> {
         self.fs
@@ -363,9 +363,9 @@ impl Work {
 
     pub(super) fn register_workspace_handle<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         handle: OpenHandle,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+    ) -> JsResult<js::Local<'s, js::Object>> {
         if self.fs.workspace_handles.borrow().len() >= MAX_WORKSPACE_HANDLES {
             return Err(throw_range_error(
                 s,
@@ -400,7 +400,7 @@ impl Work {
             if let Some(work) = weak.upgrade() {
                 work.fs.workspace_handles.borrow_mut().remove(&handle_id);
             }
-            Ok(v8::undefined(s).into())
+            Ok(js::undefined(s).into())
         })?;
         let weak = Rc::downgrade(self);
         install_fn(s, obj, "readText", move |s, args| {
@@ -477,8 +477,8 @@ impl Work {
 
     fn extract_workspace_brand(
         &self,
-        s: &mut v8::PinScope<'_, '_>,
-        value: v8::Local<'_, v8::Value>,
+        s: &mut js::Scope<'_, '_>,
+        value: js::Local<'_, js::Value>,
         expected_kind: Option<HandleKind>,
     ) -> JsResult<WorkspaceHandleId> {
         let brand = read_brand::<FileHandleBrand>(s, value, Brand::FileHandle)?;
@@ -487,7 +487,7 @@ impl Work {
 
     fn validate_workspace_brand(
         &self,
-        s: &mut v8::PinScope<'_, '_>,
+        s: &mut js::Scope<'_, '_>,
         brand: &FileHandleBrand,
         expected_kind: Option<HandleKind>,
     ) -> JsResult<WorkspaceHandleId> {
@@ -506,11 +506,11 @@ impl Work {
 
     fn file_read_text<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
+        ctx: &mut js::Scope<'s, '_>,
         handle_id: WorkspaceHandleId,
-        rel_val: Option<v8::Local<'s, v8::Value>>,
-        opts_val: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        rel_val: Option<js::Local<'s, js::Value>>,
+        opts_val: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         let rel = parse_optional_rel(ctx, rel_val)?;
         let max_bytes = parse_max_bytes(ctx, opts_val)?;
@@ -563,11 +563,11 @@ impl Work {
 
     fn file_read_bytes<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
+        ctx: &mut js::Scope<'s, '_>,
         handle_id: WorkspaceHandleId,
-        rel_val: Option<v8::Local<'s, v8::Value>>,
-        opts_val: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        rel_val: Option<js::Local<'s, js::Value>>,
+        opts_val: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         let rel = parse_optional_rel(ctx, rel_val)?;
         let max_bytes = parse_max_bytes(ctx, opts_val)?;
@@ -620,11 +620,11 @@ impl Work {
 
     fn file_write_text<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
+        ctx: &mut js::Scope<'s, '_>,
         handle_id: WorkspaceHandleId,
-        rel_val: Option<v8::Local<'s, v8::Value>>,
-        text_val: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        rel_val: Option<js::Local<'s, js::Value>>,
+        text_val: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         if !handle.mode.can_write() {
             return Err(throw_file_error(
@@ -640,11 +640,11 @@ impl Work {
 
     fn file_write_bytes<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
+        ctx: &mut js::Scope<'s, '_>,
         handle_id: WorkspaceHandleId,
-        rel_val: Option<v8::Local<'s, v8::Value>>,
-        bytes_val: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        rel_val: Option<js::Local<'s, js::Value>>,
+        bytes_val: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         if !handle.mode.can_write() {
             return Err(throw_file_error(
@@ -654,7 +654,7 @@ impl Work {
             ));
         }
         let rel = parse_optional_rel(ctx, rel_val)?;
-        let view = v8::Local::<v8::Uint8Array>::try_from(bytes_val)
+        let view = js::Local::<js::Uint8Array>::try_from(bytes_val)
             .map_err(|_| throw_type_error(ctx, "writeBytes requires a Uint8Array"))?;
         let bytes = read_uint8_array(ctx, view, MAX_WRITE_BYTES, "write payload")?;
         self.write_bytes_inner(ctx, handle, rel, bytes)
@@ -662,11 +662,11 @@ impl Work {
 
     fn write_bytes_inner<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
+        ctx: &mut js::Scope<'s, '_>,
         handle: OpenHandle,
         rel: Option<String>,
         bytes: Vec<u8>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
         match &self.fs.backend {
             FsBackend::Fixture { fixture, fs, .. } => {
@@ -717,10 +717,10 @@ impl Work {
 
     fn file_stat<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
+        ctx: &mut js::Scope<'s, '_>,
         handle_id: WorkspaceHandleId,
-        rel_val: Option<v8::Local<'s, v8::Value>>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        rel_val: Option<js::Local<'s, js::Value>>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         let rel = parse_optional_rel(ctx, rel_val)?;
         let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
@@ -759,10 +759,10 @@ impl Work {
 
     fn dir_read_dir<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
+        ctx: &mut js::Scope<'s, '_>,
         handle_id: WorkspaceHandleId,
-        rel_val: Option<v8::Local<'s, v8::Value>>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        rel_val: Option<js::Local<'s, js::Value>>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         let rel = parse_optional_rel(ctx, rel_val)?;
         let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
@@ -801,11 +801,11 @@ impl Work {
 
     fn dir_mkdir<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
+        ctx: &mut js::Scope<'s, '_>,
         handle_id: WorkspaceHandleId,
-        rel_val: v8::Local<'s, v8::Value>,
-        opts_val: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        rel_val: js::Local<'s, js::Value>,
+        opts_val: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         if !handle.mode.can_write() {
             return Err(throw_file_error(
@@ -841,11 +841,11 @@ impl Work {
 
     fn dir_rename<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
+        ctx: &mut js::Scope<'s, '_>,
         handle_id: WorkspaceHandleId,
-        from_val: v8::Local<'s, v8::Value>,
-        to_val: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        from_val: js::Local<'s, js::Value>,
+        to_val: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         if !handle.mode.can_write() {
             return Err(throw_file_error(
@@ -881,11 +881,11 @@ impl Work {
 
     fn dir_remove<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
+        ctx: &mut js::Scope<'s, '_>,
         handle_id: WorkspaceHandleId,
-        rel_val: v8::Local<'s, v8::Value>,
-        opts_val: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        rel_val: js::Local<'s, js::Value>,
+        opts_val: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         if !handle.mode.can_write() {
             return Err(throw_file_error(
@@ -921,9 +921,9 @@ impl Work {
 
     fn persist_file_handle<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
-        handle_val: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        ctx: &mut js::Scope<'s, '_>,
+        handle_val: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let handle_id = self.extract_workspace_brand(ctx, handle_val, None)?;
         let handle = self.lookup_workspace_handle(ctx, handle_id)?;
         let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
@@ -966,9 +966,9 @@ impl Work {
 
     fn restore_file_bookmark<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
-        token_val: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        ctx: &mut js::Scope<'s, '_>,
+        token_val: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let token = read_bounded_utf8(ctx, token_val, 256, "bookmark token")?;
         let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
         let ceiling = self.fs.grant_ceiling;
@@ -1017,9 +1017,9 @@ impl Work {
 
     fn list_file_grants<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
+        ctx: &mut js::Scope<'s, '_>,
         inventory: GrantInventory,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
         match &self.fs.backend {
             FsBackend::Fixture { fixture, fs, .. } => {
@@ -1075,10 +1075,10 @@ impl Work {
 
     fn revoke_file_grant<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
-        token_val: v8::Local<'s, v8::Value>,
+        ctx: &mut js::Scope<'s, '_>,
+        token_val: js::Local<'s, js::Value>,
         inventory: GrantInventory,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let token = read_bounded_utf8(ctx, token_val, 256, "bookmark token")?;
         let (op_id, cancelled, req) = self.create_workspace_request(ctx)?;
         match &self.fs.backend {
@@ -1118,8 +1118,8 @@ impl Work {
 
     fn clear_file_grants<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        ctx: &mut js::Scope<'s, '_>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let (op_id, cancelled, request) = self.create_workspace_request(ctx)?;
         match &self.fs.backend {
             FsBackend::Fixture { fixture, fs, .. } => {
@@ -1145,11 +1145,11 @@ impl Work {
 
     fn start_watch_directory<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
-        handle_val: v8::Local<'s, v8::Value>,
-        options_val: v8::Local<'s, v8::Value>,
-        callback: v8::Local<'s, v8::Function>,
-    ) -> JsResult<v8::Local<'s, v8::Function>> {
+        ctx: &mut js::Scope<'s, '_>,
+        handle_val: js::Local<'s, js::Value>,
+        options_val: js::Local<'s, js::Value>,
+        callback: js::Local<'s, js::Function>,
+    ) -> JsResult<js::Local<'s, js::Function>> {
         self.require_creation(ctx)?;
         if self.fs.workspace_watchers.borrow().len() >= MAX_WORKSPACE_WATCHERS {
             return Err(throw_range_error(
@@ -1198,7 +1198,7 @@ impl Work {
             watcher_id,
             WorkspaceWatcherEntry {
                 watcher,
-                callback: Some(v8::Global::new(ctx, callback)),
+                callback: Some(js::Global::new(ctx, callback)),
             },
         );
 
@@ -1207,7 +1207,7 @@ impl Work {
 
     pub(super) fn settle_workspace_done<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         op_id: u64,
         result: Result<WorkspaceValue, ServiceError>,
     ) -> JsResult<()> {
@@ -1217,14 +1217,14 @@ impl Work {
         self.settle_slot_with(s, slot, |work, s, _| match result {
             Ok(value) => {
                 let js_val = match value {
-                    WorkspaceValue::Void => v8::undefined(s).into(),
-                    WorkspaceValue::Bool(b) => v8::Boolean::new(s, b).into(),
-                    WorkspaceValue::Count(count) => v8::Number::new(s, count as f64).into(),
+                    WorkspaceValue::Void => js::undefined(s).into(),
+                    WorkspaceValue::Bool(b) => js::Boolean::new(s, b).into(),
+                    WorkspaceValue::Count(count) => js::Number::new(s, count as f64).into(),
                     WorkspaceValue::Text(text) => alloc_string(s, &text)?.into(),
                     WorkspaceValue::Bytes(bytes) => alloc_bytes(s, &bytes)?.into(),
                     WorkspaceValue::Stat(stat) => stat_to_js(s, stat)?.into(),
                     WorkspaceValue::DirEntries(entries) => dir_entries_to_js(s, entries)?.into(),
-                    WorkspaceValue::Handle(None) => v8::null(s).into(),
+                    WorkspaceValue::Handle(None) => js::null(s).into(),
                     WorkspaceValue::Handle(Some(handle)) => {
                         work.register_workspace_handle(s, handle)?.into()
                     }
@@ -1243,7 +1243,7 @@ impl Work {
 
     pub(super) fn settle_workspace_watch<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         watcher_id: u64,
         events: Vec<WatchEvent>,
     ) -> JsResult<()> {
@@ -1253,12 +1253,12 @@ impl Work {
             .borrow()
             .get(&watcher_id)
             .and_then(|entry| entry.callback.as_ref())
-            .map(|callback| v8::Local::new(s, callback));
+            .map(|callback| js::Local::new(s, callback));
         let Some(callback) = callback else {
             return Ok(());
         };
         let js_events = watch_events_to_js(s, events)?;
-        let recv = v8::undefined(s);
+        let recv = js::undefined(s);
         callback
             .call(s, recv.into(), &[js_events.into()])
             .ok_or(PendingException)?;
@@ -1267,14 +1267,14 @@ impl Work {
 }
 
 pub(crate) fn throw_file_error(
-    s: &mut v8::PinScope<'_, '_>,
+    s: &mut js::Scope<'_, '_>,
     code: &str,
     message: &str,
 ) -> PendingException {
     throw_service_error(s, code, message)
 }
 
-pub(super) fn require_args(s: &mut v8::PinScope<'_, '_>, given: i32, min: i32) -> JsResult<()> {
+pub(super) fn require_args(s: &mut js::Scope<'_, '_>, given: i32, min: i32) -> JsResult<()> {
     if given < min {
         return Err(throw_type_error(
             s,
@@ -1285,12 +1285,12 @@ pub(super) fn require_args(s: &mut v8::PinScope<'_, '_>, given: i32, min: i32) -
 }
 
 pub(super) fn read_bounded_utf8(
-    s: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
+    s: &mut js::Scope<'_, '_>,
+    value: js::Local<'_, js::Value>,
     limit: usize,
     label: &str,
 ) -> JsResult<String> {
-    let string = v8::Local::<v8::String>::try_from(value)
+    let string = js::Local::<js::String>::try_from(value)
         .map_err(|_| throw_type_error(s, &format!("{label} must be a string")))?;
     let len = string.utf8_length(s);
     if len > limit {
@@ -1299,21 +1299,19 @@ pub(super) fn read_bounded_utf8(
             &format!("{label} exceeds {limit} UTF-8 bytes"),
         ));
     }
-    let mut bytes = vec![0; len];
-    let written = string.write_utf8_v2(s, &mut bytes, v8::WriteFlags::empty(), None);
-    bytes.truncate(written);
-    String::from_utf8(bytes)
-        .map_err(|_| throw_type_error(s, &format!("{label} contains invalid UTF-8")))
+    string
+        .to_utf8(s)
+        .ok_or_else(|| throw_type_error(s, &format!("{label} contains invalid UTF-8")))
 }
 
 pub(crate) fn parse_array<'s, R>(
-    s: &mut v8::PinScope<'s, '_>,
-    array: v8::Local<'s, v8::Array>,
+    s: &mut js::Scope<'s, '_>,
+    array: js::Local<'s, js::Array>,
     min: u32,
     max: u32,
-    mut item: impl FnMut(&mut v8::PinScope<'s, '_>, v8::Local<'s, v8::Value>) -> JsResult<R>,
+    mut item: impl FnMut(&mut js::Scope<'s, '_>, js::Local<'s, js::Value>) -> JsResult<R>,
 ) -> JsResult<Vec<R>> {
-    let count = array.length();
+    let count = array.length(s);
     if !(min..=max).contains(&count) {
         return Err(throw_range_error(
             s,
@@ -1329,8 +1327,8 @@ pub(crate) fn parse_array<'s, R>(
 }
 
 fn parse_optional_rel(
-    s: &mut v8::PinScope<'_, '_>,
-    value: Option<v8::Local<'_, v8::Value>>,
+    s: &mut js::Scope<'_, '_>,
+    value: Option<js::Local<'_, js::Value>>,
 ) -> JsResult<Option<String>> {
     value
         .filter(|v| !v.is_null_or_undefined())
@@ -1339,19 +1337,19 @@ fn parse_optional_rel(
 }
 
 fn parse_max_bytes<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    value: v8::Local<'s, v8::Value>,
+    s: &mut js::Scope<'s, '_>,
+    value: js::Local<'s, js::Value>,
 ) -> JsResult<usize> {
     if value.is_null_or_undefined() {
         return Ok(MAX_READ_BYTES);
     }
-    let obj = v8::Local::<v8::Object>::try_from(value)
+    let obj = js::Local::<js::Object>::try_from(value)
         .map_err(|_| throw_type_error(s, "read options must be an object"))?;
     let max = get_prop(s, obj, "maxBytes")?;
     if max.is_undefined() {
         return Ok(MAX_READ_BYTES);
     }
-    let num = v8::Local::<v8::Number>::try_from(max)
+    let num = js::Local::<js::Number>::try_from(max)
         .map_err(|_| throw_type_error(s, "options.maxBytes must be a positive integer"))?
         .value();
     if !(1.0..=MAX_READ_BYTES as f64).contains(&num) || num.fract() != 0.0 {
@@ -1364,31 +1362,31 @@ fn parse_max_bytes<'s>(
 }
 
 fn parse_recursive_option<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    value: v8::Local<'s, v8::Value>,
+    s: &mut js::Scope<'s, '_>,
+    value: js::Local<'s, js::Value>,
 ) -> JsResult<bool> {
     if value.is_null_or_undefined() {
         return Ok(false);
     }
-    let obj = v8::Local::<v8::Object>::try_from(value)
+    let obj = js::Local::<js::Object>::try_from(value)
         .map_err(|_| throw_type_error(s, "options must be an object"))?;
     let rec = get_prop(s, obj, "recursive")?;
     if rec.is_undefined() {
         return Ok(false);
     }
-    v8::Local::<v8::Boolean>::try_from(rec)
+    js::Local::<js::Boolean>::try_from(rec)
         .map(|value| value.is_true())
         .map_err(|_| throw_type_error(s, "options.recursive must be a boolean"))
 }
 
 pub(super) fn parse_dialog_options<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    value: v8::Local<'s, v8::Value>,
+    s: &mut js::Scope<'s, '_>,
+    value: js::Local<'s, js::Value>,
 ) -> JsResult<(DialogOptions, bool)> {
     if value.is_null_or_undefined() {
         return Ok((DialogOptions::default(), false));
     }
-    let obj = v8::Local::<v8::Object>::try_from(value)
+    let obj = js::Local::<js::Object>::try_from(value)
         .map_err(|_| throw_type_error(s, "dialog options must be an object"))?;
     let mut opts = DialogOptions::default();
     let title = get_prop(s, obj, "title")?;
@@ -1408,24 +1406,24 @@ pub(super) fn parse_dialog_options<'s>(
     let read_only = if ro.is_undefined() {
         false
     } else {
-        v8::Local::<v8::Boolean>::try_from(ro)
+        js::Local::<js::Boolean>::try_from(ro)
             .map_err(|_| throw_type_error(s, "dialog options.readOnly must be a boolean"))?
             .is_true()
     };
     let filters = get_prop(s, obj, "filters")?;
     if !filters.is_undefined() {
-        let arr = v8::Local::<v8::Array>::try_from(filters)
+        let arr = js::Local::<js::Array>::try_from(filters)
             .map_err(|_| throw_type_error(s, "dialog options.filters must be an array"))?;
-        for idx in 0..arr.length().min(32) {
+        for idx in 0..arr.length(s).min(32) {
             let item = arr.get_index(s, idx).ok_or(PendingException)?;
-            let filter = v8::Local::<v8::Object>::try_from(item)
+            let filter = js::Local::<js::Object>::try_from(item)
                 .map_err(|_| throw_type_error(s, "each dialog filter must be an object"))?;
             let name = get_prop(s, filter, "name")?;
             let name = read_bounded_utf8(s, name, 128, "filter name")?;
             let extensions = get_prop(s, filter, "extensions")?;
-            let extensions = v8::Local::<v8::Array>::try_from(extensions)
+            let extensions = js::Local::<js::Array>::try_from(extensions)
                 .map_err(|_| throw_type_error(s, "filter.extensions must be a string array"))?;
-            let count = extensions.length().min(64);
+            let count = extensions.length(s).min(64);
             let mut parsed = Vec::with_capacity(count as usize);
             for index in 0..count {
                 let extension = extensions.get_index(s, index).ok_or(PendingException)?;
@@ -1441,19 +1439,19 @@ pub(super) fn parse_dialog_options<'s>(
 }
 
 pub(super) fn parse_watch_options<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    value: v8::Local<'s, v8::Value>,
+    s: &mut js::Scope<'s, '_>,
+    value: js::Local<'s, js::Value>,
 ) -> JsResult<(bool, u64)> {
     if value.is_null_or_undefined() {
         return Ok((false, DEFAULT_WATCH_DEBOUNCE_MS));
     }
-    let obj = v8::Local::<v8::Object>::try_from(value)
+    let obj = js::Local::<js::Object>::try_from(value)
         .map_err(|_| throw_type_error(s, "watchDirectory options must be an object"))?;
     let rec = get_prop(s, obj, "recursive")?;
     let recursive = if rec.is_undefined() {
         false
     } else {
-        v8::Local::<v8::Boolean>::try_from(rec)
+        js::Local::<js::Boolean>::try_from(rec)
             .map_err(|_| throw_type_error(s, "options.recursive must be a boolean"))?
             .is_true()
     };
@@ -1461,7 +1459,7 @@ pub(super) fn parse_watch_options<'s>(
     let debounce_ms = if debounce.is_undefined() {
         DEFAULT_WATCH_DEBOUNCE_MS
     } else {
-        let num = v8::Local::<v8::Number>::try_from(debounce)
+        let num = js::Local::<js::Number>::try_from(debounce)
             .map_err(|_| throw_type_error(s, "options.debounceMs must be a positive integer"))?
             .value();
         if !(MIN_WATCH_DEBOUNCE_MS as f64..=MAX_WATCH_DEBOUNCE_MS as f64).contains(&num)
@@ -1480,8 +1478,8 @@ pub(super) fn parse_watch_options<'s>(
 }
 
 pub(super) fn set_string_prop<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    obj: v8::Local<'s, v8::Object>,
+    s: &mut js::Scope<'s, '_>,
+    obj: js::Local<'s, js::Object>,
     name: &str,
     value: &str,
 ) -> JsResult<()> {
@@ -1490,16 +1488,16 @@ pub(super) fn set_string_prop<'s>(
 }
 
 fn stat_to_js<'s>(
-    s: &mut v8::PinScope<'s, '_>,
+    s: &mut js::Scope<'s, '_>,
     stat: FileStat,
-) -> JsResult<v8::Local<'s, v8::Object>> {
-    let obj = v8::Object::new(s);
-    let is_file = v8::Boolean::new(s, stat.is_file);
-    let is_dir = v8::Boolean::new(s, stat.is_dir);
-    let size = v8::Number::new(s, stat.size as f64);
+) -> JsResult<js::Local<'s, js::Object>> {
+    let obj = js::Object::new(s)?;
+    let is_file = js::Boolean::new(s, stat.is_file);
+    let is_dir = js::Boolean::new(s, stat.is_dir);
+    let size = js::Number::new(s, stat.size as f64);
     let modified = match stat.modified_ms {
-        Some(ms) => v8::Number::new(s, ms as f64).into(),
-        None => v8::null(s).into(),
+        Some(ms) => js::Number::new(s, ms as f64).into(),
+        None => js::null(s).into(),
     };
     set_prop(s, obj, "isFile", is_file.into())?;
     set_prop(s, obj, "isDir", is_dir.into())?;
@@ -1509,15 +1507,15 @@ fn stat_to_js<'s>(
 }
 
 fn dir_entries_to_js<'s>(
-    s: &mut v8::PinScope<'s, '_>,
+    s: &mut js::Scope<'s, '_>,
     entries: Vec<DirEntry>,
-) -> JsResult<v8::Local<'s, v8::Array>> {
-    let arr = v8::Array::new(s, 0);
+) -> JsResult<js::Local<'s, js::Array>> {
+    let arr = js::Array::new(s, 0)?;
     for (idx, entry) in (0_u32..).zip(entries) {
-        let obj = v8::Object::new(s);
-        let is_file = v8::Boolean::new(s, entry.is_file);
-        let is_dir = v8::Boolean::new(s, entry.is_dir);
-        let size = v8::Number::new(s, entry.size as f64);
+        let obj = js::Object::new(s)?;
+        let is_file = js::Boolean::new(s, entry.is_file);
+        let is_dir = js::Boolean::new(s, entry.is_dir);
+        let size = js::Number::new(s, entry.size as f64);
         set_string_prop(s, obj, "name", &entry.name)?;
         set_prop(s, obj, "isFile", is_file.into())?;
         set_prop(s, obj, "isDir", is_dir.into())?;
@@ -1528,17 +1526,17 @@ fn dir_entries_to_js<'s>(
 }
 
 fn grants_to_js<'s>(
-    s: &mut v8::PinScope<'s, '_>,
+    s: &mut js::Scope<'s, '_>,
     records: Vec<GrantInfo>,
-) -> JsResult<v8::Local<'s, v8::Array>> {
-    let arr = v8::Array::new(s, 0);
+) -> JsResult<js::Local<'s, js::Array>> {
+    let arr = js::Array::new(s, 0)?;
     for (idx, rec) in (0_u32..).zip(records) {
-        let obj = v8::Object::new(s);
+        let obj = js::Object::new(s)?;
         set_string_prop(s, obj, "token", &rec.token)?;
         set_string_prop(s, obj, "kind", rec.kind)?;
         set_string_prop(s, obj, "label", &rec.label)?;
         set_string_prop(s, obj, "mode", rec.mode.as_str())?;
-        let created = v8::Number::new(s, rec.created_ms as f64);
+        let created = js::Number::new(s, rec.created_ms as f64);
         set_prop(s, obj, "createdMs", created.into())?;
         set_array_index(s, arr, idx, obj.into())?;
     }
@@ -1546,12 +1544,12 @@ fn grants_to_js<'s>(
 }
 
 fn watch_events_to_js<'s>(
-    s: &mut v8::PinScope<'s, '_>,
+    s: &mut js::Scope<'s, '_>,
     events: Vec<WatchEvent>,
-) -> JsResult<v8::Local<'s, v8::Array>> {
-    let arr = v8::Array::new(s, 0);
+) -> JsResult<js::Local<'s, js::Array>> {
+    let arr = js::Array::new(s, 0)?;
     for (idx, ev) in (0_u32..).zip(events) {
-        let obj = v8::Object::new(s);
+        let obj = js::Object::new(s)?;
         set_string_prop(s, obj, "path", &ev.path)?;
         set_string_prop(s, obj, "kind", ev.kind.as_str())?;
         set_array_index(s, arr, idx, obj.into())?;

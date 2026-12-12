@@ -3,8 +3,8 @@ import { existsSync } from "node:fs";
 import { chmod, copyFile, cp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { buildWithResolvedHost } from "./build.ts";
-import { preflightBundle } from "./host.ts";
-import { packagedSdkRoot, workspaceRoot } from "./sdk.ts";
+import { preflightBundle, requireIbexHostAbi } from "./host.ts";
+import { packagedSdkRoot, readIbexRevision, workspaceRoot } from "./sdk.ts";
 
 const DISTRIBUTED_LICENSE_FILES = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"] as const;
 
@@ -83,7 +83,7 @@ export async function packageApplication(
     root = workspaceRoot,
     appDirectory = path.join(root, "apps/examples", app),
     out = path.join(appDirectory, "dist-package"),
-    bytecode = false,
+    bytecode = true,
     preflight = "auto",
     hostRoot,
     hostExecutable,
@@ -112,16 +112,24 @@ export async function packageApplication(
       capabilitiesFile,
       cssModuleInclude,
     },
-    { hostRoot, hostExecutable, signal },
+    {
+      hostRoot,
+      hostExecutable,
+      signal,
+      validateHost: bytecode
+        ? undefined
+        : host => requireIbexHostAbi(host.abi, host.executable, readIbexRevision(root)),
+      validateCapabilities(capabilities) {
+        if (pureShell && !capabilities?.shellSurfaces && !capabilities?.sessionLock) {
+          throw new Error(
+            "--pure-shell requires capabilities.shellSurfaces or capabilities.sessionLock in manifest",
+          );
+        }
+      },
+    },
   );
   const { dist, manifest } = application;
   signal?.throwIfAborted();
-
-  if (pureShell && !manifest.capabilities?.shellSurfaces && !manifest.capabilities?.sessionLock) {
-    throw new Error(
-      "--pure-shell requires capabilities.shellSurfaces or capabilities.sessionLock in manifest",
-    );
-  }
 
   const bundleSource = preflightedDirectory ?? (await realpath(dist));
   const host = await resolveHost();

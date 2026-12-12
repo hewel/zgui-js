@@ -8,8 +8,9 @@ use std::{
 };
 
 use js_runtime::{
-    JsResult, v8,
-    v8_helpers::{alloc_string, throw_error, throw_range_error},
+    JsResult,
+    helpers::{alloc_string, throw_error, throw_range_error},
+    js,
 };
 use zgui::app::{FontFamilyInfo, Fonts};
 
@@ -71,8 +72,8 @@ impl FontsState {
 impl Work {
     pub(super) fn install_fonts<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        services: v8::Local<'s, v8::Object>,
+        s: &mut js::Scope<'s, '_>,
+        services: js::Local<'s, js::Object>,
     ) -> JsResult<()> {
         let weak = Rc::downgrade(self);
         install_fn(s, services, "listFontFamilies", move |s, _| {
@@ -82,8 +83,8 @@ impl Work {
 
     fn start_list_font_families<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        s: &mut js::Scope<'s, '_>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.require_creation(s)?;
         if self.fonts.active.borrow().len() >= MAX_PENDING_FONT_REQUESTS {
             return Err(throw_range_error(
@@ -152,7 +153,7 @@ impl Work {
 
     pub(crate) fn settle_font_completion<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         completion: FontCompletion,
     ) -> JsResult<()> {
         let Some(slot) = self.fonts.active.borrow_mut().remove(&completion.id) else {
@@ -166,27 +167,27 @@ impl Work {
 }
 
 fn build_font_families<'s>(
-    s: &mut v8::PinScope<'s, '_>,
+    s: &mut js::Scope<'s, '_>,
     entries: &[FontFamilyInfo],
-) -> JsResult<v8::Local<'s, v8::Array>> {
+) -> JsResult<js::Local<'s, js::Array>> {
     let len =
         i32::try_from(entries.len()).map_err(|_| throw_range_error(s, "too many font families"))?;
-    let families = v8::Array::new(s, len);
+    let families = js::Array::new(s, len)?;
     for (fam_idx, entry) in (0..).zip(entries) {
         let len = i32::try_from(entry.faces.len())
             .map_err(|_| throw_range_error(s, "too many font faces"))?;
-        let faces = v8::Array::new(s, len);
+        let faces = js::Array::new(s, len)?;
         for (face_idx, face) in (0..).zip(&entry.faces) {
-            let face_obj = v8::Object::new(s);
-            let weight = v8::Number::new(s, f64::from(face.weight));
+            let face_obj = js::Object::new(s)?;
+            let weight = js::Number::new(s, f64::from(face.weight));
             let style = alloc_string(s, face.style.as_css_str())?;
-            let stretch = v8::Number::new(s, f64::from(face.stretch));
+            let stretch = js::Number::new(s, f64::from(face.stretch));
             set_prop(s, face_obj, "weight", weight.into())?;
             set_prop(s, face_obj, "style", style.into())?;
             set_prop(s, face_obj, "stretch", stretch.into())?;
             set_array_index(s, faces, face_idx, face_obj.into())?;
         }
-        let fam_obj = v8::Object::new(s);
+        let fam_obj = js::Object::new(s)?;
         let family = alloc_string(s, &entry.family)?;
         set_prop(s, fam_obj, "family", family.into())?;
         set_prop(s, fam_obj, "faces", faces.into())?;

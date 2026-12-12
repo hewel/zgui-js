@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use js_runtime::{JsResult, new_closure, register_teardown_hook, v8, v8_helpers};
+use js_runtime::{JsResult, new_closure, register_teardown_hook, js, helpers};
 use zgui::{
     platform::{ActivationToken, ActivationTokenSerial, PendingActivationToken},
     runtime::AppTimers,
@@ -26,7 +26,7 @@ pub(crate) const MAX_IN_FLIGHT_ACTIVATION_TOKENS: usize = 32;
 const MAX_APP_ID_BYTES: usize = 256;
 
 struct InFlightToken {
-    resolve: v8::Global<v8::PromiseResolver>,
+    resolve: js::Global<js::PromiseResolver>,
     pending: PendingActivationToken,
     timer: TimerId,
 }
@@ -34,7 +34,7 @@ struct InFlightToken {
 #[derive(Default)]
 pub(crate) struct ActivationTokens {
     in_flight: RefCell<HashMap<ActivationTokenSerial, InFlightToken>>,
-    ready: RefCell<VecDeque<(v8::Global<v8::PromiseResolver>, Option<String>)>>,
+    ready: RefCell<VecDeque<(js::Global<js::PromiseResolver>, Option<String>)>>,
     timers: RefCell<Option<AppTimers>>,
 }
 
@@ -85,7 +85,7 @@ impl ActivationTokens {
         true
     }
 
-    /// Cancels pending Wayland requests and drops their V8 roots before isolate disposal.
+    /// Cancels pending Wayland requests and drops their JS roots before runtime disposal.
     pub(crate) fn clear(&self) {
         let drained: Vec<InFlightToken> = self
             .in_flight
@@ -105,34 +105,34 @@ impl ActivationTokens {
 }
 
 fn parse_app_id<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    options: v8::Local<'s, v8::Value>,
+    s: &mut js::Scope<'s, '_>,
+    options: js::Local<'s, js::Value>,
 ) -> JsResult<Option<String>> {
     if options.is_undefined() {
         return Ok(None);
     }
-    let object = v8::Local::<v8::Object>::try_from(options)
+    let object = js::Local::<js::Object>::try_from(options)
         .ok()
         .filter(|_| !options.is_array() && !options.is_function())
         .ok_or_else(|| {
-            v8_helpers::throw_type_error(s, "requestActivationToken options must be a plain object")
+            helpers::throw_type_error(s, "requestActivationToken options must be a plain object")
         })?;
-    let raw = v8_helpers::get_prop(s, object, "appId")?;
+    let raw = helpers::get_prop(s, object, "appId")?;
     if raw.is_undefined() {
         return Ok(None);
     }
-    let app_id = v8::Local::<v8::String>::try_from(raw).map_err(|_| {
-        v8_helpers::throw_type_error(s, "requestActivationToken appId must be a string")
+    let app_id = js::Local::<js::String>::try_from(raw).map_err(|_| {
+        helpers::throw_type_error(s, "requestActivationToken appId must be a string")
     })?;
-    if app_id.length() > MAX_APP_ID_BYTES || app_id.utf8_length(s) > MAX_APP_ID_BYTES {
-        return Err(v8_helpers::throw_type_error(
+    if app_id.length(s) > MAX_APP_ID_BYTES || app_id.utf8_length(s) > MAX_APP_ID_BYTES {
+        return Err(helpers::throw_type_error(
             s,
             "requestActivationToken appId exceeds 256 UTF-8 bytes",
         ));
     }
-    let text = super::strict_v8_string(s, app_id)?;
+    let text = super::strict_js_string(s, app_id)?;
     if text.chars().any(char::is_control) {
-        return Err(v8_helpers::throw_type_error(
+        return Err(helpers::throw_type_error(
             s,
             "requestActivationToken appId must not contain control characters",
         ));
@@ -151,8 +151,8 @@ impl Session {
 
     pub(crate) fn install_activation_api<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        shell_api: v8::Local<'s, v8::Object>,
+        s: &mut js::Scope<'s, '_>,
+        shell_api: js::Local<'s, js::Object>,
     ) -> JsResult<()> {
         let weak = Rc::downgrade(self);
         let teardown = weak.clone();
@@ -163,28 +163,28 @@ impl Session {
         })?;
         let callback = new_closure(s, move |s, args, mut rv| {
             let Some(session) = weak.upgrade() else {
-                v8_helpers::throw_reference_error(s, "native session is disposed");
+                helpers::throw_reference_error(s, "native session is disposed");
                 return;
             };
             if let Ok(promise) = session.request_activation_token_js(s, args.get(0)) {
                 rv.set(promise.into());
             }
         })?;
-        v8_helpers::set_method(s, shell_api, "requestActivationToken", callback)
+        helpers::set_method(s, shell_api, "requestActivationToken", callback)
     }
 
     fn request_activation_token_js<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        options: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Promise>> {
+        s: &mut js::Scope<'s, '_>,
+        options: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Promise>> {
         let app_id = parse_app_id(s, options)?;
         let grant = self.bridges.take_active_gesture_grant();
-        let resolve = v8_helpers::new_resolver(s)?;
+        let resolve = helpers::new_resolver(s)?;
         let promise = resolve.get_promise(s);
-        let unavailable = |s: &mut v8::PinScope<'s, '_>| {
-            let value = v8::null(s);
-            v8_helpers::resolve(s, resolve, value.into())?;
+        let unavailable = |s: &mut js::Scope<'s, '_>| {
+            let value = js::null(s);
+            helpers::resolve(s, resolve, value.into())?;
             Ok(promise)
         };
 
@@ -240,7 +240,7 @@ impl Session {
         self.activation.in_flight.borrow_mut().insert(
             serial,
             InFlightToken {
-                resolve: v8::Global::new(s, resolve),
+                resolve: js::Global::new(s, resolve),
                 pending,
                 timer,
             },
@@ -300,7 +300,7 @@ impl Session {
 
     pub(crate) fn settle_next_activation_token(
         &self,
-        s: &mut v8::PinScope<'_, '_>,
+        s: &mut js::Scope<'_, '_>,
     ) -> JsResult<()> {
         let ready = self.activation.ready.borrow_mut().pop_front();
         let Some((resolve, token)) = ready else {
@@ -311,11 +311,11 @@ impl Session {
         let value = match token.filter(|_| allowed) {
             Some(text) => {
                 self.work.remember_external_activation(&text);
-                v8_helpers::alloc_string(s, &text)?.into()
+                helpers::alloc_string(s, &text)?.into()
             }
-            None => v8::null(s).into(),
+            None => js::null(s).into(),
         };
-        let resolve = v8::Local::new(s, &resolve);
-        v8_helpers::resolve(s, resolve, value)
+        let resolve = js::Local::new(s, &resolve);
+        helpers::resolve(s, resolve, value)
     }
 }

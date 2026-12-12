@@ -3,8 +3,9 @@ use std::rc::Rc;
 
 use crate::js::{self, Function, Global, L, Object, S, put};
 use js_runtime::{
-    JsResult, v8,
-    v8_helpers::{throw_range_error, throw_type_error},
+    JsResult,
+    helpers::{throw_range_error, throw_type_error},
+    js as engine,
 };
 use zgui::view::{DomHandle, HostHandle, NodeId, Observed, ObservedValue};
 
@@ -14,7 +15,7 @@ pub(crate) type Dispatcher = dyn Fn(u64, ObservedValue, f32);
 
 struct Observation {
     owner: u64,
-    callback: Option<Global<v8::Function>>,
+    callback: Option<Global<engine::Function>>,
     #[allow(dead_code)]
     lease: zgui::view::ObservationHandle,
     last: Option<Measurement>,
@@ -23,7 +24,7 @@ struct Observation {
 
 struct Attachment {
     owner: u64,
-    callback: Option<Global<v8::Function>>,
+    callback: Option<Global<engine::Function>>,
     attached: bool,
 }
 
@@ -256,11 +257,11 @@ impl Geometry {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.clear_v8_handles();
+        self.clear_js_handles();
         self.clear_leases();
     }
 
-    pub(crate) fn clear_v8_handles(&mut self) {
+    pub(crate) fn clear_js_handles(&mut self) {
         for record in self.observations.values_mut() {
             record.callback.take();
         }
@@ -331,7 +332,7 @@ impl Measurement {
     }
 
     pub(crate) fn into_js<'js>(self, ctx: &mut S<'js, '_>) -> JsResult<Object<'js>> {
-        let object = v8::Object::new(ctx);
+        let object = engine::Object::new(ctx)?;
         match self {
             Self::Rect {
                 x,
@@ -363,15 +364,15 @@ impl Measurement {
                 port_width,
                 port_height,
             } => {
-                let offset = v8::Object::new(ctx);
+                let offset = engine::Object::new(ctx)?;
                 put!(ctx, offset, "x", x)?;
                 put!(ctx, offset, "y", y)?;
                 put!(ctx, object, "offset", offset)?;
-                let content = v8::Object::new(ctx);
+                let content = engine::Object::new(ctx)?;
                 put!(ctx, content, "width", content_width)?;
                 put!(ctx, content, "height", content_height)?;
                 put!(ctx, object, "contentSize", content)?;
-                let port = v8::Object::new(ctx);
+                let port = engine::Object::new(ctx)?;
                 put!(ctx, port, "width", port_width)?;
                 put!(ctx, port, "height", port_height)?;
                 put!(ctx, object, "scrollport", port)?;

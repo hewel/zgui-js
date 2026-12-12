@@ -57,13 +57,25 @@ test("manifest text, worker declarations, and bytecode formats agree with packag
     checkSchema(value, props.bytecodeFormat, valid);
   const sourceManifest = await publish({});
   checkSchema(sourceManifest, schema);
-  const bytecodeManifest = { ...sourceManifest, entry: "app.v8bc" };
-  const bytecodeFormat = "v8-codecache-v1";
-  const engineAbi = "v8-codecache-v1:fixture";
+  const bytecodeManifest = { ...sourceManifest, entry: "app.ibc" };
+  const bytecodeFormat = "ibex-ibc-v1";
+  const engineAbi = "ibex-ibc-v1:fixture";
   checkSchema({ ...bytecodeManifest, bytecodeFormat, engineAbi }, schema);
   checkSchema({ ...bytecodeManifest, bytecodeFormat }, schema, false);
   checkSchema({ ...bytecodeManifest, engineAbi }, schema, false);
   checkSchema({ ...bytecodeManifest, bytecodeFormat, engineAbi: "" }, schema, false);
+  checkSchema({ ...bytecodeManifest, entry: "app.v8bc", bytecodeFormat, engineAbi }, schema, false);
+  checkSchema({ ...sourceManifest, bytecodeFormat, engineAbi }, schema, false);
+  checkSchema(
+    { ...bytecodeManifest, bytecodeFormat, engineAbi, workers: [worker("Compute")] },
+    schema,
+    false,
+  );
+  checkSchema(
+    { ...sourceManifest, chunks: [{ path: "chunks/lazy.ibc", sourceMap: "chunks/lazy.mjs.map" }] },
+    schema,
+    false,
+  );
   checkSchema(
     { ...bytecodeManifest, bytecodeFormat, engineAbi, quickjsAbi: engineAbi },
     schema,

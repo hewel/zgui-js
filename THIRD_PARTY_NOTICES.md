@@ -40,3 +40,32 @@ See `preview/fonts/PROVENANCE.md` for exact upstream revisions and SHA-256 diges
 
 - **`vendor/cephal` (`cephal 0.2.0`):** Dual-licensed under **MIT OR Apache-2.0** (`vendor/cephal/{LICENSE,LICENSE-APACHE,LICENSE-MIT}`). Includes incremental overflow contribution pruning (`LayoutOutput::same_contribution`).
 - **`vendor/parley` (`parley 0.11.1`):** Copyright the Parley Authors (https://github.com/linebender/parley), dual-licensed under **Apache-2.0 OR MIT** (`vendor/parley/{LICENSE,LICENSE-APACHE,LICENSE-MIT}`), incorporating `bough` table-shaping and line-breaking fast-path grafts under **Apache-2.0 OR MIT**.
+
+## 5. Ibex JavaScript engine (`MIT`)
+
+The Ibex crates linked into `zgui-host` are vendored from https://github.com/expo/ibex
+at revision `268e3c896c5f43aaaef7de769fb6caf51cadbe67`. The upstream license follows.
+
+```text
+MIT License
+
+Copyright (c) 2026 650 Industries, Inc. (Expo)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

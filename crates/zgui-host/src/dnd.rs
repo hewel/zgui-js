@@ -8,8 +8,8 @@ use std::{
 
 use js_runtime::{
     JsResult, PendingException, new_closure, register_teardown_hook,
-    v8::{self, Array, Function, Global, Local, Object, PinScope, Value},
-    v8_helpers::{alloc_string, get_prop, read_uint8_array, set_method, set_prop,
+    js::{self, Array, Function, Global, Local, Object, Scope, Value},
+    helpers::{alloc_string, get_prop, read_uint8_array, set_method, set_prop,
         throw_range_error, throw_reference_error, throw_type_error},
 };
 use ui_bridge::dnd::DndEventKind;
@@ -146,7 +146,7 @@ impl DndState {
         self.roots.internal.borrow().is_some()
     }
 
-    /// Releases all drag state, including JS roots, before dropping the isolate.
+    /// Releases all drag state, including JS roots, before dropping the runtime.
     pub(crate) fn clear(&self) {
         self.roots.clear();
         self.external.borrow_mut().take();
@@ -193,24 +193,24 @@ fn mime_for_path(path: &Path) -> &'static str {
     }
 }
 
-fn types_to_js<'s>(s: &mut PinScope<'s, '_>, types: &[String]) -> JsResult<Local<'s, Array>> {
+fn types_to_js<'s>(s: &mut Scope<'s, '_>, types: &[String]) -> JsResult<Local<'s, Array>> {
     let elements = types.iter().map(|item| alloc_string(s, item).map(Into::into))
         .collect::<JsResult<Vec<Local<'s, Value>>>>()?;
-    Ok(Array::new_with_elements(s, &elements))
+    Array::new_with_elements(s, &elements)
 }
 
-fn string_prop<'s>(s: &mut PinScope<'s, '_>, obj: Local<'s, Object>, key: &str, text: &str) -> JsResult<()> {
+fn string_prop<'s>(s: &mut Scope<'s, '_>, obj: Local<'s, Object>, key: &str, text: &str) -> JsResult<()> {
     let value = alloc_string(s, text)?;
     set_prop(s, obj, key, value.into())
 }
 
-fn number_prop<'s>(s: &mut PinScope<'s, '_>, obj: Local<'s, Object>, key: &str, value: f64) -> JsResult<()> {
-    let value = v8::Number::new(s, value);
+fn number_prop<'s>(s: &mut Scope<'s, '_>, obj: Local<'s, Object>, key: &str, value: f64) -> JsResult<()> {
+    let value = js::Number::new(s, value);
     set_prop(s, obj, key, value.into())
 }
 
 fn call_on_end<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     callback: Global<Function>,
     result_key: &str,
     result: bool,
@@ -219,27 +219,27 @@ fn call_on_end<'s>(
 ) -> JsResult<()> {
     let local = Local::new(s, &callback);
     drop(callback);
-    let res = Object::new(s);
-    let value = v8::Boolean::new(s, result);
+    let res = Object::new(s)?;
+    let value = js::Boolean::new(s, result);
     set_prop(s, res, result_key, value.into())?;
     string_prop(s, res, "effect", effect.as_str())?;
     string_prop(s, res, "reason", reason)?;
-    let receiver = v8::undefined(s).into();
+    let receiver = js::undefined(s).into();
     local.call(s, receiver, &[res.into()]).ok_or(PendingException)?;
     Ok(())
 }
 
-fn throw_drag_error<T>(s: &mut PinScope<'_, '_>, code: &str, message: &str) -> JsResult<T> {
+fn throw_drag_error<T>(s: &mut Scope<'_, '_>, code: &str, message: &str) -> JsResult<T> {
     let err = service_error(s, code, message)?;
     s.throw_exception(err.into());
     Err(PendingException)
 }
 
-fn array<'s>(s: &mut PinScope<'s, '_>, value: Local<'s, Value>, message: &str) -> JsResult<Local<'s, Array>> {
+fn array<'s>(s: &mut Scope<'s, '_>, value: Local<'s, Value>, message: &str) -> JsResult<Local<'s, Array>> {
     Local::<Array>::try_from(value).map_err(|_| throw_type_error(s, message))
 }
 
-fn drag_end_callback<'s>(s: &mut PinScope<'s, '_>, options: Local<'s, Object>) -> JsResult<Option<Local<'s, Function>>> {
+fn drag_end_callback<'s>(s: &mut Scope<'s, '_>, options: Local<'s, Object>) -> JsResult<Option<Local<'s, Function>>> {
     let value = get_prop(s, options, "onEnd")?;
     if value.is_null_or_undefined() {
         return Ok(None);
@@ -279,7 +279,7 @@ impl BoxGeometry {
 
 #[allow(clippy::too_many_arguments)]
 fn drag_event_fields<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     drag_id: u64,
     source: &'static str,
     types: &[String],
@@ -288,7 +288,7 @@ fn drag_event_fields<'s>(
     position: Point<CssPx, Css>,
     geom: BoxGeometry,
 ) -> JsResult<Local<'s, Object>> {
-    let ev = Object::new(s);
+    let ev = Object::new(s)?;
     number_prop(s, ev, "dragId", drag_id as f64)?;
     string_prop(s, ev, "source", source)?;
     let types = types_to_js(s, types)?;
@@ -308,7 +308,7 @@ fn drag_event_fields<'s>(
 
 #[allow(clippy::too_many_arguments)]
 fn build_drag_event<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     drag_id: u64,
     source: &'static str,
     types: &[String],
@@ -323,7 +323,7 @@ fn build_drag_event<'s>(
     let accept = new_closure(s, move |s, args, _| {
         let effect = if args.length() == 0 {
             default_effect
-        } else if let Ok(value) = Local::<v8::String>::try_from(args.get(0)) {
+        } else if let Ok(value) = Local::<js::String>::try_from(args.get(0)) {
             DragEffect::parse(Some(&value.to_rust_string_lossy(s)), default_effect)
         } else {
             throw_type_error(s, "drag effect must be a string");
@@ -339,14 +339,14 @@ fn build_drag_event<'s>(
 
 impl Session {
     /// Installs `globalThis.__zguiDnd` for internal and platform drag initiation.
-    pub(crate) fn install_dnd(self: &Rc<Self>, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+    pub(crate) fn install_dnd(self: &Rc<Self>, s: &mut Scope<'_, '_>) -> JsResult<()> {
         let roots = Rc::downgrade(&self.dnd.roots);
         register_teardown_hook(s, move || {
             if let Some(roots) = roots.upgrade() {
                 roots.clear();
             }
         })?;
-        let dnd_obj = Object::new(s);
+        let dnd_obj = Object::new(s)?;
         for (name, kind) in [
             ("startInternalDrag", DragKind::Internal),
             ("startOutboundDrag", DragKind::Outbound),
@@ -372,7 +372,7 @@ impl Session {
             })?;
             set_method(s, dnd_obj, name, start)?;
         }
-        let global = s.get_current_context().global(s);
+        let global = s.global();
         set_prop(s, global, "__zguiDnd", dnd_obj.into())
     }
 
@@ -385,7 +385,7 @@ impl Session {
         }
     }
 
-    fn require_drag_start(&self, s: &mut PinScope<'_, '_>) -> JsResult<()> {
+    fn require_drag_start(&self, s: &mut Scope<'_, '_>) -> JsResult<()> {
         if self.shutdown_started.get() {
             return Err(throw_type_error(s, "drag cannot start during session shutdown"));
         }
@@ -397,7 +397,7 @@ impl Session {
 
     fn start_outbound_drag<'s>(
         self: &Rc<Self>,
-        s: &mut PinScope<'s, '_>,
+        s: &mut Scope<'s, '_>,
         source_node: &ui_bridge::NativeNode,
         options: Local<'s, Object>,
         system_paths: bool,
@@ -414,14 +414,14 @@ impl Session {
             DragActions::Copy
         } else {
             let effects = array(s, effects, "allowedEffects must be an array")?;
-            let len = effects.length();
+            let len = effects.length(s);
             if !(1..=2).contains(&len) {
                 return Err(throw_range_error(s, "allowedEffects must contain 1 or 2 entries"));
             }
             let (mut copy, mut move_) = (false, false);
             for index in 0..len {
                 let value = effects.get_index(s, index).ok_or(PendingException)?;
-                let value = Local::<v8::String>::try_from(value).map_err(|_| {
+                let value = Local::<js::String>::try_from(value).map_err(|_| {
                     throw_type_error(s, "allowedEffects must contain only copy or move")
                 })?;
                 match value.to_rust_string_lossy(s).as_str() {
@@ -481,7 +481,7 @@ impl Session {
 
     fn cancel_outbound_drag_in_ctx(
         &self,
-        s: &mut PinScope<'_, '_>,
+        s: &mut Scope<'_, '_>,
         expected_id: Option<u64>,
         reason: &'static str,
     ) -> JsResult<()> {
@@ -501,7 +501,7 @@ impl Session {
 
     fn start_internal_drag<'s>(
         self: &Rc<Self>,
-        s: &mut PinScope<'s, '_>,
+        s: &mut Scope<'s, '_>,
         source_node: &ui_bridge::NativeNode,
         options: Local<'s, Object>,
     ) -> JsResult<Local<'s, Object>> {
@@ -514,11 +514,11 @@ impl Session {
         }
         let value = get_prop(s, options, "types")?;
         let types_arr = array(s, value, "drag types must be an array")?;
-        let len = types_arr.length();
+        let len = types_arr.length(s);
         let mut types = Vec::new();
         for index in 0..len {
             let value = types_arr.get_index(s, index).ok_or(PendingException)?;
-            let value = Local::<v8::String>::try_from(value)
+            let value = Local::<js::String>::try_from(value)
                 .map_err(|_| throw_type_error(s, "drag types must contain strings"))?;
             types.push(value.to_rust_string_lossy(s));
         }
@@ -543,8 +543,8 @@ impl Session {
         Ok(handle)
     }
 
-    fn drag_handle<'s>(self: &Rc<Self>, s: &mut PinScope<'s, '_>, id: u64, kind: DragKind) -> JsResult<Local<'s, Object>> {
-        let handle = Object::new(s);
+    fn drag_handle<'s>(self: &Rc<Self>, s: &mut Scope<'s, '_>, id: u64, kind: DragKind) -> JsResult<Local<'s, Object>> {
+        let handle = Object::new(s)?;
         number_prop(s, handle, "id", id as f64)?;
         let weak = Rc::downgrade(self);
         let cancel = new_closure(s, move |s, _, _| {
@@ -561,7 +561,7 @@ impl Session {
 
     fn cancel_internal_drag_in_ctx(
         &self,
-        s: &mut PinScope<'_, '_>,
+        s: &mut Scope<'_, '_>,
         expected_id: Option<u64>,
         reason: &'static str,
     ) -> JsResult<()> {
@@ -1078,7 +1078,7 @@ impl Session {
     #[allow(clippy::too_many_arguments)]
     fn dispatch_hover_and_over(
         &self,
-        s: &mut PinScope<'_, '_>,
+        s: &mut Scope<'_, '_>,
         bridge: &Rc<ui_bridge::UiBridge>,
         window: Option<&Window>,
         drag_id: u64,
@@ -1179,7 +1179,7 @@ impl Session {
     #[allow(clippy::too_many_arguments)]
     fn dispatch_drop<'s>(
         &self,
-        s: &mut PinScope<'s, '_>,
+        s: &mut Scope<'s, '_>,
         bridge: &Rc<ui_bridge::UiBridge>,
         window: Option<&Window>,
         drag_id: u64,
@@ -1200,7 +1200,7 @@ impl Session {
             Some(idx) => &chain[..=idx],
             None => chain,
         };
-        let files_len = entries.as_ref().map_or(0, |entries| entries.files.length() as usize);
+        let files_len = entries.as_ref().map_or(0, |entries| entries.files.length(s) as usize);
         for &node in slice.iter().rev() {
             if stopped.get() {
                 break;
@@ -1208,11 +1208,11 @@ impl Session {
             if let Some(cb) = bridge.dnd_callback(s, node, DndEventKind::Drop) {
                 let geom = BoxGeometry::from_window(window, node);
                 let ev = drag_event_fields(s, drag_id, source, types, Some(effect), files_len, position, geom)?;
-                let payload = payload.unwrap_or_else(|| v8::undefined(s).into());
+                let payload = payload.unwrap_or_else(|| js::undefined(s).into());
                 set_prop(s, ev, "payload", payload)?;
                 let (files, directories, system_entries) = match &entries {
                     Some(entries) => (entries.files, entries.directories, entries.system_entries),
-                    None => (Array::new(s, 0), Array::new(s, 0), Array::new(s, 0)),
+                    None => (Array::new(s, 0)?, Array::new(s, 0)?, Array::new(s, 0)?),
                 };
                 set_prop(s, ev, "files", files.into())?;
                 set_prop(s, ev, "directories", directories.into())?;
@@ -1231,10 +1231,10 @@ impl Session {
 }
 
 fn read_outbound_items<'s>(
-    s: &mut PinScope<'s, '_>,
+    s: &mut Scope<'s, '_>,
     items: Local<'s, Array>,
 ) -> JsResult<Vec<(String, Vec<u8>)>> {
-    let len = items.length();
+    let len = items.length(s);
     if !(1..=MAX_OUTBOUND_DRAG_ITEMS as u32).contains(&len) {
         return Err(throw_range_error(s, "outbound drag items must contain between 1 and 16 MIME entries"));
     }
@@ -1245,20 +1245,20 @@ fn read_outbound_items<'s>(
         let entry = Local::<Object>::try_from(value)
             .map_err(|_| throw_type_error(s, "outbound drag item must be an object"))?;
         let mime = get_prop(s, entry, "mime")?;
-        let mime = Local::<v8::String>::try_from(mime)
+        let mime = Local::<js::String>::try_from(mime)
             .map_err(|_| throw_type_error(s, "outbound drag MIME type must be a string"))?
             .to_rust_string_lossy(s);
         if mime.trim().is_empty() || mime.chars().any(char::is_control) {
             return Err(throw_type_error(s, "outbound drag MIME type must be non-empty without control characters"));
         }
         let data = get_prop(s, entry, "data")?;
-        let bytes = if let Ok(text) = Local::<v8::String>::try_from(data) {
-            if text.length() > remaining || text.utf8_length(s) > remaining {
+        let bytes = if let Ok(text) = Local::<js::String>::try_from(data) {
+            if text.length(s) > remaining || text.utf8_length(s) > remaining {
                 return throw_drag_error(s, "E_LIMIT", "outbound drag payload exceeds 4 MiB limit");
             }
             text.to_rust_string_lossy(s).into_bytes()
-        } else if let Ok(view) = Local::<v8::Uint8Array>::try_from(data) {
-            if view.byte_length() > remaining {
+        } else if let Ok(view) = Local::<js::Uint8Array>::try_from(data) {
+            if view.byte_length(s) > remaining {
                 return throw_drag_error(s, "E_LIMIT", "outbound drag payload exceeds 4 MiB limit");
             }
             read_uint8_array(s, view, remaining, "outbound drag Uint8Array")?
@@ -1279,7 +1279,7 @@ mod tests {
     fn outbound_drag_preserves_view_offsets_and_rejects_invalid_or_oversized_payloads() {
         let mut rt = js_runtime::JsRuntime::new(js_runtime::RuntimeLimits::default()).unwrap();
         rt.with_context(|s| {
-            let global = s.get_current_context().global(s);
+            let global = s.global();
             let read = new_closure(s, |s, args, mut rv| {
                 let result = (|| {
                     let items = array(s, args.get(0), "expected items")?;
@@ -1290,17 +1290,17 @@ mod tests {
                     let Ok(receiver) = Local::<Function>::try_from(receiver) else { return; };
                     for (mime, bytes) in items {
                         let Ok(mime) = alloc_string(s, &mime) else { return; };
-                        let Ok(bytes) = js_runtime::v8_helpers::alloc_bytes(s, &bytes) else { return; };
-                        let this = v8::undefined(s).into();
+                        let Ok(bytes) = js_runtime::helpers::alloc_bytes(s, &bytes) else { return; };
+                        let this = js::undefined(s).into();
                         if receiver.call(s, this, &[mime.into(), bytes.into()]).is_none() {
                             return;
                         }
                     }
-                    rv.set(v8::Boolean::new(s, true).into());
+                    rv.set(js::Boolean::new(s, true).into());
                 }
             })?;
             set_method(s, global, "readOutbound", read)?;
-            let source = alloc_string(s, r#"
+            s.eval(r#"
                 const item = (data, mime = 'application/octet-stream') => ({mime, data});
                 const seen = [];
                 readOutbound([item(new Uint8Array([7, 8, 9]).subarray(1)), item('é\0', 'text/plain')],
@@ -1328,9 +1328,7 @@ mod tests {
                 });
                 reject([exact, item('é')], 'E_LIMIT');
                 reject([item('é'.repeat(2 * 1024 * 1024 + 1))], 'E_LIMIT');
-            "#)?;
-            let script = v8::Script::compile(s, source, None).ok_or(PendingException)?;
-            script.run(s).ok_or(PendingException)?;
+            "#, "<outbound-drag-test>")?;
             Ok(())
         }).unwrap_or_else(|diagnostic| panic!("{diagnostic}"));
     }

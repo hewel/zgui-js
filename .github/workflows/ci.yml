@@ -50,6 +50,12 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: bun install --frozen-lockfile
+      - name: Verify Cargo.lock excludes V8
+        run: |
+          if grep -Fqx 'name = "v8"' Cargo.lock; then
+            echo "The native host must not depend on V8" >&2
+            exit 1
+          fi
       - name: Fetch Cargo dependencies
         run: |
           cargo fetch --locked

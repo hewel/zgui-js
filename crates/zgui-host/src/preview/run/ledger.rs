@@ -229,7 +229,7 @@ impl RunLedger {
         {
             let heap = telemetry.js_heap_bytes;
             let error = Error::new("E_MEMORY_BUDGET", 5, format!(
-                "V8 peak heap ({heap} bytes) exceeded maxJsHeapUsedBytes ({max_used} bytes)"
+                "JavaScript peak heap ({heap} bytes) exceeded maxJsHeapUsedBytes ({max_used} bytes)"
             )).with_details(json!({
                 "jsHeapBytes": heap, "maxJsHeapUsedBytes": max_used,
                 "jsMemoryLimitBytes": telemetry.js_memory_limit_bytes
@@ -246,7 +246,7 @@ impl RunLedger {
         {
             let heap = telemetry.js_heap_post_dispose_bytes;
             let error = Error::new("E_TEARDOWN", 8, format!(
-                "V8 post-dispose heap ({heap} bytes) exceeded maxJsHeapPostDisposeBytes ({max_post} bytes)"
+                "JavaScript post-dispose heap ({heap} bytes) exceeded maxJsHeapPostDisposeBytes ({max_post} bytes)"
             )).with_details(json!({
                 "jsHeapPostDisposeBytes": heap, "maxJsHeapPostDisposeBytes": max_post
             }));

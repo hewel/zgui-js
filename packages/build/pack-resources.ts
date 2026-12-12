@@ -1,7 +1,7 @@
 import { copyFile, cp, mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { packagedSdkRoot, workspaceRoot } from "./src/sdk.ts";
+import { ibexRevisionPath, packagedSdkRoot, workspaceRoot } from "./src/sdk.ts";
 
 const packageDir = path.dirname(fileURLToPath(import.meta.url));
 const LICENSE_FILES = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"] as const;
@@ -20,6 +20,7 @@ if (process.argv[2] === "--clean") {
   for (const filename of [
     ...LICENSE_FILES,
     "Cargo.lock",
+    ibexRevisionPath,
     "bun.lock",
     "package.json",
     "preview/profiles/default.json",

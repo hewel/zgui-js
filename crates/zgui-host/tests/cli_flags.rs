@@ -107,6 +107,10 @@ fn help_version_and_cli_flag_validation() {
     let parsed: Value = serde_json::from_slice(&version.stdout).unwrap();
     assert_eq!((parsed["name"].as_str(), parsed["hostApiVersion"].as_u64(), parsed["schemaVersion"].as_u64(), parsed["preflight"].as_bool()),
         (Some("zgui-host"), Some(1), Some(2), Some(true)));
+    assert_eq!(parsed["engine"], "Ibex");
+    assert_eq!(parsed["engineVersion"], js_runtime::engine_version());
+    assert_eq!(parsed["engineAbi"], js_runtime::engine_abi_tag());
+    assert_eq!(parsed["bytecodeFormat"], "ibex-ibc-v1");
 
     let preflight_help = host().args(["preflight", "-h"]).output().unwrap();
     assert!(preflight_help.status.success());

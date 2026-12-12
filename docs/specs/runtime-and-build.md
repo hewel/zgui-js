@@ -1,6 +1,6 @@
 # Runtime and build specification
 
-This specification defines the build pipeline, sealed package format, V8 execution contract, resource profiles, memory guardrails, development loop, and visual inspector.
+This specification defines the build pipeline, sealed package format, Ibex execution contract, resource profiles, memory guardrails, development loop, and visual inspector.
 
 ## Build pipeline and package sealing
 
@@ -13,15 +13,16 @@ This specification defines the build pipeline, sealed package format, V8 executi
 5. **Typechecking.** `packages/build/src/typecheck.ts` syncs `*.module.css.d.ts` declarations and runs the local pinned `tsrs --noEmit`. One-shot builds, previews, and `zgui-js dev --strict-typecheck` gate publication on `tsrs`. Default `zgui-js dev` runs `tsrs` asynchronously and cancels superseded runs on newer edits.
 6. **Manifest sealing.** Every package seals `manifest.json` against `schemas/package.schema.json` with SHA-256 `artifactDigests`, chunk graph edges, declared compute workers, fonts, assets, capabilities, `resourceProfile`, and a deterministic `buildId`. Two checkouts of the same source produce byte-identical CSS, JS, and `buildId`.
 
-### Code splitting and V8 code cache
+### Code splitting and Ibex bytecode
 
 Rolldown emits a closed chunk graph with literal import edges, per-chunk SHA-256 digests, and per-chunk source maps. `zgui-host` verifies the entire chunk graph before native acceptance and loads lazy chunks only from sealed package bytes.
 
-Passing `--bytecode` to `zgui-js build` or `zgui-js package` writes entry, lazy chunk, and worker modules as source-inclusive `.v8bc` containers through `zgui-host compile-bytecode`.
+`zgui-js package` ships entry, lazy chunk, and worker modules as `.ibc` containers by default. Use `zgui-js package --source` to ship ES modules instead. `zgui-js dev` and `zgui-js build` emit ES modules by default; `zgui-js build --bytecode` opts into IBC.
 
-- Containers carry the canonical module name, UTF-8 source and V8 code cache, up to 96 MiB per declared `.v8bc` module. Other package resources keep the 64 MiB cap. Paired `.mjs.map` files retain original source coordinates; `--source-dir` confines sibling imports during compilation.
-- `manifest.json` seals `bytecodeFormat: "v8-codecache-v1"`, the exact `engineAbi`, and per-artifact digests. The ABI includes the linked V8 version, code-cache version tag, platform and pointer compression (`ptrcomp`). Rebuild packages compiled for a different ABI.
-- The optional private `.zv8r` cache also keys by ABI, plus module identity, source digest and import graph. The default LRU budget is 128 MiB with a 48 MiB per-record limit; incompatible entries are not reused.
+- `zgui-host compile-bytecode` emits an IBC container with the canonical `.mjs` module name, UTF-8 source for diagnostics, and verified Ibex bytecode. The host executes the bytecode directly, not by recompiling the source in a sealed IBC package. Paired `.mjs.map` files retain original source coordinates. Separate `.mjs` modules are omitted only after compilation succeeds; IBC packages are not a way to hide source code.
+- `manifest.json` seals `bytecodeFormat: "ibex-ibc-v1"`, the exact `engineAbi`, and per-artifact digests. The ABI incorporates the vendored Ibex revision and host target. Rebuild packages compiled for a different ABI. Each declared `.ibc` module may be up to 96 MiB; other package resources keep the 64 MiB cap.
+- The CLI requires an Ibex host matching the SDK's vendored revision for packaging, including `--source`. `zgui-js doctor` reports the linked engine and revision.
+- The optional private `.zgbc` cache keys by ABI, module identity, source digest, and import graph. The default LRU budget is 128 MiB with a 48 MiB per-record limit. Incompatible entries are not reused.
 
 ### Package preflight
 
@@ -42,9 +43,9 @@ Passing `--bytecode` to `zgui-js build` or `zgui-js package` writes entry, lazy 
 3. Installed platform package (`@hewel/zgui-host-<os>-<arch>`) verified against `host-manifest.json` and ABI version.
 4. Autodetected local Cargo checkout containing `crates/zgui-host`.
 
-## V8 execution model
+## Ibex execution model
 
-Each application generation runs in one embedded V8 isolate on the Rust host's owner thread. The host links V8 158 with pointer compression enabled, and on Linux glibc builds overrides process-wide `malloc`/`free` with statically linked `jemalloc` (`narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:0`, no background threads) so native allocations avoid `rusty_v8`'s uninitialized PartitionAlloc libc shim while returning idle pages promptly.
+Each application generation runs in one embedded Ibex VM on the Rust host's owner thread. Compute workers each run in their own VM. See [the vendored revision](architecture.md#pinned-toolchain-and-dependency-baseline).
 
 ### Runtime globals
 
@@ -63,7 +64,7 @@ UI sessions also expose `performance.now()`, `setTimeout`, `clearTimeout`, `setI
 - **Mount entry.** Standard apps export `hostApiVersion = 1` and synchronous `mount(root)` returning the disposer from `renderApp`. Pure-shell apps run with `--pure-shell` and export synchronous `mount()` returning the disposer from `renderShell`.
 - **Solid 2.0 staged commits.** Microtask-staged reactive writes drain during `Session::checkpoint`. Synchronous `flush()` runs only for initial mount and disposal, intra-frame `observeGeometry` callbacks, and explicit test boundaries.
 - **Bridge turn ownership and lazy entry.** `BridgeGroup` activates member bridges lazily on their first write, mutation, or cancellation in a turn, opening RAII DOM `WriteBatchGuard`s only for touched surfaces rather than eagerly nesting batches across untouched sibling surfaces. Detached native nodes become invalid when the turn completes, and `@hewel/zgui`'s per-bridge `knownParents` cache synchronizes with native retirement and topology epochs to skip redundant `getParentNode` FFI round-trips without weakening `StaleHandle` or `Disposed` checks. An uncaught turn fault or unhandled rejection under strict rejection policy retires the session's ownership of its mount regions.
-- **Fair soft-sliced checkpoints.** Each session permits at most 1,024 scheduled callbacks and 64 outstanding asset requests. One owner `Session::checkpoint` interleaves ready callbacks, completions, deferred notifications, worker events, and V8 microtask checkpoints. Live sessions apply a soft macro admission budget (6 ms release / 12 ms debug) between complete steps and a bounded microtask tail (3 ms release / 6 ms debug). Virtual-time preview uses a fixed macro-step quota (192 steps). Strict rejection checks can defer across at most eight consecutive slices with pending jobs. On quiescent checkpoints the host pumps up to 16 ready V8 foreground tasks in a bounded bridge turn without waiting or draining JS microtasks. Remaining work, including jobs queued by cleanup callbacks, schedules a coalesced owner wake.
+- **Fair soft-sliced checkpoints.** Each session permits at most 1,024 scheduled callbacks and 64 outstanding asset requests. One owner `Session::checkpoint` interleaves ready callbacks, completions, deferred notifications, worker events, and queued JS jobs. Live sessions apply a soft macro admission budget (6 ms release / 12 ms debug) between complete steps and a bounded microtask tail (3 ms release / 6 ms debug). Virtual-time preview uses a fixed macro-step quota (192 steps). Strict rejection checks can defer across at most eight consecutive slices with pending jobs. Remaining work, including jobs queued by cleanup callbacks, schedules a coalesced owner wake.
 - **Occluded frame callbacks.** `requestAnimationFrame` callbacks stay pending while a window is occluded and drain before layout on visibility resume. Native timers and host service completions continue while occluded.
 - **Bounded array and console reads.** Rust reads inbound JS array lengths with one bounded `u32` snapshot before allocation. `console.*` formatting is bounded and never invokes application getters or `toString`.
 - **Idempotent shutdown.** Stopping first rejects new nodes, listeners, and async work while allowing cleanup. The JS disposer runs under a unified 500 ms deadline (`cleanup_timeout`), and a cleanup throw never skips native lease cancellation, root release, or engine destruction.
@@ -79,13 +80,13 @@ Base packages may declare a top-level `zgui.resourceProfile` field outside `capa
 
 The live host and preview accept JS memory overrides of 16 MiB–1 GiB and stack overrides of 32 KiB–16 MiB, inclusive. The live host (`zgui-host` / `zgui-js dev`) also accepts `--max-js-turn-ms` (50–60,000 ms) to override the live UI turn watchdog timeout (`entry_timeout` and `job_timeout`). Initial `mount()` and module evaluation use an independent `mount_timeout` (2 s Standard / 5 s Extended) so cold tree construction is not constrained by the 1 s shell runtime cap. Pure-shell (`--pure-shell`), `sessionLock`, and `--extensions-overlay` sessions cap runtime UI turns (`entry_timeout` and `job_timeout`) at 1 s regardless of `resourceProfile` unless overridden explicitly on the CLI. Cleanup (`cleanup_timeout`) is 500 ms across UI and workers. Compute workers initialize within 2 s and allow per-worker `spawnWorker(name, { turnTimeoutMs })` overrides in 100–300,000 ms. The effective stack window is also bounded by the native thread's available stack. Workers have a 1 MiB JS stack on 4 MiB OS thread stacks. Each worker mailbox direction holds at most 32 messages and independently enforces the profile's queued payload byte cap. The mailbox budget is outside the JS budget.
 
-For a process-wide memory ceiling, use systemd/cgroup `MemoryMax=` sized for the UI, workers, and native resources (including renderer and I/O). Do not use `LimitAS=` as that ceiling: V8 reserves virtual address space for its pointer-compression cage and code ranges without making those reservations resident.
+For a process-wide memory ceiling, use systemd/cgroup `MemoryMax=` sized for the UI, workers, and native resources (including renderer and I/O). `LimitAS=` bounds virtual address space, not resident memory.
 
 ### Engine GC hygiene and boundary caps
 
-- V8's managed heap and ArrayBuffer backing stores share the JS memory budget. An over-budget backing-store allocation or growth retries after collection and fails with a recoverable `RangeError` if it still cannot fit. If combined usage still exceeds the budget after a JS entry returns and full collection completes, the runtime terminates the session or worker. V8 can also terminate on managed heap exhaustion during an entry. Below the hard limit, combined usage above 80% with live backing stores sends a throttled incremental GC hint rather than forcing full collection.
+- The managed heap and `ArrayBuffer` backing stores share the JS memory budget. If the runtime cannot stay within budget after collecting unreachable values, it faults the affected session or worker.
 - Whole-body `HttpResponse.bytes()`, `text()`, and `json()` materialization and HTTP request bodies cap at 16 MiB with Rust-side UTF-8 and JSON parsing. Streaming `readChunk()` supports responses up to 64 MiB.
-- Code-cache compilation uses the Extended limits (256 MiB shared memory and 2 MiB stack) for modules up to 16 MiB.
+- Build-time IBC compilation accepts modules up to 16 MiB; the selected resource profile may set a lower limit.
 
 ### Four-layer memory guardrails
 
@@ -101,7 +102,7 @@ For a process-wide memory ceiling, use systemd/cgroup `MemoryMax=` sized for the
 
 `zgui-js dev` watches source files, compiles into immutable generations, writes `.zgui-build-status.json`, and drives one `zgui-host --watch` process.
 
-- **CSS-only live reload.** When a new generation matches the active JS entry, chunks, workers, capabilities, `resourceProfile`, and `hostApiVersion`, `zgui-host` preflights and replaces packaged Stylo stylesheets in place without restarting V8 or losing signal state, focus, selection, or scroll offsets.
+- **CSS-only live reload.** When a new generation matches the active JS entry, chunks, workers, capabilities, `resourceProfile`, and `hostApiVersion`, `zgui-host` preflights and replaces packaged Stylo stylesheets in place without restarting the session or losing signal state, focus, selection, or scroll offsets.
 - **Atomic staged JS reload.** On JS changes, `zgui-host` evaluates and preflights the candidate off the active session. A failed candidate leaves the active session untouched and surfaces a dismissible native dev error banner with the remapped file, line, and column. A valid candidate replaces the old session atomically and hydrates opt-in plain-data `createDevState(key, initial)` snapshots and `@hewel/zgui/router` location state. Faulted or session-locked generations never snapshot dev state.
 - **Dev overlays and lock isolation.** `DevBanner` and `PickerOverlay` are Rust-owned overlays (`host-dev-*` stylesheets). They never evaluate app JS getters, redact secure inputs, remain disabled outside dev mode, and are forbidden on `SessionLockSurface`.
 - **Visual inspector (`--dev-inspect PATH`).** Exposes a read-only `0600` Unix socket for `zgui-js inspect --op snapshot`, `zgui-js inspect --op tree` (with optional subtree/filter/pagination flags `--root`, `--root-test-id`, `--test-id`, `--role`, `--kind`, `--max-depth`, `--offset`, `--limit`, and `--compact` to inspect large trees within the 512 KiB response byte budget), `zgui-js inspect --op profile`, `zgui-js inspect --op memory` (cross-surface `MemoryLedger` covering process RSS/PSS/USS, JS, `BufferIdentity`-deduplicated CPU assets/images, and GPU targets/atlases with session-lock redaction), `zgui-js inspect pick` (or `Ctrl+Shift+I` in window), and the self-hosted Inspector window (`zgui-js inspect --ui`). Development builds attach `data-zgui-source` coordinates, and production builds strip them.

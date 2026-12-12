@@ -1,23 +1,30 @@
 #![deny(unsafe_code)]
-//! Owner-thread V8 runtime with bounded entries, explicit microtask checkpoints,
+//! Owner-thread Ibex runtime with bounded entries, explicit microtask checkpoints,
 //! and verified module loading. Not a browser or a hostile-code sandbox.
 
 mod brands;
-mod buffer_accounting;
 mod callbacks;
 mod code_cache;
+pub mod helpers;
 mod isolate_owner;
+pub mod js;
 mod memory;
 mod modules;
 mod panic_boundary;
-mod platform;
 mod rejections;
 mod runtime;
-pub mod v8_helpers;
+mod state;
 mod watchdog;
 mod web_globals;
 
+use state::State;
 use std::{fmt, time::Duration};
+
+/// Revision of the Ibex compiler and VM embedded in the host.
+#[must_use]
+pub fn engine_version() -> &'static str {
+    include_str!("../../../vendor/ibex/REVISION").trim()
+}
 
 pub use brands::{
     Brand, new_branded, read_brand, read_brand_with, release_brand, try_read_brand,
@@ -25,15 +32,13 @@ pub use brands::{
 };
 pub use callbacks::{NativeCallback, new_closure, register_teardown_hook, set_tracked_slot};
 pub use code_cache::{
-    BYTECODE_FORMAT, MAX_CODE_CACHE_CONTAINER_BYTES, compile_module_bytecode,
+    BYTECODE_FORMAT, MAX_CODE_CACHE_CONTAINER_BYTES, bytecode_origin, compile_module_bytecode,
     compile_module_bytecode_in_dir, compile_verified_module_bytecode, engine_abi_tag,
 };
+pub use helpers::{JsResult, PendingException};
 pub use memory::{MAX_MEMORY_LIMIT_BYTES, MIN_MEMORY_LIMIT_BYTES};
 pub use modules::{VerifiedModulePayload, VerifiedModuleProvider};
-pub use platform::{V8PlatformMode, ensure_v8_initialized, init_v8_platform};
 pub use runtime::{JsRuntime, JsTurn};
-pub use v8;
-pub use v8_helpers::{JsResult, PendingException};
 pub use web_globals::{
     CRYPTO_STREAM_TAG, fill_splitmix64_bytes, set_abort_timeout_scheduler,
     set_deterministic_crypto, splitmix64_next,

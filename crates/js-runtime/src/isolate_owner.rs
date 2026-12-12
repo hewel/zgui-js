@@ -6,77 +6,24 @@ use std::{
     rc::Rc,
 };
 
+use ibex_vm::Vm;
+
 use crate::{
-    Diagnostic, DiagnosticKind, MIN_STACK_LIMIT_BYTES, panic_boundary::catch_and_absorb,
+    Diagnostic, DiagnosticKind, JsResult, MIN_STACK_LIMIT_BYTES, PendingException,
+    js::{self, Function, Global, Local, Scope},
+    panic_boundary::catch_and_absorb,
     runtime::RuntimeInner,
 };
-
-#[derive(Debug)]
-pub(crate) struct ParkedIsolate(Option<v8::OwnedIsolate>);
-
-impl ParkedIsolate {
-    #[allow(unsafe_code)]
-    pub(crate) fn park(raw: v8::OwnedIsolate) -> Self {
-        // SAFETY: Isolate::new entered this isolate on this thread; no scopes are open.
-        unsafe { raw.exit() };
-        Self(Some(raw))
-    }
-
-    pub(crate) fn enter(&mut self) -> Entered<'_> {
-        let raw = self
-            .0
-            .as_mut()
-            .expect("runtime isolate has not been disposed");
-        enter(raw);
-        Entered { raw }
-    }
-
-    pub(crate) fn take_entered(&mut self) -> Option<v8::OwnedIsolate> {
-        let mut raw = self.0.take()?;
-        enter(&mut raw);
-        Some(raw)
-    }
-}
-
-impl Drop for ParkedIsolate {
-    fn drop(&mut self) {
-        drop(self.take_entered());
-    }
-}
-
-#[allow(unsafe_code)]
-fn enter(raw: &mut v8::OwnedIsolate) {
-    // SAFETY: The isolate was parked on this same owner thread. The owner guard
-    // prevents nested entries; either Entered or OwnedIsolate will balance enter.
-    unsafe { raw.enter() };
-}
-
-pub(crate) struct Entered<'a> {
-    pub(crate) raw: &'a mut v8::OwnedIsolate,
-}
-
-impl Drop for Entered<'_> {
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        // SAFETY: The entry's scopes are gone and this isolate is still current.
-        unsafe { self.raw.exit() };
-    }
-}
 
 type Retired = VecDeque<Box<RuntimeInner>>;
 
 thread_local! {
     static BUSY: Cell<bool> = const { Cell::new(false) };
-    // Runtime TLS destructors may retire more runtimes. Keep this TLS usable
-    // during thread exit and release any queue allocation in the guard instead.
-    static RETIRED: RefCell<ManuallyDrop<Retired>> = const {
-        RefCell::new(ManuallyDrop::new(VecDeque::new()))
-    };
+    // Keep the queue usable from destructors of thread-local runtimes, too.
+    static RETIRED: RefCell<ManuallyDrop<Retired>> = const { RefCell::new(ManuallyDrop::new(VecDeque::new())) };
 }
 
-pub(crate) struct ThreadBusyGuard {
-    _owner_thread: PhantomData<Rc<()>>,
-}
+pub(crate) struct ThreadBusyGuard(PhantomData<Rc<()>>);
 
 impl ThreadBusyGuard {
     pub(crate) fn acquire() -> Result<Self, Diagnostic> {
@@ -90,15 +37,13 @@ impl ThreadBusyGuard {
     }
 
     pub(crate) fn try_acquire() -> Option<Self> {
-        (!BUSY.replace(true)).then(|| Self {
-            _owner_thread: PhantomData,
-        })
+        (!BUSY.replace(true)).then(|| Self(PhantomData))
     }
 }
 
 impl Drop for ThreadBusyGuard {
     fn drop(&mut self) {
-        // Pop before dropping: teardown can enqueue other runtimes.
+        // Release the borrow before each teardown; it can enqueue another realm.
         while let Some(retired) = RETIRED.with(|queue| {
             let mut queue = queue.borrow_mut();
             let retired = queue.pop_front();
@@ -122,6 +67,13 @@ pub(crate) fn retire(inner: Box<RuntimeInner>) {
 }
 
 const NATIVE_STACK_RESERVE_BYTES: usize = 128 * 1024;
+// Charge a conservative logical width for VM-resident frames. Reentrant native
+// stack usage has its own entry-relative address check in Ibex.
+const STACK_BYTES_PER_FRAME: usize = 256;
+
+pub(crate) fn stack_frames(bytes: usize) -> usize {
+    bytes / STACK_BYTES_PER_FRAME
+}
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
@@ -129,8 +81,8 @@ pub(crate) fn stack_low() -> Result<usize, Diagnostic> {
     let mut attrs = std::mem::MaybeUninit::uninit();
     let mut base = std::ptr::null_mut();
     let mut size = 0;
-    // SAFETY: pthread_self refers to this thread; all out pointers are writable,
-    // and attrs is queried and destroyed only if initialization succeeds.
+    // SAFETY: pthread_self refers to this thread and all out pointers are valid.
+    // attrs is queried and destroyed only if initialization succeeds.
     let status = unsafe {
         let status = libc::pthread_getattr_np(libc::pthread_self(), attrs.as_mut_ptr());
         if status == 0 {
@@ -151,31 +103,130 @@ pub(crate) fn stack_low() -> Result<usize, Diagnostic> {
     Ok(base as usize + NATIVE_STACK_RESERVE_BYTES)
 }
 
-pub(crate) fn entry_stack_limit(low: usize, budget: usize, sp: usize) -> Result<usize, Diagnostic> {
-    if sp <= low + MIN_STACK_LIMIT_BYTES {
+pub(crate) fn entry_stack_bytes(low: usize, budget: usize, sp: usize) -> Result<usize, Diagnostic> {
+    let available = sp.saturating_sub(low);
+    if available < MIN_STACK_LIMIT_BYTES {
         return Err(Diagnostic::new(
             DiagnosticKind::Engine,
             "runtime",
             "insufficient native stack",
         ));
     }
-    Ok(sp.saturating_sub(budget).max(low))
+    Ok(budget.min(available))
 }
 
-#[allow(unsafe_code)]
-unsafe extern "C" {
-    pub(crate) fn v8__Isolate__GetCurrent() -> *mut std::ffi::c_void;
+pub(crate) struct Finalizers {
+    run: Global<Function>,
+    scanned_major_gc: u64,
 }
 
-#[cfg(all(unix, target_pointer_width = "64"))]
-#[allow(unsafe_code)]
-pub(crate) fn set_stack_limit(_: &mut v8::OwnedIsolate, limit: usize) {
-    unsafe extern "C" {
-        #[link_name = "_ZN2v87Isolate13SetStackLimitEm"]
-        fn v8_isolate_set_stack_limit(isolate: *mut std::ffi::c_void, stack_limit: usize);
+impl Finalizers {
+    pub(crate) fn install(s: &mut Scope<'_, '_>) -> JsResult<Self> {
+        let value = s.eval(FINALIZATION_REGISTRY, "<FinalizationRegistry>")?;
+        let run =
+            Local::<Function>::try_from(value).expect("finalization bootstrap returns a function");
+        Ok(Self {
+            run: Global::new(s, run),
+            scanned_major_gc: s.vm.heap.major_gcs,
+        })
     }
-    // SAFETY: In pinned V8 158.0.0, the 64-bit Unix Itanium C++ ABI passes
-    // this non-virtual member's receiver before its uintptr_t argument. The
-    // borrowed isolate is current, and limit is inside this thread's stack.
-    unsafe { v8_isolate_set_stack_limit(v8__Isolate__GetCurrent(), limit) };
+
+    pub(crate) fn may_have_work(&self, vm: &Vm) -> bool {
+        self.scanned_major_gc != vm.heap.major_gcs
+    }
+
+    pub(crate) fn run_one(&mut self, s: &mut Scope<'_, '_>) -> JsResult<bool> {
+        let major_gc = s.vm.heap.major_gcs;
+        let run = Local::new(s, &self.run);
+        let receiver = js::undefined(s);
+        let ran = run
+            .call(s, receiver.into(), &[])
+            .ok_or(PendingException)?
+            .is_true();
+        if !ran {
+            self.scanned_major_gc = major_gc;
+        }
+        Ok(ran)
+    }
 }
+
+// Registry records are ephemeron values of their registry. Neither the registry nor the
+// targets or unregister tokens stay live just because the host will poll for cleanup.
+const FINALIZATION_REGISTRY: &str = r#"
+(() => {
+    'use strict';
+    const apply = Reflect.apply;
+    delete globalThis.print;
+    delete globalThis.__ibex_now_ms;
+    const define = Object.defineProperty;
+    const WeakRefCtor = WeakRef;
+    const deref = WeakRefCtor.prototype.deref;
+    const get = WeakMap.prototype.get;
+    const set = WeakMap.prototype.set;
+    const add = Set.prototype.add;
+    const remove = Set.prototype.delete;
+    const forEach = Set.prototype.forEach;
+    const size = Object.getOwnPropertyDescriptor(Set.prototype, 'size').get;
+    const TypeErrorCtor = TypeError;
+    const records = new WeakMap();
+    const active = new Set();
+    const read = (registry) => {
+        const record = apply(get, records, [registry]);
+        if (!record) throw new TypeErrorCtor('Invalid FinalizationRegistry receiver');
+        return record;
+    };
+    class FinalizationRegistry {
+        constructor(callback) {
+            if (typeof callback !== 'function') throw new TypeErrorCtor('cleanup callback must be callable');
+            apply(set, records, [this, { callback, cells: new Set(), reference: new WeakRefCtor(this) }]);
+        }
+        register(target, held, token = undefined) {
+            const record = read(this);
+            if (target === held) throw new TypeErrorCtor('target and holdings must differ');
+            const targetRef = new WeakRefCtor(target);
+            const tokenRef = token === undefined ? undefined : new WeakRefCtor(token);
+            apply(add, record.cells, [{ target: targetRef, held, token: tokenRef }]);
+            apply(add, active, [record.reference]);
+        }
+        unregister(token) {
+            const record = read(this);
+            new WeakRefCtor(token); // Validate objects and non-registered symbols alike.
+            let removed = false;
+            apply(forEach, record.cells, [(cell) => {
+                if (cell.token !== undefined && apply(deref, cell.token, []) === token) {
+                    apply(remove, record.cells, [cell]);
+                    removed = true;
+                }
+            }]);
+            if (apply(size, record.cells, []) === 0) apply(remove, active, [record.reference]);
+            return removed;
+        }
+    }
+    define(FinalizationRegistry.prototype, Symbol.toStringTag, { value: 'FinalizationRegistry', configurable: true });
+    define(globalThis, 'FinalizationRegistry', { value: FinalizationRegistry, writable: true, configurable: true });
+    return () => {
+        let ready;
+        let callback;
+        apply(forEach, active, [(reference) => {
+            if (ready !== undefined) return;
+            const registry = apply(deref, reference, []);
+            if (registry === undefined) {
+                apply(remove, active, [reference]);
+                return;
+            }
+            const record = read(registry);
+            apply(forEach, record.cells, [(cell) => {
+                if (ready === undefined && apply(deref, cell.target, []) === undefined) {
+                    ready = cell;
+                    callback = record.callback;
+                    apply(remove, record.cells, [cell]);
+                }
+            }]);
+            if (apply(size, record.cells, []) === 0) apply(remove, active, [reference]);
+        }]);
+        if (ready === undefined) return false;
+        apply(callback, undefined, [ready.held]);
+        return true;
+    };
+})()
+"#;
