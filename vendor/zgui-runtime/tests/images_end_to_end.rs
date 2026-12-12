@@ -11,8 +11,8 @@ mod support;
 use web_time::{Duration, Instant};
 
 use zgui_platform_headless::Harness;
-use zgui_runtime::Runtime;
 use zgui_runtime::budget::CacheId;
+use zgui_runtime::Runtime;
 use zgui_view::{BuildCx, IntoView, View};
 
 /// The fixture picture: two by two, opaque red, and — the part layout shows — 2×2 CSS pixels.
@@ -247,9 +247,18 @@ fn window_memory_snapshot_is_live_pre_frame_and_avoids_atlas_double_counting() {
         let limits = window.cache_limits();
         let pre = window.memory_snapshot();
         assert_eq!(pre.budget_epoch, 0);
-        assert_eq!(pre.images.decoded.soft_limit_bytes, Some(limits.decoded_image_bytes));
-        assert_eq!(pre.paint_chunks.soft_limit_bytes, Some(limits.paint_chunk_bytes));
-        assert_eq!(pre.shaped_paragraphs.limit_entries, Some(limits.shaped_paragraphs as u64));
+        assert_eq!(
+            pre.images.decoded.soft_limit_bytes,
+            Some(limits.decoded_image_bytes)
+        );
+        assert_eq!(
+            pre.paint_chunks.soft_limit_bytes,
+            Some(limits.paint_chunk_bytes)
+        );
+        assert_eq!(
+            pre.shaped_paragraphs.limit_entries,
+            Some(limits.shaped_paragraphs as u64)
+        );
         assert_eq!(
             pre.placed_vector_drawings.limit_entries,
             Some(limits.placed_drawings as u64)
@@ -310,10 +319,12 @@ fn window_memory_snapshot_is_live_pre_frame_and_avoids_atlas_double_counting() {
     assert_eq!(post.images.decoded.evictable_bytes, 0);
     assert!(post.images.in_flight_queued_buffers.is_empty());
     assert!(
-        post.images.decoded_buffers.contains(&DecodedBufferSnapshot {
-            identity: BufferIdentity::of_slice(raw_pixels.as_slice()),
-            pinned: true,
-        }),
+        post.images
+            .decoded_buffers
+            .contains(&DecodedBufferSnapshot {
+                identity: BufferIdentity::of_slice(raw_pixels.as_slice()),
+                pinned: true,
+            }),
         "premultiplied RawRgbaBlob shares its backing allocation in decoded_buffers"
     );
 
@@ -414,4 +425,105 @@ fn probe_image_demand_scans_skip_idle_and_unchanged_second_pass() {
         assert_eq!(phases.image_decodes_kicked, 0);
         assert_eq!(phases.image_probes_kicked, 0);
     }
+}
+
+#[test]
+fn cover_image_waits_for_probe_and_decodes_target_class_once() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use zgui_runtime::{App, FramePhaseTimings, FrameProbe, ImageBlobs, ImagePolicy, ImageState};
+
+    fn solid_png(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("png header");
+        let pixels = [230u8, 50, 50, 255].repeat((width * height) as usize);
+        writer.write_image_data(&pixels).expect("png data");
+        drop(writer);
+        out
+    }
+
+    #[derive(Default)]
+    struct LoadLog {
+        phases: RefCell<Vec<FramePhaseTimings>>,
+        attached_variants: RefCell<Vec<u32>>,
+    }
+    impl FrameProbe for LoadLog {
+        fn frame_ended(&self, window: &zgui_runtime::Window) {
+            if let Some(done) = window.completed_frame() {
+                self.phases.borrow_mut().push(done.phases);
+            }
+            for resource in window.image_resources().resources {
+                if let Some(variant) = resource.attached_variant {
+                    self.attached_variants.borrow_mut().push(variant);
+                }
+            }
+        }
+    }
+
+    // 320x180 PNG inside a 127x82 `object-fit: cover` tile demands ceil(320 * 82 / 180) = 146px
+    // -> class 256. Waiting for the header probe avoids a speculative 128px decode followed by 256px.
+    let probe = Rc::new(LoadLog::default());
+    let blobs = ImageBlobs::new(23);
+    let uri = blobs
+        .register(Arc::from(solid_png(320, 180)))
+        .expect("register png blob");
+    let handler = App::new()
+        .with_title("cover-single-decode")
+        .with_size(400.0, 300.0)
+        .with_stylesheet(
+            ".root { display: block; width: 400px; height: 300px } \
+             .thumb { display: block; width: 127px; height: 82px; object-fit: cover }",
+        )
+        .with_image_policy(ImagePolicy::package_assets([]).with_blobs(blobs))
+        .with_probe(Rc::clone(&probe) as Rc<dyn FrameProbe>)
+        .with_renderer(Box::new(support::capture))
+        .into_handler(move |cx: &mut BuildCx<'_>| {
+            Box::new(
+                zgui_elements::r#box()
+                    .class("root")
+                    .child(zgui_elements::image().class("thumb").src(Some(uri.clone())))
+                    .into_view()
+                    .build(cx),
+            )
+        })
+        .expect("runtime installs");
+    let mut harness = Harness::new(handler);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        harness.settle(32);
+        let ready = harness.app().windows()[0]
+            .image_resources()
+            .resources
+            .iter()
+            .any(|res| res.state == ImageState::Ready && res.attached_variant == Some(256));
+        if ready {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cover image never reached ready class 256: {:?}",
+            harness.app().windows()[0].image_resources().resources
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let phases = probe.phases.borrow();
+    let total_probes: u32 = phases.iter().map(|p| p.image_probes_kicked).sum();
+    let total_decodes: u32 = phases.iter().map(|p| p.image_decodes_kicked).sum();
+    assert_eq!(total_probes, 1, "expected exactly one header probe");
+    assert_eq!(
+        total_decodes, 1,
+        "cover image must decode target class 256 once without a speculative 128px decode"
+    );
+    let attached = probe.attached_variants.borrow();
+    assert!(!attached.is_empty(), "expected attached variant 256");
+    assert!(
+        attached.iter().all(|&variant| variant == 256),
+        "unexpected intermediate attached variants: {:?}",
+        *attached
+    );
 }

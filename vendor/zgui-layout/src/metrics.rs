@@ -459,6 +459,11 @@ fn box_text_truncated(
 /// more texels than the box has pixels, `cover` shows the whole scaled picture's worth even
 /// though the box crops it, and `none` shows source texels one-to-one, so its demand is the
 /// source itself at the device's scale.
+///
+/// Before the source's natural size is known (`native == None`), `cover` and `none` return `0`
+/// rather than guessing `width.max(height)`: their true demand can exceed the box's long edge,
+/// so waiting for the header probe avoids decoding and painting an undersized speculative variant
+/// only to decode a larger class on the next frame.
 pub fn image_demand(
     layout: &LayoutStore,
     node: NodeKey,
@@ -506,6 +511,7 @@ pub fn image_demand(
                     native_long(native) * scale * factor
                 }
                 (ObjectFitValue::None, Some(native)) => native_long(native) * scale,
+                (ObjectFitValue::Cover | ObjectFitValue::None, None) => continue,
                 _ => width.max(height),
             };
             long = long.max(demanded);

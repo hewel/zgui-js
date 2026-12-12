@@ -498,7 +498,7 @@
     "vendor/zgui-layout/src/metrics.rs": {
       "status": "added",
       "track": "track2-upstream-pr",
-      "maxAdded": 520,
+      "maxAdded": 526,
       "maxRemoved": 0
     },
     "vendor/zgui-layout/src/node/box_node.rs": {
