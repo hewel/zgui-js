@@ -301,7 +301,15 @@ pub fn worker(args: impl Iterator<Item=String>) -> supervisor::Report {
         if !profile.profile.pure_shell {
             sink.borrow_mut().json("graphics.json","graphics-environment",&active.graphics())?;
         }
-        let execution = active.settle(false).and_then(|_| ledger.execute(&scenario.scenario.steps, active, &sink));
+        let execution = active.settle(false).and_then(|_| {
+            if let Some(start) = *crate::BENCH_START
+                && active.frames() != 0
+                && let Some(mount) = active.mount_duration()
+            {
+                ledger.initial_timings = Some((mount, start.elapsed()));
+            }
+            ledger.execute(&scenario.scenario.steps, active, &sink)
+        });
         if profile.profile.pure_shell {
             let graphics = sink.borrow_mut().json("graphics.json","graphics-environment",&active.graphics());
             if let Err(error) = graphics {

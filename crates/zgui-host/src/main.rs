@@ -1059,6 +1059,24 @@ fn host_platform_id() -> String {
     format!("{}-{arch}", std::env::consts::OS)
 }
 
+static BENCH_START: std::sync::LazyLock<Option<std::time::Instant>> = std::sync::LazyLock::new(|| {
+    (std::env::var_os("ZGUI_BENCH_TIMINGS").as_deref() == Some(std::ffi::OsStr::new("1")))
+        .then(std::time::Instant::now)
+});
+
+#[cfg(feature = "ibex")]
+const ENGINE: (&str, &str) = ("Ibex", env!("IBEX_VM_VERSION"));
+#[cfg(not(feature = "ibex"))]
+const ENGINE: (&str, &str) = ("V8", js_runtime::v8::VERSION_STRING);
+
+fn engine_abi() -> String {
+    if cfg!(feature = "ibex") {
+        format!("ibex-source:{}", ENGINE.1)
+    } else {
+        js_runtime::engine_abi_tag()
+    }
+}
+
 fn format_version(json_mode: bool) -> String {
     let version = env!("CARGO_PKG_VERSION");
     let platform = host_platform_id();
@@ -1069,10 +1087,10 @@ fn format_version(json_mode: bool) -> String {
             "hostApiVersion": package::HOST_API_VERSION,
             "schemaVersion": package::SCHEMA_VERSION,
             "platform": platform,
-            "engine": "V8",
-            "engineVersion": js_runtime::v8::VERSION_STRING,
-            "bytecodeFormat": js_runtime::BYTECODE_FORMAT,
-            "engineAbi": js_runtime::engine_abi_tag(),
+            "engine": ENGINE.0,
+            "engineVersion": ENGINE.1,
+            "bytecodeFormat": (!cfg!(feature = "ibex")).then_some(js_runtime::BYTECODE_FORMAT),
+            "engineAbi": engine_abi(),
             "styleProfile": "lightningcss-v1",
             "preflight": true,
         })
@@ -1159,6 +1177,7 @@ fn run_compile_bytecode(args: &[String]) -> Result<(), Box<dyn Error>> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
+    std::sync::LazyLock::force(&BENCH_START);
     // SAFETY: capture and removal run at binary entry, before any worker,
     // renderer or runtime is created. Only this thread can access the environment.
     let token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
@@ -1172,7 +1191,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         Ok("1") => js_runtime::V8PlatformMode::SingleThreaded,
         _ => return Err("ZGUI_V8_SINGLE_THREADED must be unset, 0, or 1".into()),
     };
-    js_runtime::init_v8_platform(mode)?;
+    if !cfg!(feature = "ibex") {
+        js_runtime::init_v8_platform(mode)?;
+    }
     match std::env::args_os()
         .nth(1)
         .as_deref()
@@ -1185,6 +1206,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             return inspector::run_cli_inspect(&std::env::args().skip(2).collect::<Vec<_>>());
         }
         Some("compile-bytecode") => {
+            if cfg!(feature = "ibex") {
+                return Err("the experimental Ibex host accepts source packages only".into());
+            }
             return run_compile_bytecode(&std::env::args().skip(2).collect::<Vec<_>>());
         }
         Some("preflight") => {
@@ -1243,6 +1267,9 @@ fn main() -> Result<(), Box<dyn Error>> {
                 return Ok(());
             }
             "--smoke-module" => {
+                if cfg!(feature = "ibex") {
+                    return Err("the V8 smoke runner is unavailable in the Ibex host".into());
+                }
                 let path = args
                     .next()
                     .transpose()?
@@ -1653,8 +1680,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         std::env::var("ZGUI_PLATFORM").unwrap_or_else(|_| "desktop-auto".into())
     };
     eprintln!(
-        "zgui=e5ee44fb v8={} fontique=patched platform-selection={platform_label}",
-        js_runtime::v8::VERSION_STRING,
+        "zgui=e5ee44fb {}={} fontique=patched platform-selection={platform_label}",
+        ENGINE.0.to_ascii_lowercase(), ENGINE.1,
     );
     let result = if headless {
         zgui_profile::latency::start_epoch();

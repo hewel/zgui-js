@@ -263,6 +263,12 @@ impl Drop for Events {
 }
 
 pub(crate) fn event_property(ctx: &mut S<'_, '_>, name: &str) -> JsResult<(EventKind, bool)> {
+    parse_event_property(name).ok_or_else(|| {
+        throw_type_error(ctx, "unsupported native event property or listener options")
+    })
+}
+
+pub(crate) fn parse_event_property(name: &str) -> Option<(EventKind, bool)> {
     let (name, capture) = name
         .strip_suffix("Capture")
         .map_or((name, false), |name| (name, true));
@@ -292,14 +298,9 @@ pub(crate) fn event_property(ctx: &mut S<'_, '_>, name: &str) -> JsResult<(Event
         "onTransitionStart" => EventKind::TransitionStart,
         "onTransitionEnd" => EventKind::TransitionEnd,
         "onTransitionCancel" => EventKind::TransitionCancel,
-        _ => {
-            return Err(throw_type_error(
-                ctx,
-                "unsupported native event property or listener options",
-            ));
-        }
+        _ => return None,
     };
-    Ok((kind, capture))
+    Some((kind, capture))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

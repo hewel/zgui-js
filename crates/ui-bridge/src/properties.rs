@@ -164,6 +164,65 @@ fn validate_svg(ctx: &mut S<'_, '_>, source: &str) -> JsResult<()> {
         .map_err(|error| throw_type_error(ctx, &error.to_string()))
 }
 
+pub(crate) fn parse_role(name: Option<&str>) -> Option<Role> {
+    Some(match name {
+        None | Some("genericContainer") => Role::GenericContainer,
+        Some("alert") => Role::Alert,
+        Some("alertDialog") => Role::AlertDialog,
+        Some("button") => Role::Button,
+        Some("caption") => Role::Caption,
+        Some("cell") => Role::Cell,
+        Some("checkBox") => Role::CheckBox,
+        Some("columnHeader") => Role::ColumnHeader,
+        Some("comboBox") => Role::ComboBox,
+        Some("complementary") => Role::Complementary,
+        Some("dialog") => Role::Dialog,
+        Some("figure") => Role::Figure,
+        Some("form") => Role::Form,
+        Some("grid") => Role::Grid,
+        Some("gridCell") => Role::GridCell,
+        Some("group") => Role::Group,
+        Some("heading") => Role::Heading,
+        Some("image") => Role::Image,
+        Some("label") => Role::Label,
+        Some("link") => Role::Link,
+        Some("list") => Role::List,
+        Some("listBox") => Role::ListBox,
+        Some("listBoxOption") => Role::ListBoxOption,
+        Some("listItem") => Role::ListItem,
+        Some("main") => Role::Main,
+        Some("menu") => Role::Menu,
+        Some("menuBar") => Role::MenuBar,
+        Some("menuItem") => Role::MenuItem,
+        Some("menuItemCheckBox") => Role::MenuItemCheckBox,
+        Some("menuItemRadio") => Role::MenuItemRadio,
+        Some("multilineTextInput") => Role::MultilineTextInput,
+        Some("navigation") => Role::Navigation,
+        Some("passwordInput") => Role::PasswordInput,
+        Some("progressIndicator") => Role::ProgressIndicator,
+        Some("radioButton") => Role::RadioButton,
+        Some("radioGroup") => Role::RadioGroup,
+        Some("region") => Role::Region,
+        Some("row") => Role::Row,
+        Some("rowGroup") => Role::RowGroup,
+        Some("rowHeader") => Role::RowHeader,
+        Some("scrollBar") => Role::ScrollBar,
+        Some("scrollView") => Role::ScrollView,
+        Some("slider") => Role::Slider,
+        Some("splitter") => Role::Splitter,
+        Some("status") => Role::Status,
+        Some("switch") => Role::Switch,
+        Some("tab") => Role::Tab,
+        Some("tabList") => Role::TabList,
+        Some("tabPanel") => Role::TabPanel,
+        Some("table") => Role::Table,
+        Some("textInput") => Role::TextInput,
+        Some("toolbar") => Role::Toolbar,
+        Some("tooltip") => Role::Tooltip,
+        Some(_) => return None,
+    })
+}
+
 impl Mutation {
     // Keep native validation separate from exceptions from user getters and proxies.
     pub(crate) fn parse<'js>(
@@ -436,66 +495,9 @@ impl Mutation {
                 Some(_) => return Err(throw_type_error(ctx, "unsupported ariaCurrent value")),
             })),
             "ariaKeyShortcuts" => Ok(Self::KeyShortcuts(string(value)?)),
-            "role" => {
-                let role = match string(value)?.as_deref() {
-                    None => Role::GenericContainer,
-                    Some("alert") => Role::Alert,
-                    Some("alertDialog") => Role::AlertDialog,
-                    Some("button") => Role::Button,
-                    Some("caption") => Role::Caption,
-                    Some("cell") => Role::Cell,
-                    Some("checkBox") => Role::CheckBox,
-                    Some("columnHeader") => Role::ColumnHeader,
-                    Some("comboBox") => Role::ComboBox,
-                    Some("complementary") => Role::Complementary,
-                    Some("dialog") => Role::Dialog,
-                    Some("figure") => Role::Figure,
-                    Some("form") => Role::Form,
-                    Some("genericContainer") => Role::GenericContainer,
-                    Some("grid") => Role::Grid,
-                    Some("gridCell") => Role::GridCell,
-                    Some("group") => Role::Group,
-                    Some("heading") => Role::Heading,
-                    Some("image") => Role::Image,
-                    Some("label") => Role::Label,
-                    Some("link") => Role::Link,
-                    Some("list") => Role::List,
-                    Some("listBox") => Role::ListBox,
-                    Some("listBoxOption") => Role::ListBoxOption,
-                    Some("listItem") => Role::ListItem,
-                    Some("main") => Role::Main,
-                    Some("menu") => Role::Menu,
-                    Some("menuBar") => Role::MenuBar,
-                    Some("menuItem") => Role::MenuItem,
-                    Some("menuItemCheckBox") => Role::MenuItemCheckBox,
-                    Some("menuItemRadio") => Role::MenuItemRadio,
-                    Some("multilineTextInput") => Role::MultilineTextInput,
-                    Some("navigation") => Role::Navigation,
-                    Some("passwordInput") => Role::PasswordInput,
-                    Some("progressIndicator") => Role::ProgressIndicator,
-                    Some("radioButton") => Role::RadioButton,
-                    Some("radioGroup") => Role::RadioGroup,
-                    Some("region") => Role::Region,
-                    Some("row") => Role::Row,
-                    Some("rowGroup") => Role::RowGroup,
-                    Some("rowHeader") => Role::RowHeader,
-                    Some("scrollBar") => Role::ScrollBar,
-                    Some("scrollView") => Role::ScrollView,
-                    Some("slider") => Role::Slider,
-                    Some("splitter") => Role::Splitter,
-                    Some("status") => Role::Status,
-                    Some("switch") => Role::Switch,
-                    Some("tab") => Role::Tab,
-                    Some("tabList") => Role::TabList,
-                    Some("tabPanel") => Role::TabPanel,
-                    Some("table") => Role::Table,
-                    Some("textInput") => Role::TextInput,
-                    Some("toolbar") => Role::Toolbar,
-                    Some("tooltip") => Role::Tooltip,
-                    _ => return Err(throw_type_error(ctx, "unsupported accessibility role")),
-                };
-                Ok(Self::Role(role))
-            }
+            "role" => parse_role(string(value)?.as_deref())
+                .map(Self::Role)
+                .ok_or_else(|| throw_type_error(ctx, "unsupported accessibility role")),
             "data-zgui-source" => Ok(Self::Attribute("data-zgui-source", string(value)?)),
             data if data.starts_with("data-") => {
                 let suffix = &data[5..];
@@ -1148,7 +1150,7 @@ fn style_diagnostic(message: impl Into<String>) -> StyleDiagnostic {
     }
 }
 
-fn normalize_name(key: String) -> Result<String, StyleDiagnostic> {
+pub(crate) fn normalize_name(key: String) -> Result<String, StyleDiagnostic> {
     if key.starts_with("--") {
         return if CustomPropertyName::parse(&key).is_some() {
             Ok(key)
@@ -1197,7 +1199,7 @@ fn style_value(
     Ok(Some(value.to_rust_string_lossy(ctx)))
 }
 
-const UNITLESS: &[&str] = &[
+pub(crate) const UNITLESS: &[&str] = &[
     "opacity",
     "flex",
     "flex-grow",

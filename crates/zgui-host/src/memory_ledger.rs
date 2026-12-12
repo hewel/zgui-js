@@ -706,6 +706,13 @@ fn sample_session_input(session: &Session) -> SessionSnapshotInput {
         js.memory_limit_bytes = engine.memory_limit_bytes() as u64;
         js.stack_limit_bytes = engine.stack_limit_bytes() as u64;
     }
+    #[cfg(feature = "ibex")]
+    if let Some(t) = session.live_telemetry() {
+        js.used_heap_bytes = t.js_heap_live_bytes;
+        js.peak_heap_bytes = t.js_heap_bytes;
+        js.memory_limit_bytes = t.js_memory_limit_bytes as u64;
+        js.stack_limit_bytes = t.js_stack_limit_bytes as u64;
+    }
     SessionSnapshotInput {
         js,
         frame_streams_cpu_bytes: session.frame_streams().cpu_bytes(),

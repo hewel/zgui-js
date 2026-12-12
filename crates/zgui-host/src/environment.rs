@@ -33,6 +33,28 @@ impl Environment {
     }
     pub(crate) fn now_us(&self)->u64 { self.clock.timestamp().since_origin().as_micros() as u64 }
     pub(crate) fn is_virtual(&self)->bool { self.epoch_ms.is_some() }
+    #[cfg(feature = "ibex")]
+    pub(crate) fn ibex_env(&self) -> ibex_vm::HostEnv {
+        use ibex_vm::{HostClock, HostCryptoRng, HostEnv, HostRng};
+        use std::sync::Mutex;
+        fn rng(seed: u64) -> HostRng {
+            let state = Mutex::new(seed);
+            HostRng::from_next_u64(move || {
+                js_runtime::splitmix64_next(&mut state.lock().expect("Ibex preview RNG"))
+            })
+        }
+        let seed = u64::from(self.seed);
+        let mut env = HostEnv { rng: Some(rng(seed)), ..HostEnv::default() };
+        if let Some(epoch) = self.epoch_ms {
+            let clock = Arc::clone(&self.clock);
+            env.time_origin_ms = Some(epoch as f64);
+            env.clock = HostClock::Callback(Arc::new(move || {
+                (epoch + clock.timestamp().since_origin().as_millis() as u64) as i64
+            }));
+            env.crypto_rng = HostCryptoRng::Custom(rng(seed ^ js_runtime::CRYPTO_STREAM_TAG));
+        }
+        env
+    }
     pub(crate) fn virtual_now_ms(&self)->u64 { self.epoch_ms.unwrap_or(0) + self.now_us() / 1000 }
     pub(crate) fn next_seed(&self)->u64 {
         let state = self.random.get().wrapping_add(0x9e3779b97f4a7c15);

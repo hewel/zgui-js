@@ -10,13 +10,15 @@ fn sources(path: &Path, files: &mut Vec<PathBuf>) {
             if !matches!(entry.file_name().to_str(), Some("target" | ".git" | "node_modules")) {
                 sources(&path, files);
             }
-        } else if matches!(path.extension().and_then(|value| value.to_str()), Some("rs" | "toml" | "xml")) {
+        } else if matches!(path.extension().and_then(|value| value.to_str()), Some("rs" | "toml" | "xml" | "js")) {
             files.push(path);
         }
     }
 }
 
 fn main() {
+    // Only the isolated benchmark manifest resolves the sibling Ibex checkout.
+    println!("cargo:rustc-check-cfg=cfg(feature, values(\"ibex\"))");
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"))
         .join("../..").canonicalize().expect("workspace root");
     let mut files = Vec::new();

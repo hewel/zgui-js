@@ -70,6 +70,7 @@ fn json_lines(rows:&[Value])->Vec<u8> {
 
 pub(super) struct RunLedger {
     start:Instant,
+    pub(super) initial_timings: Option<(std::time::Duration, std::time::Duration)>,
     stage:&'static str,
     step:Option<String>,
     action:u64,
@@ -97,7 +98,7 @@ pub(super) struct RunLedger {
 
 impl RunLedger {
     pub fn new(start:Instant)->Self {
-        Self { start,stage:"preflight",step:None,action:0,build:Value::Null,scenario_id:Value::Null,
+        Self { start,initial_timings:None,stage:"preflight",step:None,action:0,build:Value::Null,scenario_id:Value::Null,
             timing_deterministic:false,steps:Vec::new(),diagnostics:Vec::new(),captures:0,latest:None,
             assertions_passed:0,assertions_failed:0,cause_write_failed:false,
             failure:None,original_error:None,failure_evidence:json!({"available":false}),
@@ -340,6 +341,10 @@ impl RunLedger {
                         "memoryLedger":run_telemetry.as_ref().is_some_and(|v| !v["memoryLedger"].is_null())
                     }
                 });
+                if let Some((mount, first_frame)) = self.initial_timings {
+                    metrics["mountUs"] = json!(mount.as_micros());
+                    metrics["firstFrameUs"] = json!(first_frame.as_micros());
+                }
                 if let Some(rt) = &run_telemetry {
                     metrics["framePhases"] = rt["framePhases"].clone();
                     metrics["previewOverhead"] = rt["previewOverhead"].clone();

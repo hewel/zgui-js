@@ -1,4 +1,6 @@
 pub(crate) mod activation;
+#[cfg(feature = "ibex")]
+mod ibex;
 pub(crate) mod window_control;
 
 use crate::dev_banner::BannerSeverity;
@@ -672,13 +674,13 @@ impl ProcessMemory {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct RuntimeTelemetry {
     pub max_entry_duration: Duration,
-    /// Highest sampled V8 heap and ArrayBuffer usage before retirement GC, including rejected bootstraps.
+    /// Highest sampled engine memory before retirement GC, including rejected V8 bootstraps.
     pub js_heap_bytes: u64,
-    /// Current V8 memory; collected before disposers when retirement telemetry is enabled.
+    /// Current engine memory; collected before disposers when retirement telemetry is enabled.
     pub js_heap_live_bytes: u64,
-    /// V8 memory after disposers and bridge cleanup, collected when retirement telemetry is enabled.
+    /// Engine memory after disposers, collected when retirement telemetry is enabled.
     pub js_heap_post_dispose_bytes: u64,
-    /// Effective V8 memory limit configured for this session generation.
+    /// Effective engine memory limit configured for this session generation.
     pub js_memory_limit_bytes: usize,
     pub js_stack_limit_bytes: usize,
     /// Linux `/proc/self/smaps_rollup` process memory snapshot sampled before disposal.
@@ -794,6 +796,9 @@ pub(crate) struct Session {
     effective_capabilities: Arc<crate::package::Capabilities>,
     platform_surfaces: RefCell<std::collections::HashMap<SurfaceId, std::sync::Weak<dyn Surface>>>,
     pub(crate) engine: RefCell<Option<JsRuntime>>,
+    #[cfg(feature = "ibex")]
+    ibex: RefCell<Option<ibex::Engine>>,
+    pub(crate) mount_duration: Cell<Duration>,
     font_leases: RefCell<Vec<zgui::app::fonts::FontLease>>,
     reported_unregistered_fonts: RefCell<std::collections::BTreeSet<String>>,
     pub(crate) fonts: Fonts,
@@ -1002,11 +1007,8 @@ impl Session {
                 });
             }
         }
-        let mut engine = JsRuntime::new(effective_limits)?;
-        engine.set_track_peak_memory(policy.dev_state_enabled() || policy.sample_peak_heap);
-        if let Some(deadline) = &policy.deadline {
-            engine.set_enclosing_deadline(deadline.clone());
-        }
+        #[cfg(feature = "ibex")]
+        ibex::validate(&startup, &module, &policy)?;
         let mut extension_module_provider: Option<Rc<dyn js_runtime::VerifiedModuleProvider>> =
             None;
         let session = Rc::new_cyclic(|weak: &Weak<Self>| {
@@ -1145,7 +1147,7 @@ impl Session {
             } else {
                 None
             };
-            let shell_host = module.as_package().map(|package| {
+            let shell_host = module.as_package().filter(|_| !cfg!(feature = "ibex")).map(|package| {
                 let extra_shared = active_overlay
                     .as_deref()
                     .map_or(&[][..], |o| o.shared_runtime_modules.as_slice());
@@ -1187,6 +1189,9 @@ impl Session {
                 effective_capabilities: Arc::clone(&effective_capabilities),
                 platform_surfaces: RefCell::new(std::collections::HashMap::new()),
                 engine: RefCell::new(None),
+                #[cfg(feature = "ibex")]
+                ibex: RefCell::new(None),
+                mount_duration: Cell::default(),
                 shell_surfaces: Cell::new(0),
                 retirement_reported: Cell::new(false),
                 shell_stylesheets: RefCell::new(Vec::new()),
@@ -1225,6 +1230,23 @@ impl Session {
                 notifications_after: Cell::new(0),
             }
         });
+        #[cfg(feature = "ibex")]
+        if let Some(primary) = session.primary() {
+            let result = ibex::Engine::load(&session, Rc::clone(&primary.bridge), effective_limits);
+            match session.mark_reported(result) {
+                Ok(engine) => *session.ibex.borrow_mut() = Some(engine),
+                Err(error) => {
+                    session.dispose([]);
+                    return Err(error);
+                }
+            }
+            return Ok(session);
+        }
+        let mut engine = JsRuntime::new(effective_limits)?;
+        engine.set_track_peak_memory(session.policy.dev_state_enabled() || session.policy.sample_peak_heap);
+        if let Some(deadline) = &session.policy.deadline {
+            engine.set_enclosing_deadline(deadline.clone());
+        }
         let result =
             session.mark_reported(session.bootstrap(&mut engine, extension_module_provider));
         if let Err(error) = result {
@@ -1457,7 +1479,7 @@ impl Session {
 
     /// Deliver monitor changes in one structural turn, even with no current document.
     pub(crate) fn update_monitors(&self, monitors: &[Monitor]) -> Result<bool> {
-        if !self.shell.set_monitors(monitors) || self.shutdown_started.get() {
+        if !self.shell.set_monitors(monitors) || self.shutdown_started.get() || cfg!(feature = "ibex") {
             return Ok(false);
         }
         let mut engine = self.engine.borrow_mut();
@@ -1518,7 +1540,7 @@ impl Session {
         let Some(owned) = self.region_for_surface(surface) else {
             return Ok(false);
         };
-        if !self.mount_started.get() {
+        if !self.mount_started.get() || cfg!(feature = "ibex") {
             owned.bridge.seed_caps_lock(caps_lock);
             return Ok(false);
         }
@@ -1539,7 +1561,7 @@ impl Session {
         }
         self.reduced_motion.set(effective);
         self.shell.seed_reduced_motion(effective);
-        if !self.mount_started.get() {
+        if !self.mount_started.get() || cfg!(feature = "ibex") {
             for owned in self.primary.iter().chain(self.layers.borrow().values()) {
                 owned.bridge.seed_reduced_motion(effective);
             }
@@ -1580,7 +1602,7 @@ impl Session {
         for owned in self.primary.iter().chain(self.layers.borrow().values()) {
             owned.bridge.seed_background_blur_mode(mode);
         }
-        if !self.mount_started.get() {
+        if !self.mount_started.get() || cfg!(feature = "ibex") {
             return Ok(false);
         }
         let mut engine = self.engine.borrow_mut();
@@ -1830,7 +1852,7 @@ impl Session {
     /// Invoke registered synchronous `onCloseRequest` guards for `surface`.
     /// Returns `Ok(true)` if any guard called `event.preventDefault()` (vetoing close).
     pub(crate) fn request_close(&self, surface: SurfaceId) -> Result<bool> {
-        if self.shutdown_started.get() {
+        if self.shutdown_started.get() || cfg!(feature = "ibex") {
             return Ok(false);
         }
         let mut engine = self.engine.borrow_mut();
@@ -1850,7 +1872,7 @@ impl Session {
         maximized: bool,
         minimized: Option<bool>,
     ) -> Result<bool> {
-        if self.shutdown_started.get() || !self.mount_started.get() {
+        if self.shutdown_started.get() || !self.mount_started.get() || cfg!(feature = "ibex") {
             return Ok(false);
         }
         let mut engine = self.engine.borrow_mut();
@@ -2090,9 +2112,44 @@ impl Session {
             self.install_sheets(primary);
             self.stylesheet_installed.set(true);
         }
-        let mut engine = self.engine.borrow_mut();
-        let engine = engine.as_mut().ok_or("session disposed")?;
         let mount_started = Instant::now();
+        #[cfg(feature = "ibex")]
+        self.ibex_turn(ibex::Engine::mount)?;
+        #[cfg(not(feature = "ibex"))]
+        self.mount_v8(self.engine.borrow_mut().as_mut().ok_or("session disposed")?)?;
+        let mount_elapsed = mount_started.elapsed();
+        self.mount_duration.set(mount_elapsed);
+        if let Some(primary) = self.primary() {
+            self.preflight_stylesheets(&primary.bridge)?;
+            primary.bridge.arm_stylesheets();
+        }
+        self.check_contract()?;
+        if let Some(package) = self.module.as_package() {
+            let nodes = self
+                .primary()
+                .map_or(0, |primary| primary.bridge.live_count());
+            eprintln!(
+                "mounted: package={} build={} nodes={nodes}",
+                package.manifest.id, package.manifest.build_id
+            );
+        }
+        if let Some(engine) = self.engine.borrow_mut().as_mut() {
+            if !self.policy.dev_state_enabled() && !self.policy.sample_peak_heap {
+                self.telemetry.set(Some(RuntimeTelemetry {
+                    js_heap_live_bytes: 0,
+                    ..RuntimeTelemetry::live(engine)
+                }));
+            }
+            self.record_dev_warnings(engine);
+        }
+        self.record_dev_slow_turn("mount", mount_elapsed);
+        self.work.mounted();
+        self.check_contract()?;
+        Ok(())
+    }
+
+    #[cfg(not(feature = "ibex"))]
+    fn mount_v8(&self, engine: &mut JsRuntime) -> Result<()> {
         let mounted = self.bridges.run(engine.turn(), |js| {
             js.with_mount_module(|s, module| {
                 let mount = module_function(s, module, "mount")?;
@@ -2110,7 +2167,6 @@ impl Session {
                 Ok(v8::Global::new(s, disposer))
             })
         });
-        let mount_elapsed = mount_started.elapsed();
         match mounted {
             Ok(disposer) => *self.disposer.borrow_mut() = Some(disposer),
             Err(error) => {
@@ -2118,30 +2174,6 @@ impl Session {
                 return Err(self.diagnostic(error).into());
             }
         }
-        if let Some(primary) = self.primary() {
-            self.preflight_stylesheets(&primary.bridge)?;
-            primary.bridge.arm_stylesheets();
-        }
-        self.check_contract()?;
-        if let Some(package) = self.module.as_package() {
-            let nodes = self
-                .primary()
-                .map_or(0, |primary| primary.bridge.live_count());
-            eprintln!(
-                "mounted: package={} build={} nodes={nodes}",
-                package.manifest.id, package.manifest.build_id
-            );
-        }
-        if !self.policy.dev_state_enabled() && !self.policy.sample_peak_heap {
-            self.telemetry.set(Some(RuntimeTelemetry {
-                js_heap_live_bytes: 0,
-                ..RuntimeTelemetry::live(engine)
-            }));
-        }
-        self.record_dev_warnings(engine);
-        self.record_dev_slow_turn("mount", mount_elapsed);
-        self.work.mounted();
-        self.check_contract()?;
         Ok(())
     }
 
@@ -2761,6 +2793,10 @@ impl Session {
         if self.shutdown_started.get() {
             return Err("cannot invoke a retired session".into());
         }
+        #[cfg(feature = "ibex")]
+        if self.ibex.borrow().is_some() {
+            return self.ibex_turn(|engine| engine.invoke(export));
+        }
         let mut engine = self.engine.borrow_mut();
         let engine = engine.as_mut().ok_or("session disposed")?;
         let result = self.bridges.run(engine.turn(), |js| {
@@ -3192,10 +3228,14 @@ impl Session {
     }
 
     pub(crate) fn counts(&self) -> ResourceCounts {
-        ResourceCounts {
-            engine_alive: self.engine.borrow().is_some(),
-            ..self.counts_with_work(self.work.resources())
+        let mut counts = self.counts_with_work(self.work.resources());
+        counts.engine_alive = self.engine.borrow().is_some();
+        #[cfg(feature = "ibex")]
+        if let Some(engine) = self.ibex.borrow().as_ref() {
+            counts.engine_alive = true;
+            counts.callbacks += engine.callback_count();
         }
+        counts
     }
 
     fn counts_with_work(&self, work: ResourceCounts) -> ResourceCounts {
@@ -3345,6 +3385,12 @@ impl Session {
         let _ = self.work.stop(StopStage::Begin);
         self.fault.borrow_mut().take();
         let mut cleanup_error = None;
+        #[cfg(feature = "ibex")]
+        if let Some(mut engine) = self.ibex.borrow_mut().take() {
+            let (snapshot, error) = engine.dispose(self, collect_retirement_memory);
+            self.telemetry.set(Some(snapshot));
+            cleanup_error = error;
+        }
         for id in popups_in_close_order {
             let disposer = self
                 .layers
@@ -3470,6 +3516,10 @@ impl Session {
 
     /// Current read-only runtime telemetry without mutating or evaluating JS.
     pub(crate) fn live_telemetry(&self) -> Option<RuntimeTelemetry> {
+        #[cfg(feature = "ibex")]
+        if let Some(engine) = self.ibex.borrow().as_ref() {
+            return Some(engine.telemetry());
+        }
         let Some(engine) = self
             .engine
             .borrow_mut()

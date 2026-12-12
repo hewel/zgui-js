@@ -9,6 +9,8 @@ pub mod dnd;
 mod events;
 mod focus;
 mod geometry;
+#[cfg(feature = "ibex")]
+pub mod ibex;
 mod js;
 mod properties;
 pub mod registry;

@@ -1062,6 +1062,9 @@ impl Package {
         let is_bytecode = match (manifest.bytecode_format.as_deref(), manifest.engine_abi.as_deref()) {
             (None, None) => false,
             (Some(fmt), Some(abi)) => {
+                if cfg!(feature = "ibex") {
+                    return Err("Ibex requires source packages, not V8 bytecode".into());
+                }
                 if fmt != js_runtime::BYTECODE_FORMAT {
                     return Err(format!(
                         "unsupported bytecodeFormat {fmt:?}; expected {:?}",

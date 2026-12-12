@@ -732,6 +732,10 @@ impl Driver {
         telemetry
     }
 
+    pub(super) fn mount_duration(&self) -> Option<Duration> {
+        self.pipeline.app().session().map(|session| session.mount_duration.get())
+    }
+
     pub fn run_telemetry(&self) -> Value {
         let (mut summary, run_work) = self.observers.run_telemetry_with_work();
         let app = self.pipeline.app();

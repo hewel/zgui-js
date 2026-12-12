@@ -69,6 +69,7 @@
         "packages/cli/**",
         "packages/create-zgui-js/**",
         "packages/host-*/**",
+        "crates/zgui-host/src/session/ibex.js",
         "tools/**",
         "packages/ui/oxlint/**"
       ],
