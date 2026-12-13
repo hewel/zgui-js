@@ -47,6 +47,8 @@ Rolldown emits a closed chunk graph with literal import edges, per-chunk SHA-256
 
 Each application generation runs in one embedded Ibex VM on the Rust host's owner thread. Compute workers each run in their own VM. See [the vendored revision](architecture.md#pinned-toolchain-and-dependency-baseline).
 
+`bun tools/ibex-bench/compute.mjs` compares synchronous JavaScript calls in Node/V8 and a Clang release build of Ibex on Linux. `--pgo` also trains and measures the Ibex C dispatch kernel with Clang and `llvm-profdata`. The suite checks matching results before reporting timings. It excludes compilation, input preparation, worker messaging, rendering, and explicit post-run garbage collection. Process memory includes the retained inputs; it is not a per-call allocation count.
+
 ### Conformance and support matrix
 
 ES2022 is the bundle target, not a guarantee of complete browser or Node compatibility. The [conformance corpus](../../tests/fixtures/ibex-conformance.json) pins representative behavior. Run `cargo test -p js-runtime --offline --test integration -- conformance` for Ibex alone or `bun run test:conformance` for the nightly Node/V8 comparison. `supported` cases share one expected JSON result; `unsupported` cases pin Ibex rejections or missing APIs. `knownDiff` records separate results and an owner and reason; promote the case when the engines agree.
