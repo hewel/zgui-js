@@ -980,6 +980,28 @@ export function mount(root) {
     let idB = 0;
     let stopped = false;
 
+    let startMs = 0;
+    let stopTimer = 0;
+    let hardTimer = 0;
+    let minWindowElapsed = false;
+    const finish = () => {
+        if (stopped) return;
+        stopped = true;
+        clearTimeout(stopTimer);
+        clearTimeout(hardTimer);
+        globalThis.cancelAnimationFrame(idA);
+        globalThis.cancelAnimationFrame(idB);
+        sock.send(JSON.stringify({
+            event: "report",
+            elapsedMs: Date.now() - startMs,
+            countA,
+            countB,
+            sameStamps,
+            strictlyAdvancing,
+        }));
+        ui.closeWindow(true);
+    };
+
     const tickA = ts => {
         if (stopped) return;
         countA += 1;
@@ -993,6 +1015,10 @@ export function mount(root) {
         if (lastB >= 0 && !(ts > lastB)) strictlyAdvancing = false;
         if (ts !== lastA) sameStamps = false;
         lastB = ts;
+        if (minWindowElapsed && countA >= 2 && countB >= 2) {
+            finish();
+            return;
+        }
         idB = ui.requestAnimationFrame(tickB);
     };
 
@@ -1002,35 +1028,31 @@ export function mount(root) {
         onMessage() {},
     });
 
-    let startMs = 0;
-    let stopTimer = 0;
-    // Wait for the initial frame (and shader compilation / first virtual-clock sync) to settle
-    // before arming the 180 ms measurement window and concurrent rAF loops.
+    // Wait two warmup frames before arming the measurement window: Frame 0's rAF runs
+    // before paint_and_draw (where Lavapipe lazily compiles pipelines), so Frame 1's rAF
+    // is the first callback guaranteed to run after cold shader compilation settles.
+    let warmup2Id = 0;
     const warmupId = globalThis.requestAnimationFrame(() => {
         if (stopped) return;
-        startMs = Date.now();
-        idA = globalThis.requestAnimationFrame(tickA);
-        idB = ui.requestAnimationFrame(tickB);
-        stopTimer = setTimeout(() => {
-            stopped = true;
-            globalThis.cancelAnimationFrame(idA);
-            globalThis.cancelAnimationFrame(idB);
-            sock.send(JSON.stringify({
-                event: "report",
-                elapsedMs: Date.now() - startMs,
-                countA,
-                countB,
-                sameStamps,
-                strictlyAdvancing,
-            }));
-            ui.closeWindow(true);
-        }, 180);
+        warmup2Id = globalThis.requestAnimationFrame(() => {
+            if (stopped) return;
+            startMs = Date.now();
+            idA = globalThis.requestAnimationFrame(tickA);
+            idB = ui.requestAnimationFrame(tickB);
+            stopTimer = setTimeout(() => {
+                minWindowElapsed = true;
+                if (countA >= 2 && countB >= 2) finish();
+            }, 180);
+            hardTimer = setTimeout(finish, 2000);
+        });
     });
 
     return () => {
         stopped = true;
         globalThis.cancelAnimationFrame(warmupId);
+        globalThis.cancelAnimationFrame(warmup2Id);
         clearTimeout(stopTimer);
+        clearTimeout(hardTimer);
         globalThis.cancelAnimationFrame(idA);
         globalThis.cancelAnimationFrame(idB);
         sock.close();
