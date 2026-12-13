@@ -451,7 +451,9 @@ impl Driver {
         let changed: Vec<_> = app.native.windows().iter().filter_map(|window| {
             let id = window.surface().id();
             let (visual_width, visual_height, output) = app.host.shell_geometry(id)?;
-            let visual_height = window.popup_auto_height_resolved().map_or(visual_height, f64::from);
+            let visual_height = window.popup_auto_height_reserve()
+                .or_else(|| window.popup_auto_height_resolved())
+                .map_or(visual_height, f64::from);
             let insets = app.host.shell_geometry_insets(id);
             let width = visual_width + insets.left + insets.right;
             let height = visual_height + insets.top + insets.bottom;

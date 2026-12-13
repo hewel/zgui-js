@@ -1,7 +1,7 @@
 //! Realize one generation's shell requests outside JavaScript and native window frames.
 use std::collections::{BTreeMap, BTreeSet};
 
-use zgui::{app::Fonts, geom::{Css, CssPx, Size}, platform::{InputRegion, MonitorTarget, PlatformCx, SessionLockState, SurfaceAttributes, SurfaceId, SurfaceRole}, runtime::{Runtime, WindowContent, WindowSpec, WindowToken}, view::View};
+use zgui::{app::Fonts, geom::{Css, CssPx, Size}, platform::{MonitorTarget, PlatformCx, SessionLockState, SurfaceAttributes, SurfaceId, SurfaceRole}, runtime::{Runtime, WindowContent, WindowSpec, WindowToken}, view::View};
 
 use super::{CurrentReplacement, ImageChoice, MountRegion, PredecessorLeak, ReloadOutcome, Root, RuntimeSurface, SessionHost, SessionSurface, SurfaceOpacity};
 use super::overlay::OverlayRecovery;
@@ -624,7 +624,7 @@ impl ShellWindows {
             self.close(runtime, cx, session, id)?;
             needs_sync = true;
         }
-        let retry_popups = std::mem::take(&mut self.topology_retry_popups);
+        let retry_popups = std::mem::take(&mut self.topology_retry_popups) | session.shell.take_anchor_dirty();
         if !needs_sync {
             return if self.popups_waiting_for_geometry || retry_popups {
                 self.reconcile_popups(runtime, cx, images, session)
@@ -659,13 +659,9 @@ impl ShellWindows {
                         .map_err(|error| error.to_string())?;
                 }
                 if running.spec.input != spec.input {
-                    let Some(surface) = cx.surface(running.surface) else {
-                        self.close(runtime, cx, session, id)?;
-                        self.deferred_layers = true;
-                        self.topology_retry_layers = true;
-                        continue;
-                    };
-                    surface.set_shell_input_region(&spec.input).map_err(|error| error.to_string())?;
+                    let window = runtime.window_mut(running.surface)
+                        .ok_or("running layer has no runtime window")?;
+                    spec.input.install(window);
                 }
                 running.spec = spec;
             } else {
@@ -718,11 +714,8 @@ impl ShellWindows {
         RuntimeSurface::new(runtime, cx, images).attach_shell(session, id, name, region, surface, ShellKind::Layer)?;
         let running = self.running.get_mut(&id).expect("new layer is tracked before its first frame");
         if let Some(input) = session.shell.updated_input(id, &running.spec.input) { running.spec.input = input; }
-        let input = &running.spec.input;
-        if *input != InputRegion::Full {
-            cx.surface(surface).ok_or("opened shell window has no platform surface")?
-                .set_shell_input_region(input).map_err(|error| error.to_string())?;
-        }
+        let window = runtime.window_mut(surface).ok_or("opened layer has no runtime window")?;
+        running.spec.input.install(window);
         RuntimeSurface::new(runtime, cx, images).request_frame(document);
         Ok(())
     }

@@ -105,6 +105,14 @@ pub struct Emission<'a> {
     pub highlights: &'a dyn HighlightSource,
     /// Where replaced content comes from.
     pub replaced: &'a dyn ReplacedSource,
+    /// Target-layout content geometry, which remains unscaled during layout projection.
+    pub content_box: zgui_geom::Rect<zgui_geom::DevicePx, zgui_geom::Device>,
+    /// The presented clip applied to replaced, vector, and custom content.
+    pub content_clip: zgui_scene::ClipId,
+    /// Whether the presentation clip supplies the rounded corners instead of replaced ink.
+    pub projected_content: bool,
+    /// Whether expensive vector content may defer its paint to frame-level tile settling.
+    pub allow_deferred_layers: bool,
     /// Where a style sheet's shader names are resolved.
     pub shaders: &'a dyn crate::content::shader::ShaderSource,
     /// Where the pointer is, for an effect that declared it reads it.
@@ -303,12 +311,13 @@ fn content_tracked(
         ),
         FragmentKind::Replaced { content } => {
             let placement = ReplacedPlacement {
-                content_box: fragment.content_box(),
-                radii: box_::padding_radii(
-                    emission.box_placement.radii,
-                    emission.box_placement.border,
-                ),
-                clip: emission.box_placement.clip,
+                content_box: emission.content_box,
+                radii: if emission.projected_content {
+                    zgui_geom::Corners::uniform(zgui_geom::Vec2::splat(zgui_geom::DevicePx(0.0)))
+                } else {
+                    box_::padding_radii(emission.box_placement.radii, emission.box_placement.border)
+                },
+                clip: emission.content_clip,
                 transform: emission.box_placement.transform,
                 opacity: emission.alpha,
                 fit: style.object_fit,
@@ -340,7 +349,7 @@ fn content_tracked(
             let Some(drawing) = emission.vectors.drawing(
                 node,
                 DrawingPlacement {
-                    content_box: fragment.content_box(),
+                    content_box: emission.content_box,
                     scale: emission.scale,
                 },
             ) else {
@@ -354,11 +363,11 @@ fn content_tracked(
                 style.shape,
                 emission.vector_masks,
                 VectorPlacement {
-                    clip: emission.box_placement.clip,
+                    clip: emission.content_clip,
                     transform: emission.box_placement.transform,
                     scale: emission.scale,
                 },
-                Some(vector::LayerInput {
+                emission.allow_deferred_layers.then(|| vector::LayerInput {
                     owner: VectorId(node.index() ^ (u32::from(node.generation().get()) << 24)),
                     revision: emission.vectors.revision(node),
                     paint: emission.style.shape,
@@ -382,8 +391,8 @@ fn content_tracked(
             let text_subpixel = emission.text_placement.keeps_subpixel(scene);
             let mut painter = crate::content::custom::ScenePainter {
                 scene,
-                content_box: fragment.content_box(),
-                clip: emission.box_placement.clip,
+                content_box: emission.content_box,
+                clip: emission.content_clip,
                 transform: emission.box_placement.transform,
                 alpha: emission.alpha,
                 scale: emission.scale,

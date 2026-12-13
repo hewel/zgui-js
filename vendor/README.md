@@ -105,6 +105,7 @@ bun test --isolate tests/preview/host-services-and-capabilities.test.mjs
 
 ## Stylesheets, layout, paint, overlays, and selection
 
+- **Native layout and content transitions.** Post-layout observations cannot install a presentation before the new layout paints. Scaling a subtree stretches glyphs, and keeping a departing view mounted leaves it interactive. `zgui-vocab`, `zgui-view*`, `zgui-runtime` and `zgui-layout` project opted-in bounds and rounded clips into the same fragments for paint and hit testing. `zgui-paint` and `zgui-scene` retain only departing ink; `zgui-platform*` keeps popup extents, input and blur in sync with the presentation.
 - **Stylesheet preflight and atomic inline styles.** `zgui-style` exposes parser-backed native stylesheet preflight with a calling-thread cache (up to 16 sheets and 1 MiB) and advances `styleRevision` only on applied stylesheet mutations. `Dom::replace_inline_style` validates the full application inline block before mutating declarations.
 - **Geometry observation, text replay, and raw text damage.** `zgui-view-dom` delivers geometry observations outside `RefCell` borrows, deduplicates unchanged samples, and invalidates cached samples on scale changes. `zgui-paint` keys `Line` and `TextRun` replay signatures on shaped paragraph keys. `zgui-layout` propagates inherited color damage to raw text items in Flex and Grid, and `zgui-dom` marks old parents dirty on cross-parent node moves.
 - **Focus restoration, animations, and frozen elastic scroll.** `zgui-runtime` rechecks focus after native defaults when restoring a trap removed during capture, `zgui-style` counts `::before` and `::after` animations in `Animations::running_on` and exposes `Animations::has_pending_cancellations` so `Window::run_frame` requests one follow-up frame to collect `animationcancel`/`transitioncancel` edges without relying on spurious click wakes, and `zgui-scroll` freezes elastic overscroll while the window root is scroll-locked.
@@ -117,6 +118,7 @@ Regression gates:
 
 ```sh
 bun run test:vendor zgui-dom zgui-style zgui-layout zgui-paint zgui-scroll zgui-input zgui-a11y zgui-view zgui-view-dom zgui-runtime zgui-platform zgui-platform-headless zgui-platform-wayland
+bun test --isolate tests/preview/layout-projection.test.mjs
 bun test --isolate tests/preview/overlays-and-focus.test.mjs
 bun test --isolate tests/preview/editing-selection-and-virtualization.test.mjs
 ```

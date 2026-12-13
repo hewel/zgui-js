@@ -1295,7 +1295,7 @@ impl Runtime {
     }
 
     /// The window drawing into `surface`, if one is.
-    fn window_mut(&mut self, surface: SurfaceId) -> Option<&mut Window> {
+    pub fn window_mut(&mut self, surface: SurfaceId) -> Option<&mut Window> {
         self.windows
             .iter_mut()
             .find(|window| window.surface().id() == surface)

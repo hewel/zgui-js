@@ -68,6 +68,14 @@ export {
 } from "./window.js";
 export { createSpring } from "./spring.js";
 export type { Spring, SpringNumberOption, SpringOptions, SpringPhysicsOptions } from "./spring.js";
+export { LayoutGroup, MotionConfig, Transition } from "./motion.js";
+export type {
+  LayoutGroupProps,
+  MotionConfigProps,
+  TransitionDirection,
+  TransitionMode,
+  TransitionProps,
+} from "./motion.js";
 export { createCanvasBuffer } from "./canvas-buffer.js";
 export type {
   CanvasBinaryPaint,

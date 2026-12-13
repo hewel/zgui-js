@@ -1,0 +1,114 @@
+:root {
+  background: #101820;
+  color: white;
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 20px;
+}
+
+.card-stack {
+  position: absolute;
+  top: 64px;
+  left: 20px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.card {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 160px;
+  padding: 12px;
+  border-radius: 12px;
+  background: #225544;
+}
+
+[data-expanded="yes"] .card {
+  width: 256px;
+}
+
+.copy {
+  display: block;
+  font-family: "Preview Latin";
+  font-size: 16px;
+  line-height: 20px;
+  white-space: normal;
+}
+
+.following-row,
+.plain-row {
+  width: 96px;
+  height: 14px;
+}
+
+.following-row {
+  background: #e8b437;
+}
+
+.plain-row {
+  background: #a466c7;
+}
+
+.motion-area {
+  position: absolute;
+  left: 320px;
+  top: 64px;
+  width: 350px;
+  height: 230px;
+}
+
+.moving-parent,
+.moving-child,
+.moving-button {
+  position: absolute;
+}
+
+.moving-parent {
+  top: 0;
+  left: 0;
+  width: 168px;
+  height: 120px;
+  background: #164775;
+}
+
+[data-moved="yes"] .moving-parent {
+  top: 34px;
+  left: 120px;
+  width: 216px;
+  height: 158px;
+}
+
+.moving-child {
+  top: 16px;
+  left: 16px;
+  width: 112px;
+  height: 74px;
+  background: #246689;
+}
+
+[data-moved="yes"] .moving-child {
+  top: 33px;
+  left: 48px;
+  width: 138px;
+  height: 100px;
+}
+
+.moving-button {
+  top: 14px;
+  left: 16px;
+  width: 80px;
+  height: 32px;
+  background: #ee6e51;
+}
+
+.moving-button:active {
+  transform: translate(14px, 6px);
+}

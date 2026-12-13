@@ -1,5 +1,6 @@
 import { Image, LayerSurface, PopupSurface, SessionLockSurface, TextField, TextArea, VirtualSection, WindowSurface, createCanvasScene, createProjection, createSpring, createStore, getBackgroundBlurMode, getBackgroundBlurSupported, getSessionGeneration, reconcile, renderApp, renderShell, requestSessionLock, useMonitors } from "@hewel/zgui";
 import type { BlurRegion, BlurRegionNodes, NativeElementProps, NativeNode } from "@hewel/zgui";
+import { MotionConfig, Transition } from "@hewel/zgui";
 import {
   headingToward,
   MenuSubContentPrimitive,
@@ -9,6 +10,21 @@ import {
   createRetainedPresence,
   createVirtualFocus,
 } from "@hewel/zgui/primitives";
+
+// @ts-expect-error Layout geometry has three named modes, not a CSS value.
+<box layout="auto" />;
+// @ts-expect-error Shared identifiers are strings.
+<box layoutId={1} />;
+// @ts-expect-error Reset identity accepts scalar keys only.
+<box layoutKey={{ page: "next" }} />;
+// @ts-expect-error Reduced motion is an inherited boolean policy.
+<MotionConfig reducedMotion="always" />;
+// @ts-expect-error Spring options do not accept content timing.
+<MotionConfig spring={{ duration: 150 }} />;
+// @ts-expect-error The render callback receives the value, not an accessor.
+<Transition value="next">{(value: () => string) => <text>{value()}</text>}</Transition>;
+// @ts-expect-error Outgoing content is not provided by a second render prop.
+<Transition value="next" outgoing={<box />}>{value => <text>{value}</text>}</Transition>;
 
 // @ts-expect-error Browser document is not a host global.
 document.createElement("div");

@@ -59,6 +59,11 @@ const TAG_IDS: Record<string, number> = Object.assign(Object.create(null), {
 const CHILDLESS_TAG_IDS = new Set([8, 9, 10, 11]);
 const TEXT_ONLY_TAG_IDS = new Set([TAG_IDS.text!, TAG_IDS.label!]);
 
+// These props require the Solid owner for inherited policy and shared-element scope.
+function isOwnerBoundProp(name: string): boolean {
+  return name === "layout" || name === "layoutId" || name === "layoutKey";
+}
+
 const ALLOWED_STATIC_PROPS = new Set([
   "class",
   "__zguiClass",
@@ -342,7 +347,15 @@ function splitElementProps(
       return { ok: false };
     }
     const key = propertyKeyName(prop.key);
-    if (key === null || key === "__proto__" || key === "ref" || seen.has(key)) return { ok: false };
+    if (
+      key === null ||
+      key === "__proto__" ||
+      key === "ref" ||
+      isOwnerBoundProp(key) ||
+      seen.has(key)
+    ) {
+      return { ok: false };
+    }
     seen.add(key);
     if (!isAstNode(prop.value)) return { ok: false };
     if (key === "children") {
@@ -845,6 +858,7 @@ function parseEligiblePropEffect(
       propName === null ||
       propName === "children" ||
       propName === "ref" ||
+      isOwnerBoundProp(propName) ||
       !valArg ||
       valArg.type !== "Identifier" ||
       valArg.name !== valIdent
@@ -967,6 +981,7 @@ function parseEligiblePropEffect(
       propName === null ||
       propName === "children" ||
       propName === "ref" ||
+      isOwnerBoundProp(propName) ||
       !valArg ||
       valArg.type !== "Identifier" ||
       valArg.name !== localVar

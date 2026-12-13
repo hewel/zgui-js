@@ -368,6 +368,10 @@ pub fn pre_present(surface: &WaylandSurface, size: Size<i32, Device>, scale: f64
     surface.promote_staged_blur_for_present();
     surface.send_layer(false);
     surface.send_regions();
+    let input = surface.shared().input_staged.take();
+    if let Some(input) = input {
+        write_input_region(surface, &input);
+    }
     surface.ask_for_callback();
     surface.ask_for_feedback();
     surface.send_blur_region(Some(zgui_platform::Surface::logical_extent_for(surface, size, scale)));

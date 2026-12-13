@@ -43,7 +43,9 @@ struct Gate {
 
 impl FrameProbe for Gate {
     fn frame_ended(&self, window: &Window) {
-        let frame = window.completed_frame().expect("evidence precedes the callback");
+        let frame = window
+            .completed_frame()
+            .expect("evidence precedes the callback");
         assert_eq!(frame.document_revision, window.dom().revision());
         self.frames.borrow_mut().push(frame);
     }
@@ -147,6 +149,83 @@ fn window(hold: bool) -> (zgui_platform_headless::Harness<Runtime>, Rc<Gate>) {
 }
 
 #[test]
+fn a_projection_retargets_from_the_last_presented_frame_not_an_unseen_draw() {
+    use std::time::Duration;
+    use zgui_vocab::projection::Projection;
+
+    let (mut harness, gate) = window(false);
+    harness.settle(8);
+    let window = &harness.app().windows()[0];
+    let node = window.nodes_with_class("block")[0];
+    let dom = window.dom_handle().clone();
+    // Direct writes outside the runtime's event loop need a platform redraw.
+    let surface = Arc::clone(&harness.platform().offscreens()[0]);
+    dom.set_projection(node, Some(Projection::default()));
+    surface.request_redraw();
+    harness.settle(8);
+    let width = |h: &zgui_platform_headless::Harness<Runtime>| {
+        h.app().windows()[0]
+            .box_with_class("block")
+            .unwrap()
+            .size
+            .width
+            .0
+    };
+    gate.hold.set(true);
+    dom.set_style_property(node, "width", Some("300px"));
+    surface.request_redraw();
+    harness.settle(8);
+    assert!(gate.held.get());
+    assert_eq!(
+        width(&harness),
+        100.0,
+        "a withheld first sample exposed the new layout"
+    );
+    gate.hold.set(false);
+    harness.deliver(surface.id(), SurfaceEvent::PresentReady);
+    assert!(harness.app().windows()[0].is_animating());
+    assert_eq!(width(&harness), 100.0, "first paint jumped to the target");
+
+    let frame = Duration::from_millis(17);
+    for _ in 0..4 {
+        harness.advance(frame);
+        harness.settle(8);
+    }
+    let visible = width(&harness);
+    assert!(
+        (101.0..299.0).contains(&visible),
+        "no intermediate width: {visible}"
+    );
+    gate.hold.set(true);
+    harness.advance(frame);
+    harness.pump();
+    assert!(gate.held.get());
+    assert_eq!(width(&harness), visible, "held pixels cannot accept input");
+
+    gate.hold.set(false);
+    dom.set_style_property(node, "width", Some("80px"));
+    surface.request_redraw();
+    harness.pump();
+    assert_eq!(
+        width(&harness),
+        visible,
+        "interruption used an unpresented sample"
+    );
+    harness.advance(frame);
+    harness.settle(8);
+    assert!(width(&harness) > visible, "the reversal lost its velocity");
+
+    for _ in 0..130 {
+        harness.advance(frame);
+        harness.settle(8);
+    }
+    assert_eq!(width(&harness), 80.0);
+    assert!(!harness.app().windows()[0].is_animating());
+    harness.assert_park_invariant();
+    harness.shut_down();
+}
+
+#[test]
 fn a_held_frame_asks_for_nothing_until_the_platform_is_ready() {
     let (mut harness, gate) = window(false);
     harness.settle(8);
@@ -194,7 +273,10 @@ fn completed_evidence_keeps_actual_outcomes_even_when_draw_is_bypassed() {
     assert!(matches!(initial.outcome, FrameOutcome::Presented(_)));
     assert!(initial.layout_document_coherent);
     assert_eq!(initial.layout_revision, Some(initial.document_revision));
-    assert_eq!(initial.timestamp, harness.platform().virtual_clock().timestamp());
+    assert_eq!(
+        initial.timestamp,
+        harness.platform().virtual_clock().timestamp()
+    );
 
     gate.hold.set(true);
     let surface = Arc::clone(&harness.platform().offscreens()[0]);
@@ -216,10 +298,16 @@ fn completed_evidence_keeps_actual_outcomes_even_when_draw_is_bypassed() {
     harness.settle(4);
     let undamaged = *gate.frames.borrow().last().expect("undamaged frame");
     assert_eq!(undamaged.ordinal, held.ordinal + 1);
-    assert_eq!(undamaged.outcome, FrameOutcome::Skipped(SkipReason::Undamaged));
+    assert_eq!(
+        undamaged.outcome,
+        FrameOutcome::Skipped(SkipReason::Undamaged)
+    );
     assert!(undamaged.layout_document_coherent);
     assert_eq!(undamaged.layout_revision, Some(undamaged.document_revision));
-    assert_eq!(undamaged.timestamp, harness.platform().virtual_clock().timestamp());
+    assert_eq!(
+        undamaged.timestamp,
+        harness.platform().virtual_clock().timestamp()
+    );
     assert_ne!(undamaged.timestamp, held.timestamp);
 
     gate.next_outcome.set(Some(FrameOutcome::Recovered));
@@ -235,8 +323,15 @@ fn completed_evidence_keeps_actual_outcomes_even_when_draw_is_bypassed() {
     harness.pump();
     let occluded = *gate.frames.borrow().last().expect("occluded frame");
     assert_eq!(occluded.ordinal, recovered.ordinal + 1);
-    assert_eq!(occluded.outcome, FrameOutcome::Skipped(SkipReason::Occluded));
-    assert_eq!(gate.drawn.get(), drawn, "occlusion must bypass renderer.draw");
+    assert_eq!(
+        occluded.outcome,
+        FrameOutcome::Skipped(SkipReason::Occluded)
+    );
+    assert_eq!(
+        gate.drawn.get(),
+        drawn,
+        "occlusion must bypass renderer.draw"
+    );
 }
 
 /// A real script binding that edits after the last layout, as late frame callbacks can.
@@ -250,7 +345,8 @@ impl HostBinding for ResizeBeforePaint {
     fn before_paint(&mut self, _: zgui_vocab::Timestamp) {
         if !self.changed {
             self.changed = true;
-            self.dom.set_style_property(self.node, "width", Some("180px"));
+            self.dom
+                .set_style_property(self.node, "width", Some("180px"));
         }
     }
 }
@@ -276,7 +372,12 @@ fn a_late_script_write_is_not_certified_against_the_previous_layout() {
     assert!(late.document_revision > before.document_revision);
     assert!(!late.layout_document_coherent);
     assert_eq!(
-        harness.app().windows()[0].box_with_class("block").expect("old box").size.width.0,
+        harness.app().windows()[0]
+            .box_with_class("block")
+            .expect("old box")
+            .size
+            .width
+            .0,
         100.0
     );
 
@@ -286,7 +387,12 @@ fn a_late_script_write_is_not_certified_against_the_previous_layout() {
     assert_eq!(settled.layout_revision, Some(settled.document_revision));
     assert_eq!(settled.document_revision, late.document_revision);
     assert_eq!(
-        harness.app().windows()[0].box_with_class("block").expect("new box").size.width.0,
+        harness.app().windows()[0]
+            .box_with_class("block")
+            .expect("new box")
+            .size
+            .width
+            .0,
         180.0
     );
 }
@@ -319,7 +425,12 @@ fn geometry_delivery_records_the_revision_of_its_actual_relayout() {
     assert_eq!(delivered.layout_revision, Some(delivered.document_revision));
     assert!(delivered.layout_document_coherent);
     assert_eq!(
-        harness.app().windows()[0].box_with_class("block").expect("delivered box").size.width.0,
+        harness.app().windows()[0]
+            .box_with_class("block")
+            .expect("delivered box")
+            .size
+            .width
+            .0,
         180.0,
         "the evidence must describe the relayout in the same frame"
     );
@@ -348,7 +459,11 @@ fn a_redundant_geometry_callback_write_requires_a_new_validation_frame() {
     harness.pump();
 
     let delivered = *gate.frames.borrow().last().expect("delivery frame");
-    assert_eq!(deliveries.get(), 2, "initial and relaid-out sizes were delivered");
+    assert_eq!(
+        deliveries.get(),
+        2,
+        "initial and relaid-out sizes were delivered"
+    );
     assert_eq!(
         delivered.layout_revision.map(|revision| revision + 1),
         Some(delivered.document_revision),
@@ -356,7 +471,12 @@ fn a_redundant_geometry_callback_write_requires_a_new_validation_frame() {
     );
     assert!(!delivered.layout_document_coherent);
     assert_eq!(
-        harness.app().windows()[0].box_with_class("block").expect("delivered box").size.width.0,
+        harness.app().windows()[0]
+            .box_with_class("block")
+            .expect("delivered box")
+            .size
+            .width
+            .0,
         180.0
     );
 
@@ -367,13 +487,20 @@ fn a_redundant_geometry_callback_write_requires_a_new_validation_frame() {
         "a probed window that finishes an incoherent frame must request its own validation frame"
     );
     let validation_frames = harness.settle(8);
-    assert_eq!(validation_frames, 1, "validation must converge in one follow-up frame");
+    assert_eq!(
+        validation_frames, 1,
+        "validation must converge in one follow-up frame"
+    );
     let validated = *gate.frames.borrow().last().expect("validation frame");
     assert_eq!(validated.ordinal, delivered.ordinal + 1);
     assert_eq!(validated.document_revision, delivered.document_revision);
     assert_eq!(validated.layout_revision, Some(validated.document_revision));
     assert!(validated.layout_document_coherent);
-    assert_eq!(deliveries.get(), 2, "unchanged geometry is not delivered again");
+    assert_eq!(
+        deliveries.get(),
+        2,
+        "unchanged geometry is not delivered again"
+    );
 }
 
 #[test]
@@ -386,7 +513,10 @@ fn an_empty_layout_root_does_not_spin_validation_frames() {
         .set_style_property(root, "display", Some("none"));
     harness.platform().offscreens()[0].request_redraw();
     let frames = harness.settle(8);
-    assert_eq!(frames, 1, "missing layout root must not spin validation redraws");
+    assert_eq!(
+        frames, 1,
+        "missing layout root must not spin validation redraws"
+    );
     let frame = *gate.frames.borrow().last().expect("display-none frame");
     assert_eq!(frame.layout_revision, None);
     assert!(!frame.layout_document_coherent);
@@ -421,7 +551,11 @@ fn a_semantic_only_update_is_coherent_when_layout_is_reused_and_draw_is_undamage
 
     harness.platform().offscreens()[0].request_redraw();
     harness.pump();
-    let frame = *gate.frames.borrow().last().expect("semantic validation frame");
+    let frame = *gate
+        .frames
+        .borrow()
+        .last()
+        .expect("semantic validation frame");
     assert_eq!(frame.ordinal, before.ordinal + 1);
     assert_eq!(frame.outcome, FrameOutcome::Skipped(SkipReason::Undamaged));
     assert_eq!(frame.document_revision, required_revision);

@@ -725,3 +725,247 @@ fn a_square_backdrop_keeps_the_clip_of_its_box() {
         .expect("the card has a fragment");
     assert_eq!(harness.scene().primitives.backdrops[0].clip, card.clip);
 }
+
+#[test]
+fn projected_content_retires_only_presented_ink() {
+    use zgui_interned::ClassName;
+    use zgui_paint::projection::{ContentFrame, Slot};
+    use zgui_paint::walk::replay::hold::NoResources;
+
+    let mut harness = Harness::new(
+        Element::new("root").children(vec![
+            Element::new("slot").classes(&["first"]).children(vec![
+                Element::new("first"),
+                Element::new("second"),
+                Element::new("third"),
+                Element::new("shared"),
+            ]),
+        ]),
+        "root, slot, shared { display: block }
+         slot { width: 80px }
+         first, second, third { display: none; height: 12px }
+         .first first { display: block; width: 20px; background: red }
+         .second second { display: block; width: 50px; background: green }
+         .third third { display: block; width: 66px; background: blue }
+         shared { width: 9px; height: 4px; background: gold }",
+    );
+    let wrapper = harness.element("slot");
+    let key = harness.document.store().key_of(wrapper);
+    let shared = harness.document.store().key_of(harness.element("shared"));
+    let mut frame = ContentFrame { slots: vec![Slot {
+        node: key, revision: 1, opacity: 1.0, exit_opacity: 0.0, exit_dx: 0.0,
+        exit_dy: 0.0, retain: true,
+    }], shared: vec![shared], candidates: vec![shared], ..ContentFrame::default() };
+    let mut draw = |frame: &ContentFrame, presented, class: Option<&str>, group: Option<(f32, &[i32])>| {
+        if let Some(class) = class {
+            harness.edit_and_restyle(|edit| edit.set_classes(wrapper, &[ClassName::new(class)]));
+            harness.rebuild(400.0, 400.0);
+        }
+        harness.painter.set_content_frame(frame, &mut harness.scene, &NoResources);
+        harness.paint_surface();
+
+        if let Some((opacity, widths)) = group {
+            use zgui_scene::PrimitiveKind;
+            let mut stack: Vec<(f32, Vec<i32>)> = Vec::new();
+            let mut any = false;
+            for op in harness.scene.ops() {
+                match op.kind {
+                    PrimitiveKind::GroupStart => stack.push((
+                        harness.scene.primitives.groups[op.index as usize].opacity,
+                        Vec::new(),
+                    )),
+                    PrimitiveKind::GroupEnd => {
+                        let (alpha, ink) = stack.pop().expect("the scene's groups are balanced");
+                        any |= alpha == opacity && ink == widths;
+                    }
+                    PrimitiveKind::Quad => {
+                        let width = harness.scene.primitives.quads[op.index as usize].bounds[2] as i32;
+                        for (_, ink) in &mut stack {
+                            ink.push(width);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(any, "overlapping old views must still composite together at {opacity}");
+        }
+
+        let mut widths: Vec<_> = harness.scene.primitives.quads.iter()
+            .map(|quad| quad.bounds[2] as i32).collect();
+        widths.sort_unstable();
+        harness.painter.finish_content_frame(presented, &mut harness.scene, &NoResources);
+        widths
+    };
+
+    assert_eq!(draw(&frame, true, None, None), [9, 20]);
+
+    frame.slots[0].revision = 2;
+    frame.departing = vec![shared];
+    frame.slots[0].opacity = 0.5;
+    frame.slots[0].exit_opacity = 0.5;
+    assert_eq!(draw(&frame, false, Some("second"), None), [9, 20, 50],
+        "both content layouts emit at their own widths; shared paint is live only");
+
+    frame.slots[0].revision = 3;
+    assert_eq!(draw(&frame, true, Some("third"), None), [9, 20, 66],
+        "a failed present must not replace the extant exit candidate with green ink");
+
+    frame.slots[0].revision = 4;
+    frame.slots[0].opacity = 0.2;
+    frame.slots[0].exit_opacity = 0.8;
+    assert_eq!(draw(&frame, true, Some("first"), Some((0.8, &[20, 66]))), [9, 20, 20, 66],
+        "reversing keeps the previously visible red and blue ink below the new red ink");
+
+    frame.slots[0].revision = 5;
+    frame.slots[0].opacity = 0.0;
+    frame.slots[0].exit_opacity = 1.0;
+    assert_eq!(draw(&frame, true, Some("second"), Some((0.8, &[20, 66]))), [9, 20, 20, 66],
+        "another interruption starts from all three visible layers, not just the strongest exit");
+
+    frame.slots[0].revision = 6;
+    frame.slots[0].retain = false;
+    assert_eq!(draw(&frame, true, Some("third"), None), [9, 66],
+        "disallowing retention must retire old paint immediately and leave the new view visible");
+}
+
+#[test]
+fn projected_content_keeps_a_detached_image_tile_until_settlement() {
+    use std::sync::Arc;
+    use zgui_paint::projection::{ContentFrame, Slot};
+    use zgui_paint::{ContentCache, PaintInput};
+
+    let mut harness = Harness::new(
+        Element::new("root").children(vec![
+            Element::new("slot").children(vec![Element::new("picture").image()]),
+        ]),
+        "root, slot, picture { display: block }
+         slot { width: 80px; height: 80px }
+         picture { width: 20px; height: 20px }",
+    );
+    let owner = harness.document.store().key_of(harness.element("slot"));
+    let mut frame = ContentFrame { slots: vec![Slot {
+        node: owner, revision: 1, opacity: 1.0, exit_opacity: 0.0, exit_dx: 0.0,
+        exit_dy: 0.0, retain: true,
+    }], ..ContentFrame::default() };
+    let mut cache = ContentCache::new(zgui_atlas::AtlasLimits::default());
+    let image = harness.replaced_id("picture");
+    let handle = 72;
+    cache.set_image_shared(image, handle, Size::new(4, 4), Arc::new(vec![255; 64]))
+        .expect("the texels match the image extent");
+
+    let draw = |h: &mut Harness, cache: &mut ContentCache, frame: &ContentFrame| {
+        h.scene.begin_frame(h.viewport);
+        cache.begin_frame();
+        let retired = h.store.drain_retired_paint();
+        let damage = DamageSet::full();
+        let content = cache.frame(&h.store, &support::NoGlyphs, &zgui_text::NoRaster);
+        h.painter.set_content_frame(frame, &mut h.scene, &content);
+        h.painter.retire(&retired, &mut h.scene, &content);
+        h.painter.emit(&PaintInput {
+            replaced: &content,
+            resources: &content,
+            ..PaintInput::new(&h.store, &damage)
+        }, &mut h.scene);
+        h.scene.finish(&damage);
+        h.painter.finish_content_frame(true, &mut h.scene, &content);
+    };
+
+    draw(&mut harness, &mut cache, &frame);
+    let tile = harness.scene.primitives.color_sprites[0].tile;
+    let child = harness.element("picture");
+    harness.edit_and_restyle(|edit| edit.remove(child));
+    harness.rebuild(400.0, 400.0);
+    cache.remove_image(image);
+
+    frame.slots[0].revision = 2;
+    frame.slots[0].exit_opacity = 0.5;
+    draw(&mut harness, &mut cache, &frame);
+    assert_eq!(harness.scene.primitives.color_sprites[0].tile, tile);
+    assert!(!cache.remove_shared_tile(handle), "the detached tile is still sampled by the exit");
+
+    frame.slots[0].exit_opacity = 0.0;
+    draw(&mut harness, &mut cache, &frame);
+    assert!(harness.scene.primitives.color_sprites.is_empty(), "settled content cannot draw a retired tile");
+    assert!(cache.remove_shared_tile(handle), "settlement relinquishes the last atlas hold");
+}
+
+#[test]
+fn projected_content_matches_only_confirmed_roots_and_never_replays_backdrops() {
+    use zgui_interned::ClassName;
+    use zgui_paint::projection::{ContentFrame, Slot};
+    use zgui_paint::walk::replay::hold::NoResources;
+
+    let mut harness = Harness::new(
+        Element::new("root").children(vec![
+            Element::new("slot").classes(&["one"]).children(vec![
+                Element::new("one").children(vec![Element::new("old"), Element::new("red")]),
+                Element::new("two").children(vec![Element::new("new"), Element::new("blue")]),
+            ]),
+        ]),
+        "root, slot, old, new, red, blue { display: block }
+         slot { width: 100px; height: 100px }
+         one, two { display: none; opacity: 0.8 }
+         .one one, .two two { display: block }
+         old, new, red, blue { height: 16px }
+         old { width: 9px; background: gold }
+         new { width: 11px; background: gold }
+         red { width: 20px; background: red; backdrop-filter: blur(4px) }
+         blue { width: 45px; background: blue }",
+    );
+    let wrapper = harness.element("slot");
+    let document = harness.document.store();
+    let key = document.key_of(wrapper);
+    let previous = document.key_of(harness.element("old"));
+    let next = document.key_of(harness.element("new"));
+    let mut frame = ContentFrame {
+        slots: vec![Slot {
+            node: key, revision: 1, opacity: 1.0, exit_opacity: 0.0, exit_dx: 0.0,
+            exit_dy: 0.0, retain: true,
+        }],
+        candidates: vec![previous, next],
+        ..ContentFrame::default()
+    };
+    let mut draw = |frame: &ContentFrame, accepted, class: Option<&str>| {
+        if let Some(class) = class {
+            harness.edit_and_restyle(|edit| edit.set_classes(wrapper, &[ClassName::new(class)]));
+            harness.rebuild(400.0, 400.0);
+        }
+        harness.painter.set_content_frame(frame, &mut harness.scene, &NoResources);
+        harness.paint_surface();
+        let mut widths: Vec<_> = harness.scene.primitives.quads.iter()
+            .map(|quad| quad.bounds[2] as i32).collect();
+        widths.sort_unstable();
+        let backdrops = harness.scene.primitives.backdrops.len();
+        harness.painter.finish_content_frame(accepted, &mut harness.scene, &NoResources);
+        (widths, backdrops)
+    };
+
+    assert_eq!(draw(&frame, true, None), (vec![9, 20], 1));
+
+    frame.slots[0].revision = 2;
+    frame.slots[0].opacity = 0.5;
+    frame.slots[0].exit_opacity = 0.5;
+    assert_eq!(draw(&frame, false, Some("two")), (vec![9, 11, 20, 45], 0),
+        "unmatched candidate roots fade normally; the old color survives without its backdrop");
+
+    frame.departing = vec![previous];
+    frame.shared = vec![next];
+    frame.slots[0].opacity = 0.0;
+    frame.slots[0].exit_opacity = 1.0;
+    assert_eq!(draw(&frame, true, None), (vec![11, 20], 0),
+        "the matched incoming root is exempt from the fade and its departing paint is omitted");
+
+    frame.departing.clear();
+    frame.slots[0].opacity = 0.4;
+    frame.slots[0].exit_opacity = 0.6;
+    assert_eq!(draw(&frame, true, None), (vec![11, 20, 45], 0),
+        "the omitted root cannot return when replacement metadata is no longer supplied");
+
+    frame.departing = vec![next];
+    frame.shared = vec![previous];
+    frame.slots[0].revision = 3;
+    frame.slots[0].opacity = 0.0;
+    frame.slots[0].exit_opacity = 1.0;
+    assert_eq!(draw(&frame, true, Some("one")), (vec![9, 20, 45], 0),
+        "reversal transfers the faded page's matched head without duplicating either head");
+}

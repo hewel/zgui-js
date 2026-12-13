@@ -23,7 +23,7 @@
 use zgui_dom::side::BoxKey;
 use zgui_geom::{Device, DevicePx, Edges, Point, Rect, Size};
 use zgui_scene::{
-    ClipId, ClipTable, OwnSpace, PropertyOwner, ScrollFrameId, SpatialId, SpatialTree,
+    ClipId, ClipLink, ClipTable, OwnSpace, PropertyOwner, ScrollFrameId, SpatialId, SpatialTree,
     StackingContextId,
 };
 
@@ -43,6 +43,8 @@ pub(crate) struct Descent {
     pub(crate) shift: (f32, f32),
     /// The clip chain this box is drawn under.
     pub(crate) clip: ClipId,
+    /// Whether a presentation fade excludes pointer hits until a live shared root intervenes.
+    pub(crate) suppress_hit: bool,
     /// The accumulated matrix mapping this box's local space into [`Descent::anchor`], if it is
     /// not the identity. Carried as the matrix rather than as its name so a child composes onto
     /// it without walking the tree.
@@ -111,6 +113,7 @@ impl Descent {
             rounded: (0.0, 0.0),
             shift: (0.0, 0.0),
             clip: ClipId::ROOT,
+            suppress_hit: false,
             matrix: None,
             spatial,
             anchor: spatial,
@@ -138,8 +141,12 @@ pub(crate) struct Placed {
     pub(crate) border_box: Rect<DevicePx, Device>,
     /// The padding box in local space.
     pub(crate) padding_box: Rect<DevicePx, Device>,
-    /// The content box in local space.
+    /// The target content box in local space, unchanged by the presented size.
     pub(crate) content_box: Rect<DevicePx, Device>,
+    /// A size projection's clip for content drawn by this box itself.
+    pub(crate) projection_clip: Option<ClipId>,
+    /// A fingerprint of the projected shell and its content extent, or zero without projection.
+    pub(crate) projection_hash: u64,
     /// The snapped border widths.
     pub(crate) border: Edges<DevicePx>,
     /// The snapped padding widths.
@@ -323,8 +330,15 @@ pub(crate) fn place(
     let (sticky_x, sticky_y) =
         sticky::offset(&node.style, flow, from.scrollport, from.containing, scale);
     let shift = (inherited.0 + sticky_x, inherited.1 + sticky_y);
-    let border_box = flow.translate(Size::new(DevicePx(sticky_x), DevicePx(sticky_y)));
-
+    let target_box = flow.translate(Size::new(DevicePx(sticky_x), DevicePx(sticky_y)));
+    let projection = store.projection(key);
+    let presented_size = projection.and_then(|frame| frame.size);
+    let border_box = match presented_size {
+        Some((width, height)) => {
+            Rect::new(target_box.origin, Size::new(DevicePx(width), DevicePx(height)))
+        }
+        None => target_box,
+    };
     let border = snap::edges(snapped.border);
     let padding = snap::edges(snapped.padding);
     let padding_box = padding_box_of(border_box, border);
@@ -332,13 +346,18 @@ pub(crate) fn place(
         DevicePx(snapped.scrollbar_size.width),
         DevicePx(snapped.scrollbar_size.height),
     );
-    let content_box = content_box_of(padding_box, padding, scrollbar);
+    let target_padding = if presented_size.is_some() {
+        padding_box_of(target_box, border)
+    } else {
+        padding_box
+    };
+    let content_box = content_box_of(target_padding, padding, scrollbar);
 
     // The placement an animation wrote, if one is moving this element, and the box's own style
     // otherwise. Nothing else in this function consults it: whether the box establishes a stacking
     // context, whether it is a containing block and what it is painted in are all read from the
     // shared style, and an animation that would move any of those never reaches this table.
-    let own_matrix = match transform::override_of(tables.transform_overrides, node.source) {
+    let author_matrix = match transform::override_of(tables.transform_overrides, node.source) {
         Some(override_) => Some(transform::matrix_of_override(
             node.style.get_box(),
             override_,
@@ -354,6 +373,7 @@ pub(crate) fn place(
             transform::matrix_of(box_, border_box, scale)
         }
     };
+    let own_matrix = projection.map_or(author_matrix, |frame| frame.place(author_matrix));
     let matrix = match (parent_matrix, own_matrix) {
         (None, None) => None,
         (Some(outer), None) => Some(outer),
@@ -403,20 +423,45 @@ pub(crate) fn place(
     } else {
         Some(from.spatial)
     };
-    let child_clip = clip::chain_for_children(
-        tables.clips,
-        from.clip,
-        &node.style,
-        declared,
-        padding_box,
-        border,
-        scale,
-        Size::new(DevicePx(shift.0), DevicePx(shift.1)),
-        // The box's own space, transform and all: a transform on a clipping box carries its clip
-        // with it, which is the same matrix its own fragments are drawn through.
-        space,
-        PropertyOwner::of(key),
-    );
+    let clip_shift = Size::new(DevicePx(shift.0), DevicePx(shift.1));
+    let owner = PropertyOwner::of(key);
+    let mut projection_hash = 0;
+    let child_clip = match projection {
+        Some(frame) if presented_size.is_some() || frame.radii.is_some() => {
+            let outer = frame.border_radii(&node.style, border_box, scale);
+            let shape = crate::fragment::corner::shape_with(&node.style, declared);
+            let content_size = (node.painted != crate::node::kind::PaintedContent::Box)
+                .then_some(content_box.size);
+            projection_hash = crate::projection::shell_hash(outer, shape, content_size);
+            if presented_size.is_some() || clip::clips_children(&node.style) {
+                tables.clips.push_named(
+                    from.clip,
+                    ClipLink::shaped(
+                        padding_box,
+                        clip::inset_radii(outer, padding_box.size, border),
+                        shape,
+                        space,
+                    ),
+                    clip_shift,
+                    owner,
+                )
+            } else {
+                from.clip
+            }
+        }
+        _ => clip::chain_for_children(
+            tables.clips,
+            from.clip,
+            &node.style,
+            declared,
+            padding_box,
+            border,
+            scale,
+            clip_shift,
+            space,
+            owner,
+        ),
+    };
     let clips_children = child_clip != from.clip;
 
     let stacking = if crate::fragment::stacking::establishes(store, key) {
@@ -457,13 +502,12 @@ pub(crate) fn place(
         Point::new(DevicePx(0.0), DevicePx(0.0))
     };
 
-    // Read from the box's own space only. The content space a scroll container may give its
-    // children moves with the container, so it leaves this answer as it is.
-    let rigid = own_space.is_none();
+    // The rigid walk rebuilds translated clips from CSS alone, so even a size-only projection
+    // must be composed. A scroll container's content space, by contrast, moves with the box.
+    let rigid = own_space.is_none() && projection_hash == 0;
 
-    // A box with a space of its own is what a fixed box below hangs from. A transformed or sticky
-    // box below a scroll container moves when the container scrolls.
-    let fixed_parent = if own_space.is_some() {
+    // A presentation-only translation does not establish a CSS containing block for fixed boxes.
+    let fixed_parent = if author_matrix.is_some() || is_sticky || fixed {
         FixedParent {
             spatial: space,
             anchor: parent_anchor,
@@ -512,6 +556,8 @@ pub(crate) fn place(
         border_box,
         padding_box,
         content_box,
+        projection_clip: presented_size.map(|_| child_clip),
+        projection_hash,
         border,
         padding,
         scrollbar,
@@ -539,6 +585,9 @@ pub(crate) fn place(
             rounded,
             shift: (shift.0 - offset.x.0, shift.1 - offset.y.0),
             clip: child_clip,
+            suppress_hit: projection.map_or(from.suppress_hit, |frame| {
+                frame.suppress_hit || (from.suppress_hit && !frame.live_shared)
+            }),
             matrix,
             spatial: space,
             anchor: parent_anchor,

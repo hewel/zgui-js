@@ -195,6 +195,8 @@ pub(crate) struct BlurFrame {
     pub(crate) mapping: BlurSurfaceMapping,
     pub(crate) scale: f32,
     pub(crate) prefer_shapes: bool,
+    /// Restricts full/explicit blur to the presented area of a reserved popup drawable.
+    pub(crate) popup_height: Option<CssPx>,
 }
 
 /// Resolves a [`BlurRegistration`] against the current frame's layout, live animation overrides,
@@ -208,15 +210,33 @@ pub(crate) fn resolve_registration(
     spatial: &SpatialTree,
     frame: BlurFrame,
 ) -> ResolvedBlur {
-    let BlurFrame { mapping, scale, prefer_shapes } = frame;
+    let BlurFrame { mapping, scale, prefer_shapes, popup_height } = frame;
+    let presented = popup_height.filter(|height| *height < mapping.destination.height).map(|height| {
+        Rect::new(zgui_geom::Point::new(CssPx(0.0), CssPx(0.0)), zgui_geom::Size::new(mapping.destination.width, height))
+    });
     match registration {
         BlurRegistration::None => ResolvedBlur::None,
-        BlurRegistration::Full => ResolvedBlur::Full,
-        BlurRegistration::Rects(rects) if prefer_shapes => {
-            ResolvedBlur::shapes(resolve_blur_shape_rects(rects))
-        }
+        BlurRegistration::Full => match presented {
+            Some(rect) if prefer_shapes => ResolvedBlur::shapes(resolve_blur_shape_rects(&[rect])),
+            Some(rect) => ResolvedBlur::Rects(vec![rect]),
+            None => ResolvedBlur::Full,
+        },
         BlurRegistration::Rects(rects) => {
-            if rects.is_empty() {
+            if let Some(clip) = presented {
+                let rects: Vec<_> = rects.iter()
+                    .filter_map(|rect| rect.intersection(clip))
+                    .filter(|rect| !rect.is_empty())
+                    .collect();
+                if prefer_shapes {
+                    ResolvedBlur::shapes(resolve_blur_shape_rects(&rects))
+                } else if rects.is_empty() {
+                    ResolvedBlur::None
+                } else {
+                    ResolvedBlur::Rects(rects)
+                }
+            } else if prefer_shapes {
+                ResolvedBlur::shapes(resolve_blur_shape_rects(rects))
+            } else if rects.is_empty() {
                 ResolvedBlur::None
             } else {
                 ResolvedBlur::Rects(rects.clone())
@@ -282,8 +302,8 @@ pub(crate) fn resolve_registration(
                         let Some(fragment) = layout.fragment(frag_key) else {
                             continue;
                         };
-                        if let Some(piece) =
-                            BlurPiece::from_fragment(fragment, &box_node.style, declared, scale)
+                        if !fragment.projection_suppresses_hit()
+                            && let Some(piece) = BlurPiece::from_fragment(layout, fragment, declared, scale)
                         {
                             if prefer_shapes {
                                 shapes.push(BlurShapePiece { piece, opacity: effective_opacity });

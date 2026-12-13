@@ -57,6 +57,9 @@ pub mod lower;
 pub mod parity;
 pub mod shiftable;
 pub mod walk;
+mod ext;
+
+pub use ext::projection;
 
 pub use crate::content::glyphs::{GlyphPrediction, OutlineGlyph};
 pub use crate::content::{

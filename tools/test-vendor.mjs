@@ -154,6 +154,8 @@ const SUITES = [
       "--test",
       "box_tree",
       "--test",
+      "fragments",
+      "--test",
       "inline_cache",
       "--test",
       "parallel_replaced",

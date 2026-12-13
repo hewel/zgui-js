@@ -177,6 +177,8 @@ pub(crate) struct Shared {
     pub(crate) declared: Option<DeclaredFrame>,
     /// Validated outer bleed insets around the visual XDG window geometry, in whole CSS pixels.
     pub(crate) window_geometry_insets: Edges<i32>,
+    /// Minimum backing height during projected pop-up motion, excluding window geometry insets.
+    pub(crate) popup_drawable_height: i32,
     /// The compositor-accepted visual extent for a popup, before adding `window_geometry_insets`.
     pub(crate) configured_visual: Option<Size<i32, Css>>,
     /// Whether an updated XDG window geometry owes a commit.
@@ -222,6 +224,8 @@ pub(crate) struct Shared {
     pub(crate) layer_owed: bool,
     /// The part of the surface that takes input, as asked for and not yet sent.
     pub(crate) input_owed: crate::surface::region::Owed,
+    /// Compositor input written only with the pending picture, not a keepalive commit.
+    pub(crate) input_staged: Option<zgui_platform::InputRegion>,
     /// The part of the surface that is opaque, as asked for and not yet sent.
     pub(crate) opaque_owed: crate::surface::region::Owed,
     /// Desired background blur region retained across capability changes.
@@ -276,6 +280,7 @@ impl Shared {
             launch_tokens: Vec::new(),
             declared: None,
             window_geometry_insets: Edges::new(0, 0, 0, 0),
+            popup_drawable_height: 0,
             configured_visual: None,
             geometry_owed: false,
             ladder: crate::surface::Scale::default(),
@@ -292,6 +297,7 @@ impl Shared {
             layer: None,
             layer_owed: false,
             input_owed: None,
+            input_staged: None,
             opaque_owed: None,
             blur_desired: crate::surface::region::OwnedBlurRegion::None,
             blur_staged: None,
@@ -617,6 +623,18 @@ impl Shared {
         Size::new(
             self.size.width.0.round() as i32,
             self.size.height.0.round() as i32,
+        )
+    }
+
+    /// The backing extent for the compositor's visual geometry and the current motion envelope.
+    pub(crate) fn popup_drawable_extent(&self, visual: Size<i32, Css>) -> Size<CssPx, Css> {
+        let insets = self.window_geometry_insets;
+        Size::new(
+            CssPx(visual.width.saturating_add(insets.left).saturating_add(insets.right) as f32),
+            CssPx(
+                visual.height.max(self.popup_drawable_height)
+                    .saturating_add(insets.top).saturating_add(insets.bottom) as f32,
+            ),
         )
     }
 

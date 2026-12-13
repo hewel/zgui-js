@@ -216,6 +216,9 @@ pub trait Dom {
     /// style or layout invalidation batch. Passing `None` restores the node's CSS transform.
     fn set_transform_override(&self, _el: NodeId, _value: Option<TransformOverride>) {}
 
+    /// Registers or clears layout and keyed content motion without changing CSS or layout.
+    fn set_projection(&self, _el: NodeId, _value: Option<zgui_vocab::projection::Projection>) {}
+
     /// Runs `body` inside a passive coalesced mutation batch when supported.
     ///
     /// A body that performs no backend mutations causes no invalidation work or redraw request;

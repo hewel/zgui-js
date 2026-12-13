@@ -300,14 +300,14 @@
     "vendor/zgui-layout/src/fragment/build.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 18,
-      "maxRemoved": 6
+      "maxAdded": 92,
+      "maxRemoved": 31
     },
     "vendor/zgui-layout/src/fragment/clip.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 36,
-      "maxRemoved": 0
+      "maxAdded": 49,
+      "maxRemoved": 2
     },
     "vendor/zgui-layout/src/fragment/corner.rs": {
       "status": "modified",
@@ -324,14 +324,14 @@
     "vendor/zgui-layout/src/fragment/diff/mod.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 705,
-      "maxRemoved": 73
+      "maxAdded": 740,
+      "maxRemoved": 77
     },
     "vendor/zgui-layout/src/fragment/diff/rematrix.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 27,
-      "maxRemoved": 12
+      "maxAdded": 32,
+      "maxRemoved": 13
     },
     "vendor/zgui-layout/src/fragment/diff/rigid/walk.rs": {
       "status": "modified",
@@ -354,8 +354,8 @@
     "vendor/zgui-layout/src/fragment/hit/mod.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 21,
-      "maxRemoved": 0
+      "maxAdded": 27,
+      "maxRemoved": 2
     },
     "vendor/zgui-layout/src/fragment/hit/rtree/bulk.rs": {
       "status": "modified",
@@ -423,6 +423,12 @@
       "maxAdded": 1,
       "maxRemoved": 1
     },
+    "vendor/zgui-layout/src/fragment/mod.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 13,
+      "maxRemoved": 0
+    },
     "vendor/zgui-layout/src/fragment/transform/mod.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
@@ -486,7 +492,7 @@
     "vendor/zgui-layout/src/lib.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 8,
+      "maxAdded": 9,
       "maxRemoved": 0
     },
     "vendor/zgui-layout/src/measure.rs": {
@@ -594,7 +600,7 @@
     "vendor/zgui-layout/src/tree/store/mod.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 151,
+      "maxAdded": 155,
       "maxRemoved": 19
     },
     "vendor/zgui-layout/src/tree/store/resolved.rs": {
@@ -720,8 +726,8 @@
     "vendor/zgui-paint/src/emit/group.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 1,
-      "maxRemoved": 0
+      "maxAdded": 5,
+      "maxRemoved": 6
     },
     "vendor/zgui-paint/src/emit/mod.rs": {
       "status": "modified",
@@ -780,7 +786,7 @@
     "vendor/zgui-paint/src/lib.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 3,
+      "maxAdded": 6,
       "maxRemoved": 0
     },
     "vendor/zgui-paint/src/lower/border.rs": {
@@ -828,19 +834,19 @@
     "vendor/zgui-paint/src/walk/mod.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 183,
-      "maxRemoved": 56
+      "maxAdded": 268,
+      "maxRemoved": 68
     },
     "vendor/zgui-paint/src/walk/order.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 95,
-      "maxRemoved": 37
+      "maxAdded": 108,
+      "maxRemoved": 41
     },
     "vendor/zgui-paint/src/walk/replay.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 7,
+      "maxAdded": 12,
       "maxRemoved": 1
     },
     "vendor/zgui-paint/src/walk/replay/tests.rs": {
@@ -882,7 +888,7 @@
     "vendor/zgui-platform-headless/src/surface.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 959,
+      "maxAdded": 988,
       "maxRemoved": 64
     },
     "vendor/zgui-platform-headless/src/waker.rs": {
@@ -1008,8 +1014,8 @@
     "vendor/zgui-platform-wayland/src/driver/shell.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 50,
-      "maxRemoved": 11
+      "maxAdded": 37,
+      "maxRemoved": 12
     },
     "vendor/zgui-platform-wayland/src/driver/surfaces.rs": {
       "status": "modified",
@@ -1056,13 +1062,13 @@
     "vendor/zgui-platform-wayland/src/surface/chrome.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 139,
+      "maxAdded": 143,
       "maxRemoved": 42
     },
     "vendor/zgui-platform-wayland/src/surface/mod.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 872,
+      "maxAdded": 900,
       "maxRemoved": 82
     },
     "vendor/zgui-platform-wayland/src/surface/region.rs": {
@@ -1110,7 +1116,7 @@
     "vendor/zgui-platform-wayland/src/surface/state.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 266,
+      "maxAdded": 284,
       "maxRemoved": 29
     },
     "vendor/zgui-platform-wayland/src/theme.rs": {
@@ -1194,7 +1200,7 @@
     "vendor/zgui-platform/src/surface/mod.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 160,
+      "maxAdded": 183,
       "maxRemoved": 3
     },
     "vendor/zgui-platform/src/surface/region.rs": {
@@ -1374,8 +1380,8 @@
     "vendor/zgui-runtime/src/app.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 788,
-      "maxRemoved": 164
+      "maxAdded": 789,
+      "maxRemoved": 165
     },
     "vendor/zgui-runtime/src/app_timers.rs": {
       "status": "added",
@@ -1452,7 +1458,7 @@
     "vendor/zgui-runtime/src/editing.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 30,
+      "maxAdded": 35,
       "maxRemoved": 1
     },
     "vendor/zgui-runtime/src/embed.rs": {
@@ -1569,10 +1575,16 @@
       "maxAdded": 10,
       "maxRemoved": 2
     },
+    "vendor/zgui-runtime/src/window/anim/place.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 4,
+      "maxRemoved": 0
+    },
     "vendor/zgui-runtime/src/window/blur.rs": {
       "status": "added",
       "track": "track3-ext-hook",
-      "maxAdded": 314,
+      "maxAdded": 334,
       "maxRemoved": 0
     },
     "vendor/zgui-runtime/src/window/budget.rs": {
@@ -1602,8 +1614,8 @@
     "vendor/zgui-runtime/src/window/frame.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 1047,
-      "maxRemoved": 107
+      "maxAdded": 1122,
+      "maxRemoved": 108
     },
     "vendor/zgui-runtime/src/window/input.rs": {
       "status": "modified",
@@ -1614,7 +1626,7 @@
     "vendor/zgui-runtime/src/window/mod.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 363,
+      "maxAdded": 373,
       "maxRemoved": 8
     },
     "vendor/zgui-runtime/src/window/observe.rs": {
@@ -1681,6 +1693,12 @@
       "status": "modified",
       "track": "track2-upstream-pr",
       "maxAdded": 3,
+      "maxRemoved": 0
+    },
+    "vendor/zgui-scene/src/paint/table.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 16,
       "maxRemoved": 0
     },
     "vendor/zgui-scene/src/pass/marks.rs": {
@@ -1890,14 +1908,20 @@
     "vendor/zgui-view-dom/src/dom/attrs.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 187,
+      "maxAdded": 191,
       "maxRemoved": 0
     },
     "vendor/zgui-view-dom/src/dom/mod.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 148,
+      "maxAdded": 173,
       "maxRemoved": 13
+    },
+    "vendor/zgui-view-dom/src/dom/nodes.rs": {
+      "status": "modified",
+      "track": "track2-upstream-pr",
+      "maxAdded": 2,
+      "maxRemoved": 0
     },
     "vendor/zgui-view-dom/src/observations.rs": {
       "status": "modified",
@@ -1914,7 +1938,7 @@
     "vendor/zgui-view/src/dom/mod.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 65,
+      "maxAdded": 68,
       "maxRemoved": 2
     },
     "vendor/zgui-view/src/event/cx.rs": {
@@ -1992,7 +2016,7 @@
     "vendor/zgui-vocab/src/lib.rs": {
       "status": "modified",
       "track": "track2-upstream-pr",
-      "maxAdded": 8,
+      "maxAdded": 14,
       "maxRemoved": 4
     },
     "vendor/zgui-vocab/src/transform.rs": {

@@ -172,6 +172,22 @@ impl PaintTable {
         self.table.get(id).map(|entry| &entry.paint)
     }
 
+    /// Resolves a paint into an immutable reference without changing its current value.
+    ///
+    /// Owned paints may be rewritten by live animation. A retained presentation needs the
+    /// value at capture time, not another pointer to the owner's mutable slot.
+    pub fn freeze(&mut self, reference: PaintRef) -> Option<PaintRef> {
+        let Some(id) = reference.id() else {
+            return Some(reference);
+        };
+        let entry = self.table.get(id)?;
+        if entry.name.is_none() {
+            return Some(reference);
+        }
+        let paint = entry.paint.clone();
+        Some(self.add(paint))
+    }
+
     /// The paint `id` resolves to, marking it as used this frame.
     pub fn use_of(&mut self, id: PaintId) -> Option<&Paint> {
         self.table.use_of(id).map(|entry| &entry.paint)

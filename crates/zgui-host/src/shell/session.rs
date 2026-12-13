@@ -30,6 +30,21 @@ const MAX_BLUR_RECTS: u32 = 256;
 const MAX_BLUR_NODES: u32 = 1024;
 static NEXT_LOCK_ID: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct DesiredInput {
+    fixed: InputRegion,
+    binding: Option<(DocumentId, Vec<NodeKey>)>,
+}
+
+impl DesiredInput {
+    pub(crate) fn install(&self, window: &mut zgui::runtime::Window) {
+        let nodes = self.binding.as_ref()
+            .filter(|(document, _)| *document == window.document_id())
+            .map_or_else(Vec::new, |(_, nodes)| nodes.clone());
+        window.set_shell_input(self.fixed.clone(), nodes);
+    }
+}
+
 /// Owned normalized background blur intent stored on shell surface specs.
 ///
 /// `None`, `Full`, and `Rects` remain valid before the target surface mounts; `Nodes` binds
@@ -147,7 +162,7 @@ pub(crate) struct LayerSpec {
     pub name: String,
     pub placement: LayerPlacement,
     pub size: Size<CssPx, Css>,
-    pub input: InputRegion,
+    pub input: DesiredInput,
     pub blur: DesiredBlur,
 }
 
@@ -229,6 +244,7 @@ pub(crate) struct Shell {
     cleanup_jobs: Cell<bool>,
     lock_dirty: Cell<bool>,
     dirty: Cell<bool>,
+    anchor_dirty: Cell<bool>,
     waker: Arc<dyn Waker>,
 }
 
@@ -314,7 +330,7 @@ impl Shell {
             lock_dirty: Cell::new(false),
             lock_surfaces: RefCell::new(BTreeMap::new()), in_cleanup: Cell::new(false),
             cleanup_jobs: Cell::new(false),
-            next_id: Cell::new(1), dirty: Cell::new(false), waker })
+            next_id: Cell::new(1), dirty: Cell::new(false), anchor_dirty: Cell::new(false), waker })
     }
 
     pub(crate) fn activate(&self) { self.life.set(Lifecycle::Active); }
@@ -393,6 +409,7 @@ impl Shell {
 
     pub(crate) fn owns_lock(&self, id: u32) -> bool { self.lock_surfaces.borrow().contains_key(&id) }
     pub(crate) fn take_dirty(&self) -> bool { self.dirty.replace(false) }
+    pub(crate) fn take_anchor_dirty(&self) -> bool { self.anchor_dirty.replace(false) }
 
     /// Snapshot the bounded set only when requests or outputs change.
     pub(crate) fn specs(&self) -> BTreeMap<u32, LayerSpec> {
@@ -412,15 +429,19 @@ impl Shell {
 
     pub(crate) fn owns(&self, id: u32) -> bool { self.layers.borrow().contains_key(&id) }
 
+    fn named_surface(&self, name: &str) -> Option<u32> {
+        self.layers.borrow().iter().find_map(|(&id, layer)| (layer.spec.name == name).then_some(id))
+            .or_else(|| self.popups.borrow().iter().find_map(|(&id, popup)| (popup.spec.name == name).then_some(id)))
+            .or_else(|| self.windows.borrow().iter().find_map(|(&id, window)| (window.spec.name == name).then_some(id)))
+    }
+
     #[must_use]
     fn name_is_taken(&self, name: &str) -> bool {
-        self.layers.borrow().values().any(|wanted| wanted.spec.name == name)
-            || self.popups.borrow().values().any(|wanted| wanted.spec.name == name)
-            || self.windows.borrow().values().any(|wanted| wanted.spec.name == name)
+        self.named_surface(name).is_some()
             || self.lock_surfaces.borrow().values().any(|wanted| wanted.spec.name == name)
     }
 
-    pub(crate) fn updated_input(&self, id: u32, current: &InputRegion) -> Option<InputRegion> {
+    pub(crate) fn updated_input(&self, id: u32, current: &DesiredInput) -> Option<DesiredInput> {
         let layers = self.layers.borrow();
         if let Some(layer) = layers.get(&id) {
             return (layer.spec.input != *current).then(|| layer.spec.input.clone());
@@ -584,6 +605,10 @@ impl Shell {
         if !self.dirty.replace(true) { self.waker.wake(WakeReason::AppWork); }
     }
 
+    fn anchor_changed(&self) {
+        if !self.anchor_dirty.replace(true) { self.waker.wake(WakeReason::AppWork); }
+    }
+
     /// Install the session-level bridge independently of all native documents.
     pub(crate) fn install<'s>(self: &Rc<Self>, s: &mut Scope<'s, '_>) -> JsResult<Local<'s, Object>> {
         let weak = Rc::downgrade(self);
@@ -701,7 +726,7 @@ impl Shell {
             }
             if shell.name_is_taken(&name) { return Err(duplicate_name(s)); }
             let id = shell.id(s)?;
-            shell.layers.borrow_mut().insert(id, WantedLayer { spec: LayerSpec { name, placement, size, input: InputRegion::Full, blur: DesiredBlur::None }, attach: Global::new(s, attach) });
+            shell.layers.borrow_mut().insert(id, WantedLayer { spec: LayerSpec { name, placement, size, input: DesiredInput::default(), blur: DesiredBlur::None }, attach: Global::new(s, attach) });
             shell.changed();
             rv.set(js::Integer::new_from_unsigned(s, id).into());
             Ok(())
@@ -750,7 +775,13 @@ impl Shell {
             if shell.life.get() == Lifecycle::Stopping { return Ok(()); }
             shell.require_active(s)?;
             let id = layer_id(s, args.get(0))?;
-            let input = input_region(s, args.get(1))?;
+            let target = shell.blur_target(id);
+            let input = desired_input(s, args.get(1), target.as_ref())?;
+            if let Some((document, _)) = &input.binding
+                && !shell.blur_target(id).is_some_and(|live| live.document == *document && !live.bridge.is_disposed())
+            {
+                return Err(throw_reference_error(s, "shell surface mount instance is no longer active"));
+            }
             let mut layers = shell.layers.borrow_mut();
             if let Some(layer) = layers.get_mut(&id) {
                 if layer.spec.input != input { layer.spec.input = input; shell.changed(); }
@@ -1071,6 +1102,46 @@ fn distance<'s>(s: &mut Scope<'s, '_>, value: Local<'s, Object>, key: &str, defa
     Ok(CssPx(n as f32))
 }
 
+fn desired_input<'s>(
+    s: &mut Scope<'s, '_>,
+    value: Local<'s, Value>,
+    target: Option<&AttachedBlurTarget>,
+) -> JsResult<DesiredInput> {
+    if value.is_array() || value.is_string() {
+        return Ok(DesiredInput { fixed: input_region(s, value)?, binding: None });
+    }
+    let value = object(s, value, "input region requires a mode, rectangles, or nodes")?;
+    let raw_rects = get_prop(s, value, "rects")?;
+    let raw_nodes = get_prop(s, value, "nodes")?;
+    let rects = array(s, raw_rects, "input region rects must be an array")?;
+    let nodes = array(s, raw_nodes, "input region nodes must be an array")?;
+    let limit = "input region entry limit exceeded";
+    let rect_count = array_length(s, rects, MAX_INPUT_RECTS, limit)?;
+    let node_count = array_length(s, nodes, MAX_INPUT_RECTS - rect_count, limit)?;
+    let target = target.ok_or_else(|| throw_reference_error(s, "input region nodes require a mounted owning surface"))?;
+    let fixed = input_rects(s, rects, rect_count)?;
+    let nodes = snapshot_array(s, nodes, node_count)?.into_iter()
+        .map(|item| resolve_region_node(s, item, target))
+        .collect::<JsResult<Vec<_>>>()?;
+    Ok(DesiredInput { fixed, binding: Some((target.document, nodes)) })
+}
+
+fn resolve_region_node<'s>(
+    s: &mut Scope<'s, '_>,
+    item: Local<'s, Value>,
+    target: &AttachedBlurTarget,
+) -> JsResult<NodeKey> {
+    let node = try_decode_native_node(s, item)?
+        .ok_or_else(|| throw_type_error(s, "surface region entries must be genuine native nodes"))?;
+    let native = target.bridge.resolve_owned_native_node(&node)
+        .map_err(|message| throw_reference_error(s, &message))?;
+    if native.document() != target.document {
+        return Err(throw_reference_error(s, "surface region node must belong to the owning surface"));
+    }
+    zgui_view_dom::id::to_document(native)
+        .ok_or_else(|| throw_reference_error(s, "surface region node handle is stale"))
+}
+
 fn input_region<'s>(s: &mut Scope<'s, '_>, value: Local<'s, Value>) -> JsResult<InputRegion> {
     if value.is_string() {
         return match string(s, value, "input region")?.as_str() {
@@ -1080,6 +1151,10 @@ fn input_region<'s>(s: &mut Scope<'s, '_>, value: Local<'s, Value>) -> JsResult<
     }
     let array = array(s, value, "input region requires an array of rectangles")?;
     let len = array_length(s, array, MAX_INPUT_RECTS, "input region rectangle limit exceeded")?;
+    input_rects(s, array, len)
+}
+
+fn input_rects<'s>(s: &mut Scope<'s, '_>, array: Local<'s, Array>, len: u32) -> JsResult<InputRegion> {
     let mut rects = Vec::with_capacity(len as usize);
     for index in 0..len {
         let value = array.get_index(s, index).ok_or(PendingException)?;

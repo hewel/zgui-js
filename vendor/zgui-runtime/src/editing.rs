@@ -209,6 +209,11 @@ impl Editors {
             && zgui_dom::Node::new(record).attr(SECURE).is_some()
     }
 
+    /// Retained paint must not capture a secure field, even through a backdrop effect.
+    pub(crate) fn has_secure_content(&self) -> bool {
+        self.attached.values().any(|field| field.projection.is_masked())
+    }
+
     /// Whether an element's model shows its value masked.
     pub fn is_secure(&self, node: NodeKey) -> bool {
         self.attached

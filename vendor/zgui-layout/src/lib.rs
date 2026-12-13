@@ -91,6 +91,7 @@ pub mod text;
 pub mod tree;
 
 pub use crate::axis::Axis;
+pub use crate::ext::projection;
 pub use crate::ext::blur::{
     BlurPiece, BlurShape, BlurShapePiece, BlurSurfaceMapping, MAX_BLUR_RECTS, from_wl_fixed,
     is_blur_eligible_kind, quantize_wl_fixed, resolve_blur_rects, resolve_blur_shape_rects,

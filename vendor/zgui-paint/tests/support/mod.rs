@@ -611,7 +611,7 @@ impl MeasureContent for Measurer {
 ///
 /// The replaced half of the content cache is exercised on its own here: a fixture that had to hold
 /// a shaped paragraph in order to draw a picture would be testing the text engine.
-struct NoGlyphs;
+pub(crate) struct NoGlyphs;
 
 impl zgui_text::ShapedGlyphs for NoGlyphs {
     fn visit_line(

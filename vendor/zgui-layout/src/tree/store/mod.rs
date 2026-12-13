@@ -93,6 +93,8 @@ pub struct LayoutStore {
     engine_pending: Vec<BoxKey>,
     /// The boxes whose new style since the last fragment pass changed colours and nothing else.
     recoloured: rustc_hash::FxHashSet<BoxKey>,
+    /// Only boxes with an active presentation frame need projection state.
+    pub(crate) projections: FxHashMap<BoxKey, crate::projection::Projection>,
     /// Whether a style written since the last fragment pass carried no such proof.
     restyled_unproven: bool,
     /// The boxes queued for recomputation, deepest first.
@@ -242,6 +244,7 @@ impl LayoutStore {
             engine_style: PagedVec::for_domain(box_domain),
             engine_pending: Vec::new(),
             recoloured: rustc_hash::FxHashSet::default(),
+            projections: FxHashMap::default(),
             restyled_unproven: false,
             scheduler: cephal::schedule::Scheduler::new(),
             generation: 1,
@@ -794,6 +797,7 @@ impl LayoutStore {
 
     /// Removes one box. Its record stays readable until the frame is recycled.
     pub fn remove(&mut self, key: BoxKey) -> bool {
+        self.projections.remove(&key);
         self.retired_boxes.push(key);
         if let Some(parent) = self.get(key).and_then(|node| node.parent) {
             self.forget_layout_order(parent);

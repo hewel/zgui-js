@@ -4,10 +4,11 @@ use js_runtime::{
     js::{self, Function, Global, Local, Object, Scope, Value},
     helpers::{get_prop, throw_range_error, throw_reference_error, throw_type_error},
 };
-use std::{collections::{BTreeMap, VecDeque}, ops::RangeInclusive, rc::Rc};
-use zgui::{geom::{Css, CssPx, Edges, Point, Rect, Size}, platform::{Anchor, Constrain, InputRegion, InputSerial, PopupPlacement, SurfaceId}};
+use std::{cell::Cell, collections::{BTreeMap, VecDeque}, ops::RangeInclusive, rc::Rc};
+use zgui::{geom::{Css, CssPx, Edges, Point, Rect, Size}, platform::{Anchor, Constrain, InputSerial, PopupPlacement, SurfaceId}, runtime::Window, view::DocumentId};
+use zgui_dom::NodeKey;
 
-use super::{DesiredBlur, Lifecycle, MAX_LAYERS, Shell, call, function, host_method, layer_id, number, number_prop, object, owner, string, valid_name};
+use super::{DesiredBlur, DesiredInput, Lifecycle, MAX_LAYERS, Shell, call, function, host_method, layer_id, number, number_prop, object, owner, resolve_region_node, string, valid_name};
 
 /// A named popup and its parent-independent configuration.
 #[derive(Clone, Debug, PartialEq)]
@@ -15,7 +16,7 @@ pub(crate) struct PopupSpec {
     pub(crate) name: String,
     pub(crate) parent: String,
     geometry: PopupGeometry,
-    pub(crate) input: InputRegion,
+    pub(crate) input: DesiredInput,
     pub(crate) blur: DesiredBlur,
 }
 
@@ -25,11 +26,38 @@ enum PopupHeight {
     Auto { min: CssPx, max: CssPx },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
+enum PopupAnchor {
+    Rect(Rect<CssPx, Css>),
+    Node(Rc<NodeAnchor>),
+}
+
+type AnchorRect = Rect<CssPx, Css>;
+
+struct NodeAnchor {
+    document: DocumentId,
+    node: NodeKey,
+    rect: Rc<Cell<Option<AnchorRect>>>,
+    changed: Rc<dyn Fn(Option<AnchorRect>)>,
+}
+
+impl std::fmt::Debug for NodeAnchor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeAnchor").field("document", &self.document).field("node", &self.node).finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for NodeAnchor {
+    fn eq(&self, other: &Self) -> bool {
+        self.document == other.document && self.node == other.node
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct PopupGeometry {
     width: CssPx,
     height: PopupHeight,
-    anchor_rect: Rect<CssPx, Css>,
+    anchor_target: PopupAnchor,
     anchor: Anchor,
     gravity: Anchor,
     offset: Point<CssPx, Css>,
@@ -74,14 +102,26 @@ impl PopupSpec {
         self.geometry.grab
     }
 
+    /// Binds this request's anchor to its exact mounted parent and obtains its last visible bounds.
+    pub(crate) fn resolve_anchor(&self, parent_window: &mut Window) -> Option<AnchorRect> {
+        match &self.geometry.anchor_target {
+            PopupAnchor::Rect(rect) => Some(*rect),
+            PopupAnchor::Node(anchor) if parent_window.document_id() == anchor.document => {
+                parent_window.watch_popup_anchor(anchor.node, &anchor.changed);
+                anchor.rect.get()
+            }
+            PopupAnchor::Node(_) => None,
+        }
+    }
+
     /// Native auto-height policy for the runtime, if `height: "auto"` is active.
     #[must_use]
-    pub(crate) fn auto_height(&self, parent: SurfaceId, grab: Option<InputSerial>) -> Option<zgui::runtime::PopupAutoHeight> {
+    pub(crate) fn auto_height(&self, placement: &PopupPlacement) -> Option<zgui::runtime::PopupAutoHeight> {
         let PopupHeight::Auto { min, max } = self.geometry.height else {
             return None;
         };
         Some(zgui::runtime::PopupAutoHeight {
-            placement: self.placement(parent, grab),
+            placement: placement.clone(),
             width: self.geometry.width,
             min_height: min,
             max_height: max,
@@ -90,8 +130,8 @@ impl PopupSpec {
 
     /// Resolve the placement against a live parent in the same generation.
     #[must_use]
-    pub(crate) fn placement(&self, parent: SurfaceId, grab: Option<InputSerial>) -> PopupPlacement {
-        let PopupGeometry { anchor_rect, anchor, gravity, offset, constrain, reactive, geometry_insets, .. } = self.geometry;
+    pub(crate) fn placement(&self, parent: SurfaceId, grab: Option<InputSerial>, anchor_rect: AnchorRect) -> PopupPlacement {
+        let PopupGeometry { anchor, gravity, offset, constrain, reactive, geometry_insets, .. } = self.geometry;
         PopupPlacement { parent, anchor_rect, anchor, gravity, offset, constrain, grab, reactive, geometry_insets }
     }
 }
@@ -103,6 +143,38 @@ pub(super) struct WantedPopup {
 }
 
 impl Shell {
+    fn node_anchor<'s>(
+        self: &Rc<Self>,
+        s: &mut Scope<'s, '_>,
+        parent: &str,
+        raw: Local<'s, Value>,
+    ) -> JsResult<PopupAnchor> {
+        let target = self.named_surface(parent).and_then(|id| self.blur_target(id)).ok_or_else(|| {
+            throw_reference_error(s, "popup anchorNode requires a mounted parent surface")
+        })?;
+        let node = resolve_region_node(s, raw, &target)?;
+        // Placement edits must not make a mounted anchor appear to disappear. An observer
+        // belongs to the node in its document, not to a particular popup configuration.
+        for popup in self.popups.borrow().values() {
+            if let PopupAnchor::Node(anchor) = &popup.spec.geometry.anchor_target
+                && anchor.document == target.document && anchor.node == node
+            {
+                return Ok(PopupAnchor::Node(Rc::clone(anchor)));
+            }
+        }
+        let rect = Rc::new(Cell::new(None));
+        let output = Rc::clone(&rect);
+        let owner = Rc::downgrade(self);
+        let changed = Rc::new(move |next| {
+            if output.replace(next) != next
+                && let Some(shell) = owner.upgrade()
+            {
+                shell.anchor_changed();
+            }
+        });
+        Ok(PopupAnchor::Node(Rc::new(NodeAnchor { document: target.document, node, rect, changed })))
+    }
+
     /// Snapshot desired popups while resolving their named live parents.
     #[must_use]
     pub(crate) fn popup_specs(&self) -> VecDeque<(u32, PopupSpec)> {
@@ -127,10 +199,10 @@ impl Shell {
             shell.require_authority(s)?;
             shell.require_creation(s)?;
             let name = popup_name(s, args.get(0))?;
-            let (parent, geometry) = parse(s, args.get(1))?;
+            let (parent, geometry) = parse(s, args.get(1), &shell)?;
             let acyclic = check_acyclic_parent(&shell.popups.borrow(), &name, &parent);
             acyclic.map_err(|message| throw_type_error(s, message))?;
-            let spec = PopupSpec { name, parent, geometry, input: InputRegion::Full, blur: DesiredBlur::None };
+            let spec = PopupSpec { name, parent, geometry, input: DesiredInput::default(), blur: DesiredBlur::None };
             let attach = function(s, args.get(2), "popup content must be a function")?;
             let dismiss = function(s, args.get(3), "popup dismissal handler must be a function")?;
             if shell.layers.borrow().len() + shell.popups.borrow().len() + shell.windows.borrow().len() >= MAX_LAYERS {
@@ -149,7 +221,7 @@ impl Shell {
             shell.require_authority(s)?;
             shell.require_active(s)?;
             let id = layer_id(s, args.get(0))?;
-            let (parent, geometry) = parse(s, args.get(1))?;
+            let (parent, geometry) = parse(s, args.get(1), &shell)?;
             let mut popups = shell.popups.borrow_mut();
             let Some(popup) = popups.get_mut(&id) else {
                 drop(popups);
@@ -201,12 +273,24 @@ fn popup_name(s: &mut Scope<'_, '_>, value: Local<'_, Value>) -> JsResult<String
     Ok(name)
 }
 
-fn parse<'s>(s: &mut Scope<'s, '_>, data: Local<'s, Value>) -> JsResult<(String, PopupGeometry)> {
+fn parse<'s>(s: &mut Scope<'s, '_>, data: Local<'s, Value>, shell: &Rc<Shell>) -> JsResult<(String, PopupGeometry)> {
     let data = object(s, data, "popup placement requires an object")?;
     let parent = get_prop(s, data, "parent")?;
     let parent = popup_name(s, parent)?;
     let rect = get_prop(s, data, "anchorRect")?;
-    let rect = object(s, rect, "popup anchorRect must be an object")?;
+    let anchor_target = if rect.is_undefined() {
+        let raw = get_prop(s, data, "anchorNode")?;
+        shell.node_anchor(s, &parent, raw)?
+    } else {
+        let rect = object(s, rect, "popup anchorRect must be an object")?;
+        PopupAnchor::Rect(Rect::new(
+            position(s, rect)?,
+            Size::new(
+                css(s, rect, "width", f64::from(f32::MIN_POSITIVE)..=MAX_EXACT_CSS)?,
+                css(s, rect, "height", f64::from(f32::MIN_POSITIVE)..=MAX_EXACT_CSS)?,
+            ),
+        ))
+    };
     let offset = get_prop(s, data, "offset")?;
     let offset = object(s, offset, "popup offset must be an object")?;
     let width = css(s, data, "width", 1.0..=MAX_POPUP_EXTENT)?;
@@ -229,13 +313,7 @@ fn parse<'s>(s: &mut Scope<'s, '_>, data: Local<'s, Value>) -> JsResult<(String,
     Ok((parent, PopupGeometry {
         width,
         height,
-        anchor_rect: Rect::new(
-            position(s, rect)?,
-            Size::new(
-                css(s, rect, "width", f64::from(f32::MIN_POSITIVE)..=MAX_EXACT_CSS)?,
-                css(s, rect, "height", f64::from(f32::MIN_POSITIVE)..=MAX_EXACT_CSS)?,
-            ),
-        ),
+        anchor_target,
         anchor: anchor(s, data, "anchor")?, gravity: anchor(s, data, "gravity")?,
         offset: position(s, offset)?,
         constrain: Constrain { slide: flag(s, data, "slide")?, flip: flag(s, data, "flip")?, resize: flag(s, data, "resize")? },

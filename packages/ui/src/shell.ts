@@ -9,13 +9,7 @@ import {
   useContext,
 } from "#solid";
 import type { Owner } from "#solid";
-import {
-  bridgeFor,
-  bridgeForTarget,
-  knownBridgeForNode,
-  shellBridge,
-  tryBridgeFor,
-} from "./host.js";
+import { knownBridgeForNode, shellBridge, tryBridgeFor } from "./host.js";
 import { ThemeCssContext, ThemeScopeContext } from "./theme-sync.js";
 import { provide } from "./components/shared.js";
 import type {
@@ -228,90 +222,30 @@ function placementOf(props: LayerSurfaceProps): LayerPlacement {
   };
 }
 
-function bindSurfaceRegion<TMode extends string>(
-  read: () => TMode | readonly NativeWindowRect[] | readonly NativeNode[],
-  bridge: UiBridge,
-  publish: (region: TMode | readonly NativeWindowRect[]) => void,
-): void {
-  createEffect(
-    () => {
-      const region = read();
-      if (typeof region === "string") return region;
-      return region.map(item =>
-        "x" in item ? { x: item.x, y: item.y, width: item.width, height: item.height } : item,
-      );
-    },
-    region => {
-      if (typeof region === "string") {
-        publish(region);
-        return;
-      }
-      const nodes: NativeNode[] = [];
-      const fixed: NativeWindowRect[] = [];
-      for (const item of region) {
-        if ("x" in item) fixed.push(item);
-        else nodes.push(item);
-      }
-      if (!nodes.length) {
-        publish(fixed);
-        return;
-      }
-
-      const boxes = new Map<NativeNode, NativeWindowRect>();
-      const setBox = (node: NativeNode, rect: NativeWindowRect | null) => {
-        if (!rect || rect.width <= 0 || rect.height <= 0) return boxes.delete(node);
-        boxes.set(node, rect);
-        return true;
-      };
-      const publishBoxes = () => publish([...fixed, ...boxes.values()]);
-      let initializing = true;
-      let disposed = false;
-      const observers: Array<() => void> = [];
-      try {
-        for (const node of nodes) {
-          if (bridgeForTarget(node) !== bridge) {
-            throw new ReferenceError("Surface region node must belong to the owning surface");
-          }
-          observers.push(
-            bridge.observeGeometry(
-              node,
-              "borderBox",
-              rect => {
-                if (!disposed && setBox(node, rect)) publishBoxes();
-              },
-              attached => {
-                if (
-                  !disposed &&
-                  setBox(node, attached ? bridge.getWindowRect(node) : null) &&
-                  !initializing
-                ) {
-                  publishBoxes();
-                }
-              },
-            ),
-          );
-        }
-      } catch (error) {
-        disposed = true;
-        for (const dispose of observers) dispose();
-        throw error;
-      }
-      initializing = false;
-      publishBoxes();
-      return () => {
-        disposed = true;
-        for (const dispose of observers) dispose();
-      };
-    },
-  );
-}
-
 function bindInputRegion(
   props: { readonly inputRegion?: LayerInputRegion },
   bridge: UiBridge,
   publish: (region: NativeInputRegion) => void,
 ): void {
-  bindSurfaceRegion(() => props.inputRegion ?? "full", bridge, publish);
+  createEffect((): NativeInputRegion => {
+    const region = props.inputRegion ?? "full";
+    if (typeof region === "string") return region;
+    const nodes: NativeNode[] = [];
+    const rects: NativeWindowRect[] = [];
+    for (const item of region) {
+      const owner = knownBridgeForNode(item);
+      if (owner) {
+        if (owner !== bridge) {
+          throw new ReferenceError("Surface region node must belong to the owning surface");
+        }
+        nodes.push(item as NativeNode);
+      } else {
+        const rect = item as NativeWindowRect;
+        rects.push({ x: rect.x, y: rect.y, width: rect.width, height: rect.height });
+      }
+    }
+    return nodes.length ? { nodes, rects } : rects;
+  }, publish);
 }
 
 type BlurSnapshot =
@@ -604,10 +538,6 @@ export function PopupSurface(props: PopupSurfaceProps): null {
       runWithOwner(owner, () =>
         createRoot(dispose => {
           const [dismissed, dismiss] = createSignal(false);
-          const [nodeAnchor, setNodeAnchor] = createSignal<{
-            node: NativeNode;
-            rect: NativeWindowRect;
-          }>();
           let current: SurfaceRequest | undefined;
           const close = () => {
             const request = current;
@@ -617,42 +547,34 @@ export function PopupSurface(props: PopupSurfaceProps): null {
           onCleanup(close);
 
           createEffect(
-            () => (dismissed() ? undefined : props.anchorNode),
-            node => {
-              setNodeAnchor(undefined);
-              if (!node) return;
-              const bridge = bridgeFor(node);
-              const region = popupParentRegions.get(bridge);
-              if (region?.shell !== shell || region.name !== parent) {
-                console.warn(
-                  `PopupSurface "${name}": anchorNode must belong to parent surface "${parent}"`,
-                );
-                return;
-              }
-              const publish = (rect: NativeWindowRect | null) => {
-                setNodeAnchor(
-                  rect && rect.width > 0 && rect.height > 0 ? { node, rect } : undefined,
-                );
-              };
-              return bridge.observeGeometry(node, "borderBox", publish, attached => {
-                publish(attached ? bridge.getWindowRect(node) : null);
-              });
-            },
-          );
-
-          createEffect(
             (): PopupPlacement | undefined => {
               if (dismissed()) return;
-              const anchor = nodeAnchor();
-              const rect =
-                props.anchorRect ??
-                (anchor && anchor.node === props.anchorNode ? anchor.rect : undefined);
-              if (!rect) return;
+              const rect = props.anchorRect;
+              let anchor:
+                | { readonly anchorRect: NativeWindowRect }
+                | { readonly anchorNode: NativeNode };
+              if (rect) {
+                anchor = {
+                  anchorRect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+                };
+              } else {
+                const node = props.anchorNode;
+                if (!node) return;
+                const bridge = knownBridgeForNode(node);
+                const region = bridge && popupParentRegions.get(bridge);
+                if (region?.shell !== shell || region.name !== parent) {
+                  console.warn(
+                    `PopupSurface "${name}": anchorNode must belong to parent surface "${parent}"`,
+                  );
+                  return;
+                }
+                anchor = { anchorNode: node };
+              }
               const placement = props.placement;
               const offset = props.offset;
               return {
                 parent,
-                anchorRect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+                ...anchor,
                 anchor: placement?.anchor ?? "bottom-left",
                 gravity: placement?.gravity ?? "bottom-right",
                 offset: { x: offset?.x ?? 0, y: offset?.y ?? 0 },

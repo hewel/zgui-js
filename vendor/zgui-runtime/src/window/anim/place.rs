@@ -116,6 +116,10 @@ impl Writing<'_> {
     /// nowhere to go for.
     fn moved_to(&self, node: NodeKey, placement: &AnimPlacement) -> Option<(SpatialId, Matrix)> {
         let box_key = *self.layout.boxes_of(node).first()?;
+        if self.layout.projection(box_key).is_some() {
+            // Recompose both transforms; the fast write replaces the entire matrix.
+            return None;
+        }
         let frag = *self.layout.fragments_of_box(box_key).first()?;
         let fragment = self.layout.fragment(frag)?;
         // The same call the fragment pass makes, against the same border box, so the matrix written
