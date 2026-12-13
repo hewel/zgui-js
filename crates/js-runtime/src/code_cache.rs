@@ -67,6 +67,17 @@ pub(crate) struct Container<'a> {
     bytecode: &'a [u8],
 }
 
+pub(crate) enum ConsumeError {
+    Invalid(&'static str),
+    Interrupted,
+}
+
+impl From<ibex_bc::VerifyError> for ConsumeError {
+    fn from(_: ibex_bc::VerifyError) -> Self {
+        Self::Invalid("Ibex rejected packaged module bytecode")
+    }
+}
+
 impl<'a> Container<'a> {
     pub(crate) fn decode(bytes: &'a [u8]) -> Result<Self, &'static str> {
         if !(HEADER + DIGEST_BYTES..=MAX_CODE_CACHE_CONTAINER_BYTES).contains(&bytes.len())
@@ -119,7 +130,7 @@ impl<'a> Container<'a> {
         })
     }
 
-    pub(crate) fn consume(&self) -> Result<CompiledHostModule, &'static str> {
+    fn parse(&self) -> Result<(HostModuleMetadata, CheckedModule<'a>), &'static str> {
         let metadata: HostModuleMetadata =
             serde_json::from_slice(self.metadata).map_err(|_| "invalid ZGIB module metadata")?;
         let count = metadata.requests.len();
@@ -151,9 +162,19 @@ impl<'a> Container<'a> {
         {
             return Err("invalid Ibex module factory or logical origin");
         }
-        let bytecode = module
-            .verify::<ibex_bc::VerifyError>(|| Ok(()))
-            .map_err(|_| "Ibex rejected packaged module bytecode")?;
+        Ok((metadata, module))
+    }
+
+    pub(crate) fn consume(
+        &self,
+        s: &mut Scope<'_, '_>,
+    ) -> Result<CompiledHostModule, ConsumeError> {
+        let (metadata, module) = self.parse().map_err(ConsumeError::Invalid)?;
+        let mut checkpoint =
+            || js::compilation_checkpoint(s.vm).map_err(|_| ConsumeError::Interrupted);
+        let result = module.verify(&mut checkpoint);
+        checkpoint()?;
+        let bytecode = result?;
         Ok(CompiledHostModule { metadata, bytecode })
     }
 }
@@ -219,9 +240,14 @@ pub(crate) fn compile_source(
     name: &str,
     source: &str,
 ) -> JsResult<CompiledHostModule> {
+    js::compilation_checkpoint(s.vm)?;
     validate_origin(name).map_err(|msg| throw_error(s, msg))?;
     let options = CompileOptions {
         filename: name.into(),
+        cancel: s
+            .vm
+            .interrupt_handle()
+            .and_then(|handle| handle.cancel_flag()),
         limits: CompileLimits {
             max_source_bytes: MAX_SOURCE_BYTES,
             max_functions: MAX_MODULE_FUNCTIONS,
@@ -229,10 +255,9 @@ pub(crate) fn compile_source(
         },
         ..CompileOptions::default()
     };
-    ibex_compile::compile_host_module(source, &options).map_err(|err| {
-        if s.is_execution_terminating() {
-            return PendingException;
-        }
+    let result = ibex_compile::compile_host_module(source, &options);
+    js::compilation_checkpoint(s.vm)?;
+    result.map_err(|err| {
         let location = err.diagnostics.first();
         let message = location.map_or(err.message.as_str(), |d| &d.message);
         let raw = s.vm.make_syntax_error(message);

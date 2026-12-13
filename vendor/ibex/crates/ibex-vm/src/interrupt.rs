@@ -63,6 +63,11 @@ impl InterruptHandle {
         Self(Arc::new(AtomicU8::new(InterruptKind::None as u8)), Some(cancel))
     }
 
+    /// Share the caller's cancellation flag with work outside dispatch, such as compilation.
+    pub fn cancel_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.1.clone()
+    }
+
     /// Request a resumable pause at the next top-level safepoint (does not downgrade an active `Abort`).
     #[inline]
     pub fn request_pause(&self) {

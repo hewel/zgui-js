@@ -152,13 +152,27 @@ impl<'s, 'i> Scope<'s, 'i> {
     }
 }
 
+/// Poll and latch both deadline and abort without spending execution fuel.
+pub(crate) fn compilation_checkpoint(vm: &mut Vm) -> JsResult<()> {
+    if vm.budget_exhausted() || vm.charge_runtime_fuel(0).is_err() {
+        return Err(PendingException);
+    }
+    Ok(())
+}
+
 pub(crate) fn run_script(vm: &mut Vm, source: &str, filename: &str) -> Result<Raw, Raw> {
+    compilation_checkpoint(vm).map_err(|_| Raw::UNDEFINED)?;
     let options = ibex_compile::CompileOptions {
         filename: filename.into(),
         is_script: true,
+        cancel: vm
+            .interrupt_handle()
+            .and_then(|handle| handle.cancel_flag()),
         ..Default::default()
     };
-    let bytes = ibex_compile::compile_source(source, &options).map_err(|error| {
+    let result = ibex_compile::compile_source(source, &options);
+    compilation_checkpoint(vm).map_err(|_| Raw::UNDEFINED)?;
+    let bytes = result.map_err(|error| {
         let text = match error.diagnostics.first() {
             Some(d) => format!("{}:{}:{}: {}", d.file, d.line, d.col, d.message),
             None => error.message,

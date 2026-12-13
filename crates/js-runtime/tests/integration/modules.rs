@@ -2,6 +2,8 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     rc::Rc,
+    sync::atomic::Ordering,
+    time::Duration,
 };
 
 use sha2::{Digest, Sha256};
@@ -234,6 +236,66 @@ fn module_lifecycle_handles_jobs_rejections_and_pending_completion() {
         .unwrap_err();
     assert_eq!(pending.kind, DiagnosticKind::PendingModule);
     assert_eq!(export(&mut rt, "result"), "published");
+}
+
+#[test]
+fn active_code_loads_reclaim_dead_buffers_but_not_live_ones() {
+    const PADDING: usize = 512 * 1024;
+    let lazy = format!("export const answer = '{}'.length;", "x".repeat(PADDING));
+    for dynamic in [true, false] {
+        for retain in [false, true] {
+            let mut rt = JsRuntime::new(RuntimeLimits {
+                memory_limit_bytes: js_runtime::MIN_MEMORY_LIMIT_BYTES,
+                ..RuntimeLimits::default()
+            })
+            .unwrap();
+            rt.set_module_provider(Rc::new(Provider {
+                payloads: HashMap::from([("lazy.mjs", source(&lazy))]),
+                ..Provider::default()
+            }));
+            let load = if dynamic {
+                "import('./lazy.mjs').then(m => { answer = m.answer; });"
+            } else {
+                rt.evaluate_script(&format!(
+                    "globalThis.program = \"'\" + 'x'.repeat({PADDING}) + \"'.length\"; 'ready'"
+                ))
+                .unwrap();
+                "answer = eval(program);"
+            };
+            // Return from the allocating frame so no temporary register keeps the buffer alive.
+            let release = if retain {
+                ""
+            } else {
+                "globalThis.buffer = null;"
+            };
+            rt.load_module(
+                "main.mjs",
+                &format!(
+                    "function fill() {{ globalThis.buffer = new ArrayBuffer(size); }}
+                     export let answer;
+                     export function trigger() {{ fill(); {release} {load} }}"
+                ),
+            )
+            .unwrap();
+            rt.collect_memory_usage_bytes().unwrap();
+            // Leave enough for the import promise, but less than the bytecode literal.
+            let size = rt.array_buffer_limit_bytes() - PADDING / 4;
+            rt.evaluate_script(&format!("globalThis.size = {size}; 'ready'"))
+                .unwrap();
+            let result = call(&mut rt, "trigger");
+            if retain {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind, DiagnosticKind::Engine);
+                assert_eq!(error.message, "out of memory");
+            } else {
+                result.unwrap();
+                assert!(rt.pump_jobs().diagnostics.is_empty());
+                assert_eq!(export(&mut rt, "answer"), PADDING.to_string());
+                assert_eq!(rt.array_buffer_live_bytes(), 0);
+                assert_eq!(rt.evaluate_script("'healthy'").unwrap(), "healthy");
+            }
+        }
+    }
 }
 
 #[test]
@@ -684,8 +746,7 @@ fn code_cache_checks_envelope_and_verifies_ibex_payload_before_evaluation() {
     rt.load_bytecode_module(&empty).unwrap();
 }
 
-#[test]
-fn package_verification_rejects_a_bad_uninvoked_closure_before_any_top_level_effect() {
+fn invalid_cold_closure() -> Vec<u8> {
     let mut bytes = compile_module_bytecode(
         "cold.mjs",
         "globalThis.started = true; export function cold() { return 42; }",
@@ -703,12 +764,64 @@ fn package_verification_rejects_a_bad_uninvoked_closure_before_any_top_level_eff
     // Invalid opcode in the cold body, not in the factory that creates it.
     bytes[start + offset] = 0xff;
     renew_digest(&mut bytes);
+    bytes
+}
+
+#[test]
+fn package_verification_rejects_a_bad_uninvoked_closure_before_any_top_level_effect() {
+    let bytes = invalid_cold_closure();
     let mut rt = runtime();
     assert_eq!(
         rt.load_bytecode_module(&bytes).unwrap_err().kind,
         DiagnosticKind::Engine
     );
     assert_eq!(rt.evaluate_script("typeof started").unwrap(), "undefined");
+}
+
+#[test]
+fn interruption_preempts_syntax_and_bytecode_errors_inside_an_entry() {
+    const BUDGET: Duration = Duration::from_millis(10);
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        cleanup_timeout: BUDGET,
+        ..RuntimeLimits::default()
+    })
+    .unwrap();
+    let provider = Rc::new(Provider {
+        payloads: HashMap::from([
+            ("source", source("export const =")),
+            ("package", Payload::Bytecode(invalid_cold_closure())),
+        ]),
+        ..Provider::default()
+    });
+    rt.set_module_provider(provider.clone());
+    let cancel = rt.cancel_handle();
+    for target in ["source", "package", "eval"] {
+        for reason in ["cancelled", "timeout"] {
+            let error = rt
+                .with_cleanup_context(|s| {
+                    // Interrupt after entry admission, before the compiler or verifier runs.
+                    if reason == "cancelled" {
+                        cancel.store(true, Ordering::Release);
+                    } else {
+                        std::thread::sleep(BUDGET);
+                    }
+                    if target == "eval" {
+                        assert!(s.eval("const =", "broken.js").is_err());
+                    } else {
+                        assert!(import_module(s, "main", target).is_err());
+                        assert_eq!(provider.loaded.borrow_mut().pop().as_deref(), Some(target));
+                    }
+                    // A normal JS parse/verification error would be catchable/reject a promise.
+                    assert!(s.has_terminated());
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(error.kind, DiagnosticKind::Interrupted);
+            assert_eq!(error.message, format!("execution interrupted: {reason}"));
+            cancel.store(false, Ordering::Release);
+            assert_eq!(rt.evaluate_script("'healthy'").unwrap(), "healthy");
+        }
+    }
 }
 
 fn field(bytes: &[u8], offset: usize) -> u32 {

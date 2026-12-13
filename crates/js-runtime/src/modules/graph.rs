@@ -18,11 +18,11 @@ use ibex_vm::{
 
 use crate::{
     VerifiedModulePayload, VerifiedModuleProvider,
-    code_cache::{self, Container},
+    code_cache::{self, ConsumeError, Container},
     helpers::{
         JsResult, PendingException, alloc_string, set_prop, throw_error, throw_syntax_error,
     },
-    js::{Function, Global, Local, Object, Scope},
+    js::{Function, Global, Local, Object, Scope, compilation_checkpoint},
 };
 
 use super::{Input, Module, ModuleId, ModuleObject, ModuleRegistry, dynamic_import};
@@ -79,9 +79,10 @@ impl Prepared {
         let (display, compiled) = match input {
             Input::Source(source) => (canonical, code_cache::compile_source(s, canonical, source)?),
             Input::Bytecode(container) => {
-                let compiled = container
-                    .consume()
-                    .map_err(|err| code_cache::cache_error(s, err))?;
+                let compiled = container.consume(s).map_err(|err| match err {
+                    ConsumeError::Invalid(msg) => code_cache::cache_error(s, msg),
+                    ConsumeError::Interrupted => PendingException,
+                })?;
                 (container.name, compiled)
             }
         };
@@ -110,10 +111,11 @@ impl Prepared {
                     .as_deref()
                     .and_then(|bytes| Container::decode(bytes).ok())
                     .filter(|c| c.name == canonical && c.source == source)
-                    .and_then(|c| c.consume().ok());
+                    .map(|c| c.consume(s));
                 let compiled = match cached {
-                    Some(compiled) => compiled,
-                    None => {
+                    Some(Ok(compiled)) => compiled,
+                    Some(Err(ConsumeError::Interrupted)) => return Err(PendingException),
+                    None | Some(Err(ConsumeError::Invalid(_))) => {
                         let compiled = code_cache::compile_source(s, canonical, &source)?;
                         if let Ok(bytes) = code_cache::serialize(&compiled, canonical, &source) {
                             provider.store_code_cache(canonical, &bytes);
@@ -188,9 +190,7 @@ impl Graph {
             }
             nodes[next].dependencies = links;
             next += 1;
-            if s.vm.check_deadline() || s.is_execution_terminating() {
-                return Err(PendingException);
-            }
+            compilation_checkpoint(s.vm)?;
         }
         let validation = {
             let registry = s.state.modules.borrow();

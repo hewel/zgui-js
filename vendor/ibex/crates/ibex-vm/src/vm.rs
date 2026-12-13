@@ -1311,6 +1311,12 @@ impl Vm {
             ));
         }
         self.sync_heap_from_state();
+        self.collect_major_synced()
+    }
+
+    /// The caller has synchronized the allocation cursor and ruled out paused dispatch.
+    /// Active frames, like handles, are traced and rewritten by the collector.
+    pub(crate) fn collect_major_synced(&mut self) -> Result<(), VmError> {
         let (prev_minor, prev_major) = (self.heap.minor_gcs, self.heap.major_gcs);
         self.heap
             .collect_major(&mut self.roots)
@@ -1335,6 +1341,12 @@ impl Vm {
 
     /// Release the previous entry's exception and reset non-sticky execution status.
     pub fn finish_host_entry(&mut self) {
+        // C records resume pointers even for a non-resumable watchdog stop.
+        // Once the host call has unwound there is no frame backing those pointers.
+        if self.state.pad0 == crate::fuel::TURN_IDLE && self.roots.active_frames == 0 {
+            self.state.paused_regs = core::ptr::null_mut();
+            self.state.paused_ics = core::ptr::null_mut();
+        }
         self.set_deadline(None);
         self.host_stack_floor = 0;
         self.interrupted_abort = false;

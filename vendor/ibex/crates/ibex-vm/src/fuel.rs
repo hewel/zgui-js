@@ -363,10 +363,14 @@ impl Vm {
 
     /// Check the peak resident size of a graph being linked. Preflight discards
     /// its graph, whereas installed bytecode lives until the VM is released.
+    /// May move heap values, including those in active JS frames.
     pub fn check_code_capacity(&mut self, bytes: usize) -> Result<(), VmError> {
+        if self.state.pad0 != TURN_IDLE || !self.state.paused_regs.is_null() {
+            return Err(VmError::Internal("cannot load code during paused execution".into()));
+        }
         self.sync_heap_from_state();
         if self.heap.charged_bytes().saturating_add(bytes) > self.heap.max_heap_bytes
-            && (self.collect_major().is_err()
+            && (self.collect_major_synced().is_err()
                 || self.heap.charged_bytes().saturating_add(bytes) > self.heap.max_heap_bytes)
         {
             self.heap.latch_oom();
@@ -1068,6 +1072,8 @@ mod tests {
         .unwrap();
         let out1 = vm1.run_module_stepped(bytes.clone()).unwrap();
         assert!(matches!(out1, RunOutcome::OutOfFuel));
+        assert!(vm1.check_code_capacity(usize::MAX).is_err());
+        assert!(!vm1.memory_exhausted());
         assert_eq!(vm1.get_global("done").as_f64(), Some(0.0));
         let done1 = vm1.resume_with_fuel(8).unwrap();
         assert!(matches!(done1, RunOutcome::Completed(v) if v.as_f64() == Some(42.0)));
