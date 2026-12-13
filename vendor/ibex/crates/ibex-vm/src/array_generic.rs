@@ -99,6 +99,19 @@ pub fn to_length(vm: &mut Vm, obj: Value) -> Result<u64, Value> {
     }
 }
 
+fn format_u64_index(mut n: u64, buf: &mut [u8; 20]) -> &str {
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[pos..]).expect("ascii digits")
+}
+
 pub fn elem_has(vm: &mut Vm, obj: Value, idx: u64) -> Result<bool, Value> {
     if let Some(ptr) = is_array_cell(vm, obj)
         && idx <= u32::MAX as u64
@@ -151,8 +164,8 @@ pub fn elem_has(vm: &mut Vm, obj: Value, idx: u64) -> Result<bool, Value> {
             cur = crate::object::prototype_of(vm, Value::from_object(cur));
         }
     }
-    let s = idx.to_string();
-    let Some(atom) = vm.roots.atoms.lookup(&s) else {
+    let mut buf = [0u8; 20];
+    let Some(atom) = vm.roots.atoms.lookup(format_u64_index(idx, &mut buf)) else {
         return Ok(false);
     };
     Ok(has_prop_by_atom(vm, obj, atom))
@@ -167,14 +180,16 @@ pub fn elem_get(vm: &mut Vm, obj: Value, idx: u64) -> Result<Value, Value> {
             return Ok(array_get(vm, ptr, idx as usize));
         }
         if !props.is_null() {
-            let atom = vm.roots.atoms.intern(&idx.to_string());
-            let ps = unsafe {
-                (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell))
-                    .header
-                    .extra
-            };
-            if vm.shapes.lookup(ps, atom).is_some() {
-                return get_prop_result(vm, obj, atom, None);
+            let mut buf = [0u8; 20];
+            if let Some(atom) = vm.roots.atoms.lookup(format_u64_index(idx, &mut buf)) {
+                let ps = unsafe {
+                    (*(vm.heap.ptr_to_raw(props) as *const ibex_heap::ObjectCell))
+                        .header
+                        .extra
+                };
+                if vm.shapes.lookup(ps, atom).is_some() {
+                    return get_prop_result(vm, obj, atom, None);
+                }
             }
             if array_has(vm, ptr, idx as usize) {
                 return Ok(array_get(vm, ptr, idx as usize));
@@ -195,10 +210,53 @@ pub fn elem_get(vm: &mut Vm, obj: Value, idx: u64) -> Result<Value, Value> {
     }
     if cell_kind(vm, obj) == Some(CellKind::TypedArray) {
         let ptr = obj.as_ptr().unwrap();
-        return vm.ta_get_val(ptr, idx as usize);
+        return match vm.ta_valid_index(ptr, idx as f64) {
+            Some(i) => vm.ta_get_val(ptr, i),
+            None => Ok(Value::UNDEFINED),
+        };
     }
-    let atom = vm.roots.atoms.intern(&idx.to_string());
-    get_prop_result(vm, obj, atom, None)
+    let mut buf = [0u8; 20];
+    let idx_str = format_u64_index(idx, &mut buf);
+    if let Some(atom) = vm.roots.atoms.lookup(idx_str) {
+        return get_prop_result(vm, obj, atom, None);
+    }
+    if !obj.is_object() {
+        let atom = vm.roots.atoms.intern(idx_str);
+        return get_prop_result(vm, obj, atom, None);
+    }
+    // `idx` is not an interned atom, so no own or prototype Shape can hold it.
+    // Check exotic cells that synthesize or intercept numeric indices without interning.
+    let mut cur = obj.as_ptr().unwrap();
+    while !cur.is_null() {
+        let hdr = unsafe { *(vm.heap.ptr_to_raw(cur) as *const CellHeader) };
+        match hdr.kind() {
+            Some(CellKind::Array) => {
+                if idx <= u32::MAX as u64 && array_has(vm, cur, idx as usize) {
+                    return Ok(array_get(vm, cur, idx as usize));
+                }
+            }
+            Some(CellKind::TypedArray) => {
+                return match vm.ta_valid_index(cur, idx as f64) {
+                    Some(i) => vm.ta_get_val(cur, i),
+                    None => Ok(Value::UNDEFINED),
+                };
+            }
+            Some(CellKind::Object) => {
+                if let Some(s) =
+                    crate::es2024_ops::boxed_string_index(vm, Value::from_object(cur), idx)
+                {
+                    return crate::es2024_ops::boxed_string_get_index(vm, s, idx as usize);
+                }
+            }
+            Some(CellKind::Proxy) => {
+                let atom = vm.roots.atoms.intern(idx_str);
+                return get_prop_result(vm, obj, atom, None);
+            }
+            _ => {}
+        }
+        cur = crate::object::prototype_of(vm, Value::from_object(cur));
+    }
+    Ok(Value::UNDEFINED)
 }
 
 pub fn elem_set(vm: &mut Vm, obj: Value, idx: u64, val: Value) -> Result<(), Value> {
@@ -1151,4 +1209,38 @@ pub fn array_last_index_of(vm: &mut Vm, this_val: Value, args: &[Value]) -> Resu
         k -= 1;
     }
     Ok(Value::from_f64(-1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::VmConfig;
+
+    #[test]
+    fn array_from_array_like_does_not_intern_missing_index_atoms() {
+        let mut vm = Vm::new(VmConfig::default()).expect("vm init");
+        let bc = ibex_compile::compile_source(
+            r#"
+            const rows = Array.from({ length: 4096 }, (_, i) => i * 2);
+            globalThis.__ok = rows.length === 4096 && rows[0] === 0 && rows[4095] === 8190;
+            "#,
+            &ibex_compile::CompileOptions::default(),
+        )
+        .expect("compile");
+        let before = vm.roots.atoms.names.len();
+        vm.run_module(bc).expect("run");
+        let after = vm.roots.atoms.names.len();
+        let ok_atom = vm.roots.atoms.intern("__ok");
+        let global = Value::from_object(vm.roots.intrinsics.global_obj);
+        assert_eq!(crate::object::get_prop_by_atom(&mut vm, global, ok_atom), Value::TRUE);
+        assert!(
+            after - before < 64,
+            "expected no numeric atom leak, grew by {} atoms",
+            after - before
+        );
+        assert!(
+            vm.roots.atoms.lookup("3999").is_none(),
+            "missing array-like index must not be interned"
+        );
+    }
 }

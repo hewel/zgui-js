@@ -792,6 +792,12 @@ pub(crate) fn builtin_array_from_es2024(
     let ctor_live = scope.get(h_ctor);
     let use_custom_ctor =
         ctor_live != array_ctor && crate::es2024_ops::is_constructor(scope.vm_ref(), ctor_live);
+    let fast_map = if has_map {
+        let map_val = scope.get(h_map);
+        crate::array::resolve_fast_closure(scope.vm(), map_val)
+    } else {
+        None
+    };
 
     if !scope.get(h_iter_fn).is_undefined() && !scope.get(h_iter_fn).is_null() {
         let out = if use_custom_ctor {
@@ -821,44 +827,54 @@ pub(crate) fn builtin_array_from_es2024(
             if (count & 1023) == 1023 {
                 scope.vm().charge_runtime_fuel(1024).map_err(|_| Value::UNDEFINED)?;
             }
-            let nf = scope.get(h_next);
-            let it = scope.get(h_iter);
-            let res = scope.vm().call_value(nf, it, &[])?;
+            let mut iter_scope = scope.sub_scope();
+            let nf = iter_scope.get(h_next);
+            let it = iter_scope.get(h_iter);
+            let res = iter_scope.vm().call_value(nf, it, &[])?;
             if !res.is_object() {
-                return Err(scope.vm().make_type_error("Iterator result is not an object"));
+                return Err(iter_scope.vm().make_type_error("Iterator result is not an object"));
             }
-            let h_res = scope.root(res);
-            let done_v = get_prop_result(scope.vm(), res, a_done, None)?;
-            if unsafe { crate::string::value_to_bool(scope.vm_ref().heap.cage_base(), done_v) } {
+            let h_res = iter_scope.root(res);
+            let done_v = get_prop_result(iter_scope.vm(), res, a_done, None)?;
+            if unsafe { crate::string::value_to_bool(iter_scope.vm_ref().heap.cage_base(), done_v) } {
                 break;
             }
-            let r_live = scope.get(h_res);
-            let val = get_prop_result(scope.vm(), r_live, a_val, None)?;
+            let r_live = iter_scope.get(h_res);
+            let val = get_prop_result(iter_scope.vm(), r_live, a_val, None)?;
             let step_res: Result<(), Value> = (|| {
                 let mut v = val;
                 if has_map {
-                    let mf = scope.get(h_map);
-                    let ta = scope.get(h_ta);
-                    v = scope.vm().call_value(mf, ta, &[v, Value::from_f64(count as f64)])?;
+                    let mf = iter_scope.get(h_map);
+                    let ta = iter_scope.get(h_ta);
+                    v = crate::array::call_iter_cb(
+                        iter_scope.vm(),
+                        fast_map,
+                        mf,
+                        ta,
+                        &[v, Value::from_f64(count as f64)],
+                    )?;
                 }
-                let o = scope.get(h_out);
-                create_data_property_idx(scope.vm(), o, count, v)
+                let o = iter_scope.get(h_out);
+                if !crate::array::try_fast_array_write(iter_scope.vm(), o, count, v)? {
+                    create_data_property_idx(iter_scope.vm(), o, count, v)?;
+                }
+                Ok(())
             })();
             if let Err(err) = step_res {
-                let h_err = scope.root(err);
-                let it = scope.get(h_iter);
-                scope.vm().state.exception = Value::UNDEFINED;
-                scope.vm().roots.pending_exception = Value::UNDEFINED;
-                if let Ok(ret_fn) = get_prop_result(scope.vm(), it, a_ret, None)
+                let h_err = iter_scope.root(err);
+                let it = iter_scope.get(h_iter);
+                iter_scope.vm().state.exception = Value::UNDEFINED;
+                iter_scope.vm().roots.pending_exception = Value::UNDEFINED;
+                if let Ok(ret_fn) = get_prop_result(iter_scope.vm(), it, a_ret, None)
                     && !ret_fn.is_undefined()
                     && !ret_fn.is_null()
                 {
-                    let it2 = scope.get(h_iter);
-                    let _ = scope.vm().call_value(ret_fn, it2, &[]);
-                    scope.vm().state.exception = Value::UNDEFINED;
-                    scope.vm().roots.pending_exception = Value::UNDEFINED;
+                    let it2 = iter_scope.get(h_iter);
+                    let _ = iter_scope.vm().call_value(ret_fn, it2, &[]);
+                    iter_scope.vm().state.exception = Value::UNDEFINED;
+                    iter_scope.vm().roots.pending_exception = Value::UNDEFINED;
                 }
-                return Err(scope.get(h_err));
+                return Err(iter_scope.get(h_err));
             }
             count += 1;
         }
@@ -880,7 +896,7 @@ pub(crate) fn builtin_array_from_es2024(
         }
         let a = crate::array::alloc_array(
             scope.vm(),
-            (len as usize).clamp(4, 1024),
+            (len as usize).clamp(4, 65536),
             ibex_heap::ElementsKind::PackedValues,
         )
         .map_err(|_| scope.vm().make_range_error("Out of memory"))?;
@@ -896,10 +912,18 @@ pub(crate) fn builtin_array_from_es2024(
         if has_map {
             let mf = scope.get(h_map);
             let ta = scope.get(h_ta);
-            v = scope.vm().call_value(mf, ta, &[v, Value::from_f64(k as f64)])?;
+            v = crate::array::call_iter_cb(
+                scope.vm(),
+                fast_map,
+                mf,
+                ta,
+                &[v, Value::from_f64(k as f64)],
+            )?;
         }
         let o = scope.get(h_out);
-        create_data_property_idx(scope.vm(), o, k, v)?;
+        if !crate::array::try_fast_array_write(scope.vm(), o, k, v)? {
+            create_data_property_idx(scope.vm(), o, k, v)?;
+        }
     }
     let o = scope.get(h_out);
     crate::array_generic::set_length_prop(scope.vm(), o, len)?;

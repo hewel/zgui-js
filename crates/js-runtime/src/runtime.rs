@@ -125,12 +125,17 @@ enum Entry {
 struct EntryState<'a> {
     checkpoint_due: &'a mut bool,
     formatting: bool,
+    execution_start: Option<Instant>,
 }
 
 impl EntryState<'_> {
     fn begin_formatting(&mut self, s: &mut Scope<'_, '_>) {
         self.formatting = true;
         watchdog::shorten(s.vm, s.state.limits.diagnostic_timeout);
+    }
+
+    fn mark_execution_start(&mut self) {
+        self.execution_start = Some(Instant::now());
     }
 }
 
@@ -390,6 +395,10 @@ impl JsRuntime {
         let phase = Cell::new("module evaluation");
         self.enter(phase.get(), self.limits().bootstrap_timeout, Entry::Module, |s, entry| {
             let module = modules::prepare(s, name, input)?;
+            // Exclude ahead-of-time module compilation/verification under
+            // `bootstrap_timeout` so `max_entry_duration` measures JS execution
+            // consistently across raw source and `.ibc` packages.
+            entry.mark_execution_start();
             let mount_timeout = s.state.limits.mount_timeout;
             let evaluation = watchdog::with_limit(s, mount_timeout, |s| modules::evaluate(s, module))?;
             if evaluation.state(s) == PromiseState::Pending {
@@ -716,6 +725,12 @@ impl RuntimeInner {
         let mut entry = EntryState {
             checkpoint_due: &mut self.checkpoint_due,
             formatting: matches!(kind, Entry::Formatting),
+            execution_start: match kind {
+                Entry::Native | Entry::Module => None,
+                Entry::Dirty | Entry::Checkpoint | Entry::Formatting | Entry::Foreground => {
+                    Some(start)
+                }
+            },
         };
         let result = {
             let mut s = Scope::new(state, vm);
@@ -737,7 +752,7 @@ impl RuntimeInner {
                 })
             }
         };
-        let elapsed = start.elapsed();
+        let elapsed = entry.execution_start.map(|since| since.elapsed());
         let timed_out = !entry.formatting && !state.terminated.get() && watchdog::expired(vm);
         let cancelled = self.cancel.load(Ordering::Acquire)
             || vm.interrupted_abort() && !state.terminated.get();
@@ -782,7 +797,9 @@ impl RuntimeInner {
         if self.track_peak_memory {
             self.peak_memory_bytes = self.peak_memory_bytes.max(memory::usage(vm) as u64);
         }
-        self.max_entry_duration = self.max_entry_duration.max(elapsed);
+        if let Some(elapsed) = elapsed {
+            self.max_entry_duration = self.max_entry_duration.max(elapsed);
+        }
         result
     }
 }

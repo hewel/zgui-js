@@ -2524,3 +2524,88 @@ fn native_binary_helpers_honor_subview_offsets_lengths_and_detachment() {
         assert!(error.message.contains("pixels"), "{text}: {error}");
     }
 }
+
+#[test]
+fn array_from_preserves_exotic_lookup_and_handles_large_array_likes() {
+    let mut rt = runtime();
+    let out = rt
+        .evaluate_script(
+            r#"
+            const big = Array.from({ length: 50_000 }, (_, i) => i);
+            const ownProxy = Array.from(
+                new Proxy({ length: 3 }, {
+                    get: (_, k) => typeof k === "symbol" ? undefined : k === "length" ? 3 : "p:" + String(k),
+                }),
+            );
+            const protoProxy = Array.from(
+                Object.assign(
+                    Object.create(new Proxy({}, {
+                        get: (_, k) => typeof k === "symbol" ? undefined : "pp:" + String(k),
+                    })),
+                    { length: 2 },
+                ),
+            );
+            const protoArray = Array.from(
+                Object.create([10, 20, 30], {
+                    length: { value: 3 },
+                    [Symbol.iterator]: { value: undefined },
+                }),
+            );
+            const protoTyped = Array.from(
+                Object.create(new Uint16Array([7, 8]), {
+                    length: { value: 3 },
+                    [Symbol.iterator]: { value: undefined },
+                }),
+            );
+            const boxed = Array.from(
+                Object.create(new String("ab"), {
+                    length: { value: 3 },
+                    [Symbol.iterator]: { value: undefined },
+                }),
+            );
+            const iter = Array.from((function* () { yield 3; yield 4; })(), (v, i) => v + i);
+            JSON.stringify({
+                big: [big.length, big[0], big[49_999]],
+                ownProxy,
+                protoProxy,
+                protoArray,
+                protoTyped,
+                boxed,
+                iter,
+            });
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        r#"{"big":[50000,0,49999],"ownProxy":["p:0","p:1","p:2"],"protoProxy":["pp:0","pp:1"],"protoArray":[10,20,30],"protoTyped":[7,8,null],"boxed":["a","b",null],"iter":[3,5]}"#
+    );
+}
+
+#[test]
+fn max_entry_duration_excludes_native_compile_and_measures_module_eval() {
+    let mut rt = runtime();
+    rt.reset_max_entry_duration();
+    let bytes = js_runtime::compile_module_bytecode(
+        "entry.mjs",
+        "export const value = 1;",
+    )
+    .unwrap();
+    assert!(!bytes.is_empty());
+    rt.preflight_module("preflight.mjs", "export const pre = 2;")
+        .unwrap();
+    assert_eq!(
+        rt.max_entry_duration(),
+        Duration::ZERO,
+        "native preflight must not pollute max_entry_duration"
+    );
+    rt.load_module(
+        "eval.mjs",
+        "let total = 0; for (let i = 0; i < 2000; i++) total += i; export const sum = total;",
+    )
+    .unwrap();
+    assert!(
+        rt.max_entry_duration() > Duration::ZERO,
+        "module evaluation must still record JS execution duration"
+    );
+}

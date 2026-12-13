@@ -75,6 +75,12 @@ None of these patches changes the IBC wire format. Changing engine sources still
 - `ibex_vm::embed` checks tags and cell kinds for intrinsic value, string, promise and buffer access. Local byte borrows stay scoped to the VM; shared views support bounded atomic copies only. Remove when upstream offers equivalent checked access and the host has migrated.
 - Gates: `bun run test:vendor ibex` and `cargo test -q -p js-runtime -p host-services -p ui-bridge --offline`.
 
+## Indexed property lookup and `Array.from` atom-leak fix
+
+- Files: `ibex-vm/src/{array_generic,es2024_wave2}.rs`.
+- `elem_get` previously interned `idx.to_string()` into `vm.roots.atoms` on every miss against array-like objects such as `{ length: 100_000 }`, permanently leaking atoms and blowing mount budgets. `elem_get` now looks up indices without interning, walking the prototype chain only for exotic indexed cells (`Array`, `TypedArray`, boxed `String`, `Proxy`) like `elem_has`. `builtin_array_from_es2024` reuses `resolve_fast_closure`/`call_iter_cb`, `try_fast_array_write`, a `65,536`-slot initial preallocation cap, and a per-iteration root sub-scope on iterables.
+- Gates: `bun run test:vendor ibex` and `cargo test -q -p js-runtime --offline --test integration array_from`.
+
 ## Upstream sync checklist
 
 `bun run test:vendor ibex` runs default library tests for every crate except `ibex-compile`, self-contained compiler groups, and host-feature VM and heap tests. Restore the unfiltered compiler suite when upstream's benchmark fixtures are available and its Node and Rust oracles support the emitted bytecode.
