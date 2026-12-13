@@ -6,12 +6,11 @@ use std::{
 
 use ibex_value::Value as Raw;
 use ibex_vm::{Vm, alloc_external_native_method};
-use smallvec::SmallVec;
 
 use crate::{
     JsResult, State,
     helpers::{throw_error, throw_range_error},
-    js::{Function, FunctionCallbackArguments, Local, ReturnValue, Scope, Value},
+    js::{CallbackValues, Function, FunctionCallbackArguments, Local, ReturnValue, Scope, Value},
     panic_boundary::drop_panic_payload,
 };
 
@@ -44,6 +43,10 @@ where
 }
 
 pub(crate) fn dispatch(vm: &mut Vm, this: Raw, args: &[Raw], op: u16) -> Result<Raw, Raw> {
+    #[cfg(zgui_aot)]
+    if vm.state.aot_depth != 0 {
+        crate::aot::observe_native_callback();
+    }
     let state = vm
         .host_seam_registry
         .as_deref()
@@ -59,13 +62,21 @@ pub(crate) fn dispatch(vm: &mut Vm, this: Raw, args: &[Raw], op: u16) -> Result<
     // and return slot alive until its own root-stack suffix is released.
     let mut inputs = Scope::new(&state, vm);
     let this = inputs.local(this);
-    let values: SmallVec<[_; 8]> = args.iter().map(|v| inputs.local(*v)).collect();
-    let result = Cell::new(Local::immediate(Raw::UNDEFINED));
-    let mut scope = inputs.child();
-    let args = FunctionCallbackArguments {
-        this,
-        values: &values,
+    let undefined = Local::immediate(Raw::UNDEFINED);
+    // An immediate-only argument slice is stable across moving collections.
+    // Mixed slices need rooted locals before the callback can re-enter JS.
+    let mut stack;
+    let rooted;
+    let values = if args.iter().any(|v| v.is_pointer()) {
+        stack = [undefined; 8];
+        rooted = crate::js::map_arguments(args, &mut stack, |v| inputs.local(v));
+        CallbackValues::Rooted(&rooted)
+    } else {
+        CallbackValues::Immediate(args)
     };
+    let result = Cell::new(undefined);
+    let mut scope = inputs.child();
+    let args = FunctionCallbackArguments { this, values };
     if let Err(payload) = catch_unwind(AssertUnwindSafe(|| {
         callback(&mut scope, args, ReturnValue(&result));
     })) {
@@ -100,6 +111,55 @@ pub fn set_tracked_slot<T: 'static>(s: &mut Scope<'_, '_>, value: T) -> JsResult
 mod tests {
     use super::*;
     use crate::{JsRuntime, RuntimeLimits, helpers::set_prop, js::Array, state::SWEEP_BUDGET};
+
+    #[test]
+    fn reentrant_closure_keeps_receiver_and_extra_arguments_alive_across_gc() {
+        let mut rt = JsRuntime::new(RuntimeLimits::default()).unwrap();
+        rt.with_context(|s| {
+            let collect = new_closure(s, |s, args, mut rv| {
+                // Explicit collections are idle-only. Force the next object allocation
+                // through the same nursery evacuation that can happen mid-callback.
+                let before = s.vm.heap.minor_gcs;
+                let stress = std::mem::replace(&mut s.vm.heap.gc_stress, true);
+                crate::js::Object::new(s).unwrap();
+                s.vm.heap.gc_stress = stress;
+                assert!(s.vm.heap.minor_gcs > before);
+                rv.set(args.get(args.length() - 1));
+            })?;
+            let bounce = new_closure(s, |s, args, mut rv| {
+                let callback = Local::<Function>::try_from(args.get(0)).unwrap();
+                let rest = (2..args.length()).map(|i| args.get(i)).collect::<Vec<_>>();
+                if let Some(v) = callback.call(s, args.get(1), &rest) {
+                    rv.set(v);
+                }
+            })?;
+            let global = s.global();
+            set_prop(s, global, "collectNow", collect.into())?;
+            set_prop(s, global, "bounce", bounce.into())
+        })
+        .unwrap();
+        assert_eq!(
+            rt.evaluate_script(
+                "function read(first, ...rest) {
+                   const n = collectNow(1, 2, 3);
+                   const last = collectNow(n, {name: rest.at(-1).name});
+                   return this.name + first.name + last.name + n;
+                 }
+                 bounce(read, {name:'a'}, {name:'b'}, 2, 3, 4, 5, 6, 7, 8, {name:'c'})"
+            )
+            .unwrap(),
+            "abc3"
+        );
+        assert_eq!(
+            rt.evaluate_script(
+                "let rejected = false;
+                 try { bounce(class C {}, {}); } catch (e) { rejected = e instanceof TypeError; }
+                 String(rejected)"
+            )
+            .unwrap(),
+            "true"
+        );
+    }
 
     #[test]
     fn checkpoint_reclaims_callbacks_in_bounded_passes_only_after_gc() {

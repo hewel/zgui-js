@@ -5,6 +5,7 @@
 use crate::abi::{
     DISPATCH_BUDGET, DISPATCH_OK, DISPATCH_OOM, DISPATCH_THROW, DISPATCH_VERIFY_ERR,
 };
+use crate::modules_rt::ModuleInput;
 use crate::promise::DrainStepOutcome;
 use crate::vm::{DEFAULT_FUEL_SLICE, RunOutcome, Vm, VmError};
 use ibex_heap::{CellHeader, CellKind, ClosureCell};
@@ -376,11 +377,11 @@ impl Vm {
 
     /// Load an entry without executing it or draining jobs. Embedders call the
     /// returned closure inside their own exception and microtask boundary.
-    pub fn load_entry_closure(&mut self, bytes: Vec<u8>) -> Result<(u32, Value), VmError> {
-        let size = bytes.len();
+    pub fn load_entry_closure(&mut self, input: ModuleInput) -> Result<(u32, Value), VmError> {
+        let size = input.len();
         self.check_code_capacity(size)?;
         let previous = self.active_module;
-        let id = self.load_module_id(bytes)?;
+        let id = self.load_module_input(input)?;
         self.heap.charge_aux(size).map_err(|_| VmError::OutOfMemory)?;
         let entry = self.modules[id as usize].entry_func;
         let result = self.ensure_verified_in(id, entry)

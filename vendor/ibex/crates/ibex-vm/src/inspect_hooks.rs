@@ -284,20 +284,19 @@ impl Vm {
         out.reverse();
     }
 
-    /// Export offline PGO shape-cardinality feedback for module 0 from warmed runtime `Pic4` arrays.
+    /// Export offline PGO feedback for a loaded module from warmed runtime `Pic4` arrays.
     ///
     /// Emits site-level cardinality & kind codes (`1..=8`, never raw `shape_id`s) plus `fn <id>`
     /// lines for all verified functions so `ibex-aot` knows which IC slots were cold (never hit).
     ///
     /// @ref LLP 0023#4-offline-pgo-shape-and-callee-feedback — offline PGO IC feedback export
-    pub fn write_pgo_ic_feedback(&self, writer: &mut impl std::io::Write) -> std::io::Result<()> {
+    pub fn write_pgo_ic_feedback(&self, module_id: u32, writer: &mut impl std::io::Write) -> std::io::Result<()> {
         use crate::abi::{
             PIC_ABSENT, PIC_ADD_INLINE, PIC_OWN_INLINE, PIC_OWN_OVERFLOW, PIC_PROTO_INLINE,
         };
         const SYNTH_SHAPE_MIN: u32 = 0x4000_0000;
-        let Some(module) = self.modules.first() else {
-            return Ok(());
-        };
+        let module = self.modules.get(module_id as usize)
+            .ok_or_else(|| std::io::Error::other("unknown Ibex feedback module"))?;
         let hash = crate::aot_rt::fnv1a64(&module.bytes);
         writeln!(writer, "# ibex-pgo-feedback v1")?;
         writeln!(writer, "# hash={hash:016x}")?;

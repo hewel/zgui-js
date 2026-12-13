@@ -5,7 +5,7 @@ use std::{
     sync::LazyLock,
 };
 
-use ibex_bc::{VerifyCache, verify_function_cached, verify_module_header};
+use ibex_bc::verify::CheckedModule;
 use ibex_compile::{
     CompileLimits, CompileOptions, CompiledHostModule, HostExport, HostModuleMetadata,
 };
@@ -137,8 +137,9 @@ impl<'a> Container<'a> {
         {
             return Err("invalid ZGIB module metadata");
         }
-        let view =
-            verify_module_header(self.bytecode).map_err(|_| "invalid Ibex bytecode header")?;
+        let module =
+            CheckedModule::parse(self.bytecode).map_err(|_| "invalid Ibex bytecode header")?;
+        let view = module.view();
         let entry = view.header.entry_func;
         if view
             .function_meta(entry)
@@ -147,15 +148,10 @@ impl<'a> Container<'a> {
         {
             return Err("invalid Ibex module factory or logical origin");
         }
-        let mut verify = VerifyCache::new(view.header.num_functions as usize);
-        for func in 0..view.header.num_functions {
-            verify_function_cached(&view, func, &mut verify)
-                .map_err(|_| "Ibex rejected packaged module bytecode")?;
-        }
-        Ok(CompiledHostModule {
-            metadata,
-            bytecode: self.bytecode.to_vec(),
-        })
+        let bytecode = module
+            .verify::<ibex_bc::VerifyError>(|| Ok(()))
+            .map_err(|_| "Ibex rejected packaged module bytecode")?;
+        Ok(CompiledHostModule { metadata, bytecode })
     }
 }
 
@@ -182,9 +178,10 @@ pub(crate) fn serialize(
     validate_origin(name)?;
     let metadata = serde_json::to_vec(&module.metadata)
         .map_err(|_| "cannot serialize ZGIB module metadata")?;
+    let bytecode = module.bytecode.as_bytes();
     let payload_len = 4usize
         .checked_add(metadata.len())
-        .and_then(|n| n.checked_add(module.bytecode.len()))
+        .and_then(|n| n.checked_add(bytecode.len()))
         .ok_or("ZGIB length overflow")?;
     let total = (HEADER + DIGEST_BYTES)
         .checked_add(name.len())
@@ -208,7 +205,7 @@ pub(crate) fn serialize(
     bytes.extend_from_slice(source.as_bytes());
     bytes.extend_from_slice(&(metadata.len() as u32).to_le_bytes());
     bytes.extend_from_slice(&metadata);
-    bytes.extend_from_slice(&module.bytecode);
+    bytes.extend_from_slice(bytecode);
     let sum = digest(&bytes);
     bytes.extend_from_slice(&sum);
     Ok(bytes)

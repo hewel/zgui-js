@@ -166,6 +166,22 @@ where
     }
 }
 
+/// The embedder can supply a whole-module proof instead of repeating verification
+/// on first call. Both variants still pass the VM's capability and resource checks.
+pub enum ModuleInput {
+    Lazy(Arc<[u8]>),
+    Verified(ibex_bc::verify::VerifiedModule),
+}
+
+impl ModuleInput {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Lazy(bytes) => bytes.len(),
+            Self::Verified(module) => module.as_bytes().len(),
+        }
+    }
+}
+
 /// Loaded `.ibc` module with lazy per-function verification state and mutable PICs.
 pub struct LoadedModule {
     pub bytes: Arc<[u8]>,
@@ -180,8 +196,7 @@ pub struct LoadedModule {
     pub arr_tmpl_doubles: Vec<Arc<[f64]>>,
     pub verified: Vec<bool>,
     pub verify_cache: VerifyCache,
-    /// True only when an AOT standalone binary has passed compile-time whole-module
-    /// `verify_function_cached` + startup `fnv1a64` content-hash authentication.
+    /// The immutable module passed whole-module verification here or in the AOT toolchain.
     pub preverified: bool,
     pub entry_func: u32,
     /// `(package_id, cap_spec)` pairs declared in this module's verified `.ibc` `CapManifest`.
@@ -203,13 +218,19 @@ impl LoadedModule {
 }
 
 impl Vm {
+    /// Keep bytecode, metadata and verification state together for the lifetime
+    /// of each module. Embedders can inspect them but cannot replace them.
+    pub fn modules(&self) -> &[LoadedModule] {
+        &self.modules
+    }
+
     #[inline]
     pub fn current_module(&self) -> Option<&LoadedModule> {
         self.modules.get(self.active_module as usize)
     }
 
     #[inline]
-    pub fn current_module_mut(&mut self) -> Option<&mut LoadedModule> {
+    pub(crate) fn current_module_mut(&mut self) -> Option<&mut LoadedModule> {
         self.modules.get_mut(self.active_module as usize)
     }
 
@@ -279,6 +300,10 @@ impl Vm {
 
     /// Append a new `.ibc` module, activate it, and return its stable `module_id`.
     pub fn load_module_id(&mut self, ibc_bytes: Vec<u8>) -> Result<u32, VmError> {
+        self.load_module_input(ModuleInput::Lazy(ibc_bytes.into()))
+    }
+
+    pub(crate) fn load_module_input(&mut self, input: ModuleInput) -> Result<u32, VmError> {
         if self.heap.is_poisoned() {
             return Err(VmError::OutOfMemory);
         }
@@ -287,8 +312,17 @@ impl Vm {
                 "cannot load module re-entrantly during CapabilityResolver::resolve".into(),
             ));
         }
-        let bytes: Arc<[u8]> = Arc::from(ibc_bytes.into_boxed_slice());
-        let view = verify_module_header(&bytes).map_err(|e| VmError::Verify(e.to_string()))?;
+        let (bytes, header, preverified) = match input {
+            ModuleInput::Lazy(bytes) => {
+                let header = verify_module_header(&bytes).map_err(|e| VmError::Verify(e.to_string()))?.header;
+                (bytes, header, false)
+            }
+            ModuleInput::Verified(module) => {
+                let (bytes, header) = module.into_parts();
+                (bytes, header, true)
+            }
+        };
+        let view = ModuleView { bytes: &bytes, header };
         let manifest = view.cap_manifest();
         let mut declared_caps = HashSet::new();
         if let Some(m) = manifest.as_ref() {
@@ -339,7 +373,8 @@ impl Vm {
             let meta = view
                 .function_meta(i as u32)
                 .ok_or_else(|| VmError::Verify(format!("missing meta for fn#{i}")))?;
-            if meta.package_str != u32::MAX
+            if !declared_caps.is_empty()
+                && meta.package_str != u32::MAX
                 && let Some(p) = view.string_to_rust(meta.package_str)
             {
                 distinct_pkgs.insert(p);
@@ -386,7 +421,6 @@ impl Vm {
             .obj_tmpl_slots
             .push(vec![Vec::new().into_boxed_slice(); no]);
         let empty_doubles: Arc<[f64]> = Arc::from([]);
-        let header = view.header;
         self.modules.push(LoadedModule {
             bytes,
             header,
@@ -399,8 +433,8 @@ impl Vm {
             arr_tmpls,
             arr_tmpl_doubles: vec![empty_doubles; na],
             verified: vec![false; nf],
-            verify_cache: VerifyCache::new(nf),
-            preverified: false,
+            verify_cache: if preverified { VerifyCache::default() } else { VerifyCache::new(nf) },
+            preverified,
             entry_func,
             declared_caps,
         });

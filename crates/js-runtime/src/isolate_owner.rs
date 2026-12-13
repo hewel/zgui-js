@@ -122,7 +122,10 @@ pub(crate) struct Finalizers {
 
 impl Finalizers {
     pub(crate) fn install(s: &mut Scope<'_, '_>) -> JsResult<Self> {
-        let value = s.eval(FINALIZATION_REGISTRY, "<FinalizationRegistry>")?;
+        let value = s.bootstrap_script(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/finalization_registry.ibc"
+        )))?;
         let run =
             Local::<Function>::try_from(value).expect("finalization bootstrap returns a function");
         Ok(Self {
@@ -149,84 +152,3 @@ impl Finalizers {
         Ok(ran)
     }
 }
-
-// Registry records are ephemeron values of their registry. Neither the registry nor the
-// targets or unregister tokens stay live just because the host will poll for cleanup.
-const FINALIZATION_REGISTRY: &str = r#"
-(() => {
-    'use strict';
-    const apply = Reflect.apply;
-    delete globalThis.print;
-    delete globalThis.__ibex_now_ms;
-    const define = Object.defineProperty;
-    const WeakRefCtor = WeakRef;
-    const deref = WeakRefCtor.prototype.deref;
-    const get = WeakMap.prototype.get;
-    const set = WeakMap.prototype.set;
-    const add = Set.prototype.add;
-    const remove = Set.prototype.delete;
-    const forEach = Set.prototype.forEach;
-    const size = Object.getOwnPropertyDescriptor(Set.prototype, 'size').get;
-    const TypeErrorCtor = TypeError;
-    const records = new WeakMap();
-    const active = new Set();
-    const read = (registry) => {
-        const record = apply(get, records, [registry]);
-        if (!record) throw new TypeErrorCtor('Invalid FinalizationRegistry receiver');
-        return record;
-    };
-    class FinalizationRegistry {
-        constructor(callback) {
-            if (typeof callback !== 'function') throw new TypeErrorCtor('cleanup callback must be callable');
-            apply(set, records, [this, { callback, cells: new Set(), reference: new WeakRefCtor(this) }]);
-        }
-        register(target, held, token = undefined) {
-            const record = read(this);
-            if (target === held) throw new TypeErrorCtor('target and holdings must differ');
-            const targetRef = new WeakRefCtor(target);
-            const tokenRef = token === undefined ? undefined : new WeakRefCtor(token);
-            apply(add, record.cells, [{ target: targetRef, held, token: tokenRef }]);
-            apply(add, active, [record.reference]);
-        }
-        unregister(token) {
-            const record = read(this);
-            new WeakRefCtor(token); // Validate objects and non-registered symbols alike.
-            let removed = false;
-            apply(forEach, record.cells, [(cell) => {
-                if (cell.token !== undefined && apply(deref, cell.token, []) === token) {
-                    apply(remove, record.cells, [cell]);
-                    removed = true;
-                }
-            }]);
-            if (apply(size, record.cells, []) === 0) apply(remove, active, [record.reference]);
-            return removed;
-        }
-    }
-    define(FinalizationRegistry.prototype, Symbol.toStringTag, { value: 'FinalizationRegistry', configurable: true });
-    define(globalThis, 'FinalizationRegistry', { value: FinalizationRegistry, writable: true, configurable: true });
-    return () => {
-        let ready;
-        let callback;
-        apply(forEach, active, [(reference) => {
-            if (ready !== undefined) return;
-            const registry = apply(deref, reference, []);
-            if (registry === undefined) {
-                apply(remove, active, [reference]);
-                return;
-            }
-            const record = read(registry);
-            apply(forEach, record.cells, [(cell) => {
-                if (ready === undefined && apply(deref, cell.target, []) === undefined) {
-                    ready = cell;
-                    callback = record.callback;
-                    apply(remove, record.cells, [cell]);
-                }
-            }]);
-            if (apply(size, record.cells, []) === 0) apply(remove, active, [reference]);
-        }]);
-        if (ready === undefined) return false;
-        apply(callback, undefined, [ready.held]);
-        return true;
-    };
-})()
-"#;

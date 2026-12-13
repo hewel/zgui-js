@@ -245,6 +245,12 @@ impl fmt::Display for CompileError {
 
 impl std::error::Error for CompileError {}
 
+impl From<ibex_bc::VerifyError> for CompileError {
+    fn from(err: ibex_bc::VerifyError) -> Self {
+        Self::new(err.to_string())
+    }
+}
+
 pub(crate) type Result<T> = std::result::Result<T, CompileError>;
 
 /// Returns a complete artifact only after both verifier stages accept every function.

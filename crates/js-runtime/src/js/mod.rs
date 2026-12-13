@@ -13,7 +13,7 @@ pub use value::*;
 
 use crate::{JsResult, PendingException, State};
 use ibex_value::Value as Raw;
-use ibex_vm::{HostRoot, Vm};
+use ibex_vm::{HostRoot, Vm, modules_rt::ModuleInput};
 use std::{cell::Cell, marker::PhantomData, rc::Rc};
 
 /// An entry owns a contiguous suffix of the Ibex root stack. A catch scope
@@ -142,6 +142,10 @@ impl<'s, 'i> Scope<'s, 'i> {
             .map_err(|e| self.error(e))?;
         Ok(self.vm.pin_host_root(weak, 0))
     }
+    pub(crate) fn bootstrap_script(&mut self, bytes: &'static [u8]) -> JsResult<Local<'s, Value>> {
+        let result = run_script_bytes(self.vm, bytes.into());
+        self.result(result)
+    }
     pub fn eval(&mut self, source: &str, filename: &str) -> JsResult<Local<'s, Value>> {
         let result = run_script(self.vm, source, filename);
         self.result(result)
@@ -161,13 +165,19 @@ pub(crate) fn run_script(vm: &mut Vm, source: &str, filename: &str) -> Result<Ra
         };
         vm.make_syntax_error(&text)
     })?;
-    let (_, entry) = vm.load_entry_closure(bytes).map_err(|err| {
-        if vm.memory_exhausted() {
-            Raw::UNDEFINED
-        } else {
-            vm.make_type_error(&err.to_string())
-        }
-    })?;
+    run_script_bytes(vm, bytes.into())
+}
+
+fn run_script_bytes(vm: &mut Vm, bytes: std::sync::Arc<[u8]>) -> Result<Raw, Raw> {
+    let (_, entry) = vm
+        .load_entry_closure(ModuleInput::Lazy(bytes))
+        .map_err(|err| {
+            if vm.memory_exhausted() {
+                Raw::UNDEFINED
+            } else {
+                vm.make_type_error(&err.to_string())
+            }
+        })?;
     let receiver = Raw::from_object(vm.roots.intrinsics.global_obj);
     vm.call_value(entry, receiver, &[])
 }
@@ -229,20 +239,49 @@ impl<T> Weak<T> {
     }
 }
 
+/// Convert short argument lists in the caller's frame, keeping a single
+/// allocation for long calls in either direction across the VM boundary.
+#[inline]
+pub(crate) fn map_arguments<'a, T: Copy, U: Copy>(
+    args: &[T],
+    inline: &'a mut [U; 8],
+    mut convert: impl FnMut(T) -> U,
+) -> std::borrow::Cow<'a, [U]> {
+    if let Some(slots) = inline.get_mut(..args.len()) {
+        for (slot, &arg) in slots.iter_mut().zip(args) {
+            *slot = convert(arg);
+        }
+        std::borrow::Cow::Borrowed(slots)
+    } else {
+        std::borrow::Cow::Owned(args.iter().copied().map(convert).collect())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CallbackValues<'s> {
+    Immediate(&'s [Raw]),
+    Rooted(&'s [Local<'s, Value>]),
+}
+
 #[derive(Clone, Copy)]
 pub struct FunctionCallbackArguments<'s> {
     pub(crate) this: Local<'s, Value>,
-    pub(crate) values: &'s [Local<'s, Value>],
+    pub(crate) values: CallbackValues<'s>,
 }
 impl<'s> FunctionCallbackArguments<'s> {
     pub fn get(&self, index: i32) -> Local<'s, Value> {
-        self.values
-            .get(index as usize)
-            .copied()
-            .unwrap_or_else(|| Local::immediate(Raw::UNDEFINED))
+        let index = index as usize;
+        match self.values {
+            CallbackValues::Immediate(args) => args.get(index).copied().map(Local::immediate),
+            CallbackValues::Rooted(args) => args.get(index).copied(),
+        }
+        .unwrap_or_else(|| Local::immediate(Raw::UNDEFINED))
     }
     pub fn length(&self) -> i32 {
-        self.values.len() as i32
+        match self.values {
+            CallbackValues::Immediate(args) => args.len() as i32,
+            CallbackValues::Rooted(args) => args.len() as i32,
+        }
     }
     pub fn this(&self) -> Local<'s, Value> {
         self.this

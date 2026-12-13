@@ -672,6 +672,33 @@ fn code_cache_checks_envelope_and_verifies_ibex_payload_before_evaluation() {
     rt.load_bytecode_module(&empty).unwrap();
 }
 
+#[test]
+fn package_verification_rejects_a_bad_uninvoked_closure_before_any_top_level_effect() {
+    let mut bytes = compile_module_bytecode(
+        "cold.mjs",
+        "globalThis.started = true; export function cold() { return 42; }",
+    )
+    .unwrap();
+    let payload = payload_start(&bytes);
+    let start = payload + 4 + field(&bytes, payload) as usize;
+    let bytecode = &bytes[start..bytes.len() - 32];
+    let module = ibex_bc::verify_module_header(bytecode).unwrap();
+    let cold = (0..module.header.num_functions)
+        .filter_map(|id| module.function_meta(id))
+        .find(|meta| module.string_to_rust(meta.name_str).as_deref() == Some("cold"))
+        .unwrap();
+    let offset = module.header.code_off as usize + cold.code_off as usize;
+    // Invalid opcode in the cold body, not in the factory that creates it.
+    bytes[start + offset] = 0xff;
+    renew_digest(&mut bytes);
+    let mut rt = runtime();
+    assert_eq!(
+        rt.load_bytecode_module(&bytes).unwrap_err().kind,
+        DiagnosticKind::Engine
+    );
+    assert_eq!(rt.evaluate_script("typeof started").unwrap(), "undefined");
+}
+
 fn field(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }

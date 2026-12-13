@@ -1,4 +1,6 @@
 mod evaluation;
+#[cfg(zgui_pgo_train)]
+pub(crate) mod feedback;
 mod graph;
 
 use std::{cell::RefCell, collections::HashMap, rc::Rc};

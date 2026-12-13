@@ -41,14 +41,49 @@ impl Vm {
         if !callee.is_object() {
             return Err(self.make_type_error("value is not a function"));
         }
+        let ptr = callee.as_ptr().unwrap();
+        let hdr = unsafe { *(self.heap.ptr_to_raw(ptr) as *const CellHeader) };
+        if hdr.kind() == Some(CellKind::Closure) {
+            // Verification uses Rust storage only. On success, enter_closure_inner
+            // installs the receiver, closure and arguments in the traced frame
+            // before the first possible guest allocation or re-entry. On failure
+            // the inputs are dead. Native calls and proxy traps need handles below.
+            let fn_id = hdr.extra;
+            let mod_id = unsafe { (*(self.heap.ptr_to_raw(ptr) as *const ClosureCell)).module_id };
+            let flags = self.modules.get(mod_id as usize)
+                .and_then(|m| m.funcs.get(fn_id as usize))
+                .map_or(0, |fm| fm.flags);
+            if !allow_class_ctor && (flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0 {
+                return Err(self.make_type_error("Class constructor cannot be invoked without 'new'"));
+            }
+            let code = self.ensure_verified_in(mod_id, fn_id)
+                .map_err(|e| self.make_type_error(&e.to_string()))?;
+            let saved = self.roots.handles.len();
+            let result = match self.enter_closure_in(mod_id, fn_id, code, callee, this_val, args) {
+                Ok(v) if allow_class_ctor && (flags & ibex_bc::FUNC_FLAG_DERIVED_CTOR) != 0 => {
+                    crate::es2024_ops::check_derived_ctor_return(self, v)
+                }
+                Ok(v) => Ok(v),
+                Err(VmError::Thrown(_)) => Err(self.roots.pending_exception),
+                Err(VmError::BudgetExceeded) => {
+                    self.state.status = DISPATCH_BUDGET;
+                    Err(Value::UNDEFINED)
+                }
+                Err(VmError::OutOfMemory) => {
+                    self.state.status = DISPATCH_OOM;
+                    Err(Value::UNDEFINED)
+                }
+                Err(e) => Err(self.make_type_error(&e.to_string())),
+            };
+            self.pop_roots(saved);
+            return result;
+        }
         let saved = self.push_root(callee);
         self.push_root(this_val);
         let arg_base = self.roots.handles.len();
         for &a in args {
             self.push_root(a);
         }
-        let ptr = self.root_at(saved).as_ptr().unwrap();
-        let hdr = unsafe { *(self.heap.ptr_to_raw(ptr) as *const CellHeader) };
         let n = args.len();
         let mut stack_args = [Value::UNDEFINED; 8];
         let mut heap_args: Option<crate::root::VmScratch<Value>> = None;
@@ -78,50 +113,6 @@ impl Vm {
             heap_args.as_ref().unwrap().as_slice()
         };
         let res = match hdr.kind() {
-            Some(CellKind::Closure) => {
-                let (fn_id, mod_id) = unsafe {
-                    let cl = &*(self.heap.ptr_to_raw(ptr) as *const ClosureCell);
-                    (cl.header.extra, cl.module_id)
-                };
-                let fn_flags = self.modules.get(mod_id as usize)
-                    .and_then(|m| m.func_metas.get(fn_id as usize))
-                    .map_or(0, |fm| fm.flags);
-                if !allow_class_ctor && (fn_flags & ibex_bc::FUNC_FLAG_CLASS_CTOR) != 0 {
-                    if let Some(sc) = heap_args {
-                        sc.release(&mut self.heap);
-                    }
-                    self.pop_roots(saved);
-                    return Err(self.make_type_error("Class constructor cannot be invoked without 'new'"));
-                }
-                let code_ptr = match self.ensure_verified_in(mod_id, fn_id) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        if let Some(sc) = heap_args {
-                            sc.release(&mut self.heap);
-                        }
-                        self.pop_roots(saved);
-                        return Err(self.make_type_error(&e.to_string()));
-                    }
-                };
-                let live_callee = self.root_at(saved);
-                let live_this = self.root_at(saved + 1);
-                match self.enter_closure_in(mod_id, fn_id, code_ptr, live_callee, live_this, live_args) {
-                    Ok(v) if allow_class_ctor && (fn_flags & ibex_bc::FUNC_FLAG_DERIVED_CTOR) != 0 => {
-                        crate::es2024_ops::check_derived_ctor_return(self, v)
-                    }
-                    Ok(v) => Ok(v),
-                    Err(VmError::Thrown(_)) => Err(self.roots.pending_exception),
-                    Err(VmError::BudgetExceeded) => {
-                        self.state.status = DISPATCH_BUDGET;
-                        Err(Value::UNDEFINED)
-                    }
-                    Err(VmError::OutOfMemory) => {
-                        self.state.status = DISPATCH_OOM;
-                        Err(Value::UNDEFINED)
-                    }
-                    Err(e) => Err(self.make_type_error(&e.to_string())),
-                }
-            }
             Some(CellKind::NativeFn) => {
                 let (extra, aux, bound_cap, name_str) = unsafe {
                     let nf = &*(self.heap.ptr_to_raw(ptr) as *const ibex_heap::NativeFnCell);

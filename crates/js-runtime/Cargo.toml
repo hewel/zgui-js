@@ -8,6 +8,9 @@ license.workspace = true
 [lints]
 workspace = true
 
+[build-dependencies]
+ibex-compile.workspace = true
+
 [dependencies]
 ibex-vm.workspace = true
 ibex-heap.workspace = true
@@ -17,7 +20,6 @@ ibex-bc.workspace = true
 ibex-shared-mem.workspace = true
 serde.workspace = true
 sha2.workspace = true
-smallvec = "1"
 libc.workspace = true
 serde_json.workspace = true
 url.workspace = true

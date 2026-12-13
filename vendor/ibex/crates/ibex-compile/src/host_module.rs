@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
-use ibex_bc::{ModuleBuilder, VerifyCache, verify_function_cached, verify_module_header};
+use ibex_bc::{
+    ModuleBuilder,
+    verify::{CheckedModule, VerifiedModule},
+};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::Statement;
 use oxc_parser::Parser;
@@ -64,7 +67,7 @@ pub struct HostModuleMetadata {
 #[derive(Debug)]
 pub struct CompiledHostModule {
     pub metadata: HostModuleMetadata,
-    pub bytecode: Vec<u8>,
+    pub bytecode: VerifiedModule,
 }
 
 /// Compile a single strict ESM unit. No resolver is consulted and no dependency runs.
@@ -258,14 +261,8 @@ pub fn compile_host_module(source: &str, opts: &CompileOptions) -> Result<Compil
     }
     module.set_entry(0);
     module.optimize_layout();
-    let bytecode = module.finish();
-    let view = verify_module_header(&bytecode).map_err(|err| CompileError::new(err.to_string()))?;
-    let mut verify = VerifyCache::new(view.header.num_functions as usize);
-    for id in 0..view.header.num_functions {
-        opts.check_cancelled(CancelPoint::Verify)?;
-        verify_function_cached(&view, id, &mut verify)
-            .map_err(|err| CompileError::new(err.to_string()))?;
-    }
+    let bytecode = CheckedModule::parse(&module.finish())?
+        .verify(|| opts.check_cancelled(CancelPoint::Verify))?;
     Ok(CompiledHostModule {
         metadata: HostModuleMetadata {
             requests,

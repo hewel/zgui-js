@@ -10,6 +10,7 @@ use ibex_value::{HeapPtr32, Value as Raw};
 use ibex_vm::{
     array::{alloc_array, array_get, array_set},
     descriptor::{alloc_accessor_pair, prevent_extensions},
+    modules_rt::ModuleInput,
     object::{alloc_object_with_proto, put_own_prop_with_attrs},
     shape::{PROP_ACCESSOR, PROP_ENUMERABLE},
     symbol::SYM_TO_STRING_TAG,
@@ -132,7 +133,7 @@ pub(super) struct Graph {
 
 impl Graph {
     pub(super) fn build(s: &mut Scope<'_, '_>, root: Prepared, mode: Mode) -> JsResult<Self> {
-        let mut graph_bytes = root.compiled.bytecode.len();
+        let mut graph_bytes = root.compiled.bytecode.as_bytes().len();
         s.vm.check_code_capacity(graph_bytes)
             .map_err(|_| PendingException)?;
         let mut names = HashMap::from([(root.canonical.clone(), LinkId::New(0))]);
@@ -173,7 +174,8 @@ impl Graph {
                         LinkId::Existing(id)
                     } else {
                         let node = Prepared::load(s, &target, provider)?;
-                        graph_bytes = graph_bytes.saturating_add(node.compiled.bytecode.len());
+                        graph_bytes =
+                            graph_bytes.saturating_add(node.compiled.bytecode.as_bytes().len());
                         s.vm.check_code_capacity(graph_bytes)
                             .map_err(|_| PendingException)?;
                         let link = LinkId::New(nodes.len());
@@ -253,8 +255,10 @@ impl Graph {
             let import = dynamic_import(s, node.canonical.clone(), generation)?;
             set_index(s, env, metadata.requests.len() + 2, import.raw(s))?;
             let (vm_id, entry) =
-                s.vm.load_entry_closure(node.compiled.bytecode)
+                s.vm.load_entry_closure(ModuleInput::Verified(node.compiled.bytecode))
                     .map_err(|err| code_cache::cache_error(s, &err.to_string()))?;
+            #[cfg(zgui_aot)]
+            crate::aot::bind(s.vm, vm_id).map_err(|err| code_cache::cache_error(s, &err))?;
             let arg = env.raw(s);
             let result = s.vm.call_value(entry, Raw::UNDEFINED, &[arg]);
             let result = s.result(result)?;

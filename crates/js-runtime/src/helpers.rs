@@ -452,10 +452,6 @@ pub fn js_to_json(s: &mut S<'_, '_>, value: L<'_, Value>) -> JsResult<serde_json
         .map_err(|err| throw_type_error(s, &format!("invalid JSON result: {err}")))
 }
 
-pub(crate) fn eval<'s>(s: &mut S<'s, '_>, text: &str) -> JsResult<L<'s, Value>> {
-    s.eval(text, "<script>")
-}
-
 pub(crate) fn string_value(s: &mut S<'_, '_>, value: L<'_, Value>) -> JsResult<String> {
     let text =
         L::<js::String>::try_from(value).map_err(|_| throw_type_error(s, "expected a string"))?;

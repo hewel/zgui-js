@@ -23,6 +23,7 @@ use crate::verify_core::{
     is_valid_put_own_by_slot_obj, join_reg_type_core,
 };
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct VerifyError {
@@ -177,6 +178,58 @@ fn check_range(
         ));
     }
     Ok(())
+}
+
+/// Whole-module verification proof, inseparable from the immutable bytes it covers.
+/// A verified header or a cached child's upvalue demands alone are not such a proof.
+#[derive(Debug)]
+pub struct VerifiedModule {
+    bytes: Arc<[u8]>,
+    header: IbcHeader,
+}
+
+/// A checked view lets an embedder validate its entry contract before spending
+/// work on function bodies. The private field prevents substituting a header.
+pub struct CheckedModule<'a>(ModuleView<'a>);
+
+impl<'a> CheckedModule<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, VerifyError> {
+        verify_module_header(bytes).map(Self)
+    }
+
+    pub fn view(&self) -> ModuleView<'a> {
+        self.0
+    }
+
+    pub fn verify<E: From<VerifyError>>(
+        self,
+        mut checkpoint: impl FnMut() -> Result<(), E>,
+    ) -> Result<VerifiedModule, E> {
+        let view = self.0;
+        let header = view.header;
+        let mut cache = VerifyCache::new(header.num_functions as usize);
+        // The compiler usually numbers children after parents. Visit them first to
+        // reuse their converged demands rather than traversing the same subgraphs.
+        // Cycles and other orderings still use the verifier's normal fixpoint.
+        for id in (0..header.num_functions).rev() {
+            checkpoint()?;
+            verify_function_cached(&view, id, &mut cache)?;
+        }
+        Ok(VerifiedModule {
+            bytes: Arc::from(view.bytes),
+            header,
+        })
+    }
+}
+
+impl VerifiedModule {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn into_parts(self) -> (Arc<[u8]>, IbcHeader) {
+        (self.bytes, self.header)
+    }
 }
 
 /// Per-module memoization cache for converged child `UpvalDemands` across repeated

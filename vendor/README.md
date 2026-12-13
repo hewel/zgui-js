@@ -8,6 +8,8 @@ See [`docs/specs/architecture.md`](../docs/specs/architecture.md) for the crate 
 
 `vendor/ibex` contains the runtime, compiler and support crates from [Expo Ibex](https://github.com/expo/ibex) at the commit in [`REVISION`](ibex/REVISION), under its [MIT license](ibex/LICENSE). Cargo builds these local sources; no sibling checkout or downloaded engine binary is required. The host integrates scoped native values, module loading, resource limits and job scheduling. When upgrading, verify the host bytecode ABI, run `cargo test -p js-runtime -p host-services -p ui-bridge -p zgui-host --offline` and run the bytecode, worker and lazy-import scenarios in `tests/preview/dev-reload-and-packaging.test.mjs`.
 
+The host compiler and package loader verify every function, children first where possible, and pass the immutable verified bytes to the VM. Repeating the same checks at first invocation previously traversed nested closures again. Runtime closure calls transfer their inputs directly to the traced frame; native and proxy calls retain their handle scopes. Exercise cold-function rejection and reentrant calls across collection with `cargo test -p js-runtime --offline --lib --test integration`.
+
 ## Passive bridge turn batching and strict shared inline blocks
 
 - `zgui-dom`, `zgui-view`, `zgui-view-dom`, and `ui-bridge` add `Document::batch_writes` (`BatchGuard::open_passive`) so `UiBridge::execute_turn` and `BridgeGroup::execute_turn` coalesce mass mutations into one `close_batch()` without scheduling redraws for read-only turns or untouched surfaces.

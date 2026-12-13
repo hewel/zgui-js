@@ -7,7 +7,6 @@ use ibex_bc::spec::{
 use ibex_heap::{CellKind, ElementsKind};
 use ibex_value::{HeapPtr32, Value as Raw};
 use ibex_vm::{compact_slow, descriptor, es2024_ops, object, proxy, shape};
-use smallvec::SmallVec;
 
 pub enum IntegrityLevel {
     Frozen,
@@ -283,8 +282,9 @@ impl Local<'_, Function> {
         receiver: Local<'_, Value>,
         args: &[Local<'_, Value>],
     ) -> Option<Local<'s, Value>> {
-        let args: SmallVec<[Raw; 8]> = args.iter().map(|arg| arg.raw(s)).collect();
-        let result = s.vm.call_value(self.raw(s), receiver.raw(s), &args);
+        let mut stack = [Raw::UNDEFINED; 8];
+        let raw = super::map_arguments(args, &mut stack, |arg| arg.raw(s));
+        let result = s.vm.call_value(self.raw(s), receiver.raw(s), &raw);
         s.result(result).ok()
     }
     pub fn set_name(self, s: &mut Scope<'_, '_>, name: Local<'_, String>) -> JsResult<()> {

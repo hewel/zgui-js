@@ -9,9 +9,8 @@ use std::{
 use crate::{
     Brand,
     helpers::{
-        JsResult, PendingException, alloc_bytes, alloc_string, eval, fixed_buffer, get_prop,
-        new_closure, push_array, set_prop, string_value, throw_error, throw_range_error,
-        throw_type_error,
+        JsResult, PendingException, alloc_bytes, alloc_string, fixed_buffer, get_prop, new_closure,
+        push_array, set_prop, string_value, throw_error, throw_range_error, throw_type_error,
     },
     js::{
         self, Array, ArrayBuffer, ArrayBufferView, Function, FunctionCallbackArguments, Local,
@@ -315,7 +314,7 @@ pub(crate) fn install(s: &mut Scope<'_, '_>) -> JsResult<()> {
     let max_pairs = js::Integer::new_from_unsigned(s, MAX_PARAM_PAIRS);
     installer(
         s,
-        include_str!("web_url.js"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/web_url.ibc")),
         &[
             parse_url_fn.into(),
             can_parse_url.into(),
@@ -342,7 +341,7 @@ pub(crate) fn install(s: &mut Scope<'_, '_>) -> JsResult<()> {
     let immutable = binding(s, transfer_to_immutable)?;
     installer(
         s,
-        include_str!("web_text.js"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/web_text.ibc")),
         &[
             encode.into(),
             decoder.into(),
@@ -366,24 +365,28 @@ pub(crate) fn install(s: &mut Scope<'_, '_>) -> JsResult<()> {
         };
         Ok(js::Boolean::new(s, scheduled).into())
     })?;
-    let dom_exception = installer(s, include_str!("web_events.js"), &[schedule.into()])?;
+    let dom_exception = installer(
+        s,
+        include_bytes!(concat!(env!("OUT_DIR"), "/web_events.ibc")),
+        &[schedule.into()],
+    )?;
 
     let fill = binding(s, fill_random_bytes)?;
     let uuid = binding(s, |s, _| generate_random_uuid(s))?;
     installer(
         s,
-        include_str!("web_crypto.js"),
+        include_bytes!(concat!(env!("OUT_DIR"), "/web_crypto.ibc")),
         &[dom_exception, fill.into(), uuid.into()],
     )?;
     Ok(())
 }
 
-pub(crate) fn installer<'s>(
+fn installer<'s>(
     s: &mut Scope<'s, '_>,
-    text: &str,
+    bytes: &'static [u8],
     arguments: &[Local<'s, Value>],
 ) -> JsResult<Local<'s, Value>> {
-    let f = Local::<Function>::try_from(eval(s, text)?)
+    let f = Local::<Function>::try_from(s.bootstrap_script(bytes)?)
         .map_err(|_| throw_error(s, "web installer is not a function"))?;
     let receiver = js::undefined(s);
     f.call(s, receiver.into(), arguments)
