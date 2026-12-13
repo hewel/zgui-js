@@ -7,6 +7,14 @@ packages version in lockstep using [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-13
+
+> Note: `0.3.0` and `0.3.1` were skipped prior to npm publication (`v0.3.2` includes all changes since `0.2.3`).
+
+### Fixed
+
+- Wait past Frame 0's `paint_and_draw` Lavapipe shader compilation before arming the measurement timer in `headless_multi_raf_callbacks_pace_to_refresh_without_busy_spin`, preventing slow software-Vulkan cold frames from expiring the stop timer before Frame 1's rAF batch runs.
+
 ## [0.3.1] - 2026-12-13
 
 > Note: `0.3.0` was skipped prior to npm publication (`v0.3.1` includes all changes since `0.2.3`).
