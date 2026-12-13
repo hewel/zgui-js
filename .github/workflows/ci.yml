@@ -23,9 +23,12 @@ jobs:
       - run: bun run fmt:check
       - run: bun run lint
       - run: bun run typecheck
-      - run: bun run test:build
+      # The vendor drift gate needs the offline Cargo caches populated below.
+      - run: bun run test:build --path-ignore-patterns='**/vendor-suites.test.mjs'
 
   rust-and-preview:
+    env:
+      CC: clang
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -37,6 +40,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            clang \
             pkg-config \
             libfontconfig1-dev \
             libfreetype-dev \
@@ -60,7 +64,10 @@ jobs:
         run: |
           cargo fetch --locked
           bun tools/test-vendor.mjs --fetch
+      - run: bun test --timeout=30000 tests/build/vendor-suites.test.mjs
       - run: bun run test:rust
+      - name: Stress Ibex GC and C dispatch assertions
+        run: IBEX_GC_STRESS=1 IBEX_C_ASSERTS=1 cargo test -q -p js-runtime --offline --test integration -- intl active_code_loads interruption_preempts
       - run: bun run test:vendor
       # Run all cross-renderer headless preview suites (including strict visual comparison).
       # The hardware-pinned counter baseline gate requires a runner-matched preview/baselines/counter.

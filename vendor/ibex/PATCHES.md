@@ -1,0 +1,50 @@
+# Local Ibex patches
+
+Upstream: [expo/ibex](https://github.com/expo/ibex/tree/268e3c896c5f43aaaef7de769fb6caf51cadbe67), [MIT](LICENSE). [REVISION](REVISION) pins `268e3c896c5f43aaaef7de769fb6caf51cadbe67`; `5bfe12b` is the local import. Paths below are relative to `crates/`. Run commands from the repository root with `CC=clang`.
+
+None of these patches changes the IBC wire format. Changing engine sources still changes the patch fingerprint in `engineAbi`: rebuild sealed bytecode and do not reuse old cache entries.
+
+## `88513b0` — Verify once and streamline calls
+
+- Files: `ibex-bc/src/verify.rs`, `ibex-compile/src/{host_module,lib}.rs`, `ibex-vm/src/{fuel,inspect_hooks,modules_rt,vm,vm_exec}.rs`.
+- Whole-module verification rejects invalid cold closures before execution without rechecking nested functions at first call. Closure arguments move directly into traced frames; native and proxy calls retain handle scopes. Per-module feedback supports profiling.
+- ABI: Rust compiler and loader APIs carry `CheckedModule`, `VerifiedModule` and `ModuleInput` instead of treating arbitrary bytes as verified. Remove when upstream provides equivalent verification reuse, GC-safe calls and module feedback, and host callers have migrated.
+- Gate: `cargo test -p js-runtime --offline --lib --test integration -- reentrant_closure package_verification code_cache`.
+
+## `3eb5f3c` — Local Date rules
+
+- Files: `ibex-vm/src/{date,host}.rs`.
+- A single fixed offset cannot handle historical changes or daylight-saving gaps and folds. Date uses separate host callbacks for instants and local civil times; preview and preflight retain UTC.
+- ABI: adds `HostTimeZone` and `HostEnv.time_zone`. Remove when upstream can resolve both directions with equivalent gap/fold behavior and deterministic overrides.
+- Gate: `cargo test -p zgui-host --offline --test cli_flags -- live_date preflight_date`.
+
+## `bc9611b` — Native Intl defaults and time zones
+
+- Files: `ibex-intl/src/lib.rs`, `ibex-vm/src/{host,intl_bridge}.rs`.
+- Resolve named-zone offsets at the formatted instant, preserve the zone across formatter cache eviction and share the host clock with Date. UI and workers can use desktop defaults or deterministic preview settings.
+- ABI: adds `NamedTimeZone`, `TimeZoneResolver` and `HostEnv.intl_time_zone`; formatter reconstruction takes a resolver. Remove when upstream supports these defaults, clock and zone rules across cache rebuilds.
+- Gate: `cargo test -p zgui-host --offline --test cli_flags -- intl_uses_desktop`.
+
+## `a5322b2` — Root Intl reads and preserve exceptions (P0-1)
+
+- File: `ibex-vm/src/intl_bridge.rs`.
+- Root receivers, options, locales and temporary strings across moving GC and unwind roots on allocation failure. Stop at the first throwing getter, proxy trap or coercion. Check deadlines and bound locale lists to 1,024 entries.
+- ABI: internal bridge change; JS observes original exceptions and bounded traversal. Remove when upstream passes moving-GC, abrupt-completion, deadline and OOM cleanup tests with equivalent bounds.
+- Gates: `bun run test:vendor ibex` and `IBEX_GC_STRESS=1 IBEX_C_ASSERTS=1 cargo test -q -p js-runtime --offline --test integration -- intl`.
+
+## `8910beb` — Active-frame collection and cancellation (P0-2)
+
+- Files: `ibex-vm/src/{fuel,interrupt,vm}.rs`.
+- Reclaim dead buffers during code admission with synchronized active frames, reject paused dispatch and clear stale paused pointers on unwind. Share cancellation with compilation and verification so interruption takes precedence over syntax and bytecode errors.
+- ABI: exposes `InterruptHandle::cancel_flag`; synchronized collection stays internal and public major collection remains idle-only. Remove when upstream provides safe active-frame reclamation and cancellation through the full load path.
+- Gate: `IBEX_GC_STRESS=1 IBEX_C_ASSERTS=1 cargo test -q -p js-runtime --offline --test integration -- active_code_loads interruption_preempts`.
+
+## Upstream sync checklist
+
+`bun run test:vendor ibex` runs default library tests for every crate except `ibex-compile`, self-contained compiler groups, and host-feature VM and heap tests. Restore the unfiltered compiler suite when upstream's benchmark fixtures are available and its Node and Rust oracles support the emitted bytecode.
+
+1. Compare the pinned upstream tree with the candidate commit. Refresh the vendored crates and license, retaining the standalone workspace and root path dependencies. Record the full upstream SHA in `REVISION` and update the pin here and in the architecture specification.
+2. Replay patches in order. For each upstream replacement, migrate callers and run its gate without the local change before dropping it. Record remaining changes here.
+3. Review dependency changes and update the root `Cargo.lock` if needed. Run `cargo fetch --locked` and `bun tools/test-vendor.mjs --fetch`. The standalone lockfile is generated locally, not shipped.
+4. Run `bun tools/check-vendor-drift.mjs`, `bun test tests/build/vendor-suites.test.mjs`, `bun run test:vendor ibex` and the patch gates above.
+5. Verify the new `engineAbi` and rejection of incompatible packages with `cargo test -p js-runtime -p host-services -p ui-bridge -p zgui-host --offline`. Rebuild the host and run `bun test --isolate tests/preview/dev-reload-and-packaging.test.mjs` for bytecode, worker and lazy-import coverage.

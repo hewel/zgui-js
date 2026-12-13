@@ -13,7 +13,8 @@ let
     pkgs.wayland
   ];
 in
-pkgs.mkShell {
+(pkgs.mkShell.override { stdenv = pkgs.clangStdenv; }) {
+  CC = "clang";
   nativeBuildInputs = [
     pkgs.pkg-config
   ];

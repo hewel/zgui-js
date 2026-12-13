@@ -29,6 +29,8 @@ concurrency:
 
 jobs:
   verify-rust-and-vendor:
+    env:
+      CC: clang
     if: github.event_name != 'workflow_dispatch' || inputs.mode != 'canary'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -45,6 +47,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            clang \
             pkg-config \
             libfontconfig1-dev \
             libfreetype-dev \
@@ -71,6 +74,8 @@ jobs:
           bun run test:vendor
 
   build-and-verify-linux-x64:
+    env:
+      CC: clang
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -86,6 +91,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            clang \
             pkg-config \
             libfontconfig1-dev \
             libfreetype-dev \
@@ -122,6 +128,11 @@ jobs:
             bun tools/release.ts check
           fi
 
+      - name: Fetch Cargo dependencies for offline vendor drift checks and release builds
+        run: |
+          cargo fetch --locked
+          bun tools/test-vendor.mjs --fetch
+
       - name: Run JS/TS formatting, lint, typecheck, and build test gates
         run: |
           bun run fmt:check
@@ -129,10 +140,8 @@ jobs:
           bun run typecheck
           bun run test:build
 
-      - name: Fetch Cargo dependencies and build release binaries (linux-x64 glibc)
-        run: |
-          cargo fetch --locked
-          cargo build --release -j 4 -p zgui-host -p zgui-static-render --locked --offline
+      - name: Build release binaries (linux-x64 glibc)
+        run: cargo build --release -j 4 -p zgui-host -p zgui-static-render --locked --offline
 
       - name: Audit native binary dependencies and glibc baseline
         run: |

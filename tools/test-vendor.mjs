@@ -2,6 +2,39 @@ import { runBounded } from "./run-bounded.mjs";
 
 const SUITES = [
   {
+    crate: "ibex",
+    args: ["--workspace", "--lib", "--exclude", "ibex-compile"],
+  },
+  {
+    // The full compiler suite needs upstream benchmark fixtures and JS/runtime oracles.
+    crate: "ibex",
+    args: ["-p", "ibex-compile", "--lib"],
+    filters: [
+      "const_prop_tests::",
+      "dts::",
+      "limits::",
+      "modules::",
+      "sourcemap::",
+      "spill_tests::",
+      "ir_operands_covers_every_opcode",
+      "basic_block_liveness",
+      "syntax_and_unsupported_constructs",
+      "literals_closures_calls_and_exceptions",
+      "typescript_annotations_are_erased",
+      "literal_templates_only_patch_dynamic_slots",
+      "registers_are_recycled",
+      "large_string_tables",
+    ],
+  },
+  {
+    crate: "ibex",
+    args: ["-p", "ibex-vm", "--features", "intl,shared-memory", "--lib"],
+  },
+  {
+    crate: "ibex",
+    args: ["-p", "ibex-heap", "--features", "shared-memory", "--lib"],
+  },
+  {
     crate: "zgui-runtime",
     args: [
       "--test",
@@ -189,7 +222,8 @@ const SUITES = [
   },
   {
     crate: "zgui-style",
-    args: ["--lib", "driver::animations"],
+    args: ["--lib"],
+    filters: ["driver::animations"],
   },
   {
     crate: "zgui-style",
@@ -197,7 +231,8 @@ const SUITES = [
   },
   {
     crate: "zgui-dom",
-    args: ["--lib", "mutate::edit"],
+    args: ["--lib"],
+    filters: ["mutate::edit"],
   },
   {
     crate: "zgui-dom",
@@ -217,19 +252,23 @@ const SUITES = [
   },
   {
     crate: "zgui-text-parley",
-    args: ["--lib", "raster::glyphs"],
+    args: ["--lib"],
+    filters: ["raster::glyphs"],
   },
   {
     crate: "zgui-text-parley",
-    args: ["--lib", "shape::glyphs"],
+    args: ["--lib"],
+    filters: ["shape::glyphs"],
   },
   {
     crate: "zgui-text-parley",
-    args: ["--lib", "shape::style"],
+    args: ["--lib"],
+    filters: ["shape::style"],
   },
   {
     crate: "zgui-text-parley",
-    args: ["--lib", "system::instances"],
+    args: ["--lib"],
+    filters: ["system::instances"],
   },
   {
     crate: "zgui-view",
@@ -304,19 +343,6 @@ if (selected.length === 0) {
   process.exit(1);
 }
 
-function targetCompileArgs(args) {
-  const compileArgs = [];
-  for (let i = 0; i < args.length; i += 1) {
-    if (args[i] === "--lib") {
-      compileArgs.push("--lib");
-    } else if (args[i] === "--test" && i + 1 < args.length) {
-      compileArgs.push("--test", args[i + 1]);
-      i += 1;
-    }
-  }
-  return compileArgs;
-}
-
 const steps = fetchOnly
   ? [...new Set(selected.map(suite => suite.crate))].map(crate => ({
       phase: "build",
@@ -326,35 +352,23 @@ const steps = fetchOnly
       const planned = [];
       const compiledKeys = new Set();
       for (const suite of selected) {
-        const compileTargets = targetCompileArgs(suite.args);
-        const compileKey = `${suite.crate}:${compileTargets.join(" ")}`;
+        const cargoArgs = [
+          "test",
+          "-j",
+          "4",
+          "--manifest-path",
+          `vendor/${suite.crate}/Cargo.toml`,
+          ...suite.args,
+          "--offline",
+        ];
+        const compileKey = cargoArgs.join(" ");
         if (!compiledKeys.has(compileKey)) {
           compiledKeys.add(compileKey);
-          planned.push({
-            phase: "build",
-            args: [
-              "test",
-              "-j",
-              "4",
-              "--manifest-path",
-              `vendor/${suite.crate}/Cargo.toml`,
-              ...compileTargets,
-              "--offline",
-              "--no-run",
-            ],
-          });
+          planned.push({ phase: "build", args: [...cargoArgs, "--no-run"] });
         }
         planned.push({
           phase: "test",
-          args: [
-            "test",
-            "-j",
-            "4",
-            "--manifest-path",
-            `vendor/${suite.crate}/Cargo.toml`,
-            ...suite.args,
-            "--offline",
-          ],
+          args: suite.filters ? [...cargoArgs, "--", ...suite.filters] : cargoArgs,
         });
       }
       return planned;

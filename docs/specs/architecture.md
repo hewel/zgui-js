@@ -51,7 +51,9 @@ Each boundary below reflects an explicit engineering tradeoff.
 | `crates/zgui-static-core`   | Shared static resource validation, confined image reads, SVG decode, and pixel capture helpers                                                                                                                        |
 | `crates/zgui-static-render` | Headless layout, text selection, and GPU rasterization library and v1 socket daemon                                                                                                                                   |
 
-## Vendored and upstream `zgui` crates
+## Vendored workspaces and upstream crates
+
+[`vendor/ibex`](../../vendor/ibex/PATCHES.md) is an excluded, standalone Cargo workspace. The host uses path dependencies under `vendor/ibex/crates/`, not Cargo patches. Nix, CI, and release builds select Clang for the VM's C dispatch kernel. `bun run test:vendor ibex` exercises the default workspace and the host's Intl and shared-memory features.
 
 Twenty-two upstream `zortax/zgui` crates and two twin-gated `crates.io` forks (`vendor/cephal` and `vendor/parley`) live under `vendor/`, excluded from the root Cargo workspace and wired through `[patch."https://github.com/zortax/zgui"]` and `[patch.crates-io]` in `Cargo.toml`. Run their tests with `bun run test:vendor` or `bun run test:vendor <crate>`. Patch root causes and regression gates live in [`vendor/README.md`](../../vendor/README.md).
 

@@ -32,6 +32,7 @@ test("tools/test-vendor.mjs stays in parity with Cargo.toml excludes and vendor/
     }
   }
 
+  assert.ok(registeredCrates.has("ibex"), "register the Ibex workspace in tools/test-vendor.mjs");
   const excludeMatch = cargoToml.match(/exclude\s*=\s*\[([^\]]+)\]/s);
   assert.ok(excludeMatch, "Cargo.toml must declare [workspace] exclude");
   const excludedCrates = new Set();
@@ -67,6 +68,7 @@ test("tools/check-vendor-drift.mjs enforces multi-root patch parity, license pin
   assert.equal(result.ok, true, `vendor drift gate failed:\n${result.errors.join("\n")}`);
   assert.equal(result.stats.vendorCrates, 22);
   assert.equal(result.stats.cratesIoForks, 2);
+  assert.equal(result.stats.engineWorkspaces, 1);
   assert.ok(
     result.stats.extFilesCount >= 6,
     "expected src/ext/ modules in zgui-layout and zgui-render-wgpu",
