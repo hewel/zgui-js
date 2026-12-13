@@ -5,7 +5,9 @@ use std::{
 
 use ibex_vm::Vm;
 
-use crate::{Diagnostic, DiagnosticKind, JsResult, PendingException, js::Scope, memory};
+use crate::{
+    Diagnostic, DiagnosticKind, InterruptReason, JsResult, PendingException, js::Scope, memory,
+};
 
 pub(crate) fn cancelled(phase: &'static str) -> Diagnostic {
     Diagnostic::new(
@@ -13,6 +15,7 @@ pub(crate) fn cancelled(phase: &'static str) -> Diagnostic {
         phase,
         "execution interrupted: cancelled",
     )
+    .with_interrupt_reason(InterruptReason::Cancelled)
 }
 
 pub(crate) fn timeout(phase: &'static str) -> Diagnostic {
@@ -21,10 +24,12 @@ pub(crate) fn timeout(phase: &'static str) -> Diagnostic {
         phase,
         "execution interrupted: timeout",
     )
+    .with_interrupt_reason(InterruptReason::Timeout)
 }
 
 pub(crate) fn terminated(phase: &'static str) -> Diagnostic {
     Diagnostic::new(DiagnosticKind::Interrupted, phase, "execution interrupted")
+        .with_interrupt_reason(InterruptReason::Terminated)
 }
 
 pub(crate) fn expired(vm: &Vm) -> bool {
@@ -45,7 +50,7 @@ pub(crate) fn interruption(
     formatting: bool,
 ) -> Option<Diagnostic> {
     if s.vm.memory_exhausted() {
-        Some(memory::oom(phase))
+        Some(memory::fatal_oom(s.state, phase))
     } else if cancel.load(Ordering::Acquire)
         || s.vm.interrupted_abort() && !s.state.terminated.get()
     {

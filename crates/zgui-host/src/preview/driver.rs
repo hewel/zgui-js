@@ -34,6 +34,7 @@ impl Fault {
             SessionError::Contract(contract) => contract.into(),
             SessionError::Diagnostic(diagnostic) => {
                 let (code, exit) = match diagnostic.kind {
+                    _ if diagnostic.is_oom() => ("E_MEMORY_BUDGET", 5),
                     js_runtime::DiagnosticKind::Interrupted | js_runtime::DiagnosticKind::BudgetExceeded => ("E_JOB_BUDGET", 5),
                     _ if diagnostic.phase == "promise rejection" => ("E_UNHANDLED_REJECTION", 3),
                     _ => ("E_JS_EXCEPTION", 3),
@@ -1101,6 +1102,21 @@ mod tests {
     }
 
     #[test]
+    fn application_distinguishes_memory_budgets_from_thrown_messages() {
+        use js_runtime::{Diagnostic, DiagnosticKind, MemoryFailure};
+
+        let error = Diagnostic::new(DiagnosticKind::Engine, "promise rejection", "allocation denied")
+            .with_memory_failure(MemoryFailure::BufferQuotaExceeded);
+        let fault = Fault::application(error.into());
+        assert_eq!((fault.error.code, fault.error.exit_code), ("E_MEMORY_BUDGET", 5));
+        assert_eq!(fault.diagnostic.unwrap()["kind"], "Engine");
+
+        let thrown = Diagnostic::new(DiagnosticKind::Exception, "mount", "out of memory");
+        let fault = Fault::application(thrown.into());
+        assert_eq!((fault.error.code, fault.error.exit_code), ("E_JS_EXCEPTION", 3));
+    }
+
+    #[test]
     fn evaluate_retirement_enforces_teardown_and_precedence() {
         assert!(evaluate_retirement(None).is_none());
         let mk = |counts, failure| SessionRetirement { generation: 1, before: ResourceCounts::default(), counts, failure, telemetry: None };
@@ -1110,8 +1126,8 @@ mod tests {
         assert_eq!((leaked.error.code, leaked.error.exit_code), ("E_TEARDOWN", 9));
 
         let cleanup = evaluate_retirement(Some(&mk(ResourceCounts::default(), Some(RetirementFailure::Cleanup(js_runtime::Diagnostic {
-            kind: js_runtime::DiagnosticKind::Exception, phase: "cleanup", message: "boom".into(),
             stack: Some("app.mjs:4:9".into()), generated_stack: Some("dist/main.js:12:3".into()),
+            ..js_runtime::Diagnostic::new(js_runtime::DiagnosticKind::Exception, "cleanup", "boom")
         }))))).unwrap();
         assert_eq!((cleanup.error.code, cleanup.error.exit_code), ("E_TEARDOWN", 9));
         assert_eq!(cleanup.diagnostic.as_ref().and_then(|d| d["mappedStack"].as_str()), Some("app.mjs:4:9"));

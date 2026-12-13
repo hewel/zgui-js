@@ -9,7 +9,7 @@ use std::{
 use sha2::{Digest, Sha256};
 
 use js_runtime::{
-    DiagnosticKind, JsRuntime, PendingException, RejectionPolicy, RuntimeLimits,
+    DiagnosticKind, JsRuntime, MemoryFailure, PendingException, RejectionPolicy, RuntimeLimits,
     VerifiedModulePayload as Payload, VerifiedModuleProvider, bytecode_origin,
     compile_module_bytecode, compile_module_bytecode_in_dir, compile_verified_module_bytecode,
     engine_abi_tag,
@@ -287,6 +287,12 @@ fn active_code_loads_reclaim_dead_buffers_but_not_live_ones() {
                 let error = result.unwrap_err();
                 assert_eq!(error.kind, DiagnosticKind::Engine);
                 assert_eq!(error.message, "out of memory");
+                assert_eq!(error.memory_failure, Some(MemoryFailure::CodeBudgetExceeded));
+                assert!(error.is_fatal_oom());
+                assert_eq!(
+                    rt.evaluate_script("'poisoned'").unwrap_err().memory_failure,
+                    error.memory_failure
+                );
             } else {
                 result.unwrap();
                 assert!(rt.pump_jobs().diagnostics.is_empty());

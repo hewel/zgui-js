@@ -12,8 +12,8 @@ use std::{
 };
 
 use js_runtime::{
-    Brand, DiagnosticKind, JsRuntime, MAX_MEMORY_LIMIT_BYTES, MAX_STACK_LIMIT_BYTES,
-    MIN_MEMORY_LIMIT_BYTES, MIN_STACK_LIMIT_BYTES, PendingException, RejectionPolicy,
+    Brand, DiagnosticKind, InterruptReason, JsRuntime, MAX_MEMORY_LIMIT_BYTES, MAX_STACK_LIMIT_BYTES,
+    MIN_MEMORY_LIMIT_BYTES, MIN_STACK_LIMIT_BYTES, MemoryFailure, PendingException, RejectionPolicy,
     RuntimeLimits, STANDARD_MEMORY_LIMIT_BYTES, VerifiedModulePayload, VerifiedModuleProvider,
     helpers::{alloc_string, get_prop, set_method, set_prop},
     js::{self, Function, Global, Local},
@@ -544,6 +544,56 @@ fn panicking_capture_drops_cannot_skip_slots_or_strand_retired_runtimes() {
 }
 
 #[test]
+fn weak_creation_reports_invalid_targets_and_heap_exhaustion() {
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        memory_limit_bytes: MIN_MEMORY_LIMIT_BYTES,
+        ..RuntimeLimits::default()
+    })
+    .unwrap();
+    let error = rt
+        .with_context(|s| {
+            let invalid = js::undefined(s);
+            assert!(js::Weak::try_new(s, invalid).is_err());
+            assert!(s.has_caught());
+            s.reset();
+            let object = js::Object::new(s)?;
+            assert!(s.eval("Array(4 * 1024 * 1024).fill(1)", "oom.js").is_err());
+            s.reset();
+            assert!(js::Weak::try_new(s, object).is_err());
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(error.memory_failure, Some(MemoryFailure::ManagedHeapExhausted));
+    assert!(error.is_oom() && error.is_fatal_oom());
+}
+
+#[test]
+fn catch_locals_escape_and_nested_rethrows_survive_collection() {
+    runtime()
+        .with_context(|s| {
+            let mut outer = s.catch_scope();
+            let escaped = {
+                let mut inner = outer.catch_scope();
+                let value = alloc_string(&mut inner, "escaped exception")?.into();
+                inner.child().throw_exception(value);
+                inner.low_memory_notification();
+                inner.child().rethrow();
+                inner.exception().unwrap()
+            };
+            for _ in 0..1_000 {
+                let mut catch = outer.catch_scope();
+                assert!(!catch.has_caught());
+                catch.throw_exception(escaped);
+            }
+            outer.low_memory_notification();
+            assert_eq!(escaped.to_rust_string_lossy(&mut outer), "escaped exception");
+            assert!(outer.exception().unwrap().strict_equals(&outer, escaped));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn tracked_slots_and_superseded_pending_providers_drop_before_lifetime_leases() {
     struct ProviderRoot {
         _root: js::Weak<js::Object>,
@@ -563,15 +613,15 @@ fn tracked_slots_and_superseded_pending_providers_drop_before_lifetime_leases() 
     let (superseded, pending) = rt
         .with_context(|s| {
             let object = js::Object::new(s)?;
-            let weak = js::Weak::new(s, object);
+            let weak = js::Weak::try_new(s, object)?;
             set_tracked_slot(s, (weak, note("slot")))?;
             Ok((
                 Rc::new(ProviderRoot {
-                    _root: js::Weak::new(s, object),
+                    _root: js::Weak::try_new(s, object)?,
                     _note: note("superseded"),
                 }),
                 Rc::new(ProviderRoot {
-                    _root: js::Weak::new(s, object),
+                    _root: js::Weak::try_new(s, object)?,
                     _note: note("pending"),
                 }),
             ))
@@ -792,6 +842,19 @@ fn owner_deadline_interrupts_running_script_checkpoint_cleanup_and_module() {
 }
 
 #[test]
+fn explicit_termination_is_not_a_timeout() {
+    let error = runtime()
+        .with_context(|s| {
+            s.terminate_execution();
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(error.kind, DiagnosticKind::Interrupted);
+    assert_eq!(error.interrupt_reason, Some(InterruptReason::Terminated));
+    assert!(!error.is_oom());
+}
+
+#[test]
 fn entry_and_cleanup_timeouts_recover_without_termination_stacks() {
     let mut rt = JsRuntime::new(RuntimeLimits {
         entry_timeout: SHORT,
@@ -804,6 +867,7 @@ fn entry_and_cleanup_timeouts_recover_without_termination_stacks() {
         .evaluate_script("function loopForever() { while (true) {} } loopForever()")
         .unwrap_err();
     assert_eq!(failure.kind, DiagnosticKind::Interrupted);
+    assert_eq!(failure.interrupt_reason, Some(InterruptReason::Timeout));
     assert!(failure.message.contains("timeout"));
     assert_eq!(
         rt.with_cleanup_context(|s| eval(s, "'cleaned'").map(|v| v.to_rust_string_lossy(s)))
@@ -888,6 +952,7 @@ fn external_cancellation_interrupts_active_js_and_never_leaks_into_next_turn() {
         let now = Instant::now();
         let error = rt.evaluate_script("start(); while (true) {}").unwrap_err();
         assert_eq!(error.kind, DiagnosticKind::Interrupted);
+        assert_eq!(error.interrupt_reason, Some(InterruptReason::Cancelled));
         assert!(error.message.contains("cancelled"));
         assert!(now.elapsed() < ENTRY);
     });
@@ -1436,6 +1501,8 @@ fn shared_budget_refunds_buffers_and_tracks_retained_memory_peak() {
         err.message,
         "out of memory: ArrayBuffer allocation limit exceeded"
     );
+    assert_eq!(err.memory_failure, Some(MemoryFailure::BufferQuotaExceeded));
+    assert!(err.is_oom() && !err.is_fatal_oom());
     assert_eq!(rt.array_buffer_live_bytes(), buffer_bytes as u64);
     assert_eq!(
         rt.evaluate_script("'normal entry'").unwrap(),

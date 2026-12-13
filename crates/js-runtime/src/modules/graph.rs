@@ -23,6 +23,7 @@ use crate::{
         JsResult, PendingException, alloc_string, set_prop, throw_error, throw_syntax_error,
     },
     js::{Function, Global, Local, Object, Scope, compilation_checkpoint},
+    memory,
 };
 
 use super::{Input, Module, ModuleId, ModuleObject, ModuleRegistry, dynamic_import};
@@ -136,8 +137,7 @@ pub(super) struct Graph {
 impl Graph {
     pub(super) fn build(s: &mut Scope<'_, '_>, root: Prepared, mode: Mode) -> JsResult<Self> {
         let mut graph_bytes = root.compiled.bytecode.as_bytes().len();
-        s.vm.check_code_capacity(graph_bytes)
-            .map_err(|_| PendingException)?;
+        memory::check_code_capacity(s.vm, graph_bytes)?;
         let mut names = HashMap::from([(root.canonical.clone(), LinkId::New(0))]);
         let mut nodes = vec![root];
         let provider = s.state.modules.borrow().provider.clone();
@@ -178,8 +178,7 @@ impl Graph {
                         let node = Prepared::load(s, &target, provider)?;
                         graph_bytes =
                             graph_bytes.saturating_add(node.compiled.bytecode.as_bytes().len());
-                        s.vm.check_code_capacity(graph_bytes)
-                            .map_err(|_| PendingException)?;
+                        memory::check_code_capacity(s.vm, graph_bytes)?;
                         let link = LinkId::New(nodes.len());
                         names.insert(node.canonical.clone(), link);
                         nodes.push(node);
@@ -254,6 +253,7 @@ impl Graph {
             set_index(s, env, metadata.requests.len() + 1, meta.raw(s))?;
             let import = dynamic_import(s, node.canonical.clone(), generation)?;
             set_index(s, env, metadata.requests.len() + 2, import.raw(s))?;
+            memory::check_entry_capacity(s.vm, node.compiled.bytecode.as_bytes().len())?;
             let (vm_id, entry) =
                 s.vm.load_entry_closure(ModuleInput::Verified(node.compiled.bytecode))
                     .map_err(|err| code_cache::cache_error(s, &err.to_string()))?;

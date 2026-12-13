@@ -1337,14 +1337,11 @@ impl Session {
         checkpoint.map_err(|error| remap(&self.module, error))?;
         self.check_bootstrap_result(engine.drain_rejections(RejectionPolicy::Strict))?;
         if engine.checkpoint_due() {
-            return Err(js_runtime::Diagnostic {
-                kind: js_runtime::DiagnosticKind::BudgetExceeded,
-                phase: "preflight",
-                message: "preflight diagnostic accessors scheduled another microtask checkpoint"
-                    .into(),
-                stack: None,
-                generated_stack: None,
-            }
+            return Err(js_runtime::Diagnostic::new(
+                js_runtime::DiagnosticKind::BudgetExceeded,
+                "preflight",
+                "preflight diagnostic accessors scheduled another microtask checkpoint",
+            )
             .into());
         }
         if self.policy.package_preflight
@@ -2297,13 +2294,11 @@ impl Session {
         let started = Instant::now();
         let hard_end = self.deadline(started + engine.limits().job_timeout);
         if started >= hard_end {
-            return Err(js_runtime::Diagnostic {
-                kind: js_runtime::DiagnosticKind::BudgetExceeded,
-                phase: "checkpoint",
-                message: "enclosing deadline exceeded".into(),
-                stack: None,
-                generated_stack: None,
-            }
+            return Err(js_runtime::Diagnostic::new(
+                js_runtime::DiagnosticKind::BudgetExceeded,
+                "checkpoint",
+                "enclosing deadline exceeded",
+            )
             .into());
         }
         self.redeem_startup_activation();

@@ -797,11 +797,12 @@ impl Work {
             && let Some(pkg) = &self.workers.package
         {
             let remapped = pkg.remap_diagnostic(js_runtime::Diagnostic {
-                kind: js_runtime::DiagnosticKind::Exception,
-                phase: "worker",
-                message: err.message.clone(),
                 stack: Some(stack),
-                generated_stack: None,
+                ..js_runtime::Diagnostic::new(
+                    js_runtime::DiagnosticKind::Exception,
+                    "worker",
+                    err.message.clone(),
+                )
             });
             match remapped.stack {
                 Some(s) => format!("{}\n{s}", remapped.message),

@@ -104,9 +104,7 @@ impl WorkerError {
     fn from_diagnostic(diagnostic: Diagnostic) -> Self {
         let code = match diagnostic.kind {
             DiagnosticKind::Interrupted | DiagnosticKind::BudgetExceeded => "E_WORKER_TIMEOUT",
-            DiagnosticKind::Engine if diagnostic.message.contains("out of memory") => {
-                "E_WORKER_OOM"
-            }
+            _ if diagnostic.is_oom() => "E_WORKER_OOM",
             _ => "E_WORKER_EXCEPTION",
         };
         Self {
@@ -115,10 +113,6 @@ impl WorkerError {
             stack: diagnostic.stack,
         }
     }
-}
-
-fn is_managed_heap_oom(diagnostic: &Diagnostic) -> bool {
-    diagnostic.kind == DiagnosticKind::Engine && diagnostic.message == "out of memory"
 }
 
 impl fmt::Display for WorkerError {
@@ -1009,7 +1003,7 @@ impl WorkerEngine {
             });
 
         let diagnostic = invoke.err();
-        if diagnostic.as_ref().is_some_and(is_managed_heap_oom) {
+        if diagnostic.as_ref().is_some_and(Diagnostic::is_fatal_oom) {
             let mut events = Vec::new();
             self.collect_phase(&mut events, diagnostic);
             return events;
@@ -1062,7 +1056,7 @@ impl WorkerEngine {
             events.push(QueuedEvent::Error(outbound_full()));
         }
         for diag in diagnostics {
-            let fatal = is_managed_heap_oom(&diag);
+            let fatal = diag.is_fatal_oom();
             events.push(QueuedEvent::Error(WorkerError::from_diagnostic(diag)));
             if fatal {
                 self.poisoned = true;

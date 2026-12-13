@@ -151,10 +151,28 @@ pub enum DiagnosticKind {
     Io,
 }
 
+/// Resource that caused a JavaScript allocation to fail.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryFailure {
+    ManagedHeapExhausted,
+    BufferQuotaExceeded,
+    CodeBudgetExceeded,
+}
+
+/// Reason execution was interrupted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InterruptReason {
+    Cancelled,
+    Timeout,
+    Terminated,
+}
+
 /// An owned diagnostic independent of the originating runtime.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Diagnostic {
     pub kind: DiagnosticKind,
+    pub memory_failure: Option<MemoryFailure>,
+    pub interrupt_reason: Option<InterruptReason>,
     pub phase: &'static str,
     pub message: String,
     pub stack: Option<String>,
@@ -163,14 +181,40 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
-    fn new(kind: DiagnosticKind, phase: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(kind: DiagnosticKind, phase: &'static str, message: impl Into<String>) -> Self {
         Self {
             kind,
+            memory_failure: None,
+            interrupt_reason: None,
             phase,
             message: message.into(),
             stack: None,
             generated_stack: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_memory_failure(mut self, failure: MemoryFailure) -> Self {
+        self.memory_failure = Some(failure);
+        self
+    }
+
+    #[must_use]
+    pub fn with_interrupt_reason(mut self, reason: InterruptReason) -> Self {
+        self.interrupt_reason = Some(reason);
+        self
+    }
+
+    pub fn is_oom(&self) -> bool {
+        self.memory_failure.is_some()
+    }
+
+    /// Unlike a backing-store quota denial, these failures poison the runtime.
+    pub fn is_fatal_oom(&self) -> bool {
+        matches!(
+            self.memory_failure,
+            Some(MemoryFailure::ManagedHeapExhausted | MemoryFailure::CodeBudgetExceeded)
+        )
     }
 }
 

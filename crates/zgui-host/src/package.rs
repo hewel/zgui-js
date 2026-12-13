@@ -2268,11 +2268,8 @@ mod tests {
             "Error: boom\n    at fn ({resolved}:1:1)\n    at async fn ({resolved}:1:2)\n    at {worker_path}:1:1\n    at async {worker_path}:1:1\n    at zgui-ext://acme/addon/dist/app.mjs:1:1"
         );
         let remapped = pkg.remap_diagnostic(js_runtime::Diagnostic {
-            kind: js_runtime::DiagnosticKind::Exception,
-            phase: "test",
-            message: "boom".into(),
             stack: Some(generated.clone()),
-            generated_stack: None,
+            ..js_runtime::Diagnostic::new(js_runtime::DiagnosticKind::Exception, "test", "boom")
         });
         assert_eq!(remapped.generated_stack.as_deref(), Some(generated.as_str()));
         assert_eq!(

@@ -16,18 +16,44 @@ use ibex_value::Value as Raw;
 use ibex_vm::{HostRoot, Vm, modules_rt::ModuleInput};
 use std::{cell::Cell, marker::PhantomData, rc::Rc};
 
+// A child shares its enclosing exception, but a catch owns an independent
+// root. Pin only on throw: locals above it may outlive the catch.
+enum ExceptionSlot<'i> {
+    Owned(Option<HostRoot>),
+    Shared(&'i mut Option<HostRoot>),
+}
+
+impl ExceptionSlot<'_> {
+    fn slot(&mut self) -> &mut Option<HostRoot> {
+        match self {
+            Self::Owned(slot) => slot,
+            Self::Shared(slot) => slot,
+        }
+    }
+
+    fn root(&self) -> Option<&HostRoot> {
+        match self {
+            Self::Owned(slot) => slot.as_ref(),
+            Self::Shared(slot) => slot.as_ref(),
+        }
+    }
+}
+
 /// An entry owns a contiguous suffix of the Ibex root stack. A catch scope
 /// shares that lifetime so an exception or return value can escape the catch.
 pub struct Scope<'s, 'i> {
     pub(crate) vm: &'i mut Vm,
     pub(crate) state: &'s State,
     base: Option<usize>,
-    exception_slot: usize,
-    parent_exception: Option<usize>,
+    exception_slot: ExceptionSlot<'i>,
+    parent_exception: Option<&'i mut Option<HostRoot>>,
 }
 
 impl Drop for Scope<'_, '_> {
     fn drop(&mut self) {
+        if matches!(self.exception_slot, ExceptionSlot::Owned(_)) {
+            self.reset();
+        }
         if let Some(base) = self.base {
             self.vm.pop_roots(base);
         }
@@ -36,12 +62,12 @@ impl Drop for Scope<'_, '_> {
 
 impl<'s, 'i> Scope<'s, 'i> {
     pub(crate) fn new(state: &'s State, vm: &'i mut Vm) -> Self {
-        let mark = vm.push_root(Raw::EMPTY);
+        let mark = vm.roots.handles.len();
         Self {
             state,
             vm,
             base: Some(mark),
-            exception_slot: mark,
+            exception_slot: ExceptionSlot::Owned(None),
             parent_exception: None,
         }
     }
@@ -51,19 +77,18 @@ impl<'s, 'i> Scope<'s, 'i> {
             base: Some(self.vm.roots.handles.len()),
             state: self.state,
             vm: self.vm,
-            exception_slot: self.exception_slot,
-            parent_exception: self.parent_exception,
+            exception_slot: ExceptionSlot::Shared(self.exception_slot.slot()),
+            parent_exception: self.parent_exception.as_deref_mut(),
         }
     }
 
     pub fn catch_scope(&mut self) -> Scope<'s, '_> {
-        let mark = self.vm.push_root(Raw::EMPTY);
         Scope {
             state: self.state,
             vm: self.vm,
             base: None,
-            exception_slot: mark,
-            parent_exception: Some(self.exception_slot),
+            exception_slot: ExceptionSlot::Owned(None),
+            parent_exception: Some(self.exception_slot.slot()),
         }
     }
 
@@ -88,7 +113,10 @@ impl<'s, 'i> Scope<'s, 'i> {
         }
     }
     pub(crate) fn error(&mut self, error: Raw) -> PendingException {
-        self.vm.set_root(self.exception_slot, error);
+        self.reset();
+        if !error.is_empty() {
+            *self.exception_slot.slot() = Some(self.vm.pin_host_root(error, 0));
+        }
         PendingException
     }
     pub(crate) fn oom(&mut self) -> PendingException {
@@ -100,19 +128,26 @@ impl<'s, 'i> Scope<'s, 'i> {
         undefined(self).into()
     }
     pub fn has_caught(&self) -> bool {
-        !self.vm.root_at(self.exception_slot).is_empty()
+        self.exception_slot.root().is_some()
     }
     pub fn exception(&mut self) -> Option<Local<'s, Value>> {
-        let error = self.vm.root_at(self.exception_slot);
-        (!error.is_empty()).then(|| self.local(error))
+        let error = self.vm.read_host_root(self.exception_slot.root()?)?;
+        Some(self.local(error))
     }
     pub fn reset(&mut self) {
-        self.vm.set_root(self.exception_slot, Raw::EMPTY);
+        if let Some(root) = self.exception_slot.slot().take() {
+            self.vm.unpin_host_root(root);
+        }
     }
     pub fn rethrow(&mut self) -> Local<'s, Value> {
-        if let Some(outer) = self.parent_exception {
-            self.vm
-                .set_root(outer, self.vm.root_at(self.exception_slot));
+        if let Some(outer) = self.parent_exception.as_deref_mut() {
+            if let Some(root) = outer.take() {
+                self.vm.unpin_host_root(root);
+            }
+            if let Some(root) = self.exception_slot.root() {
+                let error = self.vm.read_host_root(root).expect("live exception root");
+                *outer = Some(self.vm.pin_host_root(error, 0));
+            }
         }
         undefined(self).into()
     }
@@ -183,6 +218,7 @@ pub(crate) fn run_script(vm: &mut Vm, source: &str, filename: &str) -> Result<Ra
 }
 
 fn run_script_bytes(vm: &mut Vm, bytes: std::sync::Arc<[u8]>) -> Result<Raw, Raw> {
+    crate::memory::check_entry_capacity(vm, bytes.len()).map_err(|_| Raw::UNDEFINED)?;
     let (_, entry) = vm
         .load_entry_closure(ModuleInput::Lazy(bytes))
         .map_err(|err| {
@@ -243,9 +279,16 @@ impl<T> Global<T> {
 
 pub struct Weak<T>(Global<T>);
 impl<T> Weak<T> {
-    pub fn new(s: &mut Scope<'_, '_>, value: Local<'_, T>) -> Self {
-        let weak = s.weak_root(value).expect("weak root requires an object");
-        Self(Global::pinned(s, weak))
+    /// Leaves a pending exception if the target is not an object or allocation fails.
+    pub fn try_new(s: &mut Scope<'_, '_>, value: Local<'_, T>) -> JsResult<Self> {
+        if !value.is_object() {
+            let error = s
+                .vm
+                .make_type_error("Invalid value used as weak reference target");
+            return Err(s.error(error));
+        }
+        let weak = s.weak_root(value)?;
+        Ok(Self(Global::pinned(s, weak)))
     }
     pub fn to_local<'s>(&self, s: &mut Scope<'s, '_>) -> Option<Local<'s, T>> {
         let target = s.vm.deref_weak_ref(self.0.raw(s))?;
@@ -313,6 +356,33 @@ impl<'s> ReturnValue<'s, Value> {
         self.set_double(f64::from(value));
     }
     pub fn set_bool(&mut self, value: bool) {
-        self.set(Local::immediate(Raw::from_bool(value)));
+        self.0.set(Local::immediate(Raw::from_bool(value)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn catch_scopes_retain_only_escaping_locals() {
+        crate::JsRuntime::new(crate::RuntimeLimits::default())
+            .unwrap()
+            .with_context(|s| {
+                let handles = s.vm.roots.handles.len();
+                let pins = s.vm.live_host_root_count();
+                for i in 0..1_000 {
+                    drop(s.catch_scope());
+                    let escaped = {
+                        let mut catch = s.catch_scope();
+                        let value = catch.global().into();
+                        catch.throw_exception(value);
+                        value
+                    };
+                    assert_eq!(s.vm.roots.handles.len(), handles + i + 1);
+                    assert_eq!(s.vm.live_host_root_count(), pins);
+                    assert!(escaped.is_object());
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 }

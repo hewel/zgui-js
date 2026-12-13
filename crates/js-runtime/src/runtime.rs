@@ -157,7 +157,10 @@ impl JsRuntime {
             allow_eval: true,
             ..VmConfig::default()
         })
-        .map_err(|error| Diagnostic::new(DiagnosticKind::Engine, PHASE, error.to_string()))?;
+        .map_err(|error| match error {
+            VmError::OutOfMemory => memory::oom(PHASE),
+            _ => Diagnostic::new(DiagnosticKind::Engine, PHASE, error.to_string()),
+        })?;
         let mut inner = Box::new(RuntimeInner {
             vm: Some(vm),
             rejections: Rc::new(RefCell::new(RejectionTracker::new(
@@ -612,7 +615,7 @@ impl RuntimeInner {
 
     fn check_health(&self, phase: &'static str) -> Result<(), Diagnostic> {
         if self.poisoned || self.vm().memory_exhausted() {
-            Err(memory::oom(phase))
+            Err(memory::fatal_oom(self.state(), phase))
         } else if self.cancel.load(Ordering::Acquire) {
             Err(watchdog::cancelled(phase))
         } else {
@@ -718,7 +721,7 @@ impl RuntimeInner {
         state.sweep(vm);
         self.poisoned |= !memory::check_budget(vm, state.limits.memory_limit_bytes);
         let result = if self.poisoned {
-            Err(memory::oom(phase))
+            Err(memory::fatal_oom(state, phase))
         } else if state.take_callback_fault() {
             Err(Diagnostic::new(
                 DiagnosticKind::Engine,
