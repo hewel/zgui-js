@@ -40,6 +40,121 @@ fn atomics_wait_async_remains_unavailable() {
 }
 
 #[test]
+fn intl_reentrant_locale_and_option_reads_survive_moving_gc() {
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        entry_timeout: Duration::from_secs(10),
+        ..RuntimeLimits::default()
+    })
+    .unwrap();
+    let result = rt
+        .evaluate_script(
+            r#"
+            function churn(value) {
+                const keep = [];
+                for (let i = 0; i < 32; i++) keep.push({i, pair: [i, i + 1]});
+                return value;
+            }
+            const locales = new Proxy({
+                get length() { return churn({valueOf() { return churn(2); }}); },
+                get 0() { return churn({toString() { return churn('en-us'); }}); },
+                get 1() { return churn('fr-fr'); }
+            }, {
+                has(t, k) { return churn(k in t); },
+                get(t, k) { return churn(t[k]); }
+            });
+            const money = new Proxy({
+                get style() { return churn({toString() { return churn('currency'); }}); },
+                get currency() { return churn('USD'); },
+                get useGrouping() { return churn(false); },
+                get minimumFractionDigits() { return {valueOf() { return churn(3); }}; },
+                maximumFractionDigits: 3
+            }, {get(t, k) { return churn(t[k]); }});
+            const dates = {
+                get dateStyle() { return churn('long'); },
+                get timeStyle() { return churn('short'); },
+                get timeZone() { return churn('UTC'); }
+            };
+            const tags = Intl.getCanonicalLocales(locales);
+            const nf = new Intl.NumberFormat(locales, money);
+            const dtf = new Intl.DateTimeFormat(locales, dates);
+            const n = nf.resolvedOptions(), d = dtf.resolvedOptions();
+            const amount = nf.format({valueOf() { return churn(1234); }});
+            const date = dtf.format({[Symbol.toPrimitive]() { return churn(0); }});
+            [tags.join(','), n.locale, n.style, n.currency, n.useGrouping,
+             n.minimumFractionDigits, n.maximumFractionDigits, d.locale, d.dateStyle,
+             d.timeStyle, d.timeZone, amount === (1234).toLocaleString(locales, money),
+             date === new Date(0).toLocaleString(locales, dates)].join('|')
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        result,
+        "en-US,fr-FR|en-US|currency|USD|false|3|3|en-US|long|short|UTC|true|true"
+    );
+}
+
+#[test]
+fn intl_abrupt_completion_preserves_identity_and_stops_reads() {
+    let mut rt = runtime();
+    let result = rt
+        .evaluate_script(
+            r#"
+            const marker = {};
+            let later = 0;
+            function fail() { throw marker; }
+            function expectThrow(f, expected) {
+                try { f(); } catch (e) {
+                    if (expected === marker ? e === marker : e instanceof expected) return;
+                    throw e;
+                }
+                throw new Error('missing Intl exception');
+            }
+            const numbers = [(l,o) => new Intl.NumberFormat(l,o), (l,o) => (1).toLocaleString(l,o)];
+            const dates = [(l,o) => new Intl.DateTimeFormat(l,o), (l,o) => new Date(0).toLocaleString(l,o)];
+            const array = ['en', 'fr'];
+            Object.defineProperty(array, '0', {get: fail});
+            Object.defineProperty(array, '1', {get() { later++; }});
+            for (const f of [...numbers, ...dates, l => Intl.getCanonicalLocales(l)]) {
+                const opts = {get style() { later++; }, get dateStyle() { later++; }};
+                expectThrow(() => f({get length() { fail(); }}, opts), marker);
+                expectThrow(() => f({length: {valueOf: fail}}, opts), marker);
+                expectThrow(() => f(array, opts), marker);
+                expectThrow(() => f(new Proxy(['en'], {has: fail}), opts), marker);
+                expectThrow(() => f([{toString: fail}], opts), marker);
+                expectThrow(() => f([Symbol()], opts), TypeError);
+                expectThrow(() => f({length: 1_000_000_000, get 0() { later++; }}, opts), RangeError);
+            }
+            for (const f of numbers) {
+                expectThrow(() => f('en', {get style() { fail(); }, get currency() { later++; }}), marker);
+                expectThrow(() => f('en', {style: {[Symbol.toPrimitive]: fail}}), marker);
+                expectThrow(() => f('en', {get useGrouping() { fail(); }}), marker);
+                expectThrow(() => f('en', {minimumFractionDigits: {valueOf: fail},
+                                            get maximumFractionDigits() { later++; }}), marker);
+                expectThrow(() => f('en', {style: Symbol()}), TypeError);
+            }
+            for (const f of dates) {
+                expectThrow(() => f('en', {get dateStyle() { fail(); }, get timeZone() { later++; }}), marker);
+                expectThrow(() => f('en', {timeZone: {toString: fail}}), marker);
+            }
+            for (const fmt of [new Intl.NumberFormat(), new Intl.DateTimeFormat()]) {
+                expectThrow(() => fmt.format({valueOf: fail}), marker);
+                expectThrow(() => fmt.format(Symbol()), TypeError);
+            }
+            const sparse = new Array(3);
+            const proto = Object.create(Array.prototype);
+            Object.defineProperty(proto, '1', {get() { return 'de-de'; }});
+            Object.setPrototypeOf(sparse, proto);
+            const inherited = Intl.getCanonicalLocales(sparse).join(',');
+            Object.defineProperty(proto, '2', {get: fail});
+            expectThrow(() => Intl.getCanonicalLocales(sparse), marker);
+            inherited + ':' + later
+            "#,
+        )
+        .unwrap();
+    assert_eq!(result, "de-DE:0");
+}
+
+#[test]
 fn script_calls_native_function_and_preserves_exceptions() {
     let mut runtime = runtime();
     let text = Rc::new(RefCell::new(String::new()));
