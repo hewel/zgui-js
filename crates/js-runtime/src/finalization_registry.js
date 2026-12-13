@@ -12,6 +12,9 @@
   const deref = Reflect.get(WeakRefCtor.prototype, "deref");
   const get = Reflect.get(WeakMap.prototype, "get");
   const set = Reflect.get(WeakMap.prototype, "set");
+  const SetCtor = Set;
+  const values = Reflect.get(Set.prototype, "values");
+  const next = Reflect.get(Object.getPrototypeOf(new Set().values()), "next");
   const add = Reflect.get(Set.prototype, "add");
   const remove = Reflect.get(Set.prototype, "delete");
   const forEach = Reflect.get(Set.prototype, "forEach");
@@ -28,7 +31,10 @@
     constructor(callback) {
       if (typeof callback !== "function")
         throw new TypeErrorCtor("cleanup callback must be callable");
-      apply(set, records, [this, { callback, cells: new Set(), reference: new WeakRefCtor(this) }]);
+      apply(set, records, [
+        this,
+        { callback, cells: new SetCtor(), reference: new WeakRefCtor(this), cursor: undefined },
+      ]);
     }
     register(target, held) {
       const token = arguments[2];
@@ -64,32 +70,54 @@
     writable: true,
     configurable: true,
   });
+  const DONE = 0;
+  const RAN_CALLBACK = 1;
+  const MORE_SCAN_WORK = 2;
+  const SCAN_BUDGET = 256;
+  // Never hold a registry or its cells across jobs outside the weak map.
+  let registries;
+  let reference;
   return () => {
-    let ready;
-    let callback;
-    apply(forEach, active, [
-      reference => {
-        if (ready !== undefined) return;
-        const registry = apply(deref, reference, []);
-        if (registry === undefined) {
-          apply(remove, active, [reference]);
-          return;
+    if (registries === undefined) registries = apply(values, active, []);
+    let remaining = SCAN_BUDGET;
+    while (remaining > 0) {
+      if (reference === undefined) {
+        const item = apply(next, registries, []);
+        if (item.done) {
+          registries = undefined;
+          return DONE;
         }
-        const record = read(registry);
-        apply(forEach, record.cells, [
-          cell => {
-            if (ready === undefined && apply(deref, cell.target, []) === undefined) {
-              ready = cell;
-              callback = record.callback;
-              apply(remove, record.cells, [cell]);
-            }
-          },
-        ]);
-        if (apply(size, record.cells, []) === 0) apply(remove, active, [reference]);
-      },
-    ]);
-    if (ready === undefined) return false;
-    apply(callback, undefined, [ready.held]);
-    return true;
+        reference = item.value;
+      }
+      const registry = apply(deref, reference, []);
+      if (registry === undefined) {
+        apply(remove, active, [reference]);
+        reference = undefined;
+        remaining--;
+        continue;
+      }
+      const record = read(registry);
+      if (record.cursor === undefined) record.cursor = apply(values, record.cells, []);
+      while (remaining > 0) {
+        remaining--;
+        const item = apply(next, record.cursor, []);
+        if (item.done) {
+          record.cursor = undefined;
+          reference = undefined;
+          break;
+        }
+        const cell = item.value;
+        if (apply(deref, cell.target, []) !== undefined) continue;
+        apply(remove, record.cells, [cell]);
+        if (apply(size, record.cells, []) === 0) {
+          apply(remove, active, [reference]);
+          record.cursor = undefined;
+          reference = undefined;
+        }
+        apply(record.callback, undefined, [cell.held]);
+        return RAN_CALLBACK;
+      }
+    }
+    return MORE_SCAN_WORK;
   };
 })();

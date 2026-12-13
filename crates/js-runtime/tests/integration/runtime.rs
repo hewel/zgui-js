@@ -12,9 +12,10 @@ use std::{
 };
 
 use js_runtime::{
-    Brand, DiagnosticKind, InterruptReason, JsRuntime, MAX_MEMORY_LIMIT_BYTES, MAX_STACK_LIMIT_BYTES,
-    MIN_MEMORY_LIMIT_BYTES, MIN_STACK_LIMIT_BYTES, MemoryFailure, PendingException, RejectionPolicy,
-    RuntimeLimits, STANDARD_MEMORY_LIMIT_BYTES, VerifiedModulePayload, VerifiedModuleProvider,
+    Brand, DiagnosticKind, InterruptReason, JsRuntime, MAX_MEMORY_LIMIT_BYTES,
+    MAX_STACK_LIMIT_BYTES, MIN_MEMORY_LIMIT_BYTES, MIN_STACK_LIMIT_BYTES, MemoryFailure,
+    PendingException, RejectionPolicy, RuntimeLimits, STANDARD_MEMORY_LIMIT_BYTES,
+    VerifiedModulePayload, VerifiedModuleProvider,
     helpers::{alloc_string, get_prop, set_method, set_prop},
     js::{self, Function, Global, Local},
     new_branded, new_closure, read_brand, register_teardown_hook, set_tracked_slot,
@@ -563,7 +564,10 @@ fn weak_creation_reports_invalid_targets_and_heap_exhaustion() {
             Ok(())
         })
         .unwrap_err();
-    assert_eq!(error.memory_failure, Some(MemoryFailure::ManagedHeapExhausted));
+    assert_eq!(
+        error.memory_failure,
+        Some(MemoryFailure::ManagedHeapExhausted)
+    );
     assert!(error.is_oom() && error.is_fatal_oom());
 }
 
@@ -586,7 +590,10 @@ fn catch_locals_escape_and_nested_rethrows_survive_collection() {
                 catch.throw_exception(escaped);
             }
             outer.low_memory_notification();
-            assert_eq!(escaped.to_rust_string_lossy(&mut outer), "escaped exception");
+            assert_eq!(
+                escaped.to_rust_string_lossy(&mut outer),
+                "escaped exception"
+            );
             assert!(outer.exception().unwrap().strict_equals(&outer, escaped));
             Ok(())
         })
@@ -1304,6 +1311,82 @@ fn stack_limit_measures_from_entry_not_creation_depth_and_still_bounds_js_recurs
         assert_eq!(err.kind, DiagnosticKind::Exception);
         assert!(err.message.to_lowercase().contains("stack"), "{err}");
     });
+}
+
+#[test]
+fn weak_ref_keeps_created_and_dereferenced_targets_until_entry_exit() {
+    let mut rt = runtime();
+    rt.with_context(|s| {
+        // Explicit major collection requires idle dispatch, but these evaluations
+        // share one host entry and therefore the same kept-object set.
+        eval(
+            s,
+            "globalThis.ref = new WeakRef({tag: 'alive'});
+             globalThis.strong = {tag: 'later'};
+             globalThis.later = new WeakRef(strong);
+             void 0",
+        )?;
+        s.low_memory_notification();
+        assert!(eval(s, "ref.deref()?.tag === 'alive'")?.is_true());
+        Ok(())
+    })
+    .unwrap();
+    rt.collect_memory_usage_bytes().unwrap();
+    rt.with_context(|s| {
+        assert!(eval(s, "ref.deref() === undefined")?.is_true());
+        assert!(eval(s, "later.deref()?.tag === 'later'")?.is_true());
+        eval(s, "strong = null")?;
+        s.low_memory_notification();
+        assert!(eval(s, "later.deref()?.tag === 'later'")?.is_true());
+        Ok(())
+    })
+    .unwrap();
+    rt.collect_memory_usage_bytes().unwrap();
+    assert_eq!(
+        rt.evaluate_script("String(later.deref())").unwrap(),
+        "undefined"
+    );
+}
+
+#[test]
+fn finalization_resumes_across_bounded_slices_with_captured_intrinsics() {
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        entry_timeout: Duration::from_secs(60),
+        job_timeout: Duration::from_secs(60),
+        ..RuntimeLimits::default()
+    })
+    .unwrap();
+    rt.evaluate_script(
+        "globalThis.live = [];
+         globalThis.cleaned = [];
+         globalThis.registry = new FinalizationRegistry(value => cleaned.push(value));
+         for (let i = 0; i < 1000; i++) {
+             live.push({});
+             registry.register(live[i], -1);
+         }
+         for (let i = 0; i < 20; i++) registry.register({}, i);
+         const fail = () => { throw Error('tampered'); };
+         Object.getPrototypeOf(new Set().values()).next = fail;
+         Set.prototype.values = WeakRef.prototype.deref = fail;
+         'ready'",
+    )
+    .unwrap();
+    rt.collect_memory_usage_bytes().unwrap();
+    assert!(!rt.pump_platform_tasks_until(Instant::now()).unwrap());
+    assert!(rt.pump_platform_tasks().unwrap());
+    let count: usize = rt
+        .evaluate_script("String(cleaned.length)")
+        .unwrap()
+        .parse()
+        .unwrap();
+    // The live prefix consumes scan steps before the callback limit is reached.
+    assert!((1..16).contains(&count));
+    assert!(rt.pump_platform_tasks().unwrap());
+    assert!(!rt.pump_platform_tasks().unwrap());
+    assert_eq!(
+        rt.evaluate_script("cleaned.join(',')").unwrap(),
+        "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19"
+    );
 }
 
 #[test]

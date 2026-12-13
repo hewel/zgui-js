@@ -522,6 +522,7 @@ impl Vm {
                 frames: _frames_reused,
                 active_frames,
                 handles,
+                kept_objects,
                 intrinsics: _intrinsics_restored,
                 atoms: _atoms_restored,
                 mod_strings: _mod_strings_restored,
@@ -557,6 +558,7 @@ impl Vm {
 
             *active_frames = 0;
             handles.clear();
+            *kept_objects = Vec::new();
             if handles.capacity() > 256 {
                 handles.shrink_to(64);
             }

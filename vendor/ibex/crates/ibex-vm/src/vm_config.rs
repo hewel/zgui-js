@@ -354,6 +354,9 @@ impl RootVisitor for VmRoots {
         for h in &mut self.handles {
             v.visit_value(h);
         }
+        for target in &mut self.kept_objects {
+            v.visit_value(target);
+        }
         // 3. Realm intrinsics.
         self.intrinsics.visit(v);
         // 4. Cached atom string cells and single-char ASCII string singletons.

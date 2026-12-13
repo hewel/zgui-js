@@ -1024,18 +1024,37 @@ impl WorkerEngine {
             return vec![QueuedEvent::Terminated];
         }
         let mut events = Vec::new();
-        let diagnostics = self.runtime.pump_jobs().diagnostics;
-        if !self.collect_phase(&mut events, diagnostics) {
+        if !self.drain_jobs(&mut events) || Instant::now() >= self.deadline.get() {
             return events;
         }
+        let result = self.runtime.pump_platform_tasks_until(self.deadline.get());
+        // A throwing cleanup can also have posted messages and queued jobs.
+        let follow_up = !matches!(result, Ok(false));
+        if self.collect_phase(&mut events, result.err())
+            && follow_up
+            && Instant::now() < self.deadline.get()
+        {
+            self.drain_jobs(&mut events);
+        }
+        events
+    }
+
+    fn drain_jobs(&mut self, events: &mut Vec<QueuedEvent>) -> bool {
+        let diagnostics = self.runtime.pump_jobs().diagnostics;
+        if !self.collect_phase(events, diagnostics) {
+            return false;
+        }
         let rejection = self.runtime.drain_rejections(RejectionPolicy::Strict).err();
-        if self.collect_phase(&mut events, rejection) && self.runtime.checkpoint_due() {
+        if !self.collect_phase(events, rejection) {
+            return false;
+        }
+        if self.runtime.checkpoint_due() {
             // Diagnostic getters can post messages and schedule jobs. Run one checkpoint
             // without reentering rejection formatting, which could schedule more work.
             let diagnostics = self.runtime.pump_jobs().diagnostics;
-            self.collect_phase(&mut events, diagnostics);
+            return self.collect_phase(events, diagnostics);
         }
-        events
+        true
     }
 
     /// Collect events even if this phase poisoned the isolate, but never enter it again.
@@ -2070,6 +2089,43 @@ mod tests {
         assert_startup_error(lockstep.try_recv());
         assert_eq!(lockstep.try_recv(), Some(WorkerEvent::Terminated));
         assert!(!lockstep.has_outbound());
+    }
+
+    #[test]
+    fn worker_finalization_delivers_messages_and_cleanup_jobs() {
+        let budget = WorkerSessionMemoryBudget::default();
+        let config = WorkerConfig::new(
+            "cleanup",
+            "cleanup.mjs",
+            r#"
+                globalThis.registry = new FinalizationRegistry(held => {
+                    postMessage(held);
+                    Promise.resolve().then(() => postMessage(held + 1));
+                });
+                registry.register({}, 41);
+                export function onMessage() {}
+            "#,
+        );
+        let mut worker = LockstepWorker::new(config, &budget).unwrap();
+        assert!(worker.step_quantum(0));
+        worker
+            .engine
+            .as_mut()
+            .unwrap()
+            .runtime
+            .collect_memory_usage_bytes()
+            .unwrap();
+        worker
+            .post_message(WorkerPayload::Json("0".into()))
+            .unwrap();
+        assert!(worker.step_quantum(1));
+        for expected in ["41", "42"] {
+            assert_eq!(
+                worker.try_recv(),
+                Some(WorkerEvent::Message(WorkerPayload::Json(expected.into())))
+            );
+        }
+        assert_eq!(worker.try_recv(), None);
     }
 
     #[test]

@@ -115,9 +115,18 @@ pub(crate) fn entry_stack_bytes(low: usize, budget: usize, sp: usize) -> Result<
     Ok(budget.min(available))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FinalizerPoll {
+    Done,
+    RanCallback,
+    MoreScanWork,
+}
+
 pub(crate) struct Finalizers {
     run: Global<Function>,
     scanned_major_gc: u64,
+    // Collections during a suspended pass can invalidate its already-scanned prefix.
+    pass_major_gc: Option<u64>,
 }
 
 impl Finalizers {
@@ -131,6 +140,7 @@ impl Finalizers {
         Ok(Self {
             run: Global::new(s, run),
             scanned_major_gc: s.vm.heap.major_gcs,
+            pass_major_gc: None,
         })
     }
 
@@ -138,17 +148,24 @@ impl Finalizers {
         self.scanned_major_gc != vm.heap.major_gcs
     }
 
-    pub(crate) fn run_one(&mut self, s: &mut Scope<'_, '_>) -> JsResult<bool> {
-        let major_gc = s.vm.heap.major_gcs;
+    pub(crate) fn poll(&mut self, s: &mut Scope<'_, '_>) -> JsResult<FinalizerPoll> {
+        let major_gc = *self.pass_major_gc.get_or_insert(s.vm.heap.major_gcs);
         let run = Local::new(s, &self.run);
         let receiver = js::undefined(s);
-        let ran = run
+        let status = run
             .call(s, receiver.into(), &[])
             .ok_or(PendingException)?
-            .is_true();
-        if !ran {
-            self.scanned_major_gc = major_gc;
-        }
-        Ok(ran)
+            .uint32_value(s)
+            .ok_or(PendingException)?;
+        Ok(match status {
+            0 => {
+                self.scanned_major_gc = major_gc;
+                self.pass_major_gc = None;
+                FinalizerPoll::Done
+            }
+            1 => FinalizerPoll::RanCallback,
+            2 => FinalizerPoll::MoreScanWork,
+            _ => unreachable!("invalid finalization bootstrap result"),
+        })
     }
 }

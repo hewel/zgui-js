@@ -54,6 +54,7 @@ impl Vm {
             .roots
             .handles
             .capacity()
+            .saturating_add(self.roots.kept_objects.capacity())
             .saturating_mul(core::mem::size_of::<Value>());
         total = total.saturating_add(
             self.roots

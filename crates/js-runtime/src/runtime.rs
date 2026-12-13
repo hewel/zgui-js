@@ -19,7 +19,7 @@ use crate::{
     RejectionDrain, RejectionPolicy, RuntimeLimits, SmokeResult, State, VerifiedModuleProvider,
     code_cache::{self, Container},
     helpers::{get_prop, string_value, throw_type_error},
-    isolate_owner::{self, ThreadBusyGuard},
+    isolate_owner::{self, FinalizerPoll, ThreadBusyGuard},
     js::{self, Function, Global, Local, Object, PromiseState, Scope},
     memory,
     modules::{self, Input},
@@ -509,36 +509,44 @@ impl JsRuntime {
         self.pump_platform_tasks_until(Instant::now() + self.limits().job_timeout)
     }
 
-    fn pump_platform_tasks_until(&mut self, deadline: Instant) -> Result<bool, Diagnostic> {
+    /// Poll until the deadline or slice limit. Returns whether a callback ran.
+    pub fn pump_platform_tasks_until(&mut self, deadline: Instant) -> Result<bool, Diagnostic> {
+        const MAX_FINALIZERS_PER_PUMP: usize = 16;
+        const MAX_SCAN_STEPS: usize = 16;
         const PHASE: &str = "foreground tasks";
         let _owner = ThreadBusyGuard::acquire()?;
         let inner = self.inner_mut();
         inner.check_health(PHASE)?;
         let end = deadline.min(inner.deadline(Instant::now(), inner.state().limits.job_timeout));
-        let mut ran = false;
         let Some(mut finalizers) = inner.finalizers.take() else {
             return Ok(false);
         };
         let result = (|| {
-            for _ in 0..16 {
+            let mut callbacks = 0;
+            for _ in 0..MAX_SCAN_STEPS {
                 if !finalizers.may_have_work(inner.vm()) {
                     break;
                 }
                 let now = Instant::now();
-                if ran && now >= end {
+                if now >= end {
                     break;
                 }
                 let end = end.min(now + inner.state().limits.entry_timeout);
-                if !inner.run(PHASE, end, Entry::Foreground, |s, entry| {
-                    let did_run = finalizers.run_one(s)?;
-                    *entry.checkpoint_due |= did_run;
-                    Ok(did_run)
-                })? {
+                let status = inner.run(PHASE, end, Entry::Foreground, |s, entry| {
+                    let status = finalizers.poll(s)?;
+                    *entry.checkpoint_due |= status == FinalizerPoll::RanCallback;
+                    Ok(status)
+                })?;
+                match status {
+                    FinalizerPoll::Done => break,
+                    FinalizerPoll::MoreScanWork => continue,
+                    FinalizerPoll::RanCallback => callbacks += 1,
+                }
+                if callbacks == MAX_FINALIZERS_PER_PUMP {
                     break;
                 }
-                ran = true;
             }
-            Ok(ran)
+            Ok(callbacks != 0)
         })();
         inner.finalizers = Some(finalizers);
         result
@@ -720,6 +728,7 @@ impl RuntimeInner {
             *entry.checkpoint_due = false;
         }
         vm.finish_host_entry();
+        vm.clear_kept_objects();
         self.interrupt.clear();
         state.terminated.set(false);
         state.sweep(vm);

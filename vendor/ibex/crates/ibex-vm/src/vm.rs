@@ -105,6 +105,8 @@ pub struct VmRoots {
     pub frames: Box<[CallFrame]>,
     pub active_frames: usize,
     pub handles: Vec<Value>,
+    /// ECMAScript AddToKeptObjects roots for the current job.
+    pub kept_objects: Vec<Value>,
     pub intrinsics: Intrinsics,
     pub atoms: AtomTable,
     pub mod_strings: Vec<Vec<HeapPtr32>>,
@@ -419,6 +421,7 @@ impl Vm {
                 frames,
                 active_frames: 0,
                 handles: Vec::with_capacity(64),
+                kept_objects: Vec::new(),
                 intrinsics: Intrinsics::default(),
                 atoms,
                 mod_strings: Vec::new(),
@@ -1326,6 +1329,15 @@ impl Vm {
         Ok(())
     }
 
+    /// Release targets observed by JavaScript WeakRefs at the host job boundary.
+    pub fn clear_kept_objects(&mut self) {
+        self.roots.kept_objects.clear();
+        if self.roots.kept_objects.capacity() > 256 {
+            self.roots.kept_objects.shrink_to(64);
+            let _ = self.sync_kernel_aux_bytes();
+        }
+    }
+
     /// Enable automatic weak-target reclamation on major collections for embedded realms.
     pub fn set_weak_collection_enabled(&mut self, enabled: bool) {
         self.heap.set_weak_collection_enabled(enabled);
@@ -1376,6 +1388,7 @@ impl Vm {
                 "cannot clear WeakRefs while JS execution or microtasks are pending".into(),
             ));
         }
+        self.clear_kept_objects();
         self.sync_heap_from_state();
         let cleared = self
             .heap

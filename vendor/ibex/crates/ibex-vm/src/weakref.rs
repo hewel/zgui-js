@@ -1,10 +1,5 @@
-//! Deterministic ES2024 `WeakRef` constructor and `WeakRef.prototype.deref()`.
-//!
-//! Live `WeakRef` targets are traced strongly during allocation-triggered minor/major GC
-//! so execution is 100% deterministic across snapshots, `IBEX_GC_STRESS=1`, AOT, and heap caps.
-//! Targets are cleared ONLY when the host invokes `Vm::clear_weak_refs()` between turns.
-//!
-//! @ref LLP 0005.005#3-deterministic-weakref--always-on-minormajor-gc-pause-telemetry — deterministic WeakRef builtins
+//! ES2024 WeakRef builtins keep observed targets alive until the host ends the job.
+//! Native weak handles bypass AddToKeptObjects.
 
 use crate::vm::Vm;
 use ibex_heap::{CellHeader, CellKind, WeakRefCell};
@@ -13,6 +8,13 @@ use ibex_value::{HeapPtr32, SmallValue, Value};
 /// `new WeakRef(target)`: accepts any Object or non-registered Symbol per ES2024.
 pub(crate) fn builtin_weakref_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
     let target = args.first().copied().unwrap_or(Value::UNDEFINED);
+    let (reference, live_target) = alloc_reference(vm, target)?;
+    vm.keep_object(live_target);
+    Ok(reference)
+}
+
+// Allocation can move the target, so return its relocated value too.
+fn alloc_reference(vm: &mut Vm, target: Value) -> Result<(Value, Value), Value> {
     let valid = if target.is_object() {
         true
     } else if let Some(sym) = target.as_symbol() {
@@ -52,7 +54,7 @@ pub(crate) fn builtin_weakref_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value,
         (*wr).props = HeapPtr32::NULL;
         (*wr).pad = 0;
     }
-    Ok(Value::from_object(ptr))
+    Ok((Value::from_object(ptr), live_target))
 }
 
 /// `WeakRef.prototype.deref()`: returns the target object/symbol or `undefined` if cleared.
@@ -67,13 +69,29 @@ pub(crate) fn builtin_weakref_deref(vm: &mut Vm, this: Value) -> Result<Value, V
     if !is_wr {
         return Err(vm.make_type_error("WeakRef.prototype.deref requires a WeakRef receiver"));
     }
-    Ok(vm.unpack_small_value(target_sv))
+    let target = vm.unpack_small_value(target_sv);
+    if !target.is_undefined() {
+        vm.keep_object(target);
+    }
+    Ok(target)
 }
 
 impl Vm {
-    /// Allocate a deterministic ES2024 `WeakRef` targeting `target` (immune to JS global tampering).
+    fn keep_object(&mut self, target: Value) {
+        let kept = &mut self.roots.kept_objects;
+        if kept.last() == Some(&target) {
+            return;
+        }
+        let capacity = kept.capacity();
+        kept.push(target);
+        if kept.capacity() != capacity {
+            let _ = self.sync_kernel_aux_bytes();
+        }
+    }
+
+    /// Allocate a host weak handle without retaining its target for the job.
     pub fn alloc_weak_ref(&mut self, target: Value) -> Result<Value, Value> {
-        builtin_weakref_ctor(self, &[target])
+        alloc_reference(self, target).map(|(reference, _)| reference)
     }
 
     /// Read the target of a `WeakRef` without throwing (`None` if not a WeakRef or already cleared).

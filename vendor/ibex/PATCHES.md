@@ -45,6 +45,12 @@ None of these patches changes the IBC wire format. Changing engine sources still
 - Charge bytecode and module tables at admission, then literal backing storage and inline caches on first use. Expose the three module sub-attributions without adding them again to heap usage.
 - Gate: `bun run test:vendor ibex` and `cargo test -q -p js-runtime --offline --lib --test integration`.
 
+## WeakRef job retention (P1-3)
+
+- Files: `ibex-vm/src/{aux_budget,realm_template_reset,vm,vm_config,weakref}.rs`.
+- JavaScript WeakRef creation and successful dereference keep targets live through moving collections until the host ends the job. Charge the root storage to the VM budget. Native weak handles remain weak throughout.
+- Gate: `bun run test:vendor ibex` and `IBEX_GC_STRESS=1 IBEX_C_ASSERTS=1 cargo test -q -p js-runtime --offline --test integration -- weak finalization intl`.
+
 ## Upstream sync checklist
 
 `bun run test:vendor ibex` runs default library tests for every crate except `ibex-compile`, self-contained compiler groups, and host-feature VM and heap tests. Restore the unfiltered compiler suite when upstream's benchmark fixtures are available and its Node and Rust oracles support the emitted bytecode.
