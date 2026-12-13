@@ -26,12 +26,12 @@ use std::{
     ops::ControlFlow,
     rc::Rc,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const MAX_WORKERS_PER_SESSION: usize = 8;
@@ -363,6 +363,7 @@ impl QueuedEvent {
 #[derive(Clone)]
 pub struct WorkerSessionMemoryBudget {
     inner: Arc<ByteBudget>,
+    workers: Arc<LiveWorkers>,
 }
 
 impl Default for WorkerSessionMemoryBudget {
@@ -385,6 +386,7 @@ impl WorkerSessionMemoryBudget {
     pub fn new(limit_bytes: usize) -> Self {
         Self {
             inner: ByteBudget::new(limit_bytes),
+            workers: Arc::default(),
         }
     }
 
@@ -407,6 +409,11 @@ impl WorkerSessionMemoryBudget {
 
     pub fn reserved_bytes(&self) -> usize {
         self.inner.used_bytes.load(Ordering::Acquire)
+    }
+
+    /// Live workers still shutting down after an owner cancellation request.
+    pub fn cancelling_workers(&self) -> usize {
+        self.workers.cancelling.load(Ordering::Acquire)
     }
 }
 
@@ -852,10 +859,19 @@ impl PlainPayload<'_> {
 /// Single-threaded worker engine shared by live and deterministic lockstep execution.
 struct WorkerEngine {
     runtime: JsRuntime,
+    deadline: Rc<Cell<Instant>>,
     cancel: Arc<AtomicBool>,
     outbound: Rc<RefCell<WorkerOutbox>>,
     virtual_now_ms: Option<Arc<AtomicU64>>,
     poisoned: bool,
+}
+
+struct WorkerTurn<'a>(&'a mut WorkerEngine);
+
+impl Drop for WorkerTurn<'_> {
+    fn drop(&mut self) {
+        self.0.runtime.clear_enclosing_deadline();
+    }
 }
 
 struct WorkerOutbox {
@@ -865,12 +881,27 @@ struct WorkerOutbox {
 }
 
 impl WorkerEngine {
+    fn with_deadline<T>(
+        &mut self,
+        start: Instant,
+        timeout: Duration,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.deadline
+            .set(start.checked_add(timeout).unwrap_or(start));
+        self.runtime
+            .set_enclosing_deadline(Rc::clone(&self.deadline));
+        let turn = WorkerTurn(self);
+        run(turn.0)
+    }
+
     fn initialize(
         config: &WorkerConfig,
         cancel: Arc<AtomicBool>,
         lease: WorkerMemoryLease,
         outbound_budget: Arc<ByteBudget>,
     ) -> Result<(Self, Vec<QueuedEvent>), WorkerError> {
+        let start = Instant::now();
         let heap = config.effective_heap_bytes();
         let limits = RuntimeLimits {
             entry_timeout: config.turn_timeout,
@@ -896,32 +927,35 @@ impl WorkerEngine {
             .deterministic_env
             .map(|env| Arc::new(AtomicU64::new(env.initial_epoch_ms)));
 
-        runtime
-            .with_context(|s| {
-                install_worker_globals(
-                    s,
-                    Rc::clone(&outbound),
-                    config.max_binary_message_bytes,
-                    config.deterministic_env.zip(virtual_now_ms.clone()),
-                )
-            })
-            .map_err(WorkerError::from_diagnostic)?;
-
-        if let Some(bytecode) = &config.bytecode {
-            runtime.load_named_bytecode_module(&config.module_id, &config.module_id, bytecode)
-        } else {
-            runtime.load_module(&config.module_id, &config.source)
-        }
-        .map_err(WorkerError::from_diagnostic)?;
-
         let mut engine = Self {
             runtime,
+            deadline: Rc::new(Cell::new(start)),
             cancel,
             outbound,
             virtual_now_ms,
             poisoned: false,
         };
-        let events = engine.pump_and_collect();
+        let events = engine.with_deadline(start, config.init_timeout, |engine| {
+            let runtime = &mut engine.runtime;
+            runtime
+                .with_context(|s| {
+                    install_worker_globals(
+                        s,
+                        Rc::clone(&engine.outbound),
+                        config.max_binary_message_bytes,
+                        config.deterministic_env.zip(engine.virtual_now_ms.clone()),
+                    )
+                })
+                .map_err(WorkerError::from_diagnostic)?;
+
+            if let Some(bytecode) = &config.bytecode {
+                runtime.load_named_bytecode_module(&config.module_id, &config.module_id, bytecode)
+            } else {
+                runtime.load_module(&config.module_id, &config.source)
+            }
+            .map_err(WorkerError::from_diagnostic)?;
+            Ok::<_, WorkerError>(engine.pump_and_collect())
+        })?;
         Ok((engine, events))
     }
 
@@ -932,6 +966,13 @@ impl WorkerEngine {
     }
 
     fn deliver_message(&mut self, payload: WorkerPayload) -> Vec<QueuedEvent> {
+        let timeout = self.runtime.limits().entry_timeout;
+        self.with_deadline(Instant::now(), timeout, |engine| {
+            engine.invoke_and_collect(payload)
+        })
+    }
+
+    fn invoke_and_collect(&mut self, payload: WorkerPayload) -> Vec<QueuedEvent> {
         if self.poisoned || self.cancel.load(Ordering::Acquire) {
             return vec![QueuedEvent::Terminated];
         }
@@ -1190,9 +1231,10 @@ fn install_worker_globals(
     set_prop(s, globals, "console", console.into())?;
 
     if let Some((env, now_cell)) = deterministic {
-        js_runtime::set_preview_time(s, Some(Arc::new(move || {
-            now_cell.load(Ordering::Relaxed) as i64
-        })));
+        js_runtime::set_preview_time(
+            s,
+            Some(Arc::new(move || now_cell.load(Ordering::Relaxed) as i64)),
+        );
 
         let rng_state = Cell::new(env.rng_seed ^ 0x9e37_79b9_7f4a_7c15);
         let math = js::Local::<js::Object>::try_from(get_prop(s, globals, "Math")?)
@@ -1211,10 +1253,93 @@ fn install_worker_globals(
     Ok(())
 }
 
+/// Execution state independent of whether the owner has drained the mailbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WorkerLifecycleState {
+    Running,
+    Cancelling,
+    Exited,
+}
+
+#[derive(Default)]
+struct LiveWorkers {
+    cancelling: AtomicUsize,
+    reaper: Mutex<Option<mpsc::Sender<thread::JoinHandle<()>>>>,
+}
+
+impl LiveWorkers {
+    fn reaper(&self) -> Result<mpsc::Sender<thread::JoinHandle<()>>, WorkerError> {
+        let mut slot = self.reaper.lock().expect("worker reaper lock");
+        if let Some(sender) = slot.as_ref() {
+            return Ok(sender.clone());
+        }
+        let (tx, rx) = mpsc::channel::<thread::JoinHandle<()>>();
+        thread::Builder::new()
+            .name("zgui-worker-reaper".into())
+            .spawn(move || {
+                for worker in rx {
+                    let _ = worker.join();
+                }
+            })
+            .map_err(|err| WorkerError::new("E_RESOURCE_LIMIT", err.to_string()))?;
+        *slot = Some(tx.clone());
+        Ok(tx)
+    }
+}
+
+struct WorkerExit {
+    state: AtomicU8,
+    workers: Arc<LiveWorkers>,
+    thread: Mutex<Option<thread::JoinHandle<()>>>,
+    exited: Condvar,
+}
+
+impl WorkerExit {
+    fn request_cancel(&self) {
+        use WorkerLifecycleState::{Cancelling, Running};
+
+        // Publish the charge before the worker can observe Cancelling and refund it.
+        self.workers.cancelling.fetch_add(1, Ordering::Relaxed);
+        if self
+            .state
+            .compare_exchange(
+                Running as u8,
+                Cancelling as u8,
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            self.workers.cancelling.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+struct WorkerExitGuard {
+    exit: Arc<WorkerExit>,
+    reaper: mpsc::Sender<thread::JoinHandle<()>>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        use WorkerLifecycleState::{Cancelling, Exited};
+
+        let mut slot = self.exit.thread.lock().expect("worker thread lock");
+        let worker = slot.take().expect("worker registered before exit");
+        if self.exit.state.swap(Exited as u8, Ordering::AcqRel) == Cancelling as u8 {
+            self.exit.workers.cancelling.fetch_sub(1, Ordering::Release);
+        }
+        self.exit.exited.notify_all();
+        let _ = self.reaper.send(worker);
+    }
+}
+
 /// Live OS-thread-backed isolated compute worker handle.
 /// Dropping or terminating closes admission immediately, requests a VM interrupt,
 /// and never blocks the owner thread on `thread::join`.
 pub struct LiveWorkerHandle {
+    exit: Arc<WorkerExit>,
     inbound: Option<SyncSender<QueuedPayload>>,
     inbound_budget: Arc<ByteBudget>,
     outbound: Option<Receiver<QueuedEvent>>,
@@ -1244,10 +1369,24 @@ impl LiveWorkerHandle {
         let thread_error = Arc::clone(&terminal_error);
         let thread_name = format!("zgui-worker-{}", config.name);
 
-        let spawned = thread::Builder::new()
+        let reaper = budget.workers.reaper()?;
+        let exit = Arc::new(WorkerExit {
+            state: AtomicU8::new(WorkerLifecycleState::Running as u8),
+            workers: Arc::clone(&budget.workers),
+            thread: Mutex::new(None),
+            exited: Condvar::new(),
+        });
+        let thread_exit = Arc::clone(&exit);
+        // Even an immediate startup failure must hand its own handle to the reaper.
+        let mut slot = exit.thread.lock().expect("worker thread lock");
+        let worker = thread::Builder::new()
             .name(thread_name)
             .stack_size(WORKER_OS_THREAD_STACK_BYTES)
             .spawn(move || {
+                let _guard = WorkerExitGuard {
+                    exit: thread_exit,
+                    reaper,
+                };
                 let error = run_worker_thread(
                     config,
                     &thread_cancel,
@@ -1268,15 +1407,18 @@ impl LiveWorkerHandle {
                 if !thread_cancel.load(Ordering::Acquire) {
                     wake();
                 }
-            });
-        if let Err(err) = spawned {
-            return Err(WorkerError::new(
-                "E_RESOURCE_LIMIT",
-                format!("failed to spawn worker thread: {err}"),
-            ));
-        }
+            })
+            .map_err(|err| {
+                WorkerError::new(
+                    "E_RESOURCE_LIMIT",
+                    format!("failed to spawn worker thread: {err}"),
+                )
+            })?;
+        *slot = Some(worker);
+        drop(slot);
 
         Ok(Self {
+            exit,
             inbound: Some(in_tx),
             inbound_budget,
             outbound: Some(out_rx),
@@ -1359,11 +1501,34 @@ impl LiveWorkerHandle {
             return;
         }
         self.closed = true;
+        self.exit.request_cancel();
         self.cancel.store(true, Ordering::Release);
-        // Drop channels immediately so the worker thread unblocks and exits detached.
         self.inbound = None;
         self.outbound = None;
         self.peeked = None;
+    }
+
+    /// Reports execution state, including shutdown after admission closes.
+    pub fn lifecycle_state(&self) -> WorkerLifecycleState {
+        use WorkerLifecycleState::{Cancelling, Exited, Running};
+
+        match self.exit.state.load(Ordering::Acquire) {
+            state if state == Running as u8 => Running,
+            state if state == Cancelling as u8 => Cancelling,
+            _ => Exited,
+        }
+    }
+
+    /// Wait for VM disposal and exit accounting, not the asynchronous OS join.
+    /// For shutdown diagnostics only; never call from an interactive turn.
+    pub fn wait_for_exit(&self, timeout: Duration) -> bool {
+        let slot = self.exit.thread.lock().expect("worker thread lock");
+        let (slot, _) = self
+            .exit
+            .exited
+            .wait_timeout_while(slot, timeout, |slot| slot.is_some())
+            .expect("worker thread lock");
+        slot.is_none()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -1596,7 +1761,6 @@ impl Drop for LockstepWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
     fn live_worker_runs_isolated_and_exchanges_bounded_messages() {
@@ -1746,6 +1910,8 @@ mod tests {
             .post_message(WorkerPayload::Json("{}".into()))
             .expect("post spin");
         thread::sleep(Duration::from_millis(20));
+        assert_eq!(handle.lifecycle_state(), WorkerLifecycleState::Running);
+        assert_eq!(budget.reserved_bytes(), DEFAULT_WORKER_HEAP_BYTES);
 
         let start = Instant::now();
         handle.terminate();
@@ -1754,15 +1920,126 @@ mod tests {
             "terminate blocked UI thread"
         );
 
-        // Detached thread should observe cancel, exit, and release memory budget promptly.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while budget.reserved_bytes() != 0 {
-            assert!(
-                Instant::now() < deadline,
-                "detached worker did not exit and release budget"
-            );
-            thread::sleep(Duration::from_millis(10));
+        assert!(matches!(
+            handle.lifecycle_state(),
+            WorkerLifecycleState::Cancelling | WorkerLifecycleState::Exited
+        ));
+        assert!(handle.wait_for_exit(Duration::from_secs(2)));
+        assert_eq!(handle.lifecycle_state(), WorkerLifecycleState::Exited);
+        assert_eq!(budget.cancelling_workers(), 0);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn cancellation_keeps_the_lease_until_the_worker_can_exit() {
+        let budget = WorkerSessionMemoryBudget::default();
+        let config = WorkerConfig::new("held", "held.mjs", "postMessage(1)");
+        let (ready, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let wake = Arc::new(move || {
+            ready.send(()).unwrap();
+            wait.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+        });
+        let mut handle = LiveWorkerHandle::spawn(config, &budget, wake).unwrap();
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        handle.terminate();
+        handle.terminate();
+        assert_eq!(handle.lifecycle_state(), WorkerLifecycleState::Cancelling);
+        assert!(!handle.wait_for_exit(Duration::ZERO));
+        assert_eq!(budget.cancelling_workers(), 1);
+        assert_eq!(budget.reserved_bytes(), DEFAULT_WORKER_HEAP_BYTES);
+        release.send(()).unwrap();
+        assert!(handle.wait_for_exit(Duration::from_secs(2)));
+        assert_eq!(budget.cancelling_workers(), 0);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn worker_panic_releases_the_lease_and_does_not_stop_reclamation() {
+        let budget = WorkerSessionMemoryBudget::new(DEFAULT_WORKER_HEAP_BYTES);
+        for _ in 0..3 {
+            let config = WorkerConfig::new("panic", "panic.mjs", "postMessage(1)");
+            let mut worker =
+                LiveWorkerHandle::spawn(config, &budget, Arc::new(|| panic!("wake"))).unwrap();
+            assert!(worker.wait_for_exit(Duration::from_secs(2)));
+            worker.terminate();
+            assert_eq!(worker.lifecycle_state(), WorkerLifecycleState::Exited);
+            assert_eq!(budget.cancelling_workers(), 0);
+            assert_eq!(budget.reserved_bytes(), 0);
         }
+    }
+
+    #[test]
+    fn initialization_and_first_checkpoint_share_the_init_deadline() {
+        let mut config = WorkerConfig::new(
+            "init",
+            "init.mjs",
+            r#"
+            function burn() {
+                const end = Date.now() + 70;
+                while (Date.now() < end) {}
+            }
+            burn();
+            Promise.resolve().then(() => { burn(); postMessage(1); });
+            "#,
+        );
+        config.init_timeout = Duration::from_millis(100);
+        let mut worker =
+            LockstepWorker::new(config, &WorkerSessionMemoryBudget::default()).unwrap();
+        assert!(worker.step_quantum(0));
+        let event = worker.try_recv();
+        assert!(
+            matches!(&event, Some(WorkerEvent::Error(err)) if err.code == "E_WORKER_TIMEOUT"),
+            "{event:?}"
+        );
+    }
+
+    #[test]
+    fn worker_handler_and_promise_share_one_turn_deadline() {
+        let mut config = WorkerConfig::new(
+            "deadline",
+            "deadline.mjs",
+            r#"
+            function burn() {
+                const end = Date.now() + 70;
+                while (Date.now() < end) {}
+            }
+            export function onMessage(slow) {
+                if (slow) burn();
+                Promise.resolve().then(() => {
+                    if (slow) burn();
+                    postMessage(slow);
+                });
+            }
+            "#,
+        );
+        config.turn_timeout = Duration::from_millis(100);
+        let mut worker =
+            LockstepWorker::new(config, &WorkerSessionMemoryBudget::default()).unwrap();
+        assert!(worker.step_quantum(0));
+        worker
+            .post_message(WorkerPayload::Json("true".into()))
+            .unwrap();
+        assert!(worker.step_quantum(1));
+        let event = worker.try_recv();
+        assert!(
+            matches!(&event, Some(WorkerEvent::Error(err)) if err.code == "E_WORKER_TIMEOUT"),
+            "{event:?}"
+        );
+        assert_eq!(worker.try_recv(), None);
+
+        worker
+            .post_message(WorkerPayload::Json("false".into()))
+            .unwrap();
+        assert!(worker.step_quantum(2));
+        assert_eq!(
+            worker.try_recv(),
+            Some(WorkerEvent::Message(WorkerPayload::Json("false".into())))
+        );
     }
 
     #[test]
