@@ -327,6 +327,7 @@ fn active_code_loads_reclaim_dead_buffers_but_not_live_ones() {
     for dynamic in [true, false] {
         for retain in [false, true] {
             let mut rt = JsRuntime::new(RuntimeLimits {
+                allow_eval: !dynamic,
                 memory_limit_bytes: js_runtime::MIN_MEMORY_LIMIT_BYTES,
                 ..RuntimeLimits::default()
             })

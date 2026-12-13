@@ -49,6 +49,10 @@ Each application generation runs in one embedded Ibex VM on the Rust host's owne
 
 ### Runtime globals
 
+UI sessions and compute workers disable guest dynamic code generation in both resource profiles. Direct and indirect `eval`, `Function(...)`, `new Function(...)`, and constructors reached through ordinary, async, or generator functions throw `TypeError`. Use closures instead. `instanceof Function` and methods such as `Function.prototype.bind` remain available.
+
+The build validator rejects references to global `eval` and direct calls or construction of global `Function` before tree shaking and in emitted chunks. For third-party `node_modules` dependencies, the bundler lowers the exact unshadowed ES5 idiom `Function("return this")()` / `new Function("return this")()` to `globalThis` before validation while continuing to reject all other dynamic code. The VM also enforces the policy for aliases and computed access. Rust embedders can opt in with `RuntimeLimits::allow_eval`; this does not relax build validation. Host `Scope::eval` and `JsRuntime::evaluate_script` work independently of this setting.
+
 UI sessions and compute workers provide `Intl.getCanonicalLocales` and a subset of `Intl.NumberFormat` and `Intl.DateTimeFormat` with `format` and `resolvedOptions`. Date formatting accepts IANA time zones, UTC and numeric offsets. Use the locale services for collation; `Intl.Collator` and `formatToParts` are not available.
 
 Live `Intl` defaults to the desktop locale. `Date` and `Intl.DateTimeFormat` use the system time zone, including daylight saving rules for the date being formatted. Preview and package preflight pin JavaScript defaults to `en-US` and UTC. Virtual time applies to both `new Date()` and `Intl.DateTimeFormat().format()`. Fixture `locale` and `timeZone` overrides apply to the locale services only.

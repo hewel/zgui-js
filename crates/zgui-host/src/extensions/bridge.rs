@@ -536,13 +536,13 @@ export const hasReqLock = typeof zgui.requestSessionLock;
 export const hasRender = typeof zgui.renderApp;
 export function probePrivileged() { return globalThis.__zguiShellHost.listApprovedEntries(); }
 export function probeNested() {
-    let call = new Function("return globalThis.__zguiShellHost.listApprovedEntries()");
-    for (let depth = 1; depth < 10; depth++) {
-        call = new Function("next", "return () => next()")(call);
-    }
+    const wrap = next => () => next();
+    let call = probePrivileged;
+    for (let depth = 1; depth < 10; depth++) call = wrap(call);
     return call();
 }
 export function probeEval() { return eval("globalThis.__zguiShellHost.listApprovedEntries()"); }
+export function probeFunction() { return new Function("return globalThis.__zguiShellHost.listApprovedEntries()")(); }
 "#;
         let named_lock_src = "import { SessionLockSurface } from '@hewel/zgui'; export const x = SessionLockSurface;\n";
         fs::write(dir.join("dist/widget.mjs"), ext_src).unwrap();
@@ -658,7 +658,12 @@ globalThis.__zguiShellHost.loadApprovedEntry("acme/widget:named-lock").catch(e =
         assert!(named_lock_err.contains("SessionLockSurface"), "unexpected named lock error: {named_lock_err}");
         assert!(direct_import_err.contains("direct import of zgui-ext:// is forbidden"), "{direct_import_err}");
 
-        for export in ["probePrivileged", "probeNested", "probeEval"] {
+        for (export, expected) in [
+            ("probePrivileged", "E_CAPABILITY"),
+            ("probeNested", "E_CAPABILITY"),
+            ("probeEval", "Dynamic code generation is disabled"),
+            ("probeFunction", "Dynamic code generation is disabled"),
+        ] {
             let err = rt
                 .with_module(|s, m| {
                     let loaded = Local::<Object>::try_from(get_prop(s, m, "loadedMod")?).unwrap();
@@ -668,7 +673,7 @@ globalThis.__zguiShellHost.loadApprovedEntry("acme/widget:named-lock").catch(e =
                     Ok(())
                 })
                 .expect_err("extension call to __zguiShellHost must throw");
-            assert!(err.message.contains("E_CAPABILITY"), "{export}: {}", err.message);
+            assert!(err.message.contains(expected), "{export}: {}", err.message);
         }
 
         let err = rt.with_module(|s, m| {

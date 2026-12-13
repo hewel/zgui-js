@@ -165,7 +165,7 @@ impl JsRuntime {
             max_heap_bytes: limits.memory_limit_bytes,
             max_frames: isolate_owner::stack_frames(limits.stack_limit_bytes),
             lockdown: false,
-            allow_eval: true,
+            allow_eval: limits.allow_eval,
             ..VmConfig::default()
         })
         .map_err(|error| match error {

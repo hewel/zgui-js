@@ -1037,6 +1037,70 @@ test("hostEntry: false keeps component styles inline while packaged builds tree-
   assert.match(nonHost.files.get("app.mjs").toString(), /--zui-button-ring:/);
 });
 
+test("UI and worker validation reject dynamic code but allow Function reflection and local bindings", () => {
+  for (const options of [
+    { filename: "app.ts" },
+    { bundled: true },
+    { bundled: true, worker: true },
+  ]) {
+    for (const code of [
+      'eval("1+1")',
+      "const run = eval;",
+      '(0, eval)("1+1")',
+      'new Function("return 1")',
+      'Function("return 1")',
+    ]) {
+      assert.throws(
+        () => validateModule(code, options),
+        /dynamic code generation is disabled in zgui-js/i,
+        code,
+      );
+    }
+    validateModule(
+      `const fn = () => 1;
+       void (fn instanceof Function);
+       void Function.prototype.bind;
+       function local(Function) { return Function(); }`,
+      options,
+    );
+  }
+  assert.throws(
+    () => validateModule('new (Function as any)("return 1")', { filename: "app.ts" }),
+    /Function constructor/,
+  );
+  assert.throws(
+    () => validateModule("export const root = Function('return this')();", { filename: "app.ts" }),
+    /Function constructor/,
+  );
+});
+
+test("node_modules dependency lowering folds Function('return this')() to globalThis while rejecting other Function calls", async () => {
+  const { validateAndLowerDependencyModule } = await import("../../packages/build/src/validate.ts");
+  const lowered = validateAndLowerDependencyModule(
+    "const freeGlobal = false;\nvar root = freeGlobal || Function('return this')();\nexport const other = new Function(' return this; ')();\nexport { root };\n",
+    "/repo/node_modules/legacy-pkg/index.js",
+  );
+  assert.ok(lowered);
+  assert.equal(
+    lowered.code,
+    "const freeGlobal = false;\nvar root = freeGlobal || globalThis;\nexport const other = globalThis;\nexport { root };\n",
+  );
+  validateModule(lowered.code, { filename: "chunk.mjs", bundled: true });
+  assert.throws(
+    () =>
+      validateAndLowerDependencyModule(
+        "export const bad = Function('return 1')();",
+        "/repo/node_modules/legacy-pkg/index.js",
+      ),
+    /Function constructor/,
+  );
+  const shadowed = validateAndLowerDependencyModule(
+    "function wrap(Function) { return Function('return this')(); }\nexport { wrap };",
+    "/repo/node_modules/legacy-pkg/index.js",
+  );
+  assert.equal(shadowed, null);
+});
+
 test("Stage 1 TS-aware validation, Stage 2 scope/typeof narrowing, and UI/worker global allowlists enforce sound boundaries", () => {
   validateModule(
     'import type { Stats } from "node:fs";\nexport type { Stats } from "node:fs";\nexport type * from "node:path";\nexport const x: Stats | null = null;\n',

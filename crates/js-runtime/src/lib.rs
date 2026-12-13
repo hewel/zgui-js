@@ -80,6 +80,8 @@ pub const MAX_TURN_TIMEOUT_MS: u64 = 60_000;
 /// Resource policy for one JavaScript runtime. Durations bound JS, not native callbacks.
 #[derive(Clone, Debug)]
 pub struct RuntimeLimits {
+    /// Permit guest `eval` and dynamic function constructors. Host scripts are independent.
+    pub allow_eval: bool,
     /// Synchronous script and callback budget.
     pub entry_timeout: Duration,
     /// Independent budget for initial module evaluation and `mount()` tree construction.
@@ -107,6 +109,7 @@ impl RuntimeLimits {
     #[must_use]
     pub fn standard() -> Self {
         Self {
+            allow_eval: false,
             entry_timeout: STANDARD_TURN_TIMEOUT,
             mount_timeout: STANDARD_MOUNT_TIMEOUT,
             bootstrap_timeout: STANDARD_MOUNT_TIMEOUT,

@@ -50,7 +50,9 @@ impl State {
         self.dispatcher
             .set(ibex_vm::register_external_native(vm, dispatch));
         vm.host_seam_registry = Some(Box::new(Rc::downgrade(self)));
-        vm.eval_compiler = Some(|vm, source| crate::js::run_script(vm, source, "<eval>"));
+        if self.limits.allow_eval {
+            vm.eval_compiler = Some(|vm, source| crate::js::run_script(vm, source, "<eval>"));
+        }
     }
 
     pub fn take_callback_fault(&self) -> bool {

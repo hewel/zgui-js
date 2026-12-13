@@ -1445,10 +1445,9 @@ mod tests {
                 [lockHandle, "unlock", []],
             ]) {
                 const call = () => api[method](...args);
-                let nested = new Function("api", "method", "args", "return () => api[method](...args)")(api, method, args);
-                for (let depth = 1; depth < 10; depth++) {
-                    nested = new Function("next", "return () => next()")(nested);
-                }
+                const wrap = next => () => next();
+                let nested = call;
+                for (let depth = 1; depth < 10; depth++) nested = wrap(nested);
                 for (const invoke of [call, nested]) {
                     try { invoke(); } catch (error) {
                         if (error.code !== "E_CAPABILITY") throw error;

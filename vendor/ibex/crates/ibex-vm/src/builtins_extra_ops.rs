@@ -126,32 +126,42 @@ pub(super) fn percent_decode_utf16(units: &[u16], preserve_reserved: bool) -> Re
     Ok(out)
 }
 
-pub(super) fn builtin_eval(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    if vm.locked_down && !vm.allow_eval {
-        return Err(vm.make_type_error("eval() is disabled in capability-lockdown mode"));
+fn dynamic_compiler(vm: &mut Vm) -> Result<crate::vm::EvalCompilerFn, Value> {
+    match vm.eval_compiler {
+        Some(compile) if vm.allow_eval => Ok(compile),
+        _ => Err(vm.make_type_error("Dynamic code generation is disabled")),
     }
+}
+
+#[test]
+fn dynamic_code_requires_permission_and_compiler_independently() {
+    let mut vm = Vm::new(crate::VmConfig::default()).unwrap();
+    for allow_eval in [false, true] {
+        vm.allow_eval = allow_eval;
+        vm.eval_compiler = if allow_eval {
+            None
+        } else {
+            Some(|_, _| Ok(Value::UNDEFINED))
+        };
+        let source = Value::from_string(vm.alloc_ascii(b"1").unwrap());
+        assert!(builtin_eval(&mut vm, &[source]).is_err());
+        assert!(builtin_function_ctor(&mut vm, &[]).is_err());
+    }
+}
+
+pub(super) fn builtin_eval(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
+    let compile = dynamic_compiler(vm)?;
     let arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     if !arg.is_string() {
         return Ok(arg);
     }
     let src = vm.format_value(arg);
-    if let Some(hook) = vm.eval_compiler {
-        hook(vm, &src)
-    } else {
-        Err(vm.make_type_error("eval() requires linking the optional 'eval' compiler feature"))
-    }
+    compile(vm, &src)
 }
 
 /// Opt-in `Function(...params, body)` / `new Function(...)` gated on `--allow-eval` + `eval` compiler hook.
 pub fn builtin_function_ctor(vm: &mut Vm, args: &[Value]) -> Result<Value, Value> {
-    if !vm.allow_eval {
-        return Err(vm.make_type_error("Function constructor is disabled in capability-safe mode"));
-    }
-    let Some(compile) = vm.eval_compiler else {
-        return Err(vm.make_type_error(
-            "Function constructor requires linking the optional 'eval' compiler feature",
-        ));
-    };
+    let compile = dynamic_compiler(vm)?;
     let saved = vm.roots.handles.len();
     for &a in args {
         vm.push_root(a);

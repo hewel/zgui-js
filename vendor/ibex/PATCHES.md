@@ -63,6 +63,12 @@ None of these patches changes the IBC wire format. Changing engine sources still
 - Keep the 4,096-frame default but allow explicit budgets up to 16,384 frames. The Extended profile needs 8,192. Dispatch bounds calls by the allocated frame and register end pointers; the register stack stays at 65,536 slots.
 - Gates: `bun run test:vendor ibex` and `cargo test -p js-runtime --offline --test integration lightweight_recursion`.
 
+## Guest dynamic code (P1-5)
+
+- File: `ibex-vm/src/builtins_extra_ops.rs`.
+- `eval` previously ignored `allow_eval` outside lockdown. Direct and indirect `eval` and all `Function` constructors now throw `TypeError` unless both permission and a compiler hook are present. Async and generator constructors share `FunctionCtor`.
+- Gates: `bun run test:vendor ibex` and `cargo test -p js-runtime --offline --test integration guest_dynamic_code`.
+
 ## Upstream sync checklist
 
 `bun run test:vendor ibex` runs default library tests for every crate except `ibex-compile`, self-contained compiler groups, and host-feature VM and heap tests. Restore the unfiltered compiler suite when upstream's benchmark fixtures are available and its Node and Rust oracles support the emitted bytecode.

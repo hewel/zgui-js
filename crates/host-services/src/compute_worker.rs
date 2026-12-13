@@ -898,6 +898,7 @@ impl WorkerEngine {
         let start = Instant::now();
         let heap = config.effective_heap_bytes();
         let limits = RuntimeLimits {
+            allow_eval: false,
             entry_timeout: config.turn_timeout,
             mount_timeout: config.init_timeout,
             bootstrap_timeout: config.init_timeout,
@@ -2089,6 +2090,32 @@ mod tests {
         assert_startup_error(lockstep.try_recv());
         assert_eq!(lockstep.try_recv(), Some(WorkerEvent::Terminated));
         assert!(!lockstep.has_outbound());
+    }
+
+    #[test]
+    fn worker_rejects_guest_dynamic_code() {
+        let config = WorkerConfig::new(
+            "dynamic",
+            "dynamic.mjs",
+            r#"
+                export function onMessage() {
+                    for (const compile of [() => eval("1+1"), () => new Function("return 1")]) {
+                        try { compile(); postMessage("allowed"); }
+                        catch (error) { postMessage(error.name); }
+                    }
+                }
+            "#,
+        );
+        let mut worker = LockstepWorker::new(config, &WorkerSessionMemoryBudget::default()).unwrap();
+        assert!(worker.step_quantum(0));
+        worker.post_message(WorkerPayload::Json("0".into())).unwrap();
+        assert!(worker.step_quantum(1));
+        for _ in 0..2 {
+            assert_eq!(
+                worker.try_recv(),
+                Some(WorkerEvent::Message(WorkerPayload::Json(r#""TypeError""#.into())))
+            );
+        }
     }
 
     #[test]

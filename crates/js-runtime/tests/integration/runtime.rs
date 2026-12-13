@@ -31,6 +31,39 @@ pub(super) fn runtime() -> JsRuntime {
 }
 
 #[test]
+fn guest_dynamic_code_requires_opt_in_but_host_scripts_do_not() {
+    let expressions = [
+        ("eval('1+1')", "2"),
+        ("(0, eval)('1+1')", "2"),
+        ("new Function('return 1')()", "1"),
+        ("Function('return 1')()", "1"),
+        ("(() => {}).constructor('return 1')()", "1"),
+        ("typeof (async () => {}).constructor('return 1')", "function"),
+        ("typeof (function*() {}).constructor('return 1')", "function"),
+        ("typeof (async function*() {}).constructor('return 1')", "function"),
+    ];
+    for limits in [RuntimeLimits::default(), RuntimeLimits::extended()] {
+        let mut rt = JsRuntime::new(limits).unwrap();
+        rt.with_context(|s| s.eval("globalThis.answer = 42", "<host>").map(drop))
+            .unwrap();
+        assert_eq!(rt.evaluate_script("String(answer)").unwrap(), "42");
+        for (expr, _) in expressions {
+            let probe = format!("try {{ {expr}; 'allowed' }} catch (e) {{ e.name }}");
+            assert_eq!(rt.evaluate_script(&probe).unwrap(), "TypeError", "{expr}");
+        }
+    }
+
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        allow_eval: true,
+        ..RuntimeLimits::default()
+    })
+    .unwrap();
+    for (expr, expected) in expressions {
+        assert_eq!(rt.evaluate_script(&format!("String({expr})")).unwrap(), expected, "{expr}");
+    }
+}
+
+#[test]
 fn atomics_wait_async_remains_unavailable() {
     let mut rt = runtime();
     assert_eq!(
