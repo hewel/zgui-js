@@ -4,13 +4,17 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   js-and-build:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -27,6 +31,7 @@ jobs:
       - run: bun run test:build --path-ignore-patterns='**/vendor-suites.test.mjs'
 
   rust-and-preview:
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
     env:
       CC: clang
     runs-on: ubuntu-latest
@@ -101,3 +106,23 @@ jobs:
             target/preview-*
             target/inspector-ui-*
           if-no-files-found: ignore
+
+  nightly-conformance:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CC: clang
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
+      - run: cargo fetch --locked
+      - run: bun tools/ibex-differential.mjs

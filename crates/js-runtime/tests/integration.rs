@@ -1,3 +1,5 @@
+#[path = "integration/conformance.rs"]
+mod conformance;
 #[path = "integration/modules.rs"]
 mod modules;
 #[path = "integration/runtime.rs"]
