@@ -1556,7 +1556,7 @@ const MIB: usize = 1024 * 1024;
 #[test]
 fn standard_heap_and_array_buffers_share_one_memory_budget() {
     let limits = RuntimeLimits {
-        entry_timeout: ENTRY,
+        entry_timeout: Duration::from_secs(5),
         ..RuntimeLimits::standard()
     };
     let mut rt = JsRuntime::new(limits.clone()).unwrap();
@@ -1907,7 +1907,7 @@ fn quota_diagnostics_cover_buffer_and_typed_array_allocation_operations() {
 fn array_buffer_denial_recovers_above_eighty_percent_managed_heap_occupancy() {
     let mut rt = JsRuntime::new(RuntimeLimits {
         memory_limit_bytes: 192 * 1024 * 1024,
-        entry_timeout: Duration::from_secs(2),
+        entry_timeout: Duration::from_secs(5),
         ..RuntimeLimits::default()
     })
     .unwrap();

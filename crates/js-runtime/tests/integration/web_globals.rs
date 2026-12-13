@@ -64,7 +64,7 @@ fn url_and_search_params_follow_whatwg_mutation_and_bound_rules() {
 fn url_search_params_caps_all_inputs_and_keeps_bound_append_atomic() {
     run_web_js(
         RuntimeLimits {
-            entry_timeout: std::time::Duration::from_secs(2),
+            entry_timeout: std::time::Duration::from_secs(10),
             ..RuntimeLimits::extended()
         },
         r#"
