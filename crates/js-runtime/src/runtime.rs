@@ -191,8 +191,6 @@ impl JsRuntime {
             install(s)?;
             Ok(finalizers)
         })?);
-        #[cfg(zgui_pgo_train)]
-        modules::feedback::attach(inner.vm.as_mut().expect("new runtime owns a VM"));
         inner.checkpoint_due = inner.vm().has_pending_microtasks();
         inner.max_entry_duration = Duration::ZERO;
         Ok(Self(Some(inner)))
@@ -856,8 +854,6 @@ impl Drop for RuntimeInner {
             vm.finish_host_entry();
             drop(self.finalizers.take());
             if let Some(state) = self.state.take() {
-                #[cfg(zgui_pgo_train)]
-                modules::feedback::finish(&mut vm, &state.modules.borrow());
                 state.teardown(&mut vm);
                 catch_and_absorb(|| drop(state));
             }

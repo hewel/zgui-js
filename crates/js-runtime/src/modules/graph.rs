@@ -257,8 +257,6 @@ impl Graph {
             let (vm_id, entry) =
                 s.vm.load_entry_closure(ModuleInput::Verified(node.compiled.bytecode))
                     .map_err(|err| code_cache::cache_error(s, &err.to_string()))?;
-            #[cfg(zgui_aot)]
-            crate::aot::bind(s.vm, vm_id).map_err(|err| code_cache::cache_error(s, &err))?;
             let arg = env.raw(s);
             let result = s.vm.call_value(entry, Raw::UNDEFINED, &[arg]);
             let result = s.result(result)?;

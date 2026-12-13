@@ -43,10 +43,6 @@ where
 }
 
 pub(crate) fn dispatch(vm: &mut Vm, this: Raw, args: &[Raw], op: u16) -> Result<Raw, Raw> {
-    #[cfg(zgui_aot)]
-    if vm.state.aot_depth != 0 {
-        crate::aot::observe_native_callback();
-    }
     let state = vm
         .host_seam_registry
         .as_deref()

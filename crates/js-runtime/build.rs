@@ -25,28 +25,4 @@ fn compile_bootstrap() {
 
 fn main() {
     compile_bootstrap();
-    println!("cargo:rustc-check-cfg=cfg(zgui_aot, zgui_pgo_train)");
-    println!("cargo:rerun-if-env-changed=ZGUI_AOT_DIR");
-    println!("cargo:rerun-if-env-changed=ZGUI_PGO_TRAIN");
-    if env::var_os("ZGUI_PGO_TRAIN").as_deref() == Some("1".as_ref()) {
-        assert!(
-            env::var_os("ZGUI_AOT_DIR").is_none(),
-            "train on IBC, not AOT"
-        );
-        println!("cargo:rustc-cfg=zgui_pgo_train");
-    }
-    let Some(dir) = env::var_os("ZGUI_AOT_DIR") else {
-        return;
-    };
-    // Trusted toolchain output only. Never load native code from a runtime package.
-    let dir = PathBuf::from(dir)
-        .canonicalize()
-        .expect("AOT build directory");
-    for file in ["tables.rs", "libzgui_aot.a"] {
-        println!("cargo:rerun-if-changed={}", dir.join(file).display());
-    }
-    println!("cargo:rustc-cfg=zgui_aot");
-    println!("cargo:rustc-env=ZGUI_AOT_DIR={}", dir.display());
-    println!("cargo:rustc-link-search=native={}", dir.display());
-    println!("cargo:rustc-link-lib=static=zgui_aot");
 }

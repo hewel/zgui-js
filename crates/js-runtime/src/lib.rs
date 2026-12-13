@@ -2,8 +2,6 @@
 //! Owner-thread Ibex runtime with bounded entries, explicit microtask checkpoints,
 //! and verified module loading. Not a browser or a hostile-code sandbox.
 
-#[cfg(zgui_aot)]
-mod aot;
 mod brands;
 mod callbacks;
 mod code_cache;
