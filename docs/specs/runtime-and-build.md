@@ -86,7 +86,7 @@ For a process-wide memory ceiling, use systemd/cgroup `MemoryMax=` sized for the
 
 - The managed heap and `ArrayBuffer` backing stores share the JS memory budget. If the runtime cannot stay within budget after collecting unreachable values, it faults the affected session or worker.
 - Whole-body `HttpResponse.bytes()`, `text()`, and `json()` materialization and HTTP request bodies cap at 16 MiB with Rust-side UTF-8 and JSON parsing. Streaming `readChunk()` supports responses up to 64 MiB.
-- Build-time IBC compilation accepts modules up to 16 MiB; the selected resource profile may set a lower limit.
+- Source loading and build-time IBC compilation accept up to 16 MiB of source and 32,768 compiled functions per module. The selected resource profile may set a lower size limit.
 
 ### Four-layer memory guardrails
 

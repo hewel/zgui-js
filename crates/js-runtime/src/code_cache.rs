@@ -28,6 +28,9 @@ const HEADER: usize = 28;
 const DIGEST_BYTES: usize = 32;
 const VERSION: u32 = 1;
 const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+// Bundled ESM gets four times Ibex's standalone source and function budgets.
+// Keep a finite bound below the 16-bit function ID space.
+const MAX_MODULE_FUNCTIONS: usize = 32_768;
 
 /// Fingerprint of the pinned Ibex compiler, bytecode format, and runtime target.
 pub fn engine_abi_tag() -> String {
@@ -221,6 +224,7 @@ pub(crate) fn compile_source(
         filename: name.into(),
         limits: CompileLimits {
             max_source_bytes: MAX_SOURCE_BYTES,
+            max_functions: MAX_MODULE_FUNCTIONS,
             ..CompileLimits::default()
         },
         ..CompileOptions::default()

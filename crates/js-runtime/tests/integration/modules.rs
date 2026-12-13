@@ -529,6 +529,18 @@ fn programmatic_import_closes_authorization_gate_before_evaluating_js() {
 }
 
 #[test]
+fn bundled_module_can_call_a_closure_beyond_the_standalone_compiler_limit() {
+    let source = format!(
+        "let handler;\n{}handler = () => 42;\nexport const answer = handler();",
+        "handler = () => 0;\n".repeat(12_930)
+    );
+    let bytes = compile_module_bytecode("bundle.mjs", &source).unwrap();
+    let mut rt = runtime();
+    rt.load_bytecode_module(&bytes).unwrap();
+    assert_eq!(export(&mut rt, "answer"), "42");
+}
+
+#[test]
 fn verified_bytecode_keeps_logical_source_coordinates_and_canonical_provenance() {
     const DISPLAY: &str = "bundle:demo/app.mjs";
     const CANONICAL: &str = "zgui-ext://demo/dist/app.mjs";
