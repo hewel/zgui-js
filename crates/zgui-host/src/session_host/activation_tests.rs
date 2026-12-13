@@ -7,7 +7,7 @@ use crate::{
     session::{ResourceCounts, SessionModule},
     test_package::{Fixture, capture_app, no_retry},
 };
-use js_runtime::{PendingException, v8, v8_helpers};
+use js_runtime::{PendingException, js, helpers};
 use std::{
     sync::{
         Arc, Mutex,
@@ -524,8 +524,8 @@ fn revocations_denials_interleaved_surfaces_timeout_lock_and_pure_shell_teardown
     let set_drag = |mode: &str| {
         session.engine.borrow_mut().as_mut().unwrap().with_module(|s, module| {
             let set = crate::session::module_function(s, module, "setDrag")?;
-            let mode = v8_helpers::alloc_string(s, mode)?;
-            let receiver = v8::undefined(s);
+            let mode = helpers::alloc_string(s, mode)?;
+            let receiver = js::undefined(s);
             set.call(s, receiver.into(), &[mode.into()]).ok_or(PendingException)?;
             Ok(())
         }).unwrap();

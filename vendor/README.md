@@ -4,6 +4,14 @@ All twenty-two vendored `zgui*` crates under `vendor/` come from `zortax/zgui` r
 
 See [`docs/specs/architecture.md`](../docs/specs/architecture.md) for the crate ownership table. Run all registered vendored suites with `bun run test:vendor` or scope to one crate with `bun run test:vendor <crate>`, and enforce multi-root `[patch]` parity and `src/ext/` upstream drift ceilings with `bun tools/check-vendor-drift.mjs`. Remove a local patch only when an upgraded upstream revision implements its contract and passes its regression gate.
 
+## Ibex JavaScript engine
+
+Ibex is a standalone Cargo workspace, not a `[patch]` fork. The host depends on its crates by path. See [local patches and upgrade checklist](ibex/PATCHES.md). Run `bun tools/test-vendor.mjs --fetch ibex` once to populate the standalone cache, then `bun run test:vendor ibex` for default and host-feature library tests.
+
+`vendor/ibex` contains the runtime, compiler and support crates from [Expo Ibex](https://github.com/expo/ibex) at the commit in [`REVISION`](ibex/REVISION), under its [MIT license](ibex/LICENSE). Cargo builds these local sources; no sibling checkout or downloaded engine binary is required. The host integrates scoped native values, module loading, resource limits and job scheduling. When upgrading, verify the host bytecode ABI, run `cargo test -p js-runtime -p host-services -p ui-bridge -p zgui-host --offline` and run the bytecode, worker and lazy-import scenarios in `tests/preview/dev-reload-and-packaging.test.mjs`.
+
+The host compiler and package loader verify every function, children first where possible, and pass the immutable verified bytes to the VM. Repeating the same checks at first invocation previously traversed nested closures again. Runtime closure calls transfer their inputs directly to the traced frame; native and proxy calls retain their handle scopes. Exercise cold-function rejection and reentrant calls across collection with `cargo test -p js-runtime --offline --lib --test integration`.
+
 ## Passive bridge turn batching and strict shared inline blocks
 
 - `zgui-dom`, `zgui-view`, `zgui-view-dom`, and `ui-bridge` add `Document::batch_writes` (`BatchGuard::open_passive`) so `UiBridge::execute_turn` and `BridgeGroup::execute_turn` coalesce mass mutations into one `close_batch()` without scheduling redraws for read-only turns or untouched surfaces.

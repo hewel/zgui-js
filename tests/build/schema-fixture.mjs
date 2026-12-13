@@ -11,6 +11,17 @@ function resolveRef(schema, root) {
 /** Validate the subset of JSON Schema used by the package fixture. */
 export function validateAgainstSchema(value, rawSchema, root, ptr = "$") {
   const schema = resolveRef(rawSchema, root);
+  if (schema.if) {
+    let branch;
+    try {
+      validateAgainstSchema(value, schema.if, root, ptr);
+      branch = schema.then;
+    } catch (error) {
+      if (!(error instanceof assert.AssertionError)) throw error;
+      branch = schema.else;
+    }
+    if (branch) validateAgainstSchema(value, branch, root, ptr);
+  }
   if (schema.const !== undefined) {
     assert.equal(value, schema.const, `${ptr}: expected const ${JSON.stringify(schema.const)}`);
     return;

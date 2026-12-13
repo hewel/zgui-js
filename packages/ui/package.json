@@ -24,7 +24,7 @@
     "native-ui",
     "desktop",
     "wayland",
-    "v8",
+    "ibex",
     "tsx"
   ],
   "engines": {

@@ -203,6 +203,11 @@ test(
           "src/worker.ts": `import { webGlobals } from "./web"; declare function postMessage(v: string): void; export function onMessage() { postMessage(webGlobals()); }`,
           "src/web.ts": `
           export function webGlobals(): string {
+            const fmt = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Shanghai", timeStyle: "short" });
+            const clock = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
+            if (fmt.format(0) !== "08:00" || clock.format() !== clock.format(Date.now())) throw Error("Intl clock");
+            if (clock.resolvedOptions().timeZone !== "UTC" || clock.resolvedOptions().locale !== "en-US") throw Error("Intl defaults");
+            if (new Intl.NumberFormat("de-DE").format(1.5) !== "1,5") throw Error("Intl decimal");
             const url = new URL("/p?q=one", "https://EXAMPLE.test");
             const params = new URLSearchParams(url.searchParams);
             params.set("q", "a + b"); url.search = params.toString(); url.searchParams.append("page", "2");

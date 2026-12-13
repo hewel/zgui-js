@@ -6,15 +6,16 @@
 //! pointer IDs are lossless decimal strings, and selection offsets are UTF-16 code units.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     rc::{Rc, Weak},
 };
 
 use crate::UiBridge;
-use crate::js::{self, Args, Function, Global, L, Object, Return, S, ToValue, Value};
+use crate::js::{self, Function, Global, L, Object, S, ToValue, Value};
 use js_runtime::{
-    JsResult, PendingException, set_tracked_slot, v8,
-    v8_helpers::{alloc_string, throw_range_error, throw_reference_error, throw_type_error},
+    JsResult,
+    helpers::{alloc_string, throw_range_error, throw_reference_error, throw_type_error},
+    js as engine, new_closure, set_tracked_slot,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use zgui::{
@@ -51,7 +52,7 @@ enum OwnerListeners {
 pub(crate) struct Events {
     dom: DomHandle,
     listeners: FxHashMap<u64, OwnerListeners>,
-    callbacks: FxHashMap<u64, Global<v8::Function>>,
+    callbacks: FxHashMap<u64, Global<engine::Function>>,
     dismiss_callbacks: FxHashSet<u64>,
     next_callback: u64,
 }
@@ -225,11 +226,11 @@ impl Events {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.clear_v8_handles();
+        self.clear_js_handles();
         self.clear_listeners();
     }
 
-    pub(crate) fn clear_v8_handles(&mut self) {
+    pub(crate) fn clear_js_handles(&mut self) {
         self.callbacks.clear();
         self.dismiss_callbacks.clear();
     }
@@ -263,6 +264,12 @@ impl Drop for Events {
 }
 
 pub(crate) fn event_property(ctx: &mut S<'_, '_>, name: &str) -> JsResult<(EventKind, bool)> {
+    parse_event_property(name).ok_or_else(|| {
+        throw_type_error(ctx, "unsupported native event property or listener options")
+    })
+}
+
+pub(crate) fn parse_event_property(name: &str) -> Option<(EventKind, bool)> {
     let (name, capture) = name
         .strip_suffix("Capture")
         .map_or((name, false), |name| (name, true));
@@ -292,14 +299,9 @@ pub(crate) fn event_property(ctx: &mut S<'_, '_>, name: &str) -> JsResult<(Event
         "onTransitionStart" => EventKind::TransitionStart,
         "onTransitionEnd" => EventKind::TransitionEnd,
         "onTransitionCancel" => EventKind::TransitionCancel,
-        _ => {
-            return Err(throw_type_error(
-                ctx,
-                "unsupported native event property or listener options",
-            ));
-        }
+        _ => return None,
     };
-    Ok((kind, capture))
+    Some((kind, capture))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -336,7 +338,7 @@ pub(crate) fn dismiss_reason(
 macro_rules! event_keys {
     ($($field:ident => $name:literal),+ $(,)?) => {
         struct EventKeys {
-            $($field: Global<v8::String>,)+
+            $($field: Global<engine::String>,)+
         }
 
         impl EventKeys {
@@ -421,13 +423,11 @@ macro_rules! put_key {
 }
 
 macro_rules! put_control {
-    ($ctx:expr, $obj:expr, $key:expr, $data:expr, $callback:ident) => {{
-        let method = v8::Function::builder($callback)
-            .data($data.into())
-            .build($ctx)
-            .ok_or(PendingException)?;
+    ($ctx:expr, $obj:expr, $key:expr, $control:ident, $action:expr) => {{
+        let dispatch = Rc::downgrade(&$control.0);
+        let method = new_closure($ctx, move |s, _, _| event_control(s, &dispatch, $action))?;
         let key = L::new($ctx, &$key);
-        js::set_method_key($ctx, $obj, key, method)
+        js::set_prop_key($ctx, $obj, key, method)
     }};
 }
 
@@ -481,9 +481,12 @@ impl EventSnapshot {
         owner: &Weak<UiBridge>,
     ) -> JsResult<(Object<'js>, DispatchControl)> {
         let keys = EventKeys::get(ctx)?;
-        let (key, control) = DispatchControl::register(ctx, self.kind, owner)?;
-        let data = v8::Integer::new_from_unsigned(ctx, key);
-        let object = v8::Object::new(ctx);
+        let control = DispatchControl(Rc::new(ActiveDispatch {
+            kind: self.kind,
+            state: Cell::default(),
+            owner: owner.clone(),
+        }));
+        let object = engine::Object::new(ctx)?;
         put_key!(ctx, object, keys.kind, self.kind.web_name())?;
         put_key!(ctx, object, keys.timestamp, milliseconds(self.timestamp))?;
         put_key!(
@@ -499,7 +502,7 @@ impl EventSnapshot {
         )?;
         put_key!(ctx, object, keys.target, target)?;
         put_key!(ctx, object, keys.current_target, current)?;
-        let modifiers = v8::Object::new(ctx);
+        let modifiers = engine::Object::new(ctx)?;
         put_key!(ctx, modifiers, keys.shift, self.modifiers.shift())?;
         put_key!(ctx, modifiers, keys.control, self.modifiers.control())?;
         put_key!(ctx, modifiers, keys.alt, self.modifiers.alt())?;
@@ -535,7 +538,7 @@ impl EventSnapshot {
                 put_key!(ctx, object, keys.pressure, nullable(ctx, pointer.pressure)?)?;
                 let mut samples = Vec::with_capacity(self.coalesced.len());
                 for sample in &self.coalesced {
-                    let value = v8::Object::new(ctx);
+                    let value = engine::Object::new(ctx)?;
                     put_key!(
                         ctx,
                         value,
@@ -550,11 +553,23 @@ impl EventSnapshot {
                     ctx,
                     object,
                     keys.coalesced,
-                    v8::Array::new_with_elements(ctx, &samples)
+                    engine::Array::new_with_elements(ctx, &samples)?
                 )?;
-                put_control!(ctx, object, keys.activate_now, data, activate_now)?;
-                put_control!(ctx, object, keys.capture_pointer, data, capture_pointer)?;
-                put_control!(ctx, object, keys.release_pointer, data, release_pointer)?;
+                put_control!(ctx, object, keys.activate_now, control, Action::ActivateNow)?;
+                put_control!(
+                    ctx,
+                    object,
+                    keys.capture_pointer,
+                    control,
+                    Action::PointerCapture(true)
+                )?;
+                put_control!(
+                    ctx,
+                    object,
+                    keys.release_pointer,
+                    control,
+                    Action::PointerCapture(false)
+                )?;
             }
             Payload::Wheel(wheel) => {
                 let (x, y, unit) = match wheel.delta {
@@ -675,7 +690,7 @@ impl EventSnapshot {
             }
             Payload::Value(value) => {
                 put_key!(ctx, object, keys.value, value.value.as_str())?;
-                let selection = v8::Object::new(ctx);
+                let selection = engine::Object::new(ctx)?;
                 put_key!(
                     ctx,
                     selection,
@@ -758,14 +773,26 @@ impl EventSnapshot {
             }
             _ => return Err(throw_type_error(ctx, "unsupported native event payload")),
         }
-        put_control!(ctx, object, keys.prevent_default, data, prevent_default)?;
-        put_control!(ctx, object, keys.stop_propagation, data, stop_propagation)?;
+        put_control!(
+            ctx,
+            object,
+            keys.prevent_default,
+            control,
+            Action::PreventDefault
+        )?;
+        put_control!(
+            ctx,
+            object,
+            keys.stop_propagation,
+            control,
+            Action::StopPropagation
+        )?;
         put_control!(
             ctx,
             object,
             keys.stop_immediate_propagation,
-            data,
-            stop_immediate_propagation
+            control,
+            Action::StopImmediatePropagation
         )?;
         Ok((object, control))
     }
@@ -828,7 +855,7 @@ fn nullable<'js>(ctx: &mut S<'js, '_>, value: Option<impl ToValue<'js>>) -> JsRe
 }
 
 fn xy_object<'js>(ctx: &mut S<'js, '_>, keys: &EventKeys, x: f32, y: f32) -> JsResult<Object<'js>> {
-    let object = v8::Object::new(ctx);
+    let object = engine::Object::new(ctx)?;
     put_key!(ctx, object, keys.x, x)?;
     put_key!(ctx, object, keys.y, y)?;
     Ok(object)
@@ -854,7 +881,7 @@ enum Action {
 
 struct ActiveDispatch {
     kind: EventKind,
-    state: Rc<Cell<ControlState>>,
+    state: Cell<ControlState>,
     owner: Weak<UiBridge>,
 }
 
@@ -893,134 +920,41 @@ impl ActiveDispatch {
     }
 }
 
-#[derive(Default)]
-struct ActiveDispatches {
-    next_key: u32,
-    entries: FxHashMap<u32, ActiveDispatch>,
-}
-
-type DispatchTable = Rc<RefCell<ActiveDispatches>>;
-
-fn event_control(s: &mut S<'_, '_>, args: Args<'_>, action: Action) {
-    let mut key = None;
+fn event_control(s: &mut S<'_, '_>, dispatch: &Weak<ActiveDispatch>, action: Action) {
+    let active = dispatch.upgrade();
     let panicked = js::callback_boundary(s, |s| {
-        key = L::<v8::Uint32>::try_from(args.data())
-            .ok()
-            .map(|id| id.value());
-        let result = key.and_then(|key| {
-            let (owner, outcome) = {
-                let table = s.get_slot::<DispatchTable>()?.borrow();
-                let entry = table.entries.get(&key)?;
-                (entry.owner.upgrade(), entry.apply(action))
-            };
-            if let Some(owner) = owner {
+        if let Some(active) = &active {
+            let outcome = active.apply(action);
+            if let Some(owner) = active.owner.upgrade() {
                 owner.record_bridge_call();
             }
-            Some(outcome)
-        });
-        match result {
-            Some(Ok(())) => {}
-            Some(Err(message)) => {
+            if let Err(message) = outcome {
                 throw_type_error(s, message);
             }
-            None => {
-                let message = if matches!(action, Action::PointerCapture(_)) {
-                    "expired-dispatch: pointer capture is only valid during its synchronous handler"
-                } else {
-                    "expired-dispatch: native event cancellation is only valid during its synchronous handler"
-                };
-                throw_reference_error(s, message);
-            }
+        } else {
+            let message = if matches!(action, Action::PointerCapture(_)) {
+                "expired-dispatch: pointer capture is only valid during its synchronous handler"
+            } else {
+                "expired-dispatch: native event cancellation is only valid during its synchronous handler"
+            };
+            throw_reference_error(s, message);
         }
     });
-    if panicked {
-        let owner = key.and_then(|key| {
-            let table = s.get_slot::<DispatchTable>()?.try_borrow().ok()?;
-            table.entries.get(&key)?.owner.upgrade()
-        });
-        if let Some(owner) = owner {
-            // Event controls do not enter the registry; the turn checks every member for faults.
-            owner.panicked.set(true);
-            js::catch_cleanup(|| drop(owner));
-        }
+    if panicked && let Some(owner) = active.and_then(|active| active.owner.upgrade()) {
+        // Event controls do not enter the registry; the turn checks every member for faults.
+        owner.panicked.set(true);
+        js::catch_cleanup(|| drop(owner));
     }
 }
 
-macro_rules! control_callbacks {
-    ($($name:ident => $action:expr),+ $(,)?) => {$(
-        fn $name(s: &mut S<'_, '_>, args: Args<'_>, _: Return<'_>) {
-            event_control(s, args, $action);
-        }
-    )+};
-}
-
-control_callbacks! {
-    prevent_default => Action::PreventDefault,
-    stop_propagation => Action::StopPropagation,
-    stop_immediate_propagation => Action::StopImmediatePropagation,
-    activate_now => Action::ActivateNow,
-    capture_pointer => Action::PointerCapture(true),
-    release_pointer => Action::PointerCapture(false),
-}
-
-/// Owns only copied flags. Dropping it revokes JS cancellation even on errors.
-pub(crate) struct DispatchControl {
-    state: Rc<Cell<ControlState>>,
-    registration: Option<(u32, Weak<RefCell<ActiveDispatches>>)>,
-}
+/// Only the synchronous dispatcher owns the state; retained JS methods hold weak references.
+pub(crate) struct DispatchControl(Rc<ActiveDispatch>);
 
 impl DispatchControl {
-    fn register(
-        ctx: &mut S<'_, '_>,
-        kind: EventKind,
-        owner: &Weak<UiBridge>,
-    ) -> JsResult<(u32, Self)> {
-        let table = if let Some(table) = ctx.get_slot::<DispatchTable>() {
-            Rc::clone(table)
-        } else {
-            let table = DispatchTable::default();
-            set_tracked_slot(ctx, Rc::clone(&table))?;
-            table
-        };
-        let state = Rc::new(Cell::new(ControlState::default()));
-        let key = {
-            let mut table = table.borrow_mut();
-            let key = table.next_key;
-            // A retained JS function must never gain authority over a later dispatch.
-            table.next_key = key.checked_add(1).ok_or_else(|| {
-                throw_range_error(ctx, "native event dispatch identifiers exhausted")
-            })?;
-            table.entries.insert(
-                key,
-                ActiveDispatch {
-                    kind,
-                    state: Rc::clone(&state),
-                    owner: owner.clone(),
-                },
-            );
-            key
-        };
-        Ok((
-            key,
-            Self {
-                state,
-                registration: Some((key, Rc::downgrade(&table))),
-            },
-        ))
-    }
-
-    fn revoke(&mut self) {
-        if let Some((key, table)) = self.registration.take()
-            && let Some(table) = table.upgrade()
-        {
-            table.borrow_mut().entries.remove(&key);
-        }
-    }
-
-    pub(crate) fn expire_and_apply(mut self, event: &mut EventCx<'_>) {
+    pub(crate) fn expire_and_apply(self, event: &mut EventCx<'_>) {
+        let state = self.0.state.get();
         // Revoke authority before touching native dispatch.
-        self.revoke();
-        let state = self.state.get();
+        drop(self);
         if state.prevent_default {
             event.prevent_default();
         }
@@ -1037,11 +971,5 @@ impl DispatchControl {
         if state.activate_now {
             event.activate_now();
         }
-    }
-}
-
-impl Drop for DispatchControl {
-    fn drop(&mut self) {
-        self.revoke();
     }
 }

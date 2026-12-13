@@ -21,10 +21,11 @@ use host_services::{
     unix_socket::HandoffDescriptorRole,
 };
 use js_runtime::{
-    Brand, JsResult, PendingException, new_branded, new_closure, read_brand, v8,
-    v8_helpers::{
+    Brand, JsResult, PendingException,
+    helpers::{
         alloc_bytes, alloc_string, get_prop, parse_json_bytes, throw_range_error, throw_type_error,
     },
+    js, new_branded, new_closure, read_brand,
 };
 use serde::Serialize;
 
@@ -62,8 +63,8 @@ struct SystemDirBrand {
 }
 
 type JobCallbacks<'s> = (
-    Option<v8::Local<'s, v8::Function>>,
-    Option<v8::Local<'s, v8::Function>>,
+    Option<js::Local<'s, js::Function>>,
+    Option<js::Local<'s, js::Function>>,
 );
 
 enum ExternalTarget {
@@ -88,12 +89,12 @@ fn cancelled() -> ServiceError {
     fault("Cancelled", "system files request cancelled")
 }
 
-fn throw(ctx: &mut v8::PinScope<'_, '_>, error: ServiceError) -> PendingException {
+fn throw(ctx: &mut js::Scope<'_, '_>, error: ServiceError) -> PendingException {
     throw_file_error(ctx, error.code, &error.message)
 }
 
 pub(super) fn require_cap(
-    ctx: &mut v8::PinScope<'_, '_>,
+    ctx: &mut js::Scope<'_, '_>,
     allowed: bool,
     capability: &str,
 ) -> JsResult<()> {
@@ -111,8 +112,8 @@ pub(super) fn require_cap(
 impl Work {
     pub(super) fn install_system_fs<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        services: v8::Local<'s, v8::Object>,
+        s: &mut js::Scope<'s, '_>,
+        services: js::Local<'s, js::Object>,
     ) -> JsResult<()> {
         let weak = Rc::downgrade(self);
         install_fn(s, services, "openSystemDirectory", move |s, args| {
@@ -219,7 +220,7 @@ impl Work {
 
     pub(super) fn settle_system_event<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         event: FsEvent,
     ) -> JsResult<()> {
         match event {
@@ -252,7 +253,7 @@ impl Work {
                     .get(&id)
                     .filter(|request| !request.control.cancelled())
                     .and_then(|request| request.on_progress.as_ref())
-                    .map(|callback| v8::Local::new(s, callback));
+                    .map(|callback| js::Local::new(s, callback));
                 if let Some(callback) = callback {
                     call_with_payload(s, callback, &progress)?;
                 }
@@ -267,7 +268,7 @@ impl Work {
                     return Ok(());
                 };
                 let control = Arc::clone(&request.control);
-                let callback = request.on_conflict.as_ref().map(|cb| v8::Local::new(s, cb));
+                let callback = request.on_conflict.as_ref().map(|cb| js::Local::new(s, cb));
                 drop(pending);
                 let Some(callback) = callback else {
                     control.resolve(ConflictResolution::CANCEL);
@@ -275,7 +276,7 @@ impl Work {
                 };
                 resolve_conflict(s, &control, |tc| {
                     let value = call_with_payload(tc, callback, &conflict)?;
-                    let Ok(promise) = v8::Local::<v8::Promise>::try_from(value) else {
+                    let Ok(promise) = js::Local::<js::Promise>::try_from(value) else {
                         return decision(tc, value).map(Some);
                     };
                     let success_control = Arc::downgrade(&control);
@@ -292,9 +293,7 @@ impl Work {
                             control.resolve(ConflictResolution::CANCEL);
                         }
                     })?;
-                    promise
-                        .then2(tc, on_fulfilled, on_rejected)
-                        .ok_or(PendingException)?;
+                    promise.observe(tc, on_fulfilled, on_rejected)?;
                     Ok(None)
                 })
             }
@@ -305,7 +304,7 @@ impl Work {
                     .borrow()
                     .get(&id)
                     .and_then(|watch| watch.callback.as_ref())
-                    .map(|callback| v8::Local::new(s, callback));
+                    .map(|callback| js::Local::new(s, callback));
                 if let Some(callback) = callback {
                     call_with_payload(s, callback, &volumes)?;
                 }
@@ -317,7 +316,7 @@ impl Work {
                     let callback = watches
                         .get(&id)
                         .and_then(|watch| watch.callback.as_ref())
-                        .map(|callback| v8::Local::new(s, callback));
+                        .map(|callback| js::Local::new(s, callback));
                     if batch.invalidated {
                         watches.remove(&id);
                     }
@@ -336,12 +335,12 @@ impl Work {
 
     fn system_value<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
+        ctx: &mut js::Scope<'s, '_>,
         commit: &mut ImageCommit<'_>,
         value: SystemCompleted,
     ) -> JsResult<Settled<'s>> {
         match value {
-            SystemCompleted::Void => Ok(Settled::Resolve(v8::undefined(ctx).into())),
+            SystemCompleted::Void => Ok(Settled::Resolve(js::undefined(ctx).into())),
             SystemCompleted::Json(bytes) => Ok(Settled::Resolve(parse_json_bytes(ctx, &bytes)?)),
             SystemCompleted::Text(text) => Ok(Settled::Resolve(alloc_string(ctx, &text)?.into())),
             SystemCompleted::Bytes(bytes) => Ok(Settled::Resolve(alloc_bytes(ctx, &bytes)?.into())),
@@ -349,7 +348,7 @@ impl Work {
                 Ok(Settled::Resolve(self.system_handle(ctx, root)?.into()))
             }
             SystemCompleted::Directory(None) | SystemCompleted::Image(None) => {
-                Ok(Settled::Resolve(v8::null(ctx).into()))
+                Ok(Settled::Resolve(js::null(ctx).into()))
             }
             SystemCompleted::Image(Some(bytes)) => {
                 u32::try_from(bytes.len())
@@ -373,7 +372,7 @@ impl Work {
                     });
                 }
                 match uri {
-                    Ok(_) => Ok(Settled::Resolve(v8::undefined(ctx).into())),
+                    Ok(_) => Ok(Settled::Resolve(js::undefined(ctx).into())),
                     Err(error) => Ok(Settled::Reject {
                         code: error.code,
                         message: error.message,
@@ -427,20 +426,20 @@ impl Work {
 
     fn system_request<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
+        ctx: &mut js::Scope<'s, '_>,
         callbacks: Option<JobCallbacks<'s>>,
         job: bool,
-    ) -> JsResult<(u64, Arc<Control>, v8::Local<'s, v8::Object>)> {
+    ) -> JsResult<(u64, Arc<Control>, js::Local<'s, js::Object>)> {
         self.system_request_reserved(ctx, callbacks, job, None)
     }
 
     fn system_request_reserved<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
+        ctx: &mut js::Scope<'s, '_>,
         callbacks: Option<JobCallbacks<'s>>,
         job: bool,
         reservation: Option<(ImagePool, usize)>,
-    ) -> JsResult<(u64, Arc<Control>, v8::Local<'s, v8::Object>)> {
+    ) -> JsResult<(u64, Arc<Control>, js::Local<'s, js::Object>)> {
         self.require_creation(ctx)?;
         if self.fs.system_pending.borrow().len() >= MAX_SYSTEM_OPERATIONS {
             return Err(throw_file_error(
@@ -485,7 +484,7 @@ impl Work {
                 }
             };
             let initialized = (|| {
-                let request = v8::Object::new(ctx);
+                let request = js::Object::new(ctx)?;
                 set_prop(ctx, request, "promise", promise.into())?;
                 let weak = Rc::downgrade(self);
                 install_fn(ctx, request, "cancel", move |s, _| {
@@ -494,7 +493,7 @@ impl Work {
                     {
                         pending.control.cancel();
                     }
-                    Ok(v8::undefined(s).into())
+                    Ok(js::undefined(s).into())
                 })?;
                 Ok(request)
             })();
@@ -515,8 +514,8 @@ impl Work {
             id,
             PendingSystem {
                 slot,
-                on_progress: on_progress.map(|cb| v8::Global::new(ctx, cb)),
-                on_conflict: on_conflict.map(|cb| v8::Global::new(ctx, cb)),
+                on_progress: on_progress.map(|cb| js::Global::new(ctx, cb)),
+                on_conflict: on_conflict.map(|cb| js::Global::new(ctx, cb)),
                 control: control.clone(),
                 job,
             },
@@ -526,9 +525,9 @@ impl Work {
 
     fn system_read<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
+        ctx: &mut js::Scope<'s, '_>,
         run: impl FnOnce(Option<&FixtureFs>) -> SystemOutcome + Send + 'static,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let (id, control, request) = self.system_request(ctx, None, false)?;
         self.dispatch_system_read(id, control, run);
         Ok(request)
@@ -571,9 +570,9 @@ impl Work {
 
     fn system_handle<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
+        ctx: &mut js::Scope<'s, '_>,
         root: Root,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+    ) -> JsResult<js::Local<'s, js::Object>> {
         if self.fs.system_roots.borrow().len() >= MAX_SYSTEM_HANDLES {
             return Err(throw_file_error(
                 ctx,
@@ -603,7 +602,7 @@ impl Work {
             if let Some(work) = weak.upgrade() {
                 work.fs.close_system_root(id);
             }
-            Ok(v8::undefined(s).into())
+            Ok(js::undefined(s).into())
         })?;
         let weak = Rc::downgrade(self);
         install_fn(ctx, handle, "lstat", move |s, args| {
@@ -656,8 +655,8 @@ impl Work {
 
     fn system_handle_id(
         &self,
-        ctx: &mut v8::PinScope<'_, '_>,
-        value: v8::Local<'_, v8::Value>,
+        ctx: &mut js::Scope<'_, '_>,
+        value: js::Local<'_, js::Value>,
     ) -> JsResult<SystemDirId> {
         let brand = read_brand::<SystemDirBrand>(ctx, value, Brand::SystemDir)?;
         if brand.generation != self.generation {
@@ -672,8 +671,8 @@ impl Work {
 
     fn parse_system_entry<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
-        value: v8::Local<'s, v8::Object>,
+        s: &mut js::Scope<'s, '_>,
+        value: js::Local<'s, js::Object>,
     ) -> JsResult<(SystemDirId, String)> {
         let path = get_prop(s, value, "relativePath")?;
         // Entry specs use a nullable property; directory method arguments only omit undefined.
@@ -689,7 +688,7 @@ impl Work {
 
     fn scoped_entry(
         &self,
-        ctx: &mut v8::PinScope<'_, '_>,
+        ctx: &mut js::Scope<'_, '_>,
         dir: SystemDirId,
         path: String,
         mode: FileMode,
@@ -701,8 +700,8 @@ impl Work {
 
     fn entry_ref<'s>(
         &self,
-        ctx: &mut v8::PinScope<'s, '_>,
-        value: v8::Local<'s, v8::Object>,
+        ctx: &mut js::Scope<'s, '_>,
+        value: js::Local<'s, js::Object>,
         mode: FileMode,
         roots: &Arc<Vec<Root>>,
     ) -> JsResult<EntryRef> {
@@ -712,9 +711,9 @@ impl Work {
 
     fn open_system_directory<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
-        path: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        ctx: &mut js::Scope<'s, '_>,
+        path: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.require_creation(ctx)?;
         self.fs.require_system_mode(ctx, FileMode::Read)?;
         let path = read_bounded_utf8(ctx, path, 4096, "system directory declaration")?;
@@ -740,9 +739,9 @@ impl Work {
 
     fn system_directory_dialog<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
-        opts: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        ctx: &mut js::Scope<'s, '_>,
+        opts: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.fs.require_system_mode(ctx, FileMode::Read)?;
         if !self.in_user_gesture() {
             return Err(throw_file_error(
@@ -798,9 +797,9 @@ impl Work {
 
     fn persist_system_grant<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
-        value: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        ctx: &mut js::Scope<'s, '_>,
+        value: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.fs.require_system_mode(ctx, FileMode::Read)?;
         let id = self.system_handle_id(ctx, value)?;
         let root = self
@@ -839,9 +838,9 @@ impl Work {
 
     fn restore_system_grant<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
-        token: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        ctx: &mut js::Scope<'s, '_>,
+        token: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.fs.require_system_mode(ctx, FileMode::Read)?;
         let token = read_bounded_utf8(ctx, token, 256, "system grant token")?;
         let allow_write = self.fs.system_caps.write;
@@ -868,10 +867,10 @@ impl Work {
 
     fn start_file_job<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
-        spec: v8::Local<'s, v8::Object>,
-        callbacks: Option<v8::Local<'s, v8::Object>>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        ctx: &mut js::Scope<'s, '_>,
+        spec: js::Local<'s, js::Object>,
+        callbacks: Option<js::Local<'s, js::Object>>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.require_creation(ctx)?;
         self.fs.require_system_mode(ctx, FileMode::Read)?;
         let operation = get_prop(ctx, spec, "operation")?;
@@ -901,12 +900,12 @@ impl Work {
             None
         };
         let roots = Arc::new(self.fs.active_system_roots());
-        let entry = |s: &mut v8::PinScope<'s, '_>, key| {
+        let entry = |s: &mut js::Scope<'s, '_>, key| {
             let value = get_prop(s, spec, key)?;
             let object = expect_object(s, value)?;
             self.entry_ref(s, object, write, &roots)
         };
-        let entries = |s: &mut v8::PinScope<'s, '_>, key, mode| {
+        let entries = |s: &mut js::Scope<'s, '_>, key, mode| {
             let value = get_prop(s, spec, key)?;
             let array = expect_array(s, value)?;
             bounded_array(s, array, |s, item| {
@@ -1069,9 +1068,9 @@ impl Work {
 
     fn watch_system_volumes<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
-        callback: v8::Local<'s, v8::Function>,
-    ) -> JsResult<v8::Local<'s, v8::Function>> {
+        ctx: &mut js::Scope<'s, '_>,
+        callback: js::Local<'s, js::Function>,
+    ) -> JsResult<js::Local<'s, js::Function>> {
         self.require_creation(ctx)?;
         require_cap(ctx, self.fs.system_caps.volumes, "volumes")?;
         self.fs.reap();
@@ -1096,7 +1095,7 @@ impl Work {
             self.fs.volume_watches.borrow_mut().insert(
                 id,
                 VolumeWatch {
-                    callback: Some(v8::Global::new(ctx, callback)),
+                    callback: Some(js::Global::new(ctx, callback)),
                     control,
                 },
             );
@@ -1133,7 +1132,7 @@ impl Work {
         self.fs.volume_watches.borrow_mut().insert(
             id,
             VolumeWatch {
-                callback: Some(v8::Global::new(ctx, callback)),
+                callback: Some(js::Global::new(ctx, callback)),
                 control,
             },
         );
@@ -1142,11 +1141,11 @@ impl Work {
 
     fn watch_system_directory<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
-        dir: v8::Local<'s, v8::Value>,
-        options: v8::Local<'s, v8::Value>,
-        callback: v8::Local<'s, v8::Function>,
-    ) -> JsResult<v8::Local<'s, v8::Function>> {
+        ctx: &mut js::Scope<'s, '_>,
+        dir: js::Local<'s, js::Value>,
+        options: js::Local<'s, js::Value>,
+        callback: js::Local<'s, js::Function>,
+    ) -> JsResult<js::Local<'s, js::Function>> {
         let (recursive, debounce) = parse_watch_options(ctx, options)?;
         if recursive {
             return Err(throw_type_error(
@@ -1185,7 +1184,7 @@ impl Work {
             id,
             SystemDirectoryWatch {
                 directory,
-                callback: Some(v8::Global::new(ctx, callback)),
+                callback: Some(js::Global::new(ctx, callback)),
                 watcher,
             },
         );
@@ -1194,8 +1193,8 @@ impl Work {
 
     fn readable_system_entry<'s>(
         &self,
-        ctx: &mut v8::PinScope<'s, '_>,
-        entry: v8::Local<'s, v8::Object>,
+        ctx: &mut js::Scope<'s, '_>,
+        entry: js::Local<'s, js::Object>,
     ) -> JsResult<EntryRef> {
         let (dir, path) = self.parse_system_entry(ctx, entry)?;
         self.require_creation(ctx)?;
@@ -1210,10 +1209,10 @@ impl Work {
 
     fn system_file_text<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
-        entry: v8::Local<'s, v8::Object>,
-        options: Option<v8::Local<'s, v8::Object>>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        ctx: &mut js::Scope<'s, '_>,
+        entry: js::Local<'s, js::Object>,
+        options: Option<js::Local<'s, js::Object>>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let max = read_integer(
             ctx,
             options,
@@ -1233,10 +1232,10 @@ impl Work {
 
     fn system_file_bytes<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
-        entry: v8::Local<'s, v8::Object>,
-        options: Option<v8::Local<'s, v8::Object>>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        ctx: &mut js::Scope<'s, '_>,
+        entry: js::Local<'s, js::Object>,
+        options: Option<js::Local<'s, js::Object>>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let offset = read_integer(ctx, options, "offset", 0, (1 << 53) - 1)?;
         let max = read_integer(
             ctx,
@@ -1253,9 +1252,9 @@ impl Work {
 
     fn register_system_image<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
-        entry: v8::Local<'s, v8::Object>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        ctx: &mut js::Scope<'s, '_>,
+        entry: js::Local<'s, js::Object>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         let entry = self.readable_system_entry(ctx, entry)?;
         if !self
             .images
@@ -1290,9 +1289,9 @@ impl Work {
 
     fn save_system_thumbnail<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
-        options: v8::Local<'s, v8::Object>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        ctx: &mut js::Scope<'s, '_>,
+        options: js::Local<'s, js::Object>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         require_cap(ctx, self.fs.system_caps.thumbnails, "thumbnails")?;
         let size = thumbnail_size(ctx, options)?;
         let source = get_prop(ctx, options, "png")?;
@@ -1319,9 +1318,9 @@ impl Work {
 
     fn cached_system_thumbnail<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
-        options: v8::Local<'s, v8::Object>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        ctx: &mut js::Scope<'s, '_>,
+        options: js::Local<'s, js::Object>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         require_cap(ctx, self.fs.system_caps.thumbnails, "thumbnails")?;
         let size = thumbnail_size(ctx, options)?;
         let entry = self.readable_system_entry(ctx, options)?;
@@ -1357,9 +1356,9 @@ impl Work {
 
     fn open_external<'s>(
         self: &Rc<Self>,
-        ctx: &mut v8::PinScope<'s, '_>,
-        options: v8::Local<'s, v8::Object>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        ctx: &mut js::Scope<'s, '_>,
+        options: js::Local<'s, js::Object>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.require_creation(ctx)?;
         require_cap(ctx, self.fs.system_caps.open_external, "openExternal")?;
         let token = optional_prop(ctx, options, "activationToken", |s, value| {
@@ -1439,7 +1438,7 @@ impl Work {
     /// Mints confined read-only workspace handles and scoped system entries for accepted drops.
     pub(crate) fn mint_dropped_handles<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         paths: &[PathBuf],
         action: zgui::platform::DragAction,
     ) -> JsResult<Option<DroppedEntries<'s>>> {
@@ -1487,8 +1486,8 @@ impl Work {
         {
             return Ok(None);
         }
-        let files = v8::Array::new(s, 0);
-        let directories = v8::Array::new(s, 0);
+        let files = js::Array::new(s, 0)?;
+        let directories = js::Array::new(s, 0)?;
         let (mut file_index, mut directory_index) = (0, 0);
         for handle in handles {
             let (array, index) = match handle.kind {
@@ -1509,8 +1508,8 @@ impl Work {
 
     pub(crate) fn system_drag_uris<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
-        entries: v8::Local<'s, v8::Array>,
+        s: &mut js::Scope<'s, '_>,
+        entries: js::Local<'s, js::Array>,
         mode: FileMode,
     ) -> JsResult<Vec<u8>> {
         self.require_creation(s)?;
@@ -1534,12 +1533,12 @@ impl Work {
 
     fn system_entries<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         roots: Vec<(Root, String)>,
-    ) -> JsResult<v8::Local<'s, v8::Array>> {
-        let entries = v8::Array::new(s, 0);
+    ) -> JsResult<js::Local<'s, js::Array>> {
+        let entries = js::Array::new(s, 0)?;
         for (index, (root, relative)) in (0_u32..).zip(roots) {
-            let entry = v8::Object::new(s);
+            let entry = js::Object::new(s)?;
             let dir = self.system_handle(s, root)?;
             set_prop(s, entry, "dir", dir.into())?;
             set_string_prop(s, entry, "relativePath", &relative)?;
@@ -1550,9 +1549,9 @@ impl Work {
 
     pub(in crate::work) fn redeem_system_paths<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         paths: &[PathBuf],
-    ) -> JsResult<v8::Local<'s, v8::Array>> {
+    ) -> JsResult<js::Local<'s, js::Array>> {
         let mut roots = Vec::new();
         if self.fs.allows_system_read() {
             let slots = MAX_SYSTEM_HANDLES - self.fs.system_roots.borrow().len();
@@ -1576,8 +1575,8 @@ impl Work {
 
     pub(in crate::work) fn clipboard_system_paths<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
-        entries: v8::Local<'s, v8::Array>,
+        s: &mut js::Scope<'s, '_>,
+        entries: js::Local<'s, js::Array>,
         mode: FileMode,
     ) -> JsResult<Vec<PathBuf>> {
         self.fs.require_system_mode(s, mode)?;
@@ -1602,8 +1601,8 @@ impl Work {
 
     pub(in crate::work) fn parse_descriptor_source<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
-        value: v8::Local<'s, v8::Value>,
+        s: &mut js::Scope<'s, '_>,
+        value: js::Local<'s, js::Value>,
         role: DescriptorRole,
     ) -> JsResult<DescriptorSource> {
         if role == DescriptorRole::RegularInput
@@ -1611,7 +1610,7 @@ impl Work {
         {
             return Ok(DescriptorSource::Workspace(id));
         }
-        let entry = v8::Local::<v8::Object>::try_from(value)
+        let entry = js::Local::<js::Object>::try_from(value)
             .map_err(|_| throw_type_error(s, "expected a descriptor source handle"))?;
         let (dir, path) = self.parse_system_entry(s, entry)?;
         Ok(DescriptorSource::System { dir, path })
@@ -1620,7 +1619,7 @@ impl Work {
     /// Admit a typed batch of descriptors for `sendDescriptorHandoff` (socket SCM_RIGHTS or fixture).
     pub(in crate::work) fn open_socket_handoff(
         &self,
-        s: &mut v8::PinScope<'_, '_>,
+        s: &mut js::Scope<'_, '_>,
         specs: Vec<(DescriptorSource, DescriptorRole)>,
     ) -> JsResult<HandoffBatch> {
         self.require_creation(s)?;
@@ -1651,7 +1650,7 @@ impl Work {
     /// Admit a typed batch of regular-input descriptors for `spawnCommand({ fds })`.
     pub(in crate::work) fn open_command_input_fds(
         &self,
-        s: &mut v8::PinScope<'_, '_>,
+        s: &mut js::Scope<'_, '_>,
         sources: Vec<DescriptorSource>,
     ) -> JsResult<CommandFdBatch> {
         self.require_creation(s)?;
@@ -1674,7 +1673,7 @@ impl Work {
 
     fn fixture_descriptor_path(
         &self,
-        ctx: &mut v8::PinScope<'_, '_>,
+        ctx: &mut js::Scope<'_, '_>,
         fs: &FixtureFs,
         source: DescriptorSource,
         role: DescriptorRole,
@@ -1713,7 +1712,7 @@ impl Work {
 
     fn live_descriptor_fd(
         &self,
-        ctx: &mut v8::PinScope<'_, '_>,
+        ctx: &mut js::Scope<'_, '_>,
         source: DescriptorSource,
         role: DescriptorRole,
         roots: &OnceCell<Arc<Vec<Root>>>,
@@ -1765,8 +1764,8 @@ fn read_bytes(
 }
 
 fn read_integer<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    options: Option<v8::Local<'s, v8::Object>>,
+    s: &mut js::Scope<'s, '_>,
+    options: Option<js::Local<'s, js::Object>>,
     name: &str,
     default: u64,
     max: u64,
@@ -1778,7 +1777,7 @@ fn read_integer<'s>(
     if value.is_undefined() {
         return Ok(default);
     }
-    let number = v8::Local::<v8::Number>::try_from(value)
+    let number = js::Local::<js::Number>::try_from(value)
         .map_err(|_| throw_type_error(s, "expected an integer option"))?
         .value();
     if !(0.0..=max as f64).contains(&number) || number.fract() != 0.0 {
@@ -1791,8 +1790,8 @@ fn read_integer<'s>(
 }
 
 fn thumbnail_size<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    options: v8::Local<'s, v8::Object>,
+    s: &mut js::Scope<'s, '_>,
+    options: js::Local<'s, js::Object>,
 ) -> JsResult<ThumbnailSize> {
     let size = get_prop(s, options, "size")?;
     match optional_string(s, size)?.as_deref() {
@@ -1820,10 +1819,7 @@ fn volumes(preview: Option<&FixtureFs>) -> Result<Vec<Volume>, ServiceError> {
     preview.map_or_else(host_fs::list_volumes, |fs| Ok(fs.volumes.clone()))
 }
 
-fn read_relative(
-    s: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
-) -> JsResult<String> {
+fn read_relative(s: &mut js::Scope<'_, '_>, value: js::Local<'_, js::Value>) -> JsResult<String> {
     if value.is_undefined() {
         Ok(String::new())
     } else {
@@ -1832,34 +1828,33 @@ fn read_relative(
 }
 
 fn bounded_array<'s, R>(
-    s: &mut v8::PinScope<'s, '_>,
-    array: v8::Local<'s, v8::Array>,
-    item: impl FnMut(&mut v8::PinScope<'s, '_>, v8::Local<'s, v8::Value>) -> JsResult<R>,
+    s: &mut js::Scope<'s, '_>,
+    array: js::Local<'s, js::Array>,
+    item: impl FnMut(&mut js::Scope<'s, '_>, js::Local<'s, js::Value>) -> JsResult<R>,
 ) -> JsResult<Vec<R>> {
     parse_array(s, array, 1, MAX_ENTRIES_PER_JOB, item)
 }
 
 fn call_with_payload<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    callback: v8::Local<'s, v8::Function>,
+    s: &mut js::Scope<'s, '_>,
+    callback: js::Local<'s, js::Function>,
     payload: &impl Serialize,
-) -> JsResult<v8::Local<'s, v8::Value>> {
+) -> JsResult<js::Local<'s, js::Value>> {
     let bytes =
         serde_json::to_vec(payload).map_err(|error| throw_type_error(s, &error.to_string()))?;
     let value = parse_json_bytes(s, &bytes)?;
-    let recv = v8::undefined(s);
+    let recv = js::undefined(s);
     callback
         .call(s, recv.into(), &[value])
         .ok_or(PendingException)
 }
 
 fn resolve_conflict<'s>(
-    s: &mut v8::PinScope<'s, '_>,
+    s: &mut js::Scope<'s, '_>,
     control: &Control,
-    read: impl FnOnce(&mut v8::PinScope<'s, '_>) -> JsResult<Option<ConflictResolution>>,
+    read: impl FnOnce(&mut js::Scope<'s, '_>) -> JsResult<Option<ConflictResolution>>,
 ) -> JsResult<()> {
-    v8::tc_scope!(let tc, s);
-    tc.set_capture_message(false);
+    let tc = &mut s.catch_scope();
     let result = read(tc);
     if tc.has_terminated() {
         control.resolve(ConflictResolution::CANCEL);
@@ -1888,10 +1883,10 @@ fn resolve_conflict<'s>(
 }
 
 fn decision<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    value: v8::Local<'s, v8::Value>,
+    s: &mut js::Scope<'s, '_>,
+    value: js::Local<'s, js::Value>,
 ) -> JsResult<ConflictResolution> {
-    let Ok(object) = v8::Local::<v8::Object>::try_from(value) else {
+    let Ok(object) = js::Local::<js::Object>::try_from(value) else {
         return Ok(ConflictResolution::CANCEL);
     };
     let action = get_prop(s, object, "action")?;
@@ -1908,9 +1903,9 @@ fn decision<'s>(
 }
 
 fn optional<'s, T>(
-    s: &mut v8::PinScope<'s, '_>,
-    value: v8::Local<'s, v8::Value>,
-    parse: impl FnOnce(&mut v8::PinScope<'s, '_>, v8::Local<'s, v8::Value>) -> JsResult<T>,
+    s: &mut js::Scope<'s, '_>,
+    value: js::Local<'s, js::Value>,
+    parse: impl FnOnce(&mut js::Scope<'s, '_>, js::Local<'s, js::Value>) -> JsResult<T>,
 ) -> JsResult<Option<T>> {
     if value.is_null_or_undefined() {
         Ok(None)
@@ -1920,18 +1915,18 @@ fn optional<'s, T>(
 }
 
 fn optional_prop<'s, T>(
-    s: &mut v8::PinScope<'s, '_>,
-    object: v8::Local<'s, v8::Object>,
+    s: &mut js::Scope<'s, '_>,
+    object: js::Local<'s, js::Object>,
     name: &str,
-    parse: impl FnOnce(&mut v8::PinScope<'s, '_>, v8::Local<'s, v8::Value>) -> JsResult<T>,
+    parse: impl FnOnce(&mut js::Scope<'s, '_>, js::Local<'s, js::Value>) -> JsResult<T>,
 ) -> JsResult<Option<T>> {
     let value = get_prop(s, object, name)?;
     optional(s, value, parse)
 }
 
 fn read_options<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    opts: Option<v8::Local<'s, v8::Object>>,
+    s: &mut js::Scope<'s, '_>,
+    opts: Option<js::Local<'s, js::Object>>,
 ) -> JsResult<ReadOptions> {
     let mut options = ReadOptions::default();
     if let Some(opts) = opts {
@@ -1986,34 +1981,32 @@ mod tests {
 
     #[test]
     fn request_and_job_admission_errors_refund_only_the_failed_reservation() {
-        js_runtime::ensure_v8_initialized();
-        let mut isolate = v8::Isolate::new(Default::default());
-        v8::scope!(let hs, &mut isolate);
-        let context = v8::Context::new(hs, Default::default());
-        let s = &mut v8::ContextScope::new(hs, context);
+        let mut runtime = JsRuntime::new(Default::default()).unwrap();
         let pool = ImagePool::Direct;
         let bytes = crate::work::MAX_DIRECT_BYTES_PER_SESSION as usize / 2;
         for job in [false, true] {
-            // Exhausted IDs fail before insertion. With no callback arena, cancel
-            // function creation fails after insertion even though a resolver exists.
-            for (next_id, message) in [
-                (u64::MAX, "promise slot identifiers exhausted"),
-                (1, "native callback arena is unavailable"),
-            ] {
-                let work = mounted_work(next_id);
-                assert!(work.images.try_reserve(pool, bytes));
-                v8::tc_scope!(let tc, s);
-                assert!(
-                    work.system_request_reserved(tc, None, job, Some((pool, bytes)))
-                        .is_err()
-                );
-                let caught = v8::Local::<v8::Object>::try_from(tc.exception().unwrap()).unwrap();
-                let actual = get_prop(tc, caught, "message").unwrap();
-                let expected = alloc_string(tc, message).unwrap();
-                assert!(actual.strict_equals(expected.into()));
-                assert!(work.images.can_admit(pool, bytes));
-                assert!(!work.images.can_admit(pool, bytes + 1));
-            }
+            let work = mounted_work(u64::MAX - 1);
+            runtime
+                .with_context(|s| {
+                    let (id, _, _) =
+                        work.system_request_reserved(s, None, job, Some((pool, bytes)))?;
+                    let tc = &mut s.catch_scope();
+                    assert!(
+                        work.system_request_reserved(tc, None, job, Some((pool, bytes)))
+                            .is_err()
+                    );
+                    let caught =
+                        js::Local::<js::Object>::try_from(tc.exception().unwrap()).unwrap();
+                    let actual = get_prop(tc, caught, "message")?;
+                    let expected = alloc_string(tc, "promise slot identifiers exhausted")?;
+                    assert!(actual.strict_equals(tc, expected.into()));
+                    assert!(work.fs.system_pending.borrow().contains_key(&id));
+                    assert!(work.images.can_admit(pool, bytes));
+                    assert!(!work.images.can_admit(pool, bytes + 1));
+                    Ok(())
+                })
+                .unwrap();
+            work.finish_stop();
         }
     }
 
@@ -2050,13 +2043,13 @@ mod tests {
                         "missing" => return Err(PendingException),
                         _ => {}
                     }
-                    let global = tc.get_current_context().global(tc);
+                    let global = tc.global();
                     let decide = get_prop(tc, global, failure)?;
                     let decide = expect_function(tc, decide)?;
                     if failure == "loopForever" {
                         tc.terminate_execution();
                     }
-                    let recv = v8::undefined(tc);
+                    let recv = js::undefined(tc);
                     decide.call(tc, recv.into(), &[]).ok_or(PendingException)?;
                     Ok(None)
                 })
@@ -2069,7 +2062,7 @@ mod tests {
                 "ordinary" => result.unwrap(),
                 "missing" => assert_eq!(
                     result.unwrap_err().message,
-                    "V8 returned no result and no exception"
+                    "Ibex returned no result and no exception"
                 ),
                 "quota" => {
                     let diag = result.unwrap_err();

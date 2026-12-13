@@ -33,7 +33,7 @@ Commands:
 Application defaults to the current directory (counter at the repository root).
 Relative file and directory flags are resolved from the current working directory.
   build --watch          Watch packages without launching the app
-  build --bytecode       Compile entry, chunks, and workers to V8 code-cache containers (.v8bc)
+  build --bytecode       Compile entry, chunks, and workers to Ibex bytecode containers (.ibc)
   build --preflight      Require windowless package preflight by zgui-host
   typecheck [DIR] [--project FILE] [--include GLOB] [--types-only]
   --capabilities-file F   Merge capability declarations into build, dev, preview, or package
@@ -44,9 +44,9 @@ Relative file and directory flags are resolved from the current working director
   dev --width N          Override initial window width in logical pixels
   dev --height N         Override initial window height in logical pixels
   dev --title TEXT       Override initial window title
-  dev --max-js-heap-bytes N   Override the V8 heap memory limit in bytes
-  dev --max-js-stack-bytes N  Override the V8 stack size limit in bytes
-  dev --max-js-turn-ms N      Override the V8 turn watchdog timeout in milliseconds (50..60000)
+  dev --max-js-heap-bytes N   Override the JS heap memory limit in bytes
+  dev --max-js-stack-bytes N  Override the JS stack size limit in bytes
+  dev --max-js-turn-ms N      Override the JS turn watchdog timeout in milliseconds (50..60000)
   dev --layer-config F   Use an upstream layer-shell configuration
   dev --pure-shell       Start without a primary window (requires shellSurfaces or sessionLock)
   dev --headless         Run offscreen without a Wayland display
@@ -57,7 +57,8 @@ Relative file and directory flags are resolved from the current working director
   preview --profile F --fixture F --scenario F --out NEW_DIRECTORY
   preview --max-js-heap-used-bytes N          Limit peak JS heap usage
   preview --max-js-heap-post-dispose-bytes N  Limit JS heap retained after disposal
-  package --out DIR [--bytecode] [--desktop-entry] [--pure-shell] [--headless]
+  package --out DIR [--bytecode | --source] [--desktop-entry] [--pure-shell] [--headless]
+  package --source       Package ES modules instead of the default Ibex bytecode
   doctor [--json] [--host-root DIR] [--host-executable PATH]
   inspect [--ui] [--host-root DIR] [--host-executable PATH] [--] <zgui-host inspect args...>
   init [DIR] [--template desktop-app|wayland-shell] [--name NAME] [--force]`;
@@ -304,11 +305,14 @@ function parse(args: string[]): Command {
           "--max-js-heap-post-dispose-bytes",
         ]
       : []),
-    ...(command === "package" ? ["--out", "--desktop-entry", "--pure-shell", "--headless"] : []),
+    ...(command === "package"
+      ? ["--out", "--source", "--desktop-entry", "--pure-shell", "--headless"]
+      : []),
   ]);
   const booleanFlags = new Set([
     "--watch",
     "--bytecode",
+    "--source",
     "--preflight",
     "--pure-shell",
     "--headless",
@@ -456,13 +460,16 @@ function parse(args: string[]): Command {
         maxJsHeapPostDisposeBytes: heapBudget("--max-js-heap-post-dispose-bytes"),
       };
     case "package":
+      if (flags.has("--source") && flags.has("--bytecode")) {
+        throw new Error("zgui-js package --source cannot be combined with --bytecode");
+      }
       return {
         command,
         selector,
         capabilitiesFile,
         ...host,
         out: pathValue("--out"),
-        bytecode: flags.has("--bytecode"),
+        bytecode: !flags.has("--source"),
         desktopEntry: flags.has("--desktop-entry"),
         pureShell: flags.has("--pure-shell"),
         headless: flags.has("--headless"),

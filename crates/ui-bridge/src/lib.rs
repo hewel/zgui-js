@@ -16,12 +16,12 @@ pub mod registry;
 mod scroll;
 
 use js::{Array, Function, Global, L, Object, S, ToValue, Value, put};
-use js_runtime::v8_helpers::{
-    alloc_bytes, alloc_string, get_prop, throw_range_error, throw_reference_error, throw_type_error,
+use js_runtime::helpers::{
+    alloc_string, get_prop, throw_range_error, throw_reference_error, throw_type_error,
 };
 use js_runtime::{
-    Brand, JsResult, PendingException, new_branded, read_brand, read_brand_with, try_read_brand,
-    try_read_brand_with, v8,
+    Brand, JsResult, PendingException, js as engine, new_branded, read_brand, read_brand_with,
+    try_read_brand, try_read_brand_with,
 };
 use registry::{BridgeError, Handle, LargeChildrenWarning, NodeRegistry, Snapshot};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -56,10 +56,10 @@ fn try_decode_native_node_handle(s: &mut S<'_, '_>, value: Value<'_>) -> JsResul
 }
 
 /// Decodes a `NativeNode` wrapper without throwing a JS exception for non-nodes.
-/// Preserves V8 execution termination as `Err(PendingException)`.
+/// Preserves JS execution termination as `Err(PendingException)`.
 pub fn try_decode_native_node(
-    s: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
+    s: &mut engine::Scope<'_, '_>,
+    value: engine::Local<'_, engine::Value>,
 ) -> JsResult<Option<Rc<NativeNode>>> {
     if s.is_execution_terminating() {
         return Err(PendingException);
@@ -840,7 +840,7 @@ enum ExposedNode {
     Reuse(usize),
 }
 
-type Subscribers = RefCell<BTreeMap<u64, Global<v8::Function>>>;
+type Subscribers = RefCell<BTreeMap<u64, Global<engine::Function>>>;
 
 // Cap incrementally queued retired wrappers so bridges that never drain stay O(1) in memory;
 // exceeding the cap clears the queue and bumps `reset_epoch` for a full JS cache reset.
@@ -849,9 +849,9 @@ const MAX_RETIRED_WRAPPERS: usize = 256;
 const RETIREMENT_SLOT_COUNT: usize = 4;
 
 struct RetirementTracker {
-    store: v8::SharedRef<v8::BackingStore>,
-    view: Global<v8::Uint32Array>,
-    retired: Vec<Global<v8::Object>>,
+    store: engine::SharedUint32Backing,
+    view: Global<engine::Uint32Array>,
+    retired: Vec<Global<engine::Object>>,
     retire_epoch: u32,
     reset_epoch: u32,
     disposed: bool,
@@ -860,10 +860,7 @@ struct RetirementTracker {
 
 impl RetirementTracker {
     fn write_slot(&self, index: usize, value: u32) {
-        let offset = index * 4;
-        for (byte_offset, byte) in value.to_ne_bytes().into_iter().enumerate() {
-            self.store[offset + byte_offset].set(byte);
-        }
+        self.store.set(index, value);
     }
 
     fn write_all(&self) {
@@ -874,14 +871,14 @@ impl RetirementTracker {
     }
 }
 
-/// Owner of one native mount region. V8 roots are released at disposal or isolate teardown.
+/// Owner of one native mount region. JS roots are released at disposal or isolate teardown.
 pub struct UiBridge {
     self_weak: Weak<Self>,
-    binding: OnceCell<api::IsolateBinding>,
+    binding: OnceCell<api::RuntimeBinding>,
     registry: RefCell<NodeRegistry>,
     host: zgui::view::HostHandle,
     port: HostPort,
-    wrappers: RefCell<FxHashMap<u64, Global<v8::Object>>>,
+    wrappers: RefCell<FxHashMap<u64, Global<engine::Object>>>,
     retirement_tracking: RefCell<Option<RetirementTracker>>,
     properties: RefCell<properties::Properties>,
     templates: RefCell<Vec<Rc<CompiledTemplate>>>,
@@ -904,7 +901,7 @@ pub struct UiBridge {
     events: RefCell<events::Events>,
     dnd: RefCell<dnd::DndListeners>,
     event_dispatcher: EventDispatcher,
-    event_invoker: RefCell<Option<Global<v8::Function>>>,
+    event_invoker: RefCell<Option<Global<engine::Function>>>,
     geometry: RefCell<geometry::Geometry>,
     geometry_dispatcher: GeometryDispatcher,
     focus_traps: RefCell<focus::FocusTraps>,
@@ -1271,18 +1268,14 @@ impl UiBridge {
     pub(crate) fn enable_node_retirement_tracking<'js>(
         &self,
         s: &mut S<'js, '_>,
-    ) -> JsResult<L<'js, v8::Uint32Array>> {
+    ) -> JsResult<L<'js, engine::Uint32Array>> {
         if self.disposed.get() {
             return Err(host_error(s, BridgeError::Disposed));
         }
         if let Some(tracker) = self.retirement_tracking.borrow().as_ref() {
             return Ok(L::new(s, &tracker.view));
         }
-        let bytes = alloc_bytes(s, &[0u8; RETIREMENT_SLOT_COUNT * 4])?;
-        let buffer = bytes.buffer(s).ok_or(PendingException)?;
-        let store = buffer.get_backing_store();
-        let view =
-            v8::Uint32Array::new(s, buffer, 0, RETIREMENT_SLOT_COUNT).ok_or(PendingException)?;
+        let (view, store) = engine::Uint32Array::new_shared(s, RETIREMENT_SLOT_COUNT)?;
         let tracker = RetirementTracker {
             store,
             view: Global::new(s, view),
@@ -1292,7 +1285,6 @@ impl UiBridge {
             disposed: false,
             topology_epoch: 0,
         };
-        tracker.write_all();
         *self.retirement_tracking.borrow_mut() = Some(tracker);
         Ok(view)
     }
@@ -1307,7 +1299,7 @@ impl UiBridge {
             .as_mut()
             .map(|tracker| std::mem::take(&mut tracker.retired))
             .unwrap_or_default();
-        let array = v8::Array::new(s, retired.len() as i32);
+        let array = engine::Array::new(s, retired.len() as i32)?;
         for (index, wrapper) in retired.into_iter().enumerate() {
             let local = L::new(s, &wrapper);
             if array.set_index(s, index as u32, local.into()).is_none() {
@@ -1604,7 +1596,7 @@ impl UiBridge {
         scale: f32,
     ) -> JsResult<()> {
         self.require_turn_active(ctx)?;
-        self.bind_isolate(ctx)?;
+        self.bind_runtime(ctx)?;
         let prepared = self.geometry.borrow_mut().prepare(ctx, id, value, scale)?;
         let Some((callback, measurement)) = prepared else {
             return Ok(());
@@ -1652,7 +1644,7 @@ impl UiBridge {
         let invoker = {
             let invoker = self.event_invoker.borrow();
             if let Some(invoker) = invoker.as_ref() {
-                self.bind_isolate(ctx)?;
+                self.bind_runtime(ctx)?;
                 Some(L::new(ctx, invoker))
             } else {
                 None
@@ -1674,7 +1666,7 @@ impl UiBridge {
         apply: Option<&mut dyn FnMut(events::DispatchControl)>,
     ) -> JsResult<()> {
         self.require_turn_active(ctx)?;
-        self.bind_isolate(ctx)?;
+        self.bind_runtime(ctx)?;
         let (callback, dismiss) = {
             let events = self.events.borrow();
             (events.callback(ctx, id), events.is_dismiss(id))
@@ -1759,8 +1751,8 @@ impl UiBridge {
         self.stopping.set(true);
     }
 
-    fn clear_v8_handles(&self) {
-        // No native calls until every V8 root owned by this bridge has been released.
+    fn clear_js_handles(&self) {
+        // No native calls until every JS root owned by this bridge has been released.
         if let Some(mut tracker) = self.retirement_tracking.borrow_mut().take() {
             tracker.disposed = true;
             tracker.reset_epoch = tracker.reset_epoch.wrapping_add(1);
@@ -1769,9 +1761,9 @@ impl UiBridge {
         }
         self.wrappers.borrow_mut().clear();
         self.event_invoker.borrow_mut().take();
-        self.events.borrow_mut().clear_v8_handles();
+        self.events.borrow_mut().clear_js_handles();
         self.dnd.borrow_mut().clear();
-        self.geometry.borrow_mut().clear_v8_handles();
+        self.geometry.borrow_mut().clear_js_handles();
         self.reduced_motion_subscribers.borrow_mut().clear();
         self.blur_support_subscribers.borrow_mut().clear();
         self.blur_mode_subscribers.borrow_mut().clear();
@@ -1796,7 +1788,7 @@ impl UiBridge {
         for name in stylesheets {
             js::catch_cleanup(|| self.host.remove_stylesheet(&name));
         }
-        self.clear_v8_handles();
+        self.clear_js_handles();
         js::catch_cleanup(|| self.scroll_locks.borrow_mut().clear());
         self.pending.borrow_mut().clear();
         let traps = self.focus_traps.borrow_mut().take_all();
@@ -1845,7 +1837,7 @@ impl UiBridge {
         if self.reduced_motion.get() == value {
             return Ok(false);
         }
-        self.bind_isolate(ctx)?;
+        self.bind_runtime(ctx)?;
         self.reduced_motion.set(value);
         Self::notify_subscribers(ctx, &self.reduced_motion_subscribers, value)?;
         Ok(true)
@@ -1863,7 +1855,7 @@ impl UiBridge {
     ) -> JsResult<()> {
         let mode = self.background_blur_mode.get();
         if mode != previous {
-            self.bind_isolate(ctx)?;
+            self.bind_runtime(ctx)?;
             Self::notify_subscribers(ctx, &self.blur_mode_subscribers, mode.as_str())?;
             if mode.is_supported() != previous.is_supported() {
                 Self::notify_subscribers(ctx, &self.blur_support_subscribers, mode.is_supported())?;
@@ -1913,7 +1905,7 @@ impl UiBridge {
         if self.caps_lock.get() == value {
             return Ok(false);
         }
-        self.bind_isolate(ctx)?;
+        self.bind_runtime(ctx)?;
         self.caps_lock.set(value);
         Self::notify_subscribers(ctx, &self.caps_lock_subscribers, value)?;
         Ok(true)
@@ -2179,14 +2171,14 @@ impl UiBridge {
     }
 
     pub fn root<'js>(&self, ctx: &mut S<'js, '_>) -> JsResult<Object<'js>> {
-        self.bind_isolate(ctx)?;
+        self.bind_runtime(ctx)?;
         let handle = self.registry.borrow().root();
         self.wrap(ctx, handle)
     }
 
     /// Installs the private host contract globally for a single-region frontend.
     pub fn install<'js>(self: &Rc<Self>, ctx: &mut S<'js, '_>) -> JsResult<()> {
-        let global = ctx.get_current_context().global(ctx);
+        let global = ctx.global();
         put!(ctx, global, "__zgui", self.api(ctx)?)
     }
 
@@ -2252,7 +2244,7 @@ impl UiBridge {
     ) -> JsResult<()> {
         let keys = js::own_enumerable_keys(ctx, props)?;
         self.require_creation(ctx)?;
-        for i in 0..keys.length() {
+        for i in 0..keys.length(ctx) {
             let key = js::index(ctx, keys, i)?;
             let value = props.get(ctx, key).ok_or(PendingException)?;
             self.require_creation(ctx)?;
@@ -2308,13 +2300,13 @@ impl UiBridge {
         }
         let raw_nodes = Array::try_from(get_prop(ctx, spec, "n")?)
             .map_err(|_| throw_type_error(ctx, "template spec requires node array n"))?;
-        let node_len = raw_nodes.length() as usize;
+        let node_len = raw_nodes.length(ctx) as usize;
         if node_len == 0 || node_len > MAX_TEMPLATE_NODES {
             return Err(throw_range_error(ctx, "template node count out of bounds"));
         }
         let raw_exposed = Array::try_from(get_prop(ctx, spec, "e")?)
             .map_err(|_| throw_type_error(ctx, "template spec requires exposed array e"))?;
-        let exposed_len = raw_exposed.length() as usize;
+        let exposed_len = raw_exposed.length(ctx) as usize;
         if exposed_len == 0 || exposed_len > node_len {
             return Err(throw_range_error(
                 ctx,
@@ -2328,10 +2320,10 @@ impl UiBridge {
         for index in 0..node_len {
             let entry = js::index(ctx, raw_nodes, index as u32)?;
             let entry = js::object(ctx, entry, "template node must be an object")?;
-            let tag_id = L::<v8::Int32>::try_from(get_prop(ctx, entry, "t")?)
+            let tag_id = L::<engine::Int32>::try_from(get_prop(ctx, entry, "t")?)
                 .map_err(|_| throw_type_error(ctx, "template node requires integer tag t"))?
                 .value();
-            let parent_raw = L::<v8::Int32>::try_from(get_prop(ctx, entry, "p")?)
+            let parent_raw = L::<engine::Int32>::try_from(get_prop(ctx, entry, "p")?)
                 .map_err(|_| throw_type_error(ctx, "template node requires integer parent p"))?
                 .value();
             let parent = if index == 0 {
@@ -2377,7 +2369,7 @@ impl UiBridge {
                 if !raw_attrs.is_null_or_undefined() {
                     let attrs = Array::try_from(raw_attrs)
                         .map_err(|_| throw_type_error(ctx, "template props a must be an array"))?;
-                    let attr_len = attrs.length();
+                    let attr_len = attrs.length(ctx);
                     if !attr_len.is_multiple_of(2)
                         || attr_len as usize > MAX_TEMPLATE_PROPS_PER_NODE * 2
                     {
@@ -2444,7 +2436,7 @@ impl UiBridge {
         let mut exposed = Vec::with_capacity(exposed_len);
         let mut wrapped = FxHashSet::default();
         for i in 0..exposed_len {
-            let idx = L::<v8::Uint32>::try_from(js::index(ctx, raw_exposed, i as u32)?)
+            let idx = L::<engine::Uint32>::try_from(js::index(ctx, raw_exposed, i as u32)?)
                 .map_err(|_| throw_type_error(ctx, "template exposed index must be an integer"))?
                 .value() as usize;
             if idx >= node_len {
@@ -2465,7 +2457,7 @@ impl UiBridge {
         if !raw_slots.is_null_or_undefined() {
             let slot_arr = Array::try_from(raw_slots)
                 .map_err(|_| throw_type_error(ctx, "template slots s must be an array"))?;
-            let slot_len = slot_arr.length() as usize;
+            let slot_len = slot_arr.length(ctx) as usize;
             if slot_len > MAX_TEMPLATE_SLOTS {
                 return Err(throw_range_error(ctx, "template slot count out of bounds"));
             }
@@ -2480,7 +2472,7 @@ impl UiBridge {
             for s_idx in 0..slot_len {
                 let slot_obj = js::index(ctx, slot_arr, s_idx as u32)?;
                 let slot_obj = js::object(ctx, slot_obj, "template slot must be an object")?;
-                let target_idx = L::<v8::Uint32>::try_from(get_prop(ctx, slot_obj, "i")?)
+                let target_idx = L::<engine::Uint32>::try_from(get_prop(ctx, slot_obj, "i")?)
                     .map_err(|_| throw_type_error(ctx, "template slot requires integer index i"))?
                     .value() as usize;
                 if target_idx >= node_len {
@@ -2535,7 +2527,7 @@ impl UiBridge {
         if !raw_slot_nodes.is_null_or_undefined() {
             let u_arr = Array::try_from(raw_slot_nodes)
                 .map_err(|_| throw_type_error(ctx, "template slot nodes u must be an array"))?;
-            let u_len = u_arr.length() as usize;
+            let u_len = u_arr.length(ctx) as usize;
             if u_len > node_len {
                 return Err(throw_range_error(
                     ctx,
@@ -2544,7 +2536,7 @@ impl UiBridge {
             }
             slot_nodes_vec.reserve(u_len);
             for i in 0..u_len {
-                let idx = L::<v8::Uint32>::try_from(js::index(ctx, u_arr, i as u32)?)
+                let idx = L::<engine::Uint32>::try_from(js::index(ctx, u_arr, i as u32)?)
                     .map_err(|_| {
                         throw_type_error(ctx, "template slot node index must be an integer")
                     })?
@@ -2611,7 +2603,7 @@ impl UiBridge {
         let mut slot_vals: Vec<Value<'js>> = Vec::new();
         let mut child_text_owned: Vec<(usize, String)> = Vec::new();
         if let Some(raw_values) = values {
-            let val_len = raw_values.length() as usize;
+            let val_len = raw_values.length(ctx) as usize;
             if val_len != template.slots.len() {
                 return Err(throw_range_error(
                     ctx,
@@ -2623,15 +2615,15 @@ impl UiBridge {
                 let val = js::index(ctx, raw_values, idx as u32)?;
                 if let TemplateSlotSpec::Child { parent_idx } = *slot {
                     if val.is_string() {
-                        let s = L::<v8::String>::try_from(val).expect("checked is_string");
-                        if s.length() > 0 {
-                            api::with_utf8(ctx, s, |utf8| {
+                        let text = L::<engine::String>::try_from(val).expect("checked is_string");
+                        text.with_utf8(ctx, |utf8| {
+                            if !utf8.is_empty() {
                                 child_text_owned.push((parent_idx, utf8.to_owned()));
-                            });
-                        }
+                            }
+                        });
                     } else if val.is_number() {
                         let s = val.to_string(ctx).ok_or(PendingException)?;
-                        api::with_utf8(ctx, s, |utf8| {
+                        s.with_utf8(ctx, |utf8| {
                             child_text_owned.push((parent_idx, utf8.to_owned()));
                         });
                     }
@@ -2709,7 +2701,7 @@ impl UiBridge {
         for handle in handles {
             out.push(self.wrap(ctx, handle)?.into());
         }
-        Ok(v8::Array::new_with_elements(ctx, &out).into())
+        Ok(engine::Array::new_with_elements(ctx, &out)?.into())
     }
 
     fn finish_template<'js>(
@@ -2773,10 +2765,10 @@ impl UiBridge {
                     CompiledSlotProp::Class | CompiledSlotProp::InternalClass => {
                         self.require_turn(ctx)?;
                         let is_internal = matches!(prop, CompiledSlotProp::InternalClass);
-                        let class = js::optional(ctx, val, api::v8_string)?;
+                        let class = js::optional(ctx, val, api::expect_string)?;
                         let mut properties = self.properties.borrow_mut();
                         if let Some(class) = class {
-                            api::with_utf8(ctx, class, |c| {
+                            class.with_utf8(ctx, |c| {
                                 properties.set_class_text(handle.token(), is_internal, Some(c));
                             });
                         } else {
@@ -2812,7 +2804,7 @@ impl UiBridge {
             };
             out.push(object.into());
         }
-        Ok(v8::Array::new_with_elements(ctx, &out).into())
+        Ok(engine::Array::new_with_elements(ctx, &out)?.into())
     }
 }
 
@@ -3075,7 +3067,7 @@ mod group_tests {
     }
 
     #[test]
-    fn api_and_install_release_all_v8_roots_before_isolate_disposal() {
+    fn api_and_install_release_all_js_roots_before_runtime_disposal() {
         for (installed, cleanup_panics) in [(false, false), (true, false), (true, true)] {
             let document = Rc::new(RefCell::new(Document::new()));
             let backend = Rc::new(DocumentDom::new(document.clone()));
@@ -3090,7 +3082,7 @@ mod group_tests {
             engine
                 .with_context(|ctx| {
                     peer.root(ctx)?;
-                    let global = ctx.get_current_context().global(ctx);
+                    let global = ctx.global();
                     if installed {
                         bridge.install(ctx)?;
                     } else {
@@ -3186,7 +3178,7 @@ mod group_tests {
         let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
         engine
             .with_context(|ctx| {
-                let global = ctx.get_current_context().global(ctx);
+                let global = ctx.global();
                 bridge.install(ctx)?;
                 put!(ctx, global, "root", bridge.root(ctx)?)
             })
@@ -3206,7 +3198,7 @@ mod group_tests {
             .unwrap();
         let (root, child) = engine
             .with_context(|ctx| {
-                let global = ctx.get_current_context().global(ctx);
+                let global = ctx.global();
                 let root = get_prop(ctx, global, "root")?;
                 let root = try_decode_native_node(ctx, root)?.expect("authentic root wrapper");
                 let child = get_prop(ctx, global, "child")?;
@@ -3217,24 +3209,28 @@ mod group_tests {
                 );
                 assert_ne!(bridge.resolve_native_node(ctx, &child)?, root_native);
                 {
-                    v8::tc_scope!(let tc, ctx);
-                    let object = v8::Object::new(tc);
-                    let number = v8::Integer::new(tc, 42);
+                    let tc = &mut ctx.catch_scope();
+                    let object = engine::Object::new(tc)?;
+                    let number = engine::Integer::new(tc, 42);
                     for value in [object.into(), number.into()] {
                         assert!(try_decode_native_node(tc, value)?.is_none());
                         assert!(!tc.has_caught());
                     }
                 }
                 {
-                    v8::tc_scope!(let tc, ctx);
+                    let tc = &mut ctx.catch_scope();
                     assert!(foreign.resolve_native_node(tc, &root).is_err());
-                    assert_exception(tc.exception(), tc, "ReferenceError");
+                    let exception = tc.exception();
+                    tc.reset();
+                    assert_exception(exception, tc, "ReferenceError");
                 }
                 for key in ["forged", "scene"] {
                     let value = get_prop(ctx, global, key)?;
-                    v8::tc_scope!(let tc, ctx);
+                    let tc = &mut ctx.catch_scope();
                     assert!(decode_native_node(tc, value).is_err());
-                    assert_exception(tc.exception(), tc, "TypeError");
+                    let exception = tc.exception();
+                    tc.reset();
+                    assert_exception(exception, tc, "TypeError");
                 }
                 Ok((root, child))
             })
@@ -3247,26 +3243,34 @@ mod group_tests {
         engine
             .with_context(|ctx| {
                 {
-                    v8::tc_scope!(let tc, ctx);
+                    let tc = &mut ctx.catch_scope();
                     assert!(bridge.resolve_native_node(tc, &child).is_err());
-                    assert_exception(tc.exception(), tc, "ReferenceError");
+                    let exception = tc.exception();
+                    tc.reset();
+                    assert_exception(exception, tc, "ReferenceError");
                 }
                 bridge.dispose();
-                v8::tc_scope!(let tc, ctx);
+                let tc = &mut ctx.catch_scope();
                 assert!(bridge.resolve_native_node(tc, &root).is_err());
-                assert_exception(tc.exception(), tc, "ReferenceError");
+                let exception = tc.exception();
+                tc.reset();
+                assert_exception(exception, tc, "ReferenceError");
                 Ok(())
             })
             .unwrap();
     }
 
-    fn assert_exception(value: Option<Value<'_>>, s: &mut S<'_, '_>, name: &str) {
+    fn assert_exception<'s>(value: Option<Value<'s>>, s: &mut S<'s, '_>, name: &str) {
         let object = Object::try_from(value.expect("JavaScript exception")).expect("Error object");
-        assert_eq!(object.get_constructor_name().to_rust_string_lossy(s), name);
+        let error_name = get_prop(s, object, "name").expect("Error name is readable");
+        assert_eq!(
+            js::string(s, error_name, "expected Error name").unwrap(),
+            name
+        );
     }
 
     #[test]
-    fn retained_static_api_never_routes_to_a_replacement_bridge() {
+    fn retained_api_never_routes_to_a_replacement_bridge() {
         let mut engine = JsRuntime::new(RuntimeLimits::default()).unwrap();
         let (bridge, _) = test_bridge(1);
         engine.with_context(|s| bridge.install(s)).unwrap();
@@ -3312,7 +3316,7 @@ mod group_tests {
             group.add(&bridge);
             engine
                 .with_context(|ctx| {
-                    let global = ctx.get_current_context().global(ctx);
+                    let global = ctx.global();
                     put!(ctx, global, api, bridge.api(ctx)?)?;
                     put!(ctx, global, root_key, bridge.root(ctx)?)
                 })
@@ -3422,7 +3426,7 @@ mod group_tests {
         );
         engine
             .with_context(|ctx| {
-                let global = ctx.get_current_context().global(ctx);
+                let global = ctx.global();
                 bridge.install(ctx)?;
                 put!(ctx, global, "root", bridge.root(ctx)?)
             })
@@ -3439,7 +3443,7 @@ mod group_tests {
 
         let child_native = engine
             .with_context(|ctx| {
-                let global = ctx.get_current_context().global(ctx);
+                let global = ctx.global();
                 let child = get_prop(ctx, global, "__child")?;
                 let child = decode_native_node(ctx, child)?;
                 bridge.resolve_native_node(ctx, &child)
@@ -3514,7 +3518,7 @@ mod group_tests {
         group.add(&bridge_b);
         engine
             .with_context(|ctx| {
-                let global = ctx.get_current_context().global(ctx);
+                let global = ctx.global();
                 bridge_a.install(ctx)?;
                 put!(ctx, global, "rootA", bridge_a.root(ctx)?)
             })
@@ -3597,7 +3601,7 @@ mod group_tests {
         );
         engine
             .with_context(|ctx| {
-                let global = ctx.get_current_context().global(ctx);
+                let global = ctx.global();
                 bridge.install(ctx)?;
                 put!(ctx, global, "root", bridge.root(ctx)?)
             })
@@ -3659,7 +3663,7 @@ mod group_tests {
             group.add(&bridge);
             engine
                 .with_context(|s| {
-                    let global = s.get_current_context().global(s);
+                    let global = s.global();
                     put!(s, global, api, bridge.api(s)?)?;
                     put!(s, global, root_key, bridge.root(s)?)
                 })
@@ -3740,7 +3744,7 @@ mod group_tests {
         engine
             .with_context(|s| {
                 bridge.install(s)?;
-                let global = s.get_current_context().global(s);
+                let global = s.global();
                 put!(s, global, "root", bridge.root(s)?)
             })
             .unwrap();
@@ -3823,7 +3827,7 @@ mod group_tests {
         install_test_root(&mut engine, &left);
         engine
             .with_context(|s| {
-                let global = s.get_current_context().global(s);
+                let global = s.global();
                 put!(s, global, "peer", peer.api(s)?)?;
                 put!(s, global, "peerRoot", peer.root(s)?)
             })
@@ -4017,7 +4021,7 @@ mod group_tests {
             group.add(&peer);
             engine
                 .with_context(|ctx| {
-                    let global = ctx.get_current_context().global(ctx);
+                    let global = ctx.global();
                     put!(ctx, global, "faulting", faulting.api(ctx)?)?;
                     put!(ctx, global, "faultRoot", faulting.root(ctx)?)?;
                     put!(ctx, global, "peer", peer.api(ctx)?)?;
@@ -4073,7 +4077,7 @@ mod group_tests {
             group.add(&peer);
             engine
                 .with_context(|ctx| {
-                    let global = ctx.get_current_context().global(ctx);
+                    let global = ctx.global();
                     put!(ctx, global, "peer", peer.api(ctx)?)?;
                     put!(ctx, global, "peerRoot", peer.root(ctx)?)
                 })
@@ -4120,7 +4124,7 @@ mod group_tests {
             group.add(&peer);
             engine
                 .with_context(|ctx| {
-                    let global = ctx.get_current_context().global(ctx);
+                    let global = ctx.global();
                     put!(ctx, global, "bridge", bridge.api(ctx)?)?;
                     put!(ctx, global, "bridgeRoot", bridge.root(ctx)?)?;
                     put!(ctx, global, "peer", peer.api(ctx)?)?;
@@ -4189,7 +4193,7 @@ mod group_tests {
         group.add(&right);
         engine
             .with_context(|ctx| {
-                let global = ctx.get_current_context().global(ctx);
+                let global = ctx.global();
                 put!(ctx, global, "left", left.api(ctx)?)?;
                 put!(ctx, global, "leftRoot", left.root(ctx)?)?;
                 put!(ctx, global, "right", right.api(ctx)?)?;
@@ -4298,7 +4302,7 @@ mod group_tests {
         let bridge = stub_bridge(10, 1);
         engine
             .with_context(|ctx| {
-                let global = ctx.get_current_context().global(ctx);
+                let global = ctx.global();
                 bridge.install(ctx)?;
                 put!(ctx, global, "root", bridge.root(ctx)?)
             })
@@ -4431,7 +4435,7 @@ mod group_tests {
         group.add(&b);
         engine
             .with_context(|ctx| {
-                let global = ctx.get_current_context().global(ctx);
+                let global = ctx.global();
                 put!(ctx, global, "a", a.api(ctx)?)?;
                 put!(ctx, global, "rootA", a.root(ctx)?)?;
                 put!(ctx, global, "b", b.api(ctx)?)?;

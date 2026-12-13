@@ -1,0 +1,1499 @@
+//! Stop-the-world generational GC:
+//! - Fixed template region `[0, TEMPLATE_END)` (index 0 is null sentinel)
+//! - Contiguous bump-pointer young gen `[TEMPLATE_END, NURSERY_END)` with Cheney evacuation
+//! - Compacting two-semi-space old gen `[NURSERY_END, cap)`
+//! - External >16 KiB payload list swept on major GC
+//! - `HostArena` copy-on-promotion on minor GC / turn end
+//!
+//! @ref LLP 0001#32-ios-safe-heap-cage-and-stop-the-world-generational-gc — generational GC and unified cap
+
+use crate::cage::Cage;
+use crate::cell::{
+    ArrayBufferCell, BigIntCell, CellHeader, CellKind, CollectionCell, FLAG_EXTERNAL,
+    FLAG_FORWARDED, FLAG_HOST_ARENA, FLAG_REMEMBERED, FLAG_TWO_BYTE, FLAG_WEAK_ENTRIES,
+    NativeFnCell, SmallValueArrayCell, StringExternalCell, StringInlineCell, WeakRefCell, align8,
+    cell_byte_size, string_inline_size,
+};
+use crate::ept::{
+    EPT_KIND_STRING, ExternalPointerTable,
+};
+pub use crate::external::{ExternalBacking, ExternalPayload};
+pub use crate::gc_telemetry::scan_cell_pointers;
+use crate::gc_telemetry::{
+    HeapStats, PauseTelemetry, resolve_weak_refs_after_major, scan_cell_pointers_with,
+};
+use ibex_value::{HeapPtr32, SmallValue};
+use std::time::Instant;
+
+pub const DEFAULT_MAX_HEAP_BYTES: usize = 64 * 1024 * 1024;
+pub const TEMPLATE_END: u32 = 64 * 1024;
+pub const DEFAULT_NURSERY_BYTES: u32 = 4 * 1024 * 1024; // 4 MiB demand-paged fast bump nursery
+pub const LARGE_PAYLOAD_THRESHOLD: usize = 16 * 1024;
+/// Minimum adaptive external-allocation GC trigger floor (`LLP 0026.001` §2.2).
+/// Kept at `2 MiB` so active streaming tabs stay well under budget while avoiding repeated
+/// stop-the-world major GC sweeps on transient 64 KiB HTTP chunks during live JSON/Markdown work.
+pub const MIN_EXTERNAL_GC_BYTES: usize = 2 * 1024 * 1024;
+const POISON_BYTE: u8 = 0xDE;
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct OutOfMemory;
+
+impl core::fmt::Display for OutOfMemory {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "ibex3 realm heap limit exceeded")
+    }
+}
+
+impl std::error::Error for OutOfMemory {}
+
+pub use crate::gc_telemetry::HostArena;
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct HeapLayout {
+    pub max_heap_bytes: usize,
+    pub nursery_start: u32,
+    pub nursery_end: u32,
+    pub old_a_start: u32,
+    pub old_b_start: u32,
+    pub old_space_size: u32,
+    pub cage_len: usize,
+}
+
+impl HeapLayout {
+    #[inline]
+    pub const fn old_start_for(self, old_in_b: bool) -> u32 {
+        if old_in_b {
+            self.old_b_start
+        } else {
+            self.old_a_start
+        }
+    }
+}
+
+/// Generational heap state. Hot fields (`cage_base`, `nursery_ptr`, `nursery_limit`) are kept
+/// accessible for `dispatch.c` inline bump allocation.
+pub struct Heap {
+    pub(crate) cage: Cage,
+    pub max_heap_bytes: usize,
+    pub template_ptr: u32,
+    pub nursery_start: u32,
+    pub nursery_end: u32,
+    pub nursery_ptr: u32,
+    /// Highest absolute cage offset touched in `[nursery_start, nursery_end]` since last advise (`LLP 0026.001` §2.3).
+    pub(crate) nursery_hwm: u32,
+    // Two equal old-gen semi-spaces inside `[nursery_end, cage.len())` for exact stop-and-copy compaction.
+    pub(crate) old_a_start: u32,
+    pub(crate) old_b_start: u32,
+    old_space_size: u32,
+    pub(crate) old_in_b: bool,
+    pub(crate) old_ptr: u32,
+    old_limit: u32,
+    /// Remembered old-gen cell offsets that may point into the nursery.
+    remembered: Vec<u32>,
+    remembered_charged_bytes: usize,
+    pub remembered_overflow: bool,
+    /// Reusable GC scratch buffers avoiding per-collection `Vec::new()` churn (`LLP 0028.001` §2.1).
+    young_externals_swap: Vec<u32>,
+    /// External payloads tracked against the realm byte cap + O(1) slot freelist.
+    pub(crate) externals: Vec<ExternalPayload>,
+    pub(crate) external_free: Vec<u32>,
+    /// External slot IDs owned by nursery cells — swept in O(nursery) during `collect_minor`.
+    pub(crate) young_externals: Vec<u32>,
+    pub(crate) external_gc_threshold: usize,
+    pub(crate) external_gc_bytes: usize,
+    pub(crate) external_bytes: usize,
+    pub(crate) buffer_bytes: usize,
+    pub(crate) peak_buffer_bytes: usize,
+    weak_collection_enabled: bool,
+    /// Monotonic count of owned external payload bytes allocated over the heap's lifetime (`LLP 0026.001` §2.3).
+    pub(crate) cumulative_external_alloc_bytes: u64,
+    /// Host-shared read-only `Arc<[u8]>` bytes charged to `max_heap_bytes` without tripping `external_gc_bytes`.
+    pub(crate) shared_external_bytes: usize,
+    /// Opt-in `SharedArrayBuffer` (`Arc<SharedBacking>`) bytes charged to `max_heap_bytes` & `max_shared_bytes`.
+    #[cfg(feature = "shared-memory")]
+    pub(crate) shared_atomic_bytes: usize,
+    /// Kernel-owned External Pointer Table (`LLP 0015` `T1b`) outside the guest VA cage.
+    pub ept: ExternalPointerTable,
+    /// Auxiliary realm memory charged to the unified cap (register stack, shape/IC tables, etc.).
+    aux_bytes: usize,
+    /// Turn-scoped HostArena bytes currently active.
+    host_arena: Option<HostArena>,
+    /// Sticky consistent-heap OOM latch (blocks further turn allocations, safe to inspect/reset).
+    ///
+    /// @ref LLP 0014.001#22-splitting-oom_latched-vs-terminal-corrupt--vmfrom_template — consistent OOM latch vs terminal corrupt
+    oom_latched: bool,
+    /// Set ONLY if major GC evacuation aborts mid-flight; permanently terminal (refuses reset/inspect).
+    corrupt: bool,
+    /// Test-only deterministic allocator fault injection during GC evacuation.
+    #[cfg(test)]
+    pub(crate) evac_fault: Option<EvacFault>,
+    /// Debug stress mode: collect on every allocation check.
+    pub gc_stress: bool,
+    pub minor_gcs: u64,
+    pub major_gcs: u64,
+    minor_telemetry: PauseTelemetry,
+    major_telemetry: PauseTelemetry,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum EvacFault {
+    /// Fail a single evacuation allocation after `remaining` successes (exercises minor -> major fallback).
+    OnceAfter(usize),
+    /// Fail every evacuation allocation after `remaining` successes (exercises terminal major GC OOM).
+    StickyAfter(usize),
+}
+
+impl Heap {
+    /// Pure single-source cage geometry calculation shared by `Heap::new_with_hardened_va` and
+    /// pre-validation `IBS0` snapshot checks (`LLP 0028.003` §2.1).
+    ///
+    /// @ref LLP 0028.003#21-pre-validation-geometryalignment-check-quadratic-amplification-cap--fallible-snapshotcells-gcrs-gc_snapshotrs-snapshot_validate_restorers — shared Heap::compute_layout
+    pub fn compute_layout(max_heap_bytes: usize) -> Result<HeapLayout, &'static str> {
+        let max_heap_bytes = max_heap_bytes.max(4 * 1024 * 1024);
+        if max_heap_bytes > (u32::MAX as usize) {
+            return Err("max_heap_bytes exceeds 32-bit offset space");
+        }
+        let nursery_size = DEFAULT_NURSERY_BYTES.min((max_heap_bytes / 8) as u32) & !4095;
+        let nursery_start = TEMPLATE_END;
+        let nursery_end = nursery_start
+            .checked_add(nursery_size)
+            .ok_or("nursery layout overflow")?;
+        let old_space_size = ((max_heap_bytes as u32) & !4095).max(2 * 1024 * 1024);
+        let old_a_start = nursery_end;
+        let old_b_start = old_a_start
+            .checked_add(old_space_size)
+            .ok_or("old semi-space layout overflow")?;
+        let cage_len = (old_b_start as usize)
+            .checked_add(old_space_size as usize)
+            .ok_or("cage layout overflow")?;
+        if cage_len > (u32::MAX as usize) {
+            return Err("cage exceeds 32-bit offset space");
+        }
+        Ok(HeapLayout {
+            max_heap_bytes,
+            nursery_start,
+            nursery_end,
+            old_a_start,
+            old_b_start,
+            old_space_size,
+            cage_len,
+        })
+    }
+
+    pub fn new(max_heap_bytes: usize) -> Result<Self, &'static str> {
+        Self::new_with_hardened_va(max_heap_bytes, false)
+    }
+
+    /// Create a heap with optional 64-bit hardened 44 GiB (`4 GiB` cage + `40 GiB` `PROT_NONE` guard) VA cage (`LLP 0015` `T1b`).
+    pub fn new_with_hardened_va(
+        max_heap_bytes: usize,
+        hardened_va: bool,
+    ) -> Result<Self, &'static str> {
+        // Reserve room for template + nursery + two old-gen semi-spaces so major GC can compact in-cage.
+        // Live heap memory is bounded by `max_heap_bytes` (`charged_bytes()` <= `max_heap_bytes`);
+        // the second semi-space is virtual-only demand-paged VA released via `advise_dontneed` after major GC.
+        let layout = Self::compute_layout(max_heap_bytes)?;
+        let cage = Cage::reserve_with_mode(layout.cage_len, hardened_va)?;
+        let gc_stress = std::env::var_os("IBEX_GC_STRESS").is_some_and(|v| v == "1");
+
+        let heap = Self {
+            cage,
+            max_heap_bytes: layout.max_heap_bytes,
+            template_ptr: 8, // offset 0 reserved as HeapPtr32::NULL sentinel
+            nursery_start: layout.nursery_start,
+            nursery_end: layout.nursery_end,
+            nursery_ptr: layout.nursery_start,
+            nursery_hwm: layout.nursery_start,
+            old_a_start: layout.old_a_start,
+            old_b_start: layout.old_b_start,
+            old_space_size: layout.old_space_size,
+            old_in_b: false,
+            old_ptr: layout.old_a_start,
+            old_limit: layout.old_a_start + layout.old_space_size,
+            remembered: Vec::with_capacity(256),
+            remembered_charged_bytes: 0,
+            remembered_overflow: false,
+            young_externals_swap: Vec::new(),
+            externals: Vec::new(),
+            external_free: Vec::new(),
+            young_externals: Vec::new(),
+            external_gc_threshold: 4096,
+            external_gc_bytes: (layout.max_heap_bytes / 2).min(MIN_EXTERNAL_GC_BYTES),
+            external_bytes: 0,
+            buffer_bytes: 0,
+            peak_buffer_bytes: 0,
+            weak_collection_enabled: false,
+            cumulative_external_alloc_bytes: 0,
+            shared_external_bytes: 0,
+            #[cfg(feature = "shared-memory")]
+            shared_atomic_bytes: 0,
+            ept: ExternalPointerTable::new(),
+            aux_bytes: 0,
+            host_arena: None,
+            oom_latched: false,
+            corrupt: false,
+            #[cfg(test)]
+            evac_fault: None,
+            gc_stress,
+            minor_gcs: 0,
+            major_gcs: 0,
+            minor_telemetry: PauseTelemetry::default(),
+            major_telemetry: PauseTelemetry::default(),
+        };
+        heap.assert_structural_invariants();
+        Ok(heap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn assert_structural_invariants_cold(&self) {
+        assert!(
+            (self.template_ptr & 7) == 0
+                && self.template_ptr >= 8
+                && self.template_ptr <= TEMPLATE_END,
+            "Heap template_ptr invariant violated: template_ptr={}",
+            self.template_ptr
+        );
+        assert!(
+            self.nursery_start == TEMPLATE_END
+                && (self.nursery_ptr & 7) == 0
+                && self.nursery_ptr >= self.nursery_start
+                && self.nursery_ptr <= self.nursery_end,
+            "Heap nursery invariant violated: start={} ptr={} end={}",
+            self.nursery_start,
+            self.nursery_ptr,
+            self.nursery_end
+        );
+        assert!(
+            self.nursery_end <= self.old_a_start
+                && self.old_a_start.checked_add(self.old_space_size) == Some(self.old_b_start)
+                && (self.old_b_start as usize).saturating_add(self.old_space_size as usize)
+                    <= self.cage.len(),
+            "Heap semi-space geometry invariant violated: nursery_end={} old_a={} old_b={} size={} cage={}",
+            self.nursery_end,
+            self.old_a_start,
+            self.old_b_start,
+            self.old_space_size,
+            self.cage.len()
+        );
+        let active_old_start = self.active_old_start();
+        assert!(
+            (self.old_ptr & 7) == 0
+                && self.old_ptr >= active_old_start
+                && self.old_ptr <= self.old_limit,
+            "Heap old_ptr invariant violated: active_start={} old_ptr={} old_limit={}",
+            active_old_start,
+            self.old_ptr,
+            self.old_limit
+        );
+        if !self.corrupt {
+            assert_eq!(
+                self.old_limit,
+                active_old_start + self.old_space_size,
+                "Heap old_limit desync"
+            );
+        }
+    }
+
+    /// O(1) always-on TigerStyle structural invariants for cage regions, alignment, and cursors
+    /// (`LLP 0028.001` §2.3). Single-branch fast check; panicking diagnostics live out-of-line in
+    /// `assert_structural_invariants_cold` so release binary size and hot icache stay untouched.
+    ///
+    /// @ref LLP 0028.001#23-paired-entryexit-structural-assertions--generation-honest-post-gc-verifiers-gc_telemetryrs — O(1) structural heap assertions
+    #[inline(always)]
+    pub fn assert_structural_invariants(&self) {
+        let active_old_start = self.active_old_start();
+        let ok = (self.template_ptr & 7) == 0
+            && self.template_ptr >= 8
+            && self.template_ptr <= TEMPLATE_END
+            && self.nursery_start == TEMPLATE_END
+            && (self.nursery_ptr & 7) == 0
+            && self.nursery_ptr >= self.nursery_start
+            && self.nursery_ptr <= self.nursery_end
+            && self.nursery_end <= self.old_a_start
+            && self.old_a_start.wrapping_add(self.old_space_size) == self.old_b_start
+            && (self.old_ptr & 7) == 0
+            && self.old_ptr >= active_old_start
+            && self.old_ptr <= self.old_limit
+            && (self.corrupt || self.old_limit == active_old_start + self.old_space_size);
+        if !ok {
+            self.assert_structural_invariants_cold();
+        }
+    }
+
+    /// Always-on separate minor/major GC pause telemetry snapshot.
+    ///
+    /// @ref LLP 0005.005#3-deterministic-weakref--always-on-minormajor-gc-pause-telemetry — Heap::stats()
+    #[inline]
+    pub fn stats(&self) -> HeapStats {
+        HeapStats {
+            minor_gc_count: self.minor_telemetry.count,
+            minor_gc_total_ns: self.minor_telemetry.total_ns,
+            minor_gc_total_us: self.minor_telemetry.total_us(),
+            minor_gc_max_us: self.minor_telemetry.max_us,
+            minor_gc_buckets: self.minor_telemetry.buckets,
+            major_gc_count: self.major_telemetry.count,
+            major_gc_total_ns: self.major_telemetry.total_ns,
+            major_gc_total_us: self.major_telemetry.total_us(),
+            major_gc_max_us: self.major_telemetry.max_us,
+            major_gc_buckets: self.major_telemetry.buckets,
+        }
+    }
+
+    /// Returns `true` if OOM is latched or mid-GC corruption terminally poisoned this heap.
+    #[inline(always)]
+    pub fn is_poisoned(&self) -> bool { self.oom_latched || self.corrupt }
+
+    /// Returns `true` iff mid-GC evacuation aborted and left this heap terminally corrupt.
+    #[inline(always)]
+    pub fn is_corrupt(&self) -> bool { self.corrupt }
+
+    /// Returns `true` iff a consistent-heap OOM latch is active (recoverable via template reset).
+    #[inline(always)]
+    pub fn is_oom_latched(&self) -> bool { self.oom_latched }
+
+    #[inline(always)]
+    fn active_old_start(&self) -> u32 { if self.old_in_b { self.old_b_start } else { self.old_a_start } }
+
+    #[inline(always)]
+    fn active_old_bounds(&self) -> (u32, u32) { let s = self.active_old_start(); (s, s + self.old_space_size) }
+
+    /// Latch an uncatchable consistent-heap OOM for this turn (safe to inspect and reset from template).
+    /// Leaves `nursery_ptr` intact as the true allocation watermark; `Vm::sync_state_from_heap`
+    /// clamps `VmState.nursery_end = nursery_ptr` so inline C allocators miss immediately.
+    pub fn latch_oom(&mut self) {
+        self.oom_latched = true;
+    }
+
+    /// Terminally poison this heap after a mid-GC evacuation failure (cannot inspect or reset).
+    pub fn poison(&mut self) {
+        self.corrupt = true;
+        // Clamp nursery_ptr to nursery_end so inline bump allocators immediately miss and hit alloc_gc.
+        self.nursery_ptr = self.nursery_end;
+    }
+
+    #[cfg(test)]
+    fn consume_evac_fault(&mut self) -> Result<(), OutOfMemory> {
+        match self.evac_fault {
+            None => Ok(()),
+            Some(EvacFault::OnceAfter(0)) => {
+                self.evac_fault = None;
+                Err(OutOfMemory)
+            }
+            Some(EvacFault::OnceAfter(n)) => {
+                self.evac_fault = Some(EvacFault::OnceAfter(n - 1));
+                Ok(())
+            }
+            Some(EvacFault::StickyAfter(0)) => Err(OutOfMemory),
+            Some(EvacFault::StickyAfter(n)) => {
+                self.evac_fault = Some(EvacFault::StickyAfter(n - 1));
+                Ok(())
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn cage_base(&self) -> *mut u8 {
+        self.cage.base_ptr()
+    }
+
+    #[inline(always)]
+    pub fn is_nursery(&self, ptr: HeapPtr32) -> bool {
+        let off = ptr.raw();
+        off >= self.nursery_start && off < self.nursery_end
+    }
+
+    #[inline(always)]
+    pub(crate) fn raw_unchecked(&self, ptr: HeapPtr32) -> *mut u8 {
+        debug_assert!(!ptr.is_null() && (ptr.raw() as usize) < self.cage.len());
+        unsafe { self.cage.base_ptr().add(ptr.raw() as usize) }
+    }
+
+    #[inline(always)]
+    fn clear_fresh_header(&self, off: u32) {
+        if cfg!(debug_assertions) || self.gc_stress {
+            unsafe {
+                *(self.cage.base_ptr().add(off as usize) as *mut u64) = 0;
+            }
+        }
+    }
+
+    #[inline]
+    fn poison_range(&self, start: u32, end: u32) {
+        if end > start {
+            unsafe {
+                core::ptr::write_bytes(
+                    self.cage.base_ptr().add(start as usize),
+                    POISON_BYTE,
+                    (end - start) as usize,
+                );
+            }
+        }
+    }
+
+    /// @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — active-region & poison assertions
+    #[inline(always)]
+    pub fn ptr_to_raw(&self, ptr: HeapPtr32) -> *mut u8 {
+        if cfg!(debug_assertions) || self.gc_stress {
+            let off = ptr.raw();
+            let old_start = self.active_old_start();
+            let in_active = (off >= 8 && off < self.template_ptr)
+                || (off >= self.nursery_start && off < self.nursery_ptr)
+                || (off >= old_start && off < self.old_ptr);
+            assert!(
+                !ptr.is_null() && (off & 7) == 0 && in_active,
+                "stale or invalid HeapPtr32(0x{off:x}): template=[8..0x{:x}), nursery=[0x{:x}..0x{:x}), old=[0x{:x}..0x{:x})",
+                self.template_ptr,
+                self.nursery_start,
+                self.nursery_ptr,
+                old_start,
+                self.old_ptr,
+            );
+            let raw = unsafe { self.cage.base_ptr().add(off as usize) };
+            let hdr = unsafe { *(raw as *const CellHeader) };
+            assert!(
+                (hdr.meta & 0xFF) != POISON_BYTE as u32 && !hdr.is_forwarded(),
+                "stale read of poisoned/forwarded cell at HeapPtr32(0x{off:x}): meta=0x{:08x}, extra=0x{:08x}",
+                hdr.meta,
+                hdr.extra,
+            );
+            return raw;
+        }
+        // SAFETY: Valid in-cage offset.
+        unsafe { self.cage.base_ptr().add(ptr.raw() as usize) }
+    }
+
+    /// Bytes currently charged to opt-in `SharedArrayBuffer` (`SharedAtomic`) payloads.
+    #[inline(always)]
+    pub fn shared_atomic_bytes(&self) -> usize {
+        #[cfg(feature = "shared-memory")]
+        {
+            self.shared_atomic_bytes
+        }
+        #[cfg(not(feature = "shared-memory"))]
+        {
+            0
+        }
+    }
+
+    /// Unified realm byte accounting (live cage + external >16 KiB + HostArena + aux tables).
+    #[inline]
+    pub fn charged_bytes(&self) -> usize {
+        self.charged_bytes_with_nursery_ptr(self.nursery_ptr)
+    }
+
+    /// Sample from an interpreter's latest allocation cursor without mutating the heap.
+    pub fn charged_bytes_with_nursery_ptr(&self, nursery_ptr: u32) -> usize {
+        let nursery_used = nursery_ptr.saturating_sub(self.nursery_start) as usize;
+        let old_start = self.active_old_start();
+        let old_used = (self.old_ptr - old_start) as usize;
+        let arena_bytes = self
+            .host_arena
+            .as_ref()
+            .map_or(0, |a| a.allocated_bytes().max(a.total_bytes));
+        (self.template_ptr as usize)
+            + nursery_used
+            + old_used
+            + self.external_bytes
+            + self.shared_external_bytes
+            + self.shared_atomic_bytes()
+            + arena_bytes
+            + self.aux_bytes
+    }
+
+    pub fn charge_aux(&mut self, delta: usize) -> Result<(), OutOfMemory> {
+        if self.is_poisoned() || self.charged_bytes().saturating_add(delta) > self.max_heap_bytes {
+            return Err(OutOfMemory);
+        }
+        self.aux_bytes += delta;
+        Ok(())
+    }
+
+    pub fn release_aux(&mut self, delta: usize) {
+        self.aux_bytes = self.aux_bytes.saturating_sub(delta);
+    }
+
+    /// Generational write barrier: record old-gen container once per minor GC cycle.
+    #[inline(always)]
+    pub fn write_barrier_sv(&mut self, container: HeapPtr32, val: SmallValue) {
+        if !self.is_nursery(container)
+            && val.is_pointer()
+            && let Some(p) = val.as_ptr()
+            && self.is_nursery(p)
+        {
+            self.remember_container(container);
+        }
+    }
+
+    #[inline(always)]
+    pub fn write_barrier_ptr(&mut self, container: HeapPtr32, target: HeapPtr32) {
+        if !self.is_nursery(container) && !target.is_null() && self.is_nursery(target) {
+            self.remember_container(container);
+        }
+    }
+
+    #[inline(always)]
+    pub fn remember_container(&mut self, container: HeapPtr32) {
+        if self.is_poisoned() || self.remembered_overflow {
+            return;
+        }
+        unsafe {
+            let hdr = self.cage.base_ptr().add(container.raw() as usize) as *mut CellHeader;
+            if ((*hdr).meta & FLAG_REMEMBERED) == 0 {
+                if self.remembered.len() == self.remembered.capacity() {
+                    let next_cap = self.remembered.capacity().saturating_mul(2).max(256);
+                    let next_bytes = next_cap.saturating_mul(core::mem::size_of::<u32>());
+                    if next_bytes > self.remembered_charged_bytes {
+                        let delta = next_bytes - self.remembered_charged_bytes;
+                        if self.charge_aux(delta).is_err() {
+                            self.remembered_overflow = true;
+                            return;
+                        }
+                        self.remembered_charged_bytes = next_bytes;
+                    }
+                }
+                (*hdr).meta |= FLAG_REMEMBERED;
+                self.remembered.push(container.raw());
+            }
+        }
+    }
+
+    /// Allocate in the immutable/template region `[8, TEMPLATE_END)` during realm boot.
+    pub fn alloc_template(&mut self, size: usize) -> Result<HeapPtr32, OutOfMemory> {
+        if self.is_poisoned() {
+            return Err(OutOfMemory);
+        }
+        let size = align8(size) as u32;
+        let next = self.template_ptr.checked_add(size).ok_or(OutOfMemory)?;
+        if next > TEMPLATE_END {
+            return Err(OutOfMemory);
+        }
+        let off = self.template_ptr;
+        self.template_ptr = next;
+        unsafe {
+            core::ptr::write_bytes(self.cage.base_ptr().add(off as usize), 0, size as usize);
+        }
+        Ok(unsafe { HeapPtr32::new_unchecked(off) })
+    }
+
+    /// Fast-path nursery bump allocation. Returns `None` if nursery is full (caller must collect).
+    #[inline(always)]
+    pub fn try_alloc_nursery(&mut self, size: usize) -> Option<HeapPtr32> {
+        if self.is_poisoned() || self.gc_stress || self.remembered_overflow {
+            return None;
+        }
+        let size = align8(size) as u32;
+        let next = self.nursery_ptr.checked_add(size)?;
+        if next <= self.nursery_end
+            && self.charged_bytes().saturating_add(size as usize) <= self.max_heap_bytes
+        {
+            let off = self.nursery_ptr;
+            self.nursery_ptr = next;
+            self.clear_fresh_header(off);
+            Some(unsafe { HeapPtr32::new_unchecked(off) })
+        } else {
+            None
+        }
+    }
+
+    /// Allocate directly in old gen (used during GC evacuation or for cells > nursery size).
+    fn alloc_old_raw(&mut self, size: usize) -> Option<HeapPtr32> {
+        let size = align8(size) as u32;
+        let next = self.old_ptr.checked_add(size)?;
+        if next <= self.old_limit {
+            let off = self.old_ptr;
+            self.old_ptr = next;
+            self.clear_fresh_header(off);
+            Some(unsafe { HeapPtr32::new_unchecked(off) })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn host_arena_bytes(&self) -> usize { self.host_arena.as_ref().map_or(0, |a| a.total_bytes) }
+    pub fn is_in_host_arena(&self, ptr: *const u8) -> bool {
+        let Some(a) = self.host_arena.as_ref() else { return false; };
+        let p = ptr as usize;
+        a.bytes.iter().any(|b| p >= b.as_ptr() as usize && p < b.as_ptr() as usize + b.len())
+            || a.slabs.iter().any(|s| p >= s.as_ptr() as usize && p < s.as_ptr() as usize + s.len())
+    }
+
+    #[inline]
+    pub fn begin_host_arena(&mut self) -> &mut HostArena {
+        self.host_arena.get_or_insert_with(HostArena::new)
+    }
+
+    /// Cap-checked `HostArena` slice push enforcing `max_heap_bytes` before OS allocation.
+    ///
+    /// @ref LLP 0006.001#2-phase-0-prerequisites-in-ibex3-explicit-exists-vs-to-build — cap-checked HostArena
+    pub fn host_arena_push_slice(&mut self, data: &[u8]) -> Result<(u32, usize), OutOfMemory> {
+        if self.is_poisoned() { return Err(OutOfMemory); }
+        let need = self.host_arena.as_ref().map_or_else(
+            || if data.len() > 32 * 1024 { data.len() } else { 64 * 1024 },
+            |a| a.additional_bytes_for_slice(data.len()),
+        );
+        if self.charged_bytes().saturating_add(need) > self.max_heap_bytes {
+            return Err(OutOfMemory);
+        }
+        let (ptr, len) = self.host_arena.get_or_insert_with(HostArena::new).push_slice(data);
+        let handle = self.ept.push_arena_entry(ptr, len, EPT_KIND_STRING);
+        Ok((handle, len))
+    }
+
+    /// Cap-checked `HostArena` owned-buffer push enforcing `max_heap_bytes`.
+    pub fn host_arena_push_bytes(&mut self, data: Box<[u8]>) -> Result<(u32, usize), OutOfMemory> {
+        if self.is_poisoned() || self.charged_bytes().saturating_add(data.len()) > self.max_heap_bytes {
+            return Err(OutOfMemory);
+        }
+        let (ptr, len) = self.host_arena.get_or_insert_with(HostArena::new).push_bytes(data);
+        let handle = self.ept.push_arena_entry(ptr, len, EPT_KIND_STRING);
+        Ok((handle, len))
+    }
+
+    /// End the turn's `HostArena` safely: triggers a minor GC so any surviving `HostArena`
+    /// strings copy-on-promote into old gen, then drops the arena cleanly.
+    pub fn end_host_arena(&mut self, roots: &mut dyn RootVisitor) -> Result<(), OutOfMemory> {
+        if self.is_poisoned() {
+            self.host_arena = None;
+            self.ept.clear_arena();
+            return Err(OutOfMemory);
+        }
+        if self.host_arena.is_some() {
+            let res = self.collect_minor(roots);
+            self.host_arena = None;
+            self.ept.clear_arena();
+            res?;
+        }
+        Ok(())
+    }
+
+    /// Allocate `size` bytes with automatic minor/major GC and hard byte-cap enforcement.
+    ///
+    /// Small cells (`<= nursery_size / 4`) bump-allocate in the fast young nursery.
+    /// Large GC-traced arrays (`SmallValueArray` / `DoubleArray` > nursery_size / 4) allocate
+    /// directly in old gen while staying strictly inside the unified `max_heap_bytes` cap.
+    pub fn alloc_gc(
+        &mut self,
+        size: usize,
+        roots: &mut dyn RootVisitor,
+    ) -> Result<HeapPtr32, OutOfMemory> {
+        if self.is_poisoned() {
+            return Err(OutOfMemory);
+        }
+        let aligned = align8(size);
+        let nursery_size = (self.nursery_end - self.nursery_start) as usize;
+        if aligned > self.max_heap_bytes {
+            self.latch_oom();
+            return Err(OutOfMemory);
+        }
+
+        // Large in-cage GC cells (e.g. 8K–100K element arrays) allocate directly in old gen.
+        if aligned > nursery_size / 4 {
+            if !self.gc_stress
+                && self.charged_bytes().saturating_add(aligned) <= self.max_heap_bytes
+                && let Some(p) = self.alloc_old_raw(aligned)
+            {
+                return Ok(p);
+            }
+            self.collect_major(roots)?;
+            if self.charged_bytes().saturating_add(aligned) <= self.max_heap_bytes
+                && let Some(p) = self.alloc_old_raw(aligned)
+            {
+                return Ok(p);
+            }
+            self.latch_oom();
+            return Err(OutOfMemory);
+        }
+
+        if !self.gc_stress
+            && let Some(p) = self.try_alloc_nursery(aligned)
+        {
+            return Ok(p);
+        }
+        // Trigger minor GC (evacuates nursery into old gen).
+        self.collect_minor(roots)?;
+        if (self.nursery_ptr as usize) + aligned <= (self.nursery_end as usize)
+            && self.charged_bytes() + aligned <= self.max_heap_bytes
+        {
+            let off = self.nursery_ptr;
+            self.nursery_ptr += aligned as u32;
+            self.clear_fresh_header(off);
+            return Ok(HeapPtr32::new(off));
+        }
+        // Still over budget -> run major compacting GC.
+        self.collect_major(roots)?;
+        if (self.nursery_ptr as usize) + aligned <= (self.nursery_end as usize)
+            && self.charged_bytes() + aligned <= self.max_heap_bytes
+        {
+            let off = self.nursery_ptr;
+            self.nursery_ptr += aligned as u32;
+            self.clear_fresh_header(off);
+            return Ok(HeapPtr32::new(off));
+        }
+        self.latch_oom();
+        Err(OutOfMemory)
+    }
+
+    /// Validate a non-null, 8-byte-aligned in-cage forwarding offset before dereferencing (`LLP 0028.001` §2.2).
+    #[inline(always)]
+    pub(super) fn checked_fwd_ptr(&self, raw: u32) -> Option<HeapPtr32> {
+        let ptr = HeapPtr32::try_new(raw)?;
+        if ptr.is_null() || (ptr.raw() as usize) >= self.cage.len() {
+            return None;
+        }
+        Some(ptr)
+    }
+
+    /// Stop-the-world Cheney copying minor GC: evacuates all reachable nursery cells into old gen.
+    /// Surviving `HostArena` strings copy-on-promote into regular old-gen strings!
+    ///
+    /// @ref LLP 0028.001#22-terminal-integrity-failure-vs-recoverable-oom-gcrs-gc_snapshotrs — distinct integrity_err vs OOM
+    pub fn collect_minor(&mut self, roots: &mut dyn RootVisitor) -> Result<(), OutOfMemory> {
+        if self.is_poisoned() {
+            return Err(OutOfMemory);
+        }
+        self.assert_structural_invariants();
+        let t0 = Instant::now();
+        if self.remembered_overflow {
+            return self.collect_major_inner(roots, self.weak_collection_enabled, t0).map(|_| ());
+        }
+        // Clear `marked` on young external slots before minor evacuation so promoted nursery
+        // cells mark their owned external payloads (and unpromoted dead ones are swept below).
+        for &ext_id in &self.young_externals {
+            if let Some(slot) = self.externals.get_mut(ext_id as usize) {
+                slot.marked = false;
+            }
+        }
+        let scan_start = self.old_ptr;
+        let mut status = GC_STATUS_OK;
+
+        // 1. Evacuate nursery pointers directly referenced by roots.
+        {
+            let mut evac = MinorEvac {
+                heap: self,
+                status: &mut status,
+            };
+            roots.visit_roots(&mut evac);
+        }
+
+        // 2. Evacuate nursery pointers referenced by remembered old-gen containers.
+        let mut weak_cells: Vec<u32> = Vec::new();
+        let remembered = core::mem::take(&mut self.remembered);
+        for old_off in remembered {
+            let hdr = unsafe {
+                let p = self.cage.base_ptr().add(old_off as usize) as *mut CellHeader;
+                (*p).meta &= !FLAG_REMEMBERED;
+                *p
+            };
+            if status == GC_STATUS_OK {
+                self.scan_minor_cell(old_off, hdr, &mut weak_cells, &mut status);
+            }
+        }
+
+        // 3. Cheney scan newly evacuated old-gen objects until scan == old_ptr.
+        //    Track WeakMap/WeakSet cells encountered so we handle their weak keys cleanly!
+        let mut scan = scan_start;
+        while scan < self.old_ptr && status == GC_STATUS_OK {
+            let p = unsafe { self.cage.base_ptr().add(scan as usize) };
+            let hdr = unsafe { *(p as *const CellHeader) };
+            let cell_sz = unsafe { cell_byte_size(p) };
+            self.scan_minor_cell(scan, hdr, &mut weak_cells, &mut status);
+            scan += align8(cell_sz) as u32;
+        }
+
+        // Ephemeron pass for minor GC on any promoted WeakMap/WeakSet:
+        // update forwarded nursery keys & evacuate their values; tombstone dead nursery keys!
+        if status == GC_STATUS_OK && !weak_cells.is_empty() {
+            let max_passes = (self.old_space_size as usize / 8).saturating_add(1);
+            let mut passes = 0usize;
+            let mut changed = true;
+            while changed && status == GC_STATUS_OK {
+                passes += 1;
+                let iter_old_ptr = self.old_ptr;
+                let iter_weak_len = weak_cells.len();
+                changed = false;
+                for &w_off in &weak_cells {
+                    let wp = unsafe { self.cage.base_ptr().add(w_off as usize) };
+                    let whdr = unsafe { *(wp as *const CellHeader) };
+                    let is_map = whdr.kind() == Some(CellKind::WeakMap);
+                    let entries_ptr = unsafe { (*(wp as *const CollectionCell)).entries };
+                    if entries_ptr.is_null() {
+                        continue;
+                    }
+                    let ep = unsafe { self.cage.base_ptr().add(entries_ptr.raw() as usize) };
+                    let elen = unsafe { (*(ep as *const SmallValueArrayCell)).len as usize };
+                    let step = if is_map { 2 } else { 1 };
+                    let mut i = 0;
+                    while i + step <= elen && status == GC_STATUS_OK {
+                        let k = unsafe {
+                            *(ep.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue)
+                                .add(i)
+                        };
+                        let key_live = if let Some(kp) = k.as_ptr()
+                            && !kp.is_null()
+                        {
+                            if self.is_nursery(kp) {
+                                let kh = unsafe { *(self.cage.base_ptr().add(kp.raw() as usize) as *const CellHeader) };
+                                if kh.is_forwarded() {
+                                    let Some(fwd) = self.checked_fwd_ptr(kh.extra) else {
+                                        debug_assert!(false, "corrupt/poisoned forwarding ptr 0x{:08x} (meta=0x{:08x})", kh.extra, kh.meta);
+                                        status = GC_STATUS_INTEGRITY;
+                                        break;
+                                    };
+                                    unsafe {
+                                        *(ep.add(core::mem::size_of::<SmallValueArrayCell>())
+                                            as *mut SmallValue)
+                                            .add(i) = SmallValue(fwd.raw() | k.tag());
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                true
+                            }
+                        } else {
+                            k.is_symbol()
+                        };
+                        if key_live && is_map {
+                            let mut v = unsafe {
+                                *(ep.add(core::mem::size_of::<SmallValueArrayCell>())
+                                    as *const SmallValue)
+                                    .add(i + 1)
+                            };
+                            let before = self.old_ptr;
+                            {
+                                let mut evac = MinorEvac {
+                                    heap: self,
+                                    status: &mut status,
+                                };
+                                evac.visit_small_value(&mut v);
+                            }
+                            if status == GC_STATUS_INTEGRITY {
+                                break;
+                            }
+                            unsafe {
+                                *(ep.add(core::mem::size_of::<SmallValueArrayCell>())
+                                    as *mut SmallValue)
+                                    .add(i + 1) = v;
+                            }
+                            if self.old_ptr != before {
+                                changed = true;
+                            }
+                        }
+                        i += step;
+                    }
+                    if status == GC_STATUS_INTEGRITY {
+                        break;
+                    }
+                }
+                while scan < self.old_ptr && status == GC_STATUS_OK {
+                    let p = unsafe { self.cage.base_ptr().add(scan as usize) };
+                    let hdr = unsafe { *(p as *const CellHeader) };
+                    let cell_sz = unsafe { cell_byte_size(p) };
+                    if self.scan_minor_cell(scan, hdr, &mut weak_cells, &mut status) {
+                        changed = true;
+                    }
+                    scan += align8(cell_sz) as u32;
+                }
+                if changed && status == GC_STATUS_OK {
+                    let progressed = self.old_ptr > iter_old_ptr || weak_cells.len() > iter_weak_len;
+                    if !progressed || passes > max_passes {
+                        debug_assert!(false, "minor GC ephemeron fixpoint failed monotone progress (passes={passes})");
+                        status = GC_STATUS_INTEGRITY;
+                    }
+                }
+            }
+            // Clear dead nursery keys ONLY when convergence succeeded cleanly!
+            if status == GC_STATUS_OK {
+                self.clear_dead_weak_entries(&weak_cells, |kp| self.is_nursery(kp));
+            }
+        }
+        if status == GC_STATUS_INTEGRITY || self.corrupt {
+            // Collector/in-cage integrity failure is terminal — never recover into major GC!
+            self.minor_telemetry.record(t0.elapsed().as_nanos() as u64);
+            self.poison();
+            return Err(OutOfMemory);
+        }
+
+        if status == GC_STATUS_OOM {
+            // Old gen filled during minor evacuation -> escalate to full major GC using the
+            // same pause start instant so the stop-the-world pause is recorded once (as major).
+            return self.collect_major_inner(roots, self.weak_collection_enabled, t0).map(|_| ());
+        }
+
+        // Sweep unpromoted young external payloads in O(young_externals) reusing the swap buffer
+        // (`LLP 0028.001` §2.1): promoted nursery cells had `slot.marked = true` set in
+        // `evacuate_cell`; unmarked young slots belong to dead nursery cells.
+        if !self.young_externals.is_empty() {
+            let mut young = core::mem::take(&mut self.young_externals_swap);
+            young.clear();
+            core::mem::swap(&mut self.young_externals, &mut young);
+            for &ext_id in &young {
+                if let Some(ext) = self.externals.get_mut(ext_id as usize) {
+                    ext.young = false;
+                    if ext.live && !ext.marked {
+                        let freed = ext.data.byte_len();
+                        self.external_bytes = self.external_bytes.saturating_sub(freed);
+                        if self.ept.gc_slot_is_buffer(ext_id) {
+                            self.buffer_bytes -= freed;
+                        }
+                        ext.live = false;
+                        ext.used_len = 0;
+                        ext.data = ExternalBacking::empty();
+                        self.ept.clear_gc_entry(ext_id);
+                        self.external_free.push(ext_id);
+                    }
+                    ext.marked = false;
+                }
+            }
+            young.clear();
+            if young.capacity() > 256 {
+                young.shrink_to(256);
+            }
+            self.young_externals_swap = young;
+        }
+
+        // Reset nursery bump pointer! Dead nursery cells cost zero work.
+        // @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — poison evacuated nursery
+        let old_nursery_ptr = self.nursery_ptr;
+        self.nursery_hwm = self.nursery_hwm.max(old_nursery_ptr).min(self.nursery_end);
+        self.nursery_ptr = self.nursery_start;
+        if cfg!(debug_assertions) || self.gc_stress {
+            self.poison_range(self.nursery_start, old_nursery_ptr);
+        }
+        if self.remembered_charged_bytes > 0 {
+            self.release_aux(self.remembered_charged_bytes);
+            self.remembered_charged_bytes = 0;
+        }
+        self.ept.clear_borrowed_arena();
+        self.minor_gcs += 1;
+        self.minor_telemetry.record(t0.elapsed().as_nanos() as u64);
+        self.assert_structural_invariants();
+        assert!(
+            self.nursery_ptr == self.nursery_start
+                && self.remembered.is_empty()
+                && !self.remembered_overflow,
+            "post-minor GC invariants violated"
+        );
+        if cfg!(debug_assertions) || self.gc_stress {
+            self.verify_post_minor_promoted(scan_start);
+        }
+        Ok(())
+    }
+
+    fn scan_minor_cell(
+        &mut self,
+        off: u32,
+        hdr: CellHeader,
+        weak_cells: &mut Vec<u32>,
+        status: &mut u8,
+    ) -> bool {
+        if matches!(hdr.kind(), Some(CellKind::WeakMap | CellKind::WeakSet)) {
+            if weak_cells.try_reserve(1).is_err() {
+                *status = GC_STATUS_OOM;
+                return false;
+            }
+            weak_cells.push(off);
+            let p = unsafe { self.cage.base_ptr().add(off as usize) };
+            let mut evac = MinorEvac { heap: self, status };
+            unsafe {
+                let c = &mut *(p as *mut CollectionCell);
+                evac.visit_ptr(&mut c.proto); evac.visit_ptr(&mut c.props); evac.visit_ptr(&mut c.hash_table);
+                if !c.entries.is_null() {
+                    let ep = evac.heap.cage_base().add(c.entries.raw() as usize) as *mut CellHeader;
+                    (*ep).meta |= FLAG_WEAK_ENTRIES;
+                    evac.visit_ptr(&mut c.entries);
+                }
+            }
+            true
+        } else {
+            let mut evac = MinorEvac { heap: self, status };
+            unsafe { scan_cell_pointers_with(evac.heap.cage_base(), HeapPtr32::new(off), &mut evac) };
+            false
+        }
+    }
+
+    /// Stop-the-world compacting major GC: evacuates all reachable cells (nursery + from-space old)
+    /// into the alternate old semi-space, sweeps unmarked external payloads, and advises OS on freed pages.
+    /// By default `WeakRef` targets are deterministic and clear only on explicit request.
+    pub fn collect_major(&mut self, roots: &mut dyn RootVisitor) -> Result<(), OutOfMemory> {
+        self.collect_major_inner(roots, self.weak_collection_enabled, Instant::now()).map(|_| ())
+    }
+
+    pub fn set_weak_collection_enabled(&mut self, enabled: bool) {
+        self.weak_collection_enabled = enabled;
+    }
+
+    /// Explicit between-turn checkpoint major GC that traces `WeakRef` targets weakly after the
+    /// strong + ephemeron fixpoint and clears unmarked targets to `SmallValue::UNDEFINED`.
+    /// Returns the number of `WeakRef` cells cleared.
+    ///
+    /// @ref LLP 0005.005#3-deterministic-weakref--always-on-minormajor-gc-pause-telemetry — deterministic WeakRef clearing checkpoint
+    pub fn collect_major_clearing_weak_refs(
+        &mut self,
+        roots: &mut dyn RootVisitor,
+    ) -> Result<usize, OutOfMemory> {
+        self.collect_major_inner(roots, true, Instant::now())
+    }
+
+    fn collect_major_inner(
+        &mut self,
+        roots: &mut dyn RootVisitor,
+        clear_weak_refs: bool,
+        t0: Instant,
+    ) -> Result<usize, OutOfMemory> {
+        if self.is_poisoned() {
+            return Err(OutOfMemory);
+        }
+        self.assert_structural_invariants();
+        self.major_gcs += 1;
+        let (to_start, from_start) = if self.old_in_b {
+            (self.old_a_start, self.old_b_start)
+        } else {
+            (self.old_b_start, self.old_a_start)
+        };
+        let prev_old_ptr = self.old_ptr;
+        self.old_in_b = !self.old_in_b;
+        self.old_ptr = to_start;
+        self.old_limit = to_start + self.old_space_size;
+        // Clear FLAG_REMEMBERED on any remaining remembered entries before wiping the list.
+        for &old_off in &self.remembered {
+            unsafe {
+                let hdr = self.cage.base_ptr().add(old_off as usize) as *mut CellHeader;
+                (*hdr).meta &= !FLAG_REMEMBERED;
+            }
+        }
+        self.remembered.clear();
+        self.remembered_overflow = false;
+        for ext in &mut self.externals {
+            ext.marked = false;
+        }
+
+        let mut status = GC_STATUS_OK;
+        roots.begin_major_gc();
+        {
+            let mut evac = MajorEvac {
+                heap: self,
+                status: &mut status,
+            };
+            roots.visit_roots(&mut evac);
+        }
+
+        // Also scan the template region `[8, template_ptr)` since templates can hold pointers to old-gen objects.
+        let mut tscan = 8u32;
+        while tscan < self.template_ptr && status == GC_STATUS_OK {
+            let p = unsafe { self.cage.base_ptr().add(tscan as usize) };
+            unsafe {
+                (*(p as *mut CellHeader)).meta &= !FLAG_REMEMBERED;
+            }
+            let hdr = unsafe { *(p as *const CellHeader) };
+            let cell_sz = unsafe { cell_byte_size(p) };
+            let mut evac = MajorEvac {
+                heap: self,
+                status: &mut status,
+            };
+            unsafe { scan_cell_pointers_with(evac.heap.cage_base(), HeapPtr32::new(tscan), &mut evac) };
+            if hdr.kind() == Some(CellKind::Object) {
+                roots.on_live_object_shape(hdr.extra);
+            } else if hdr.kind() == Some(CellKind::NativeFn) {
+                let nf = unsafe { &mut *(p as *mut NativeFnCell) };
+                roots.on_live_native_fn(nf.header.extra, &mut nf.bound_cap, &mut evac);
+                if nf.header.aux() != 0 {
+                    roots.on_live_host_cap(nf.header.extra, nf.bound_cap, nf.header.aux());
+                }
+            }
+            tscan += align8(cell_sz) as u32;
+        }
+
+        // Cheney scan all evacuated cells in to-space, deferring WeakMap/WeakSet keys to ephemeron fixpoint!
+        let mut weak_cells: Vec<u32> = Vec::new();
+        let mut weak_refs: Vec<u32> = Vec::new();
+        let mut scan = to_start;
+        while scan < self.old_ptr && status == GC_STATUS_OK {
+            let p = unsafe { self.cage.base_ptr().add(scan as usize) };
+            unsafe {
+                (*(p as *mut CellHeader)).meta &= !FLAG_REMEMBERED;
+            }
+            let hdr = unsafe { *(p as *const CellHeader) };
+            let cell_sz = unsafe { cell_byte_size(p) };
+            self.scan_major_cell(
+                scan,
+                hdr,
+                roots,
+                &mut weak_cells,
+                if clear_weak_refs { Some(&mut weak_refs) } else { None },
+                &mut status,
+            );
+            scan += align8(cell_sz) as u32;
+        }
+
+        // True ephemeron fixpoint convergence loop for WeakMap / WeakSet before advising from-space!
+        if status == GC_STATUS_OK && !weak_cells.is_empty() {
+            let to_end = to_start + self.old_space_size;
+            let max_passes = (self.old_space_size as usize / 8).saturating_add(1);
+            let mut passes = 0usize;
+            let mut changed = true;
+            while changed && status == GC_STATUS_OK {
+                passes += 1;
+                let iter_old_ptr = self.old_ptr;
+                let iter_weak_len = weak_cells.len();
+                changed = false;
+                for &w_off in &weak_cells {
+                    let wp = unsafe { self.cage.base_ptr().add(w_off as usize) };
+                    let is_map = unsafe { (*(wp as *const CellHeader)).kind() } == Some(CellKind::WeakMap);
+                    let entries_ptr = unsafe { (*(wp as *const CollectionCell)).entries };
+                    if entries_ptr.is_null() {
+                        continue;
+                    }
+                    let ep = unsafe { self.cage.base_ptr().add(entries_ptr.raw() as usize) };
+                    let elen = unsafe { (*(ep as *const SmallValueArrayCell)).len as usize };
+                    let step = if is_map { 2 } else { 1 };
+                    let mut i = 0;
+                    while i + step <= elen && status == GC_STATUS_OK {
+                        let k = unsafe {
+                            *(ep.add(core::mem::size_of::<SmallValueArrayCell>()) as *const SmallValue)
+                                .add(i)
+                        };
+                        let key_live = if let Some(kp) = k.as_ptr()
+                            && !kp.is_null()
+                        {
+                            let already_live = kp.raw() < TEMPLATE_END || (kp.raw() >= to_start && kp.raw() < to_end);
+                            if already_live {
+                                true
+                            } else {
+                                let kh = unsafe { *(self.cage.base_ptr().add(kp.raw() as usize) as *const CellHeader) };
+                                if kh.is_forwarded() {
+                                    let Some(mut fwd) = self.checked_fwd_ptr(kh.extra) else {
+                                        debug_assert!(false, "corrupt/poisoned forwarding ptr 0x{:08x} (meta=0x{:08x})", kh.extra, kh.meta);
+                                        status = GC_STATUS_INTEGRITY;
+                                        break;
+                                    };
+                                    if !(fwd.raw() >= to_start && fwd.raw() < to_end) {
+                                        let fh = unsafe {
+                                            *(self.cage.base_ptr().add(fwd.raw() as usize) as *const CellHeader)
+                                        };
+                                        if fh.is_forwarded() {
+                                            let Some(fwd2) = self.checked_fwd_ptr(fh.extra) else {
+                                                debug_assert!(false, "corrupt/poisoned chained forwarding ptr 0x{:08x} (meta=0x{:08x})", fh.extra, fh.meta);
+                                                status = GC_STATUS_INTEGRITY;
+                                                break;
+                                            };
+                                            fwd = fwd2;
+                                        }
+                                    }
+                                    if fwd.raw() >= to_start && fwd.raw() < to_end {
+                                        unsafe {
+                                            *(ep.add(core::mem::size_of::<SmallValueArrayCell>())
+                                                as *mut SmallValue)
+                                                .add(i) = SmallValue(fwd.raw() | k.tag());
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                        } else {
+                            k.is_symbol()
+                        };
+                        if key_live && is_map {
+                            let mut v = unsafe {
+                                *(ep.add(core::mem::size_of::<SmallValueArrayCell>())
+                                    as *const SmallValue)
+                                    .add(i + 1)
+                            };
+                            let before = self.old_ptr;
+                            {
+                                let mut evac = MajorEvac {
+                                    heap: self,
+                                    status: &mut status,
+                                };
+                                evac.visit_small_value(&mut v);
+                            }
+                            if status == GC_STATUS_INTEGRITY {
+                                break;
+                            }
+                            unsafe {
+                                *(ep.add(core::mem::size_of::<SmallValueArrayCell>())
+                                    as *mut SmallValue)
+                                    .add(i + 1) = v;
+                            }
+                            if self.old_ptr != before {
+                                changed = true;
+                            }
+                        }
+                        i += step;
+                    }
+                    if status == GC_STATUS_INTEGRITY {
+                        break;
+                    }
+                }
+                while scan < self.old_ptr && status == GC_STATUS_OK {
+                    let p = unsafe { self.cage.base_ptr().add(scan as usize) };
+                    unsafe {
+                        (*(p as *mut CellHeader)).meta &= !FLAG_REMEMBERED;
+                    }
+                    let hdr = unsafe { *(p as *const CellHeader) };
+                    let cell_sz = unsafe { cell_byte_size(p) };
+                    if self.scan_major_cell(
+                        scan,
+                        hdr,
+                        roots,
+                        &mut weak_cells,
+                        if clear_weak_refs { Some(&mut weak_refs) } else { None },
+                        &mut status,
+                    ) {
+                        changed = true;
+                    }
+                    scan += align8(cell_sz) as u32;
+                }
+                if changed && status == GC_STATUS_OK {
+                    let progressed = self.old_ptr > iter_old_ptr || weak_cells.len() > iter_weak_len;
+                    if !progressed || passes > max_passes {
+                        debug_assert!(false, "major GC ephemeron fixpoint failed monotone progress (passes={passes})");
+                        status = GC_STATUS_INTEGRITY;
+                    }
+                }
+            }
+            // Clear dead entries ONLY when convergence succeeded cleanly!
+            if status == GC_STATUS_OK {
+                self.clear_dead_weak_entries(&weak_cells, |kp| {
+                    !(kp.raw() < TEMPLATE_END || (kp.raw() >= to_start && kp.raw() < to_end))
+                });
+            }
+        }
+
+        let cleared_weak_refs = if status == GC_STATUS_OK && clear_weak_refs && !weak_refs.is_empty() {
+            let to_end = to_start + self.old_space_size;
+            match unsafe {
+                resolve_weak_refs_after_major(
+                    self.cage.base_ptr(),
+                    self.cage.len(),
+                    &weak_refs,
+                    to_start,
+                    to_end,
+                )
+            } {
+                Ok(n) => n,
+                Err(OutOfMemory) => {
+                    status = GC_STATUS_INTEGRITY;
+                    0
+                }
+            }
+        } else {
+            0
+        };
+
+        if status != GC_STATUS_OK {
+            self.major_telemetry.record(t0.elapsed().as_nanos() as u64);
+            // Evacuation aborted mid-flight after flipping spaces and forwarding earlier roots.
+            // Preserve source state (do not sweep externals, advise from-space away, or rewind
+            // nursery_ptr) and terminally poison this heap before returning OutOfMemory.
+            roots.finish_major_gc(false);
+            self.poison();
+            return Err(OutOfMemory);
+        }
+        roots.finish_major_gc(true);
+        self.ept.clear_borrowed_arena();
+        if self.remembered_charged_bytes > 0 {
+            self.release_aux(self.remembered_charged_bytes);
+            self.remembered_charged_bytes = 0;
+        }
+
+        // Sweep unmarked external payloads, trim trailing dead slots, and rebuild O(1) freelist.
+        self.young_externals.clear();
+        let (mut new_ext_bytes, mut new_shared_bytes, mut live_count) = (0usize, 0usize, 0usize);
+        #[cfg(feature = "shared-memory")]
+        let mut new_shared_atomic_bytes = 0usize;
+        for (i, ext) in self.externals.iter_mut().enumerate() {
+            ext.young = false;
+            if ext.live && ext.marked {
+                #[cfg(feature = "shared-memory")]
+                if ext.data.is_shared_atomic() {
+                    new_shared_atomic_bytes += ext.data.byte_len();
+                } else if ext.data.is_shared() {
+                    new_shared_bytes += ext.data.byte_len();
+                } else {
+                    new_ext_bytes += ext.data.byte_len();
+                }
+                #[cfg(not(feature = "shared-memory"))]
+                if ext.data.is_shared() {
+                    new_shared_bytes += ext.data.byte_len();
+                } else {
+                    new_ext_bytes += ext.data.byte_len();
+                }
+                live_count += 1;
+            } else if ext.live {
+                if self.ept.gc_slot_is_buffer(i as u32) {
+                    self.buffer_bytes -= ext.data.byte_len();
+                }
+                ext.live = false;
+                ext.used_len = 0;
+                ext.data = ExternalBacking::empty();
+                self.ept.clear_gc_entry(i as u32);
+            }
+        }
+        while self.externals.last().is_some_and(|e| !e.live) { self.externals.pop(); }
+        self.ept.truncate_gc(self.externals.len());
+        self.external_free.clear();
+        for (i, ext) in self.externals.iter().enumerate() {
+            if !ext.live { self.external_free.push(i as u32); }
+        }
+        self.external_bytes = new_ext_bytes;
+        self.shared_external_bytes = new_shared_bytes;
+        #[cfg(feature = "shared-memory")]
+        {
+            self.shared_atomic_bytes = new_shared_atomic_bytes;
+        }
+        self.external_gc_threshold = (live_count * 2).max(4096);
+        self.external_gc_bytes = new_ext_bytes
+            .saturating_mul(2)
+            .max(MIN_EXTERNAL_GC_BYTES)
+            .min(self.max_heap_bytes / 2);
+
+        // Poison retired from-space & nursery in debug/stress mode; release OS pages in release!
+        // @ref LLP 0005.001#tier-1--rootscope-scope-branded-handlescope-and-from-space-poisoning — poison retired semi-space
+        let old_nursery_ptr = self.nursery_ptr;
+        self.nursery_hwm = self.nursery_hwm.max(old_nursery_ptr).min(self.nursery_end);
+        self.nursery_ptr = self.nursery_start;
+        if cfg!(debug_assertions) || self.gc_stress {
+            self.poison_range(from_start, prev_old_ptr);
+            self.poison_range(self.nursery_start, old_nursery_ptr);
+            self.nursery_hwm = self.nursery_start;
+        } else {
+            if prev_old_ptr > from_start {
+                self.cage
+                    .advise_dontneed(from_start as usize, (prev_old_ptr - from_start) as usize);
+            }
+            let nursery_len = self
+                .nursery_hwm
+                .saturating_sub(self.nursery_start)
+                .min(self.nursery_end.saturating_sub(self.nursery_start))
+                as usize;
+            if nursery_len >= 256 * 1024 {
+                self.cage
+                    .advise_dontneed(self.nursery_start as usize, nursery_len);
+            }
+            self.nursery_hwm = self.nursery_start;
+        }
+
+        self.major_telemetry.record(t0.elapsed().as_nanos() as u64);
+        self.assert_structural_invariants();
+        assert!(
+            self.nursery_ptr == self.nursery_start
+                && self.remembered.is_empty()
+                && !self.remembered_overflow
+                && self.young_externals.is_empty(),
+            "post-major GC invariants violated"
+        );
+        if cfg!(debug_assertions) || self.gc_stress {
+            self.verify_post_major_heap();
+        }
+        if self.charged_bytes() > self.max_heap_bytes {
+            self.latch_oom();
+            return Err(OutOfMemory);
+        }
+        Ok(cleared_weak_refs)
+    }
+
+    // Debug/`gc_stress` verifiers live in `gc_snapshot.rs` to keep `gc.rs` well under 1,500 lines.
+
+    /// Bytes of nursery VA touched since the last major-GC page release (`LLP 0026.001` §2.3).
+    pub fn nursery_dirty_bytes(&self) -> usize {
+        let hwm = self.nursery_hwm.max(self.nursery_ptr).min(self.nursery_end);
+        hwm.saturating_sub(self.nursery_start) as usize
+    }
+
+    /// Current bytes charged for ArrayBuffer backing stores, excluding other external data.
+    pub fn buffer_bytes(&self) -> usize {
+        self.buffer_bytes
+    }
+
+    /// Highest observed backing-store usage, including intermediate allocations within an entry.
+    pub fn peak_buffer_bytes(&self) -> usize {
+        self.peak_buffer_bytes
+    }
+
+    pub(crate) fn charge_buffer_bytes(&mut self, bytes: usize) {
+        self.buffer_bytes += bytes;
+        self.peak_buffer_bytes = self.peak_buffer_bytes.max(self.buffer_bytes);
+    }
+
+    /// Current live owned external buffer bytes (`LLP 0026.001` §2.3).
+    pub fn external_bytes(&self) -> usize {
+        self.external_bytes
+    }
+
+    /// Monotonic cumulative owned external payload bytes allocated (`LLP 0026.001` §2.3).
+    pub fn cumulative_external_alloc_bytes(&self) -> u64 {
+        self.cumulative_external_alloc_bytes
+    }
+
+    /// Current adaptive external-allocation major-GC trigger threshold in bytes.
+    pub fn external_gc_bytes(&self) -> usize {
+        self.external_gc_bytes
+    }
+}
+
+pub use crate::gc_telemetry::{RootVisitor, SlotVisitor};
+
+
+#[path = "gc_snapshot.rs"]
+mod gc_snapshot;
+
+pub(super) const GC_STATUS_OK: u8 = 0;
+pub(super) const GC_STATUS_OOM: u8 = 1;
+pub(super) const GC_STATUS_INTEGRITY: u8 = 2;
+
+struct MinorEvac<'a> {
+    heap: &'a mut Heap,
+    status: &'a mut u8,
+}
+impl SlotVisitor for MinorEvac<'_> {
+    fn visit_ptr(&mut self, slot: &mut HeapPtr32) {
+        if *self.status != GC_STATUS_OK || slot.is_null() || !self.heap.is_nursery(*slot) {
+            return;
+        }
+        match self.heap.evacuate_cell(*slot) {
+            Ok(new_ptr) => *slot = new_ptr,
+            Err(OutOfMemory) => {
+                *self.status = if self.heap.corrupt {
+                    GC_STATUS_INTEGRITY
+                } else {
+                    GC_STATUS_OOM
+                };
+            }
+        }
+    }
+}
+
+struct MajorEvac<'a> {
+    heap: &'a mut Heap,
+    status: &'a mut u8,
+}
+impl SlotVisitor for MajorEvac<'_> {
+    fn visit_ptr(&mut self, slot: &mut HeapPtr32) {
+        if *self.status != GC_STATUS_OK || slot.is_null() || slot.raw() < TEMPLATE_END {
+            return;
+        }
+        let to_start = if self.heap.old_in_b { self.heap.old_b_start } else { self.heap.old_a_start };
+        if slot.raw() >= to_start && slot.raw() < to_start + self.heap.old_space_size {
+            return;
+        }
+        match self.heap.evacuate_cell(*slot) {
+            Ok(new_ptr) => *slot = new_ptr,
+            Err(OutOfMemory) => {
+                *self.status = if self.heap.corrupt {
+                    GC_STATUS_INTEGRITY
+                } else {
+                    GC_STATUS_OOM
+                };
+            }
+        }
+    }
+}

@@ -560,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_job_limit_is_optional_and_heap_reservation_uses_v8_floor() {
+    fn legacy_job_limit_is_optional_and_memory_overrides_respect_bounds() {
         let mut json = serde_json::to_value(default_profile()).unwrap();
         for (value, valid) in [(0, false), (1, true), (1_000, true), (100_000, true), (100_001, false)] {
             json["limits"]["maxJobsPerPump"] = serde_json::json!(value);

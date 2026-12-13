@@ -43,7 +43,7 @@ Set `"pureShell": false` for standard `main`-window apps, or `"opaque": true` wi
 ```
 
 - `fonts.manifest` resolves relative to the profile JSON directory (point at `zgui-js/preview/fonts/fonts.json`).
-- Optional `limits` overrides: `maxJsHeapBytes` (`16777216`–`1073741824`), `maxJsStackBytes` (`32768`–`16777216`), `maxJsHeapUsedBytes` (`262144`–`1073741824`), and `maxJsHeapPostDisposeBytes` (`262144`–`1073741824`). `maxJobsPerPump` is optional legacy metadata ignored under V8.
+- Optional `limits` overrides: `maxJsHeapBytes` (`16777216`–`1073741824`), `maxJsStackBytes` (`32768`–`16777216`), `maxJsHeapUsedBytes` (`262144`–`1073741824`), and `maxJsHeapPostDisposeBytes` (`262144`–`1073741824`). `maxJobsPerPump` is optional legacy metadata.
 - Run telemetry: `metrics.json` exposes `ussBytes`, `availability.{workCounts,memoryLedger,framePhases,checkpoints}`, cumulative `workCounts`, and `memoryLedger` (`process`, `js`, `cpu`, `gpu`, `surfaces`); `steps.jsonl` records per-step frame subphases and `workCounts` deltas.
 
 ## `fixture.json`

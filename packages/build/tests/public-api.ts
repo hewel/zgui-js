@@ -50,7 +50,7 @@ export async function buildAndPreview(directory: string, signal: AbortSignal) {
   };
   const publication: PublishedApplication = await buildApplication(selection.app, build);
   const manifest: Manifest = publication.manifest;
-  const bytecodeFormat: "v8-codecache-v1" | undefined = manifest.bytecodeFormat;
+  const bytecodeFormat: "ibex-ibc-v1" | undefined = manifest.bytecodeFormat;
   const fonts: FontDeclaration[] = manifest.fonts;
   const watch: WatchApplicationOptions = {
     ...build,
@@ -81,7 +81,7 @@ export async function buildAndPreview(directory: string, signal: AbortSignal) {
 }
 
 export type BuildProvenance = Pick<BuildInfo, "lockfile" | "cargoLock"> & {
-  engine: Pick<BuildInfo["engine"], "name" | "rustyV8Version" | "rustyV8Checksum">;
+  engine: Pick<BuildInfo["engine"], "name" | "revision">;
 };
 export type BytecodeManifest = Pick<Manifest, "bytecodeFormat" | "engineAbi">;
 export type HostEngine = Pick<

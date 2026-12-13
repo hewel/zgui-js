@@ -21,6 +21,35 @@
     "bytecodeFormat": ["engineAbi"],
     "engineAbi": ["bytecodeFormat"]
   },
+  "if": { "type": "object", "required": ["bytecodeFormat"] },
+  "then": {
+    "type": "object",
+    "properties": {
+      "entry": { "$ref": "#/$defs/ibcPath" },
+      "chunks": {
+        "type": "array",
+        "items": { "type": "object", "properties": { "path": { "$ref": "#/$defs/ibcPath" } } }
+      },
+      "workers": {
+        "type": "array",
+        "items": { "type": "object", "properties": { "path": { "$ref": "#/$defs/ibcPath" } } }
+      }
+    }
+  },
+  "else": {
+    "type": "object",
+    "properties": {
+      "entry": { "$ref": "#/$defs/mjsPath" },
+      "chunks": {
+        "type": "array",
+        "items": { "type": "object", "properties": { "path": { "$ref": "#/$defs/mjsPath" } } }
+      },
+      "workers": {
+        "type": "array",
+        "items": { "type": "object", "properties": { "path": { "$ref": "#/$defs/mjsPath" } } }
+      }
+    }
+  },
   "properties": {
     "schemaVersion": { "const": 2 },
     "hostApiVersion": { "const": 1 },
@@ -31,7 +60,7 @@
     },
     "entry": { "$ref": "#/$defs/path" },
     "sourceMap": { "$ref": "#/$defs/path" },
-    "bytecodeFormat": { "const": "v8-codecache-v1" },
+    "bytecodeFormat": { "const": "ibex-ibc-v1" },
     "engineAbi": { "type": "string", "minLength": 1 },
     "chunks": {
       "type": "array",
@@ -264,6 +293,8 @@
     "buildId": { "$ref": "#/$defs/digest" }
   },
   "$defs": {
+    "ibcPath": { "type": "string", "pattern": "\\.ibc(?![\\s\\S])" },
+    "mjsPath": { "type": "string", "pattern": "\\.mjs(?![\\s\\S])" },
     "path": {
       "type": "string",
       "minLength": 1,

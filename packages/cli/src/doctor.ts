@@ -2,7 +2,11 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { resolveNativeHost } from "@hewel/zgui-build";
-import { platformHostPackageName, platformId } from "@hewel/zgui-build/internal";
+import {
+  platformHostPackageName,
+  platformId,
+  requireIbexHostAbi,
+} from "@hewel/zgui-build/internal";
 
 export type DoctorCheckStatus = "ok" | "warn" | "fail";
 
@@ -126,7 +130,8 @@ export async function runDoctor({
     });
     const abi = resolved.abi;
     if (!abi) throw new Error("Resolved zgui-host did not report ABI metadata");
-    const abiSummary = `v${abi.version} hostApiVersion=${abi.hostApiVersion} schemaVersion=${abi.schemaVersion} (${abi.platform})`;
+    requireIbexHostAbi(abi, resolved.executable);
+    const abiSummary = `v${abi.version} hostApiVersion=${abi.hostApiVersion} schemaVersion=${abi.schemaVersion} (${abi.platform}; ${abi.engine} ${abi.engineVersion})`;
     hostCheck = {
       id: "zgui-host",
       label: "zgui-host binary & ABI",

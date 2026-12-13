@@ -494,6 +494,7 @@ function auditTarball(tarballPath: string, expectedName: string, expectedVersion
       "package/sdk/LICENSE",
       "package/sdk/NOTICE",
       "package/sdk/THIRD_PARTY_NOTICES.md",
+      "package/sdk/vendor/ibex/REVISION",
       "package/sdk/smoke/solid-smoke.ts",
       "package/sdk/smoke/tsconfig.smoke.json",
       "package/sdk/preview/profiles/default.json",

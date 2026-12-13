@@ -107,6 +107,10 @@ fn help_version_and_cli_flag_validation() {
     let parsed: Value = serde_json::from_slice(&version.stdout).unwrap();
     assert_eq!((parsed["name"].as_str(), parsed["hostApiVersion"].as_u64(), parsed["schemaVersion"].as_u64(), parsed["preflight"].as_bool()),
         (Some("zgui-host"), Some(1), Some(2), Some(true)));
+    assert_eq!(parsed["engine"], "Ibex");
+    assert_eq!(parsed["engineVersion"], js_runtime::engine_version());
+    assert_eq!(parsed["engineAbi"], js_runtime::engine_abi_tag());
+    assert_eq!(parsed["bytecodeFormat"], "ibex-ibc-v1");
 
     let preflight_help = host().args(["preflight", "-h"]).output().unwrap();
     assert!(preflight_help.status.success());
@@ -184,6 +188,112 @@ fn smoke_module_accepts_reduced_motion_and_path_binding_flags() {
         .unwrap();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "solid-smoke:ok");
+}
+
+#[test]
+fn live_date_uses_system_rules_for_instants_and_civil_times() {
+    let dir = TempDir::new("date");
+    let path = dir.0.join("date.mjs");
+    let check = |zone: &str, script: &str| {
+        fs::write(&path, format!(r#"
+            export function runSmoke() {{
+                function eq(a, b) {{ if (a !== b) throw Error(`expected ${{b}}, got ${{a}}`); }}
+                {script}
+                return 'solid-smoke:ok';
+            }}
+        "#)).unwrap();
+        passes(host().env("TZ", zone).arg("--smoke-module").arg(&path).output().unwrap());
+    };
+    for zone in ["Asia/Shanghai", "CST-8"] {
+        check(zone, r#"
+            const d = new Date("2026-01-31T17:02:03Z");
+            eq(d.getTimezoneOffset(), -480);
+            eq(d.getHours(), 1);
+            eq(d.getDate(), 1);
+            eq(d.getMonth(), 1);
+            eq(d.getUTCHours(), 17);
+            eq(d.toString().includes("01:02:03 GMT+0800"), true);
+            eq(Date.parse(d.toString()), d.getTime());
+            eq(Date.parse("2026-02-01T01:02:03"), d.getTime());
+            eq(Date.parse("2026-02-01"), Date.UTC(2026, 1, 1));
+            eq(Date.parse("2026-02-01T01:02:03+08:00"), d.getTime());
+        "#);
+    }
+    check("Asia/Shanghai", r#"
+        eq(new Date("1991-07-01T00:00Z").getTimezoneOffset(), -540);
+        eq(new Date("1992-07-01T00:00Z").getTimezoneOffset(), -480);
+        eq(new Date(8640000000000000).getHours(), 8);
+        eq(new Date(275760, 8, 13, 8).getTime(), 8640000000000000);
+        eq(new Date(-8640000000000000).getHours(), 8);
+        eq(new Date(NaN).toString(), "Invalid Date");
+    "#);
+    check("America/New_York", r#"
+        const d = new Date(2026, 2, 7, 12);
+        eq(d.getTimezoneOffset(), 300);
+        const before = d.getTime();
+        d.setDate(8);
+        eq(d.getHours(), 12);
+        eq(d.getTimezoneOffset(), 240);
+        eq(d.getTime() - before, 23 * 3600000);
+        eq(new Date(2026, 2, 8, 2, 30).toISOString(), "2026-03-08T07:30:00.000Z");
+        eq(Date.parse("2026-11-01T01:30"), Date.UTC(2026, 10, 1, 5, 30));
+        eq(new Date("2026-11-01T06:30Z").getTimezoneOffset(), 300);
+    "#);
+}
+
+#[test]
+fn intl_uses_desktop_defaults_and_keeps_zone_rules_across_dates() {
+    let dir = TempDir::new("intl");
+    let path = dir.0.join("intl.mjs");
+    fs::write(&path, r#"
+        export function runSmoke() {
+            function eq(a, b) { if (a !== b) throw Error(`expected ${b}, got ${a}`); }
+            eq(Intl.getCanonicalLocales(["ZH-cn", "zh-CN"]).join(","), "zh-CN");
+            eq(new Intl.NumberFormat().format(1234.5), "1.234,5");
+            const opts = { timeStyle: "short" };
+            const local = new Intl.DateTimeFormat(undefined, opts);
+            eq(local.resolvedOptions().locale, "de-DE");
+            eq(local.resolvedOptions().timeZone, "Asia/Shanghai");
+            const winter = Date.UTC(2026, 0, 1, 17, 30);
+            const summer = Date.UTC(2026, 6, 1, 17, 30);
+            eq(local.format(winter), "01:30");
+            eq(new Date(winter).toLocaleTimeString(undefined, opts), "01:30");
+            const ny = new Intl.DateTimeFormat("en-GB", { ...opts, timeZone: "America/New_York" });
+            eq(ny.format(winter), "12:30");
+            eq(ny.format(summer), "13:30");
+            for (let i = 0; i < 70; ++i) {
+                new Intl.DateTimeFormat("en-GB", { timeZone: "+" + String(i % 24).padStart(2, "0") + ":0" + Math.floor(i / 24) });
+            }
+            eq(ny.format(summer), "13:30");
+            eq(ny.resolvedOptions().timeZone, "America/New_York");
+            let invalid = false;
+            try { new Intl.DateTimeFormat("en", { timeZone: "Not/AZone" }); }
+            catch (err) { invalid = err instanceof RangeError; }
+            eq(invalid, true);
+            return "solid-smoke:ok";
+        }
+    "#).unwrap();
+    passes(host().env("TZ", "Asia/Shanghai").env("LC_ALL", "de_DE.UTF-8")
+        .arg("--smoke-module").arg(path).output().unwrap());
+}
+
+#[test]
+fn preflight_date_ignores_the_live_time_zone_in_ui_and_workers() {
+    let check = r#"
+        if (new Date(0).getTimezoneOffset() !== 0 || new Date(1970, 0, 1).getTime() !== 0)
+            throw Error("ambient Date time zone leaked");
+        const fmt = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
+        if (fmt.resolvedOptions().timeZone !== "UTC" || fmt.resolvedOptions().locale !== "en-US")
+            throw Error("ambient Intl defaults leaked");
+        if (fmt.format() !== fmt.format(0) || new Date().getTime() !== 0)
+            throw Error("ambient clock leaked");
+    "#;
+    let bundle = Bundle::new(
+        &format!("{check}\n{ENTRY}"),
+        json!({"workers":[{"name":"bg","path":"worker.mjs","sourceMap":"worker.mjs.map"}]}),
+        &[("worker.mjs", check), ("worker.mjs.map", MAP)],
+    );
+    passes(bundle.command().env("TZ", "Asia/Shanghai").env("LC_ALL", "zh_CN.UTF-8").output().unwrap());
 }
 
 #[test]

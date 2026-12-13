@@ -10,7 +10,12 @@ fn sources(path: &Path, files: &mut Vec<PathBuf>) {
             if !matches!(entry.file_name().to_str(), Some("target" | ".git" | "node_modules")) {
                 sources(&path, files);
             }
-        } else if matches!(path.extension().and_then(|value| value.to_str()), Some("rs" | "toml" | "xml")) {
+        } else if entry.file_name() == "REVISION"
+            || matches!(
+                path.extension().and_then(|value| value.to_str()),
+                Some("rs" | "toml" | "xml" | "js" | "c" | "h")
+            )
+        {
             files.push(path);
         }
     }

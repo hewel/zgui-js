@@ -15,11 +15,12 @@ use host_services::compute_worker::{
     serialize_plain_js_payload, validate_json_payload,
 };
 use js_runtime::{
-    JsResult, PendingException, VerifiedModulePayload, new_closure, v8,
-    v8_helpers::{
+    JsResult, PendingException, VerifiedModulePayload,
+    helpers::{
         alloc_bytes, alloc_string, get_prop, parse_json_bytes, read_uint8_array, throw_range_error,
         throw_type_error,
     },
+    js, new_closure,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -50,7 +51,7 @@ enum WorkerHandleKind {
 
 struct WorkerListener {
     id: u64,
-    callback: v8::Global<v8::Function>,
+    callback: js::Global<js::Function>,
 }
 
 struct WorkerEntry {
@@ -333,7 +334,7 @@ impl WorkersState {
         self.buffered.borrow_mut().clear();
     }
 
-    pub(super) fn clear_v8_handles(&self) {
+    pub(super) fn clear_js_handles(&self) {
         for entry in self.entries.borrow_mut().values_mut() {
             entry.on_message.clear();
             entry.on_error.clear();
@@ -350,8 +351,8 @@ impl WorkersState {
 impl Work {
     pub(super) fn install_workers<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        services: v8::Local<'s, v8::Object>,
+        s: &mut js::Scope<'s, '_>,
+        services: js::Local<'s, js::Object>,
     ) -> JsResult<()> {
         let weak = Rc::downgrade(self);
         install_fn(s, services, "spawnWorker", move |s, args| {
@@ -360,7 +361,7 @@ impl Work {
         })
     }
 
-    fn check_worker_capacity(&self, s: &mut v8::PinScope<'_, '_>) -> JsResult<()> {
+    fn check_worker_capacity(&self, s: &mut js::Scope<'_, '_>) -> JsResult<()> {
         if self.workers.entries.borrow().len() >= MAX_WORKERS_PER_SESSION {
             return Err(throw_service_error(
                 s,
@@ -373,10 +374,10 @@ impl Work {
 
     fn spawn_worker<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         name: String,
-        options: v8::Local<'s, v8::Value>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        options: js::Local<'s, js::Value>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.require_creation(s)?;
         self.check_worker_capacity(s)?;
         let package = self.workers.package.as_ref().ok_or_else(|| {
@@ -402,12 +403,12 @@ impl Work {
         let mut initial_on_error = Vec::new();
 
         if !options.is_null_or_undefined() {
-            let obj = v8::Local::<v8::Object>::try_from(options)
+            let obj = js::Local::<js::Object>::try_from(options)
                 .map_err(|_| throw_type_error(s, "spawnWorker options must be an object"))?;
             let val = get_prop(s, obj, "maxHeapBytes")?;
             if !val.is_undefined() {
                 let max_heap_bytes = profile.max_worker_heap_bytes();
-                let bytes = v8::Local::<v8::Number>::try_from(val)
+                let bytes = js::Local::<js::Number>::try_from(val)
                     .ok()
                     .map(|n| n.value())
                     .filter(|n| {
@@ -426,7 +427,7 @@ impl Work {
             }
             let val = get_prop(s, obj, "turnTimeoutMs")?;
             if !val.is_undefined() {
-                let ms = v8::Local::<v8::Number>::try_from(val)
+                let ms = js::Local::<js::Number>::try_from(val)
                     .ok()
                     .map(|n| n.value())
                     .filter(|n| {
@@ -451,12 +452,12 @@ impl Work {
             ] {
                 let val = get_prop(s, obj, prop)?;
                 if !val.is_undefined() {
-                    let cb = v8::Local::<v8::Function>::try_from(val).map_err(|_| {
+                    let cb = js::Local::<js::Function>::try_from(val).map_err(|_| {
                         throw_type_error(s, &format!("worker {prop} option must be a function"))
                     })?;
                     listeners.push(WorkerListener {
                         id: self.workers.next_listener_id(),
-                        callback: v8::Global::new(s, cb),
+                        callback: js::Global::new(s, cb),
                     });
                 }
             }
@@ -483,11 +484,11 @@ impl Work {
         config.mailbox_limit_bytes = profile.worker_mailbox_bytes();
 
         let id = self.id(s)?;
-        let js_handle = v8::Object::new(s);
+        let js_handle = js::Object::new(s)?;
         let weak = Rc::downgrade(self);
         install_fn(s, js_handle, "postMessage", move |s, args| {
             owner(&weak, s)?.worker_post_message(s, id, args.get(0))?;
-            Ok(v8::undefined(s).into())
+            Ok(js::undefined(s).into())
         })?;
         for (name, is_error) in [("onMessage", false), ("onError", true)] {
             let weak = Rc::downgrade(self);
@@ -503,14 +504,14 @@ impl Work {
             if let Some(owner) = weak.upgrade() {
                 owner.worker_terminate(id);
             }
-            Ok(v8::undefined(s).into())
+            Ok(js::undefined(s).into())
         })?;
         let weak = Rc::downgrade(self);
         install_fn(s, js_handle, "isTerminated", move |s, _| {
             let terminated = weak
                 .upgrade()
                 .is_none_or(|owner| !owner.workers.entries.borrow().contains_key(&id));
-            Ok(v8::Boolean::new(s, terminated).into())
+            Ok(js::Boolean::new(s, terminated).into())
         })?;
         let handle = if self.workers.staging.get() {
             WorkerHandleKind::Staged {
@@ -541,13 +542,13 @@ impl Work {
 
     fn worker_post_message<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         id: u64,
-        payload: v8::Local<'s, v8::Value>,
+        payload: js::Local<'s, js::Value>,
     ) -> JsResult<()> {
-        let message = if let Ok(view) = v8::Local::<v8::Uint8Array>::try_from(payload) {
+        let message = if let Ok(view) = js::Local::<js::Uint8Array>::try_from(payload) {
             let max_binary_bytes = self.workers.profile.max_worker_binary_message_bytes();
-            if view.byte_length() > max_binary_bytes {
+            if view.byte_length(s) > max_binary_bytes {
                 return Err(throw_service_error(
                     s,
                     "E_PAYLOAD_INVALID",
@@ -590,11 +591,11 @@ impl Work {
 
     fn worker_add_listener<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         worker_id: u64,
-        callback: v8::Local<'s, v8::Function>,
+        callback: js::Local<'s, js::Function>,
         is_error: bool,
-    ) -> JsResult<v8::Local<'s, v8::Function>> {
+    ) -> JsResult<js::Local<'s, js::Function>> {
         let listener_id = self.workers.next_listener_id();
         let weak = Rc::downgrade(self);
         let unsubscribe = new_closure(s, move |_, _, _| {
@@ -617,7 +618,7 @@ impl Work {
             };
             target.push(WorkerListener {
                 id: listener_id,
-                callback: v8::Global::new(s, callback),
+                callback: js::Global::new(s, callback),
             });
         }
         Ok(unsubscribe)
@@ -699,13 +700,13 @@ impl Work {
 
     fn mint_worker_image_handle<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         worker_id: u64,
         width: u32,
         height: u32,
         premultiplied: bool,
         pixels: Arc<Vec<u8>>,
-    ) -> JsResult<Result<v8::Local<'s, v8::Object>, WorkerError>> {
+    ) -> JsResult<Result<js::Local<'s, js::Object>, WorkerError>> {
         let charged_bytes = pixels.len();
         if !self
             .images
@@ -743,15 +744,15 @@ impl Work {
             };
             entry.owned_images.insert(src.clone(), charged_bytes);
         }
-        let object = v8::Object::new(s);
         let initialized = (|| {
+            let object = js::Object::new(s)?;
             let kind = alloc_string(s, "imageHandle")?;
             set_prop(s, object, "kind", kind.into())?;
             let js_src = alloc_string(s, &src)?;
             set_prop(s, object, "src", js_src.into())?;
-            let js_width = v8::Integer::new_from_unsigned(s, width);
+            let js_width = js::Integer::new_from_unsigned(s, width);
             set_prop(s, object, "width", js_width.into())?;
-            let js_height = v8::Integer::new_from_unsigned(s, height);
+            let js_height = js::Integer::new_from_unsigned(s, height);
             set_prop(s, object, "height", js_height.into())?;
             let id = src.clone();
             let weak = Rc::downgrade(self);
@@ -759,19 +760,22 @@ impl Work {
                 if let Some(owner) = weak.upgrade() {
                     owner.release_worker_image(worker_id, &id, charged_bytes);
                 }
-                Ok(v8::undefined(s).into())
-            })
+                Ok(js::undefined(s).into())
+            })?;
+            Ok(object)
         })();
-        if let Err(error) = initialized {
-            self.release_worker_image(worker_id, &src, charged_bytes);
-            return Err(error);
+        match initialized {
+            Ok(object) => Ok(Ok(object)),
+            Err(error) => {
+                self.release_worker_image(worker_id, &src, charged_bytes);
+                Err(error)
+            }
         }
-        Ok(Ok(object))
     }
 
     fn deliver_worker_error(
         &self,
-        s: &mut v8::PinScope<'_, '_>,
+        s: &mut js::Scope<'_, '_>,
         worker_id: u64,
         err: WorkerError,
     ) -> JsResult<()> {
@@ -783,7 +787,7 @@ impl Work {
             entry
                 .on_error
                 .iter()
-                .map(|l| v8::Local::new(s, &l.callback))
+                .map(|l| js::Local::new(s, &l.callback))
                 .collect()
         };
         if listeners.is_empty() {
@@ -793,11 +797,12 @@ impl Work {
             && let Some(pkg) = &self.workers.package
         {
             let remapped = pkg.remap_diagnostic(js_runtime::Diagnostic {
-                kind: js_runtime::DiagnosticKind::Exception,
-                phase: "worker",
-                message: err.message.clone(),
                 stack: Some(stack),
-                generated_stack: None,
+                ..js_runtime::Diagnostic::new(
+                    js_runtime::DiagnosticKind::Exception,
+                    "worker",
+                    err.message.clone(),
+                )
             });
             match remapped.stack {
                 Some(s) => format!("{}\n{s}", remapped.message),
@@ -808,12 +813,12 @@ impl Work {
         };
         let code = alloc_string(s, err.code)?;
         let message = alloc_string(s, &message)?;
-        let receiver = v8::undefined(s).into();
+        let receiver = js::undefined(s).into();
         for cb in listeners {
             if !self.workers.entries.borrow().contains_key(&worker_id) {
                 break;
             }
-            let obj = v8::Object::new(s);
+            let obj = js::Object::new(s)?;
             set_prop(s, obj, "code", code.into())?;
             set_prop(s, obj, "message", message.into())?;
             cb.call(s, receiver, &[obj.into()])
@@ -824,7 +829,7 @@ impl Work {
 
     pub(crate) fn settle_worker_event<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         delivery: WorkerDelivery,
     ) -> JsResult<()> {
         if delivery.generation != self.generation || self.mode.get() != Mode::Mounted {
@@ -840,13 +845,13 @@ impl Work {
                     entry
                         .on_message
                         .iter()
-                        .map(|l| v8::Local::new(s, &l.callback))
+                        .map(|l| js::Local::new(s, &l.callback))
                         .collect()
                 };
                 if listeners.is_empty() {
                     return Ok(());
                 }
-                let receiver = v8::undefined(s).into();
+                let receiver = js::undefined(s).into();
                 match payload {
                     WorkerPayload::Json(raw) => {
                         for cb in listeners {

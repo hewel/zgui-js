@@ -1,7 +1,7 @@
 {
   "bun": "1.4.4",
   "cargoLock": {
-    "digest": "sha256:a84d9950798310a92434f63ab08c546ab1909cc1b247097f5bd7bff22c885433",
+    "digest": "sha256:8a2a484e40ba98f1b1193f88c3cf71fb1fd0603b5e251983b886f03dc0ecc860",
     "path": "Cargo.lock"
   },
   "conditions": [
@@ -9,9 +9,8 @@
     "production"
   ],
   "engine": {
-    "name": "V8",
-    "rustyV8Checksum": "6a976a6e73f566493b20164fa222d2ffe27aace82aa4eb53031818312a3bc877",
-    "rustyV8Version": "158.0.0"
+    "name": "Ibex",
+    "revision": "268e3c896c5f43aaaef7de769fb6caf51cadbe67"
   },
   "graph": {
     "chunks": [
@@ -28,8 +27,10 @@
           "app/src/main.tsx",
           "packages/@hewel/zgui/dist/button.js",
           "packages/@hewel/zgui/dist/host.js",
+          "packages/@hewel/zgui/dist/layout-projection.js",
           "packages/@hewel/zgui/dist/render-app.js",
           "packages/@hewel/zgui/dist/renderer/index.js",
+          "packages/@hewel/zgui/dist/scroll-registry.js",
           "packages/@hewel/zgui/dist/tree-order.js",
           "packages/@solidjs/signals/dist/prod/core/async.js",
           "packages/@solidjs/signals/dist/prod/core/constants.js",
@@ -63,10 +64,13 @@
       "packages/@hewel/zgui/dist/host.js",
       "packages/@hewel/zgui/dist/image.js",
       "packages/@hewel/zgui/dist/index.js",
+      "packages/@hewel/zgui/dist/layout-projection.js",
+      "packages/@hewel/zgui/dist/motion.js",
       "packages/@hewel/zgui/dist/nodes.js",
       "packages/@hewel/zgui/dist/portal.js",
       "packages/@hewel/zgui/dist/render-app.js",
       "packages/@hewel/zgui/dist/renderer/index.js",
+      "packages/@hewel/zgui/dist/scroll-registry.js",
       "packages/@hewel/zgui/dist/shell.js",
       "packages/@hewel/zgui/dist/spring.js",
       "packages/@hewel/zgui/dist/text-control.js",

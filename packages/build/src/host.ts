@@ -20,10 +20,11 @@ import { createRequire } from "node:module";
 import { constants } from "node:os";
 import path from "node:path";
 import { createInterface, type Interface } from "node:readline";
-import { packagedSdkRoot, workspaceRoot } from "./sdk.ts";
+import { packagedSdkRoot, readIbexRevision, workspaceRoot } from "./sdk.ts";
 
 export const EXPECTED_HOST_API_VERSION = 1;
 export const EXPECTED_SCHEMA_VERSION = 2;
+export const BYTECODE_FORMAT = "ibex-ibc-v1";
 
 export const SUPPORTED_HOST_PACKAGES: Readonly<Record<string, string>> = Object.freeze({
   "linux-x64": "@hewel/zgui-host-linux-x64",
@@ -387,6 +388,27 @@ export function probeNativeHost(
   return abi;
 }
 
+export function requireIbexHostAbi(
+  abi: NativeHostAbi | undefined,
+  executable: string,
+  revision = readIbexRevision(),
+): string {
+  const engineAbi = abi?.engineAbi;
+  const abiPrefix = `${BYTECODE_FORMAT}:${revision}:`;
+  if (
+    abi?.engine !== "Ibex" ||
+    abi.engineVersion !== revision ||
+    abi.bytecodeFormat !== BYTECODE_FORMAT ||
+    !engineAbi?.startsWith(abiPrefix) ||
+    engineAbi.length === abiPrefix.length
+  ) {
+    throw hostFailure(
+      `Resolved zgui-host (${executable}) must report engine Ibex, engineVersion ${revision}, bytecodeFormat ${BYTECODE_FORMAT}, and a matching engineAbi`,
+    );
+  }
+  return engineAbi;
+}
+
 function sha256File(filename: string): string {
   return `sha256:${createHash("sha256").update(readFileSync(filename)).digest("hex")}`;
 }
@@ -672,6 +694,7 @@ export async function stageHostPackage({
   let bundleSchemaVersion = EXPECTED_SCHEMA_VERSION;
   if (!skipProbe) {
     const abi = probeNativeHost(sourceBinary);
+    requireIbexHostAbi(abi, sourceBinary);
     if (abi.platform !== platform) {
       throw hostFailure(
         `Platform mismatch staging ${packageName}: binary reports platform=${abi.platform}, expected ${platform}`,
@@ -751,6 +774,7 @@ export async function verifyHostPackage(
     expectedVersion: pkgJson.version,
   });
   const abi = verifyAbi ? probeNativeHost(binaryPath) : undefined;
+  if (abi) requireIbexHostAbi(abi, binaryPath);
   if (abi && abi.version !== pkgJson.version) {
     throw hostFailure(
       `Staged host version mismatch in ${dir}: binary reports ${abi.version}, expected ${pkgJson.version}`,
@@ -762,6 +786,22 @@ export async function verifyHostPackage(
     );
   }
   return { manifest, binaryPath, ...(abi ? { abi } : {}) };
+}
+
+// Rust's main prints a returned Diagnostic with Debug formatting. Prefer the
+// complete syntax stack (message and location) when it can be decoded losslessly.
+function compilerStderr(stderr: string): string {
+  if (!stderr.startsWith("Error: Diagnostic {") || stderr.includes("\n")) return stderr;
+  const match = /, stack: Some\(("SyntaxError: (?:[^"\\]|\\.)*")\), generated_stack: None \}$/.exec(
+    stderr,
+  );
+  if (!match) return stderr;
+  try {
+    return JSON.parse(match[1]!) as string;
+  } catch {
+    // Rust also supports escapes outside JSON, such as \u{...}.
+    return stderr;
+  }
 }
 
 export async function compileModuleBytecode(
@@ -798,10 +838,22 @@ export async function compileModuleBytecode(
   );
   signal?.throwIfAborted();
   if (code !== 0) {
-    const detail = `${capture.stderr.join("")}${capture.stdout.join("")}`.trim();
+    const detail = [compilerStderr(capture.stderr.join("").trim()), capture.stdout.join("").trim()]
+      .filter(Boolean)
+      .join("\n");
     throw hostFailure(
-      `zgui-host compile-bytecode failed for ${moduleName} (exit ${code})${detail ? `: ${detail}` : ""}`,
+      `zgui-host compile-bytecode failed for ${moduleName} (exit ${code})${detail ? `\n${detail}` : ""}`,
     );
   }
-  return readFile(output);
+  const artifact = Bun.file(output);
+  if (!(await artifact.exists()) || artifact.size <= 4 || artifact.size > 96 * 1024 * 1024) {
+    throw hostFailure(
+      `zgui-host compile-bytecode did not emit a valid-sized IBC for ${moduleName}`,
+    );
+  }
+  const bytes = await readFile(output);
+  if (bytes.toString("ascii", 0, 4) !== "ZGIB") {
+    throw hostFailure(`zgui-host compile-bytecode did not emit an IBC container for ${moduleName}`);
+  }
+  return bytes;
 }

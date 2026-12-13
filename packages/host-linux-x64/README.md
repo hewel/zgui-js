@@ -21,4 +21,4 @@ bun tools/stage-host-package.ts --platform linux-x64 --binary target/release/zgu
 
 ## License and notices
 
-Apache-2.0 with file-scoped MPL-2.0 (`vendor/zgui-style/src/driver/recalc.rs`). See `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`.
+Apache-2.0 with file-scoped MPL-2.0 (`vendor/zgui-style/src/driver/recalc.rs`) and MIT-licensed Ibex. See `LICENSE`, `NOTICE`, and `THIRD_PARTY_NOTICES.md`.

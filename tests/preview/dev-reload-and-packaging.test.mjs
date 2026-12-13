@@ -339,7 +339,7 @@ test(
 );
 
 test(
-  "CSS-only live reload hot-swaps Stylo stylesheets without restarting V8 or losing local signals",
+  "CSS-only live reload hot-swaps Stylo stylesheets without restarting the JS session or losing local signals",
   { timeout: 60000 },
   async t => {
     const dir = await withTemp(t, "preview-css-live-reload-");
@@ -692,7 +692,7 @@ test(
 );
 
 test(
-  "bytecode built with --host-root executes entry, lazy chunk, and worker and rejects tampered .v8bc",
+  "Ibex bytecode built with --host-root executes entry, lazy chunk, and worker and rejects tampering",
   { timeout: 60000 },
   async t => {
     const dir = await withTemp(t, "preview-bytecode-");
@@ -737,11 +737,17 @@ test(
     );
     const dist = path.join(appDir, "dist");
     const manifest = JSON.parse(await readFile(path.join(dist, "manifest.json"), "utf8"));
-    assert.equal(manifest.entry, "app.v8bc");
-    assert.equal(manifest.bytecodeFormat, "v8-codecache-v1");
-    assert.match(manifest.engineAbi ?? "", /^v8-codecache-v1:.*:ptrcomp$/);
-    assert.equal(Object.hasOwn(manifest.artifactDigests, "app.mjs"), false);
-    assert.equal(Object.hasOwn(manifest.artifactDigests, "app.v8bc"), true);
+    assert.equal(manifest.entry, "app.ibc");
+    assert.equal(manifest.bytecodeFormat, "ibex-ibc-v1");
+    const { engine, engineAbi, engineVersion } = JSON.parse(
+      execFileSync(nativeHostBinary, ["--version", "--json"], { encoding: "utf8" }),
+    );
+    const revision = (
+      await readFile(path.join(workspaceRoot, "vendor/ibex/REVISION"), "utf8")
+    ).trim();
+    assert.equal(engine, "Ibex");
+    assert.equal(engineVersion, revision);
+    assert.equal(manifest.engineAbi, engineAbi);
     assert.ok(manifest.chunks.length >= 1);
     assert.equal(manifest.workers.length, 1);
     for (const module of [
@@ -749,9 +755,14 @@ test(
       ...manifest.chunks,
       ...manifest.workers,
     ]) {
-      assert.ok(module.path.endsWith(".v8bc"));
-      assert.equal(module.sourceMap, module.path.replace(/\.v8bc$/, ".mjs.map"));
+      assert.ok(module.path.endsWith(".ibc"));
+      assert.equal(module.sourceMap, module.path.replace(/\.ibc$/, ".mjs.map"));
+      assert.ok(Object.hasOwn(manifest.artifactDigests, module.path));
       assert.ok(Object.hasOwn(manifest.artifactDigests, module.sourceMap));
+      assert.equal(
+        Object.hasOwn(manifest.artifactDigests, module.path.replace(/\.ibc$/, ".mjs")),
+        false,
+      );
     }
 
     const { out } = await runScenario({
@@ -825,8 +836,8 @@ test(
     assert.match(bcDiag, /bytecode-mapped-crash/);
     assert.match(bcDiag, /app\/src\/main\.tsx:7:/);
 
-    // 2. V8 diagnostics recover the exact line/col for a compiled JSX getter throw.
-    const js = await buildApp(path.join(dir, "app"), "v8-map", {
+    // 2. ES module diagnostics recover the exact line/col for a compiled JSX getter throw.
+    const js = await buildApp(path.join(dir, "app"), "source-map", {
       include: ["src"],
       main: [
         'import { renderApp } from "@hewel/zgui";',
@@ -865,7 +876,7 @@ test(
     );
     assert.ok(entry, "expected remapped exception diagnostic in diagnostics.jsonl");
     assert.equal(entry.diagnostic.mappingApplied, true);
-    // V8 reports the start of the `new Error(...)` expression.
+    // The first frame points at the original `new Error(...)` expression.
     assert.match(entry.diagnostic.mappedStack, /app\/src\/main\.tsx:7:13\b/);
     assert.match(entry.diagnostic.mappedStack, /App \(app\/src\/main\.tsx:6:11\)/);
     assert.ok(!entry.diagnostic.mappedStack.includes(dir));

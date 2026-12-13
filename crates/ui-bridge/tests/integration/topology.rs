@@ -573,6 +573,9 @@ fn node_retirement_tracking_reports_subtrees_rescues_overflows_and_disposal() {
     );
     // Live wrappers: root + live + rescued = 3 (doomed, doomedMid, doomedLeaf retired at finish_turn).
     assert_eq!(fx.bridge.wrapper_count(), 3);
+    fx.engine
+        .collect_memory_usage_bytes()
+        .expect("engine is idle");
 
     // Turn 3: retire epoch bumped and takeRetiredNodes reports the entire retired subtree.
     fx.script(
@@ -748,7 +751,7 @@ fn template_slots_batch_initial_values_defer_internal_wrappers_and_roll_back_ato
     "#,
     );
 
-    // 2. Single-call batch injection with retainSlots=false creates zero internal V8 wrappers.
+    // 2. Single-call batch injection with retainSlots=false creates zero internal JS wrappers.
     fx.script(
         r#"
         globalThis.rowTpl = __zgui.compileTemplate({
@@ -788,7 +791,7 @@ fn template_slots_batch_initial_values_defer_internal_wrappers_and_roll_back_ato
     assert_eq!(
         fx.bridge.wrapper_count(),
         2,
-        "only mount root + staticRow root should have V8 wrappers"
+        "only mount root + staticRow root should have JS wrappers"
     );
     assert_eq!(fx.backend.text_content(fx.root), "#100142");
 

@@ -13,29 +13,29 @@ fn script(session: &Session, source: &str) -> String {
 fn set_global(
     session: &Session,
     name: &str,
-    value: impl for<'s, 'i> FnOnce(&mut v8::PinScope<'s, 'i>) -> JsResult<v8::Local<'s, v8::Value>>,
+    value: impl for<'s, 'i> FnOnce(&mut js::Scope<'s, 'i>) -> JsResult<js::Local<'s, js::Value>>,
 ) {
     session.engine.borrow_mut().as_mut().unwrap().with_context(|s| {
-        let globals = s.get_current_context().global(s);
+        let globals = s.global();
         let value = value(s)?;
-        v8_helpers::set_prop(s, globals, name, value)
+        helpers::set_prop(s, globals, name, value)
     }).unwrap();
 }
 
 fn read_export<T>(
     session: &Session,
     name: &str,
-    read: impl for<'s, 'i> FnOnce(&mut v8::PinScope<'s, 'i>, v8::Local<'s, v8::Value>) -> T,
+    read: impl for<'s, 'i> FnOnce(&mut js::Scope<'s, 'i>, js::Local<'s, js::Value>) -> T,
 ) -> T {
     session.engine.borrow_mut().as_mut().unwrap().with_module(|s, module| {
-        let value = v8_helpers::get_prop(s, module, name)?;
+        let value = helpers::get_prop(s, module, name)?;
         Ok(read(s, value))
     }).unwrap()
 }
 
 fn string_export(session: &Session, name: &str) -> String {
     read_export(session, name, |s, value| {
-        v8::Local::<v8::String>::try_from(value).unwrap().to_rust_string_lossy(s)
+        js::Local::<js::String>::try_from(value).unwrap().to_rust_string_lossy(s)
     })
 }
 
@@ -284,7 +284,7 @@ fn preflight_rejects_side_effects_drains_pure_init_enforces_generation_and_budge
     let loop_fx = Fixture::new(&format!("queueMicrotask(function a() {{ queueMicrotask(a); }});\n{SIMPLE}"), "");
     let limits = RuntimeLimits { job_timeout: Duration::from_millis(50), ..Default::default() };
     let err = native.preview(loop_fx.package(), limits, Rc::new(Cell::new(Instant::now() + Duration::from_secs(5)))).err().unwrap();
-    assert!(matches!(err, SessionError::Diagnostic(d) if d.kind == js_runtime::DiagnosticKind::Interrupted && d.phase == "pending job"));
+    assert!(matches!(&err, SessionError::Diagnostic(d) if d.kind == js_runtime::DiagnosticKind::Interrupted && d.phase == "pending job"), "{err:?}");
 }
 
 #[test]
@@ -578,7 +578,7 @@ fn live_command_socket_framing_leaks_and_control_channel() {
     let sock_fx = sock_fx.with_capabilities(crate::package::Capabilities { unix_sockets: vec![sp.clone()], ..Default::default() });
     let s = native.prepare(sock_fx.package(), 2).unwrap();
     let listener = UnixListener::bind(&path).unwrap();
-    set_global(&s, "socketPath", |s| Ok(v8_helpers::alloc_string(s, &sp)?.into()));
+    set_global(&s, "socketPath", |s| Ok(helpers::alloc_string(s, &sp)?.into()));
     s.mount().unwrap();
     let mut peer = accept_service_peer(&listener);
     peer.write_all(b"\x00\x00\x00\x07\x01<svg/>\x00\x00\x00\x02\x00\xff").unwrap();
@@ -605,7 +605,7 @@ fn live_command_socket_framing_leaks_and_control_channel() {
     let leak_fx = leak_fx.with_capabilities(crate::package::Capabilities { unix_sockets: vec![lsp.clone()], commands: vec!["sleep".into()], control_channel: true, ..Default::default() });
     let s = native.prepare(leak_fx.package(), 3).unwrap();
     let listener = UnixListener::bind(&lpath).unwrap();
-    set_global(&s, "socketPath", |s| Ok(v8_helpers::alloc_string(s, &lsp)?.into()));
+    set_global(&s, "socketPath", |s| Ok(helpers::alloc_string(s, &lsp)?.into()));
     s.mount().unwrap();
     let mut peer = accept_service_peer(&listener);
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -828,7 +828,7 @@ fn geometry_delivery_microtasks_cancellation_faults_and_deferred_scale() {
     while native.wakes.try_recv().is_ok() {}
     let box_node = native.backend.children(native.region.root)[1];
 
-    // V8 conservatively schedules a checkpoint even after synchronous delivery.
+    // The runtime can schedule a checkpoint even after synchronous delivery.
     native.backend.deliver(box_node, ObservedValue::BorderSize(Size::new(DevicePx(175.0), DevicePx(70.0))));
     assert!(matches!(native.wakes.try_recv(), Ok(WakeReason::AppWork)));
     s.checkpoint().unwrap();
@@ -965,7 +965,7 @@ fn telemetry_staged_queue_depth_and_shell_reduced_motion() {
     let s = native.prepare(staged_fx.package(), 2).unwrap();
     s.begin_staged_mount();
     s.mount().unwrap();
-    s.checkpoint().unwrap(); // A synchronous mount conservatively dirties V8.
+    s.checkpoint().unwrap(); // A synchronous mount can queue microtasks.
     assert_eq!((s.checkpoint_queue_depth(), s.has_deliverable_work(), s.has_inflight_host_ops()), (4, false, false));
     assert_eq!(s.retire().counts, ResourceCounts { http_requests: 1, workers: 1, ..Default::default() });
 

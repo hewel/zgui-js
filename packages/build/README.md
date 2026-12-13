@@ -31,7 +31,7 @@ const watcher = watchApplication(app.app, {
 await watcher.close();
 ```
 
-`buildApplication` typechecks and publishes once. `watchApplication` runs an initial build and publishes each valid rebuild without replacing the last valid `dist` on failure. Call `watcher.close()` to release resources. Passing `bytecode: true` uses the resolved `zgui-host` to compile V8 code-cache containers (`.v8bc`). The package requires a host with the matching `engineAbi`. Passing `preflight: true` or `preflight: "auto"` runs windowless `zgui-host preflight`.
+`buildApplication` typechecks and publishes once. `watchApplication` runs an initial build and publishes each valid rebuild without replacing the last valid `dist` on failure. Call `watcher.close()` to release resources. Passing `bytecode: true` uses the resolved `zgui-host` to compile Ibex bytecode containers (`.ibc`) instead of shipping ES modules. The package requires a host with the matching `engineAbi`. Passing `preflight: true` requires windowless `zgui-host preflight`; `"auto"` runs it when a compatible prebuilt host is available.
 
 ## Dev, preview, and packaging
 
@@ -45,7 +45,7 @@ await devApplication(app.app, { ...app, ...host, hostArgs: ["--exit-after-ms", "
 const status = await previewApplication(app.app, { ...app, ...host, out: "./preview-output" });
 ```
 
-Both functions return the host process exit code and accept an `AbortSignal`. `previewApplication` rejects on build or host setup errors and requires a non-existent `out` path. `packageApplication` bundles the verified `zgui-host` executable, sealed package, launcher script, optional `.desktop` entry, and `licenses/` directory.
+Both functions return the host process exit code and accept an `AbortSignal`. `previewApplication` rejects on build or host setup errors and requires a non-existent `out` path. `packageApplication` bundles the verified `zgui-host` executable, sealed package, launcher script, optional `.desktop` entry, and `licenses/` directory. It emits `.ibc` modules by default; set `bytecode: false` to package ES modules.
 
 ## Identity and capability overlays
 

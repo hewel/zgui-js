@@ -2,11 +2,11 @@
 
 use std::{borrow::Cow, collections::HashMap, f64::consts::TAU};
 
-use js_runtime::v8_helpers::{
+use js_runtime::helpers::{
     get_prop, read_float32_array, set_readonly_prop, throw_range_error, throw_reference_error,
     throw_type_error, with_uint8_array,
 };
-use js_runtime::{Brand, JsResult, PendingException, new_branded, v8};
+use js_runtime::{Brand, JsResult, PendingException, js as engine, new_branded};
 use zgui::{
     canvas::{Brush, CanvasToken, SceneHandle, Shape, ShapeBuilder, zgui_color::Color},
     scene::kurbo::{
@@ -353,7 +353,7 @@ fn parse_geometry<'js>(ctx: &mut S<'js, '_>, value: Value<'js>) -> JsResult<Opti
     if value.is_null() {
         return Ok(None);
     }
-    if let Ok(view) = L::<v8::Uint8Array>::try_from(value) {
+    if let Ok(view) = L::<engine::Uint8Array>::try_from(value) {
         let geometry = with_uint8_array(
             ctx,
             view,
@@ -982,7 +982,7 @@ fn parse_transform<'js>(ctx: &mut S<'js, '_>, value: Value<'js>) -> JsResult<Opt
     if value.is_undefined() {
         return Ok(None);
     }
-    if let Ok(view) = L::<v8::Float32Array>::try_from(value) {
+    if let Ok(view) = L::<engine::Float32Array>::try_from(value) {
         let coeffs = read_float32_array::<6>(ctx, view, "canvas transform")?;
         let mut out = [0.0f64; 6];
         for (slot, coeff) in out.iter_mut().zip(coeffs) {
@@ -1007,7 +1007,7 @@ fn parse_transform<'js>(ctx: &mut S<'js, '_>, value: Value<'js>) -> JsResult<Opt
     })?;
     let mut coefficients = [0.0; 6];
     let error = "canvas transform must have six coefficients";
-    if array.length() as usize != coefficients.len() {
+    if array.length(ctx) as usize != coefficients.len() {
         return Err(throw_range_error(ctx, error));
     }
     for (i, coefficient) in coefficients.iter_mut().enumerate() {

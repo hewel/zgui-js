@@ -1,5 +1,5 @@
 use js_runtime::JsResult;
-use js_runtime::v8_helpers::{get_prop, throw_range_error, throw_type_error};
+use js_runtime::helpers::{get_prop, throw_range_error, throw_type_error};
 use zgui::vocab::projection::{Effect, Mode, Projection, Spring, Transition};
 
 use crate::js::{self, Object, S, Value};

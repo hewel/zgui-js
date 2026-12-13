@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
   "run": "run",
-  "artifactsDigest": "sha256:be564f9208bd6546d8a244f088ce6e7121752528d8014a88c94c005326bd4196",
+  "artifactsDigest": "sha256:eab9bafbdf1a4510b08d34dd28b7beda873d8bdaec8bc6b69282c915a94af3fc",
   "policyDigest": "sha256:618dc201dcc2cc976d3b0ff41d440eca02b71b68c79b01d10814734b044bbeb9",
   "review": {
     "by": "coding-assistant",
-    "at": "2026-12-11T06:01:00Z",
-    "summary": "Reseal counter baseline after SDK tree-shaking (P0), static template slot batching (P1.2), and twin-gated cephal 0.2.0 / parley 0.11.1 Cargo.lock unlock (P2). Verified initial.png (51a9fcdd04...) and after-increment.png (420d80053e...) remain byte-for-byte identical.",
-    "buildId": "sha256:02a2804b1d9ab6816a843645e7f16176fcd1ef8cedda10139158707e8d8ce645",
+    "at": "2026-12-13T14:37:40Z",
+    "summary": "Refreshed the Ibex counter baseline on AMD Radeon RX 7900 XTX (RADV NAVI31) after P0/P1 stabilization, patch-aware ABI fingerprinting, and module-compile entry timing separation; initial.png (51a9fcdd04...) and after-increment.png (420d80053e...) verified.",
+    "buildId": "sha256:6031b5386a8b3477a4833acd4b8ec9c1ca6d86dd56f38e026150c6e3bed66f82",
     "captures": [
       {
         "captureId": "initial",

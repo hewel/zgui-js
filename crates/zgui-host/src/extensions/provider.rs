@@ -1,7 +1,7 @@
 //! Composite verified module provider combining:
 //! 1) Shared runtime bare-specifier allowlist (6 core slots + pluggable host table; shell-host excluded),
 //! 2) Base shell sealed package graph (`Package`),
-//! 3) Verified extension sources in `zgui-ext://<ext_id>/<rel_path>` with an optional private V8 cache.
+//! 3) Verified extension sources in `zgui-ext://<ext_id>/<rel_path>` with an optional private bytecode cache.
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
@@ -221,7 +221,7 @@ impl VerifiedModuleProvider for CompositeVerifiedModuleProvider {
             };
             if is_bytecode_path(specifier) {
                 return Err(format!(
-                    "extension {ext_id:?} must not import bytecode (.v8bc or legacy): {specifier:?}"
+                    "extension {ext_id:?} must not import bytecode (.ibc or legacy): {specifier:?}"
                 ));
             }
             if specifier.starts_with("./") || specifier.starts_with("../") {
@@ -422,7 +422,7 @@ mod tests {
         assert!(provider.resolve(entry_ref, "../undeclared.mjs").is_err());
         assert!(provider.resolve(entry_ref, "../../../../etc/passwd").is_err());
         assert!(provider.resolve(entry_ref, "zgui-ext://acme/other/dist/entries/panel.mjs").is_err());
-        for forbidden in ["./foo.v8bc", "./foo.V8BC", "./.v8bc", "./foo.qjsb"] {
+        for forbidden in ["./foo.ibc", "./foo.IBC", "./.ibc", "./foo.v8bc", "./foo.qjsb"] {
             assert!(provider.resolve(entry_ref, forbidden).unwrap_err().contains("bytecode"));
         }
 
@@ -439,11 +439,11 @@ mod tests {
             runtime.set_module_provider(provider.clone());
             gate.set(true);
             let pending = runtime.with_context(|s| {
-                let promise = js_runtime::v8_helpers::import_module(s, "app.mjs", entry_ref)?;
-                Ok(promise.state())
+                let promise = js_runtime::helpers::import_module(s, "app.mjs", entry_ref)?;
+                Ok(promise.state(s))
             });
             gate.set(false);
-            assert_eq!(pending.unwrap(), js_runtime::v8::PromiseState::Pending);
+            assert_eq!(pending.unwrap(), js_runtime::js::PromiseState::Pending);
             assert_eq!(runtime.evaluate_script("String(globalThis.evaluations)").unwrap(), "undefined");
             assert!(runtime.pump_jobs().diagnostics.is_empty());
             assert_eq!(runtime.evaluate_script("String(globalThis.evaluations)").unwrap(), "1");
@@ -462,9 +462,10 @@ mod tests {
         run();
 
         // Valid outer record with a payload the runtime rejects: use authoritative source and refresh.
-        cache.put(&abi, &key, b"not a V8 code cache");
+        cache.put(&abi, &key, b"not Ibex bytecode");
         run();
-        assert!(cache.get(&abi, &key).unwrap().starts_with(b"ZGV8"));
+        let refreshed = cache.get(&abi, &key).unwrap();
+        assert_eq!(js_runtime::bytecode_origin(&refreshed), Ok(entry_ref));
 
         fs::write(cache.entry_path(&key), b"corrupt record").unwrap();
         assert!(matches!(
@@ -477,7 +478,7 @@ mod tests {
 
         let manifest_path = ext_dir.join("dist/manifest.build.json");
         let mut build: serde_json::Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-        for forbidden in ["dist/foreign.v8bc", "dist/foreign.V8BC", "dist/.v8bc", "dist/foreign.qjsb"] {
+        for forbidden in ["dist/foreign.ibc", "dist/foreign.IBC", "dist/.ibc", "dist/foreign.v8bc", "dist/foreign.qjsb"] {
             build["files"][forbidden] = serde_json::json!(&digest_a);
             fs::write(&manifest_path, serde_json::to_vec(&build).unwrap()).unwrap();
             let Err((message, _)) = VerifiedOverlay::load_from_bytes(

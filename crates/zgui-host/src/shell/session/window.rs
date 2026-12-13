@@ -1,8 +1,8 @@
 //! Decode bounded shell toplevel window requests independently of any live native surface.
 use js_runtime::{
     JsResult,
-    v8::{self, Function, Global, Local, Object, PinScope, Value},
-    v8_helpers::{get_prop, throw_range_error, throw_reference_error, throw_type_error},
+    js::{self, Function, Global, Local, Object, Scope, Value},
+    helpers::{get_prop, throw_range_error, throw_reference_error, throw_type_error},
 };
 use std::{collections::BTreeMap, ops::RangeInclusive, rc::Rc};
 use zgui::{geom::{Css, CssPx, Size}, platform::Decorations};
@@ -52,13 +52,13 @@ impl Shell {
     }
 
     /// Invoke the window close handler only if its owning declaration still exists.
-    pub(crate) fn dispatch_window_close(&self, s: &mut PinScope<'_, '_>, id: u32) -> JsResult<()> {
+    pub(crate) fn dispatch_window_close(&self, s: &mut Scope<'_, '_>, id: u32) -> JsResult<()> {
         let callback = self.windows.borrow().get(&id).map(|window| Local::new(s, &window.close));
         if let Some(callback) = callback { call(s, callback, &[])?; }
         Ok(())
     }
 
-    pub(super) fn install_window<'s>(self: &Rc<Self>, s: &mut PinScope<'s, '_>, api: Local<'s, Object>) -> JsResult<()> {
+    pub(super) fn install_window<'s>(self: &Rc<Self>, s: &mut Scope<'s, '_>, api: Local<'s, Object>) -> JsResult<()> {
         let weak = Rc::downgrade(self);
         host_method(s, api, "openWindow", move |s, args, mut rv| {
             let shell = owner(&weak, s)?;
@@ -79,7 +79,7 @@ impl Shell {
                 close: Global::new(s, close),
             });
             shell.changed();
-            rv.set(v8::Integer::new_from_unsigned(s, id).into());
+            rv.set(js::Integer::new_from_unsigned(s, id).into());
             Ok(())
         })?;
         let weak = Rc::downgrade(self);
@@ -125,7 +125,7 @@ impl Shell {
     }
 }
 
-fn window_name(s: &mut PinScope<'_, '_>, value: Local<'_, Value>) -> JsResult<String> {
+fn window_name(s: &mut Scope<'_, '_>, value: Local<'_, Value>) -> JsResult<String> {
     let name = string(s, value, "window surface name")?;
     if name == "main" || !valid_name(&name) {
         return Err(throw_type_error(s, "invalid or reserved window surface name"));
@@ -133,7 +133,7 @@ fn window_name(s: &mut PinScope<'_, '_>, value: Local<'_, Value>) -> JsResult<St
     Ok(name)
 }
 
-fn parse<'s>(s: &mut PinScope<'s, '_>, name: String, data: Local<'s, Value>) -> JsResult<ShellWindowSpec> {
+fn parse<'s>(s: &mut Scope<'s, '_>, name: String, data: Local<'s, Value>) -> JsResult<ShellWindowSpec> {
     let data = object(s, data, "window options require an object")?;
     let title = get_prop(s, data, "title")?;
     let title = string(s, title, "title")?;
@@ -178,7 +178,7 @@ fn parse<'s>(s: &mut PinScope<'s, '_>, name: String, data: Local<'s, Value>) -> 
     })
 }
 
-fn required_extent<'s>(s: &mut PinScope<'s, '_>, data: Local<'s, Object>, key: &str) -> JsResult<CssPx> {
+fn required_extent<'s>(s: &mut Scope<'s, '_>, data: Local<'s, Object>, key: &str) -> JsResult<CssPx> {
     let value = number_prop(s, data, key, key)?;
     if !EXTENT_RANGE.contains(&value) {
         return Err(throw_range_error(s, &format!("window {key} out of range")));
@@ -186,7 +186,7 @@ fn required_extent<'s>(s: &mut PinScope<'s, '_>, data: Local<'s, Object>, key: &
     Ok(CssPx(value as f32))
 }
 
-fn optional_extent<'s>(s: &mut PinScope<'s, '_>, data: Local<'s, Object>, key: &str) -> JsResult<Option<CssPx>> {
+fn optional_extent<'s>(s: &mut Scope<'s, '_>, data: Local<'s, Object>, key: &str) -> JsResult<Option<CssPx>> {
     let value = get_prop(s, data, key)?;
     if value.is_null_or_undefined() { return Ok(None); }
     let value = number(s, value, key)?;
@@ -196,7 +196,7 @@ fn optional_extent<'s>(s: &mut PinScope<'s, '_>, data: Local<'s, Object>, key: &
     Ok(Some(CssPx(value as f32)))
 }
 
-fn optional_string<'s>(s: &mut PinScope<'s, '_>, data: Local<'s, Object>, key: &str, max_bytes: usize) -> JsResult<Option<String>> {
+fn optional_string<'s>(s: &mut Scope<'s, '_>, data: Local<'s, Object>, key: &str, max_bytes: usize) -> JsResult<Option<String>> {
     let value = get_prop(s, data, key)?;
     if value.is_null_or_undefined() { return Ok(None); }
     let text = string(s, value, key)?;
@@ -206,14 +206,14 @@ fn optional_string<'s>(s: &mut PinScope<'s, '_>, data: Local<'s, Object>, key: &
     Ok(Some(text))
 }
 
-fn optional_flag<'s>(s: &mut PinScope<'s, '_>, data: Local<'s, Object>, key: &str, default: bool) -> JsResult<bool> {
+fn optional_flag<'s>(s: &mut Scope<'s, '_>, data: Local<'s, Object>, key: &str, default: bool) -> JsResult<bool> {
     let value = get_prop(s, data, key)?;
     if value.is_null_or_undefined() { return Ok(default); }
-    Local::<v8::Boolean>::try_from(value).map(|v| v.is_true())
+    Local::<js::Boolean>::try_from(value).map(|v| v.is_true())
         .map_err(|_| throw_type_error(s, &format!("window {key} must be a boolean")))
 }
 
-fn decorations<'s>(s: &mut PinScope<'s, '_>, data: Local<'s, Object>) -> JsResult<Decorations> {
+fn decorations<'s>(s: &mut Scope<'s, '_>, data: Local<'s, Object>) -> JsResult<Decorations> {
     let value = get_prop(s, data, "decorations")?;
     if value.is_null_or_undefined() { return Ok(Decorations::Full); }
     Ok(match string(s, value, "decorations")?.as_str() {

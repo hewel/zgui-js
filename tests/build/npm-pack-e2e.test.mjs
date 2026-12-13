@@ -25,6 +25,8 @@ import { withPackLock } from "./pack-lock.mjs";
 const execute = promisify(execFile);
 const releaseTool = path.join(workspaceRoot, "tools/release.ts");
 const pinnedTsc = path.join(workspaceRoot, "node_modules/.bin/tsc");
+const ibexRevision = readFileSync(path.join(workspaceRoot, "vendor/ibex/REVISION"), "utf8").trim();
+const fixtureEngineAbi = `ibex-ibc-v1:${ibexRevision}:mock-1`;
 const { version: workspaceHostVersion } = JSON.parse(
   readFileSync(path.join(workspaceRoot, "packages/host-linux-x64/package.json"), "utf8"),
 );
@@ -42,10 +44,10 @@ if (args[0] === "--version" || args[0] === "-V") {
     hostApiVersion: 1,
     schemaVersion: 2,
     platform: "linux-x64",
-    engine: "V8",
-    engineVersion: "158.0.0-mock",
-    bytecodeFormat: "v8-codecache-v1",
-    engineAbi: "v8-codecache-v1:mock-1",
+    engine: "Ibex",
+    engineVersion: ${JSON.stringify(ibexRevision)},
+    bytecodeFormat: "ibex-ibc-v1",
+    engineAbi: ${JSON.stringify(fixtureEngineAbi)},
     styleProfile: "lightningcss-v1",
   }));
   process.exit(0);
@@ -55,7 +57,7 @@ if (args[0] === "compile-bytecode") {
   const output = args[args.indexOf("--output") + 1];
   const source = readFileSync(input);
   mkdirSync(path.dirname(output), { recursive: true });
-  writeFileSync(output, Buffer.concat([Buffer.from("V8BC_MOCK\\0"), source]));
+  writeFileSync(output, Buffer.concat([Buffer.from("ZGIB_MOCK\\0"), source]));
   process.exit(0);
 }
 console.log(JSON.stringify({ tag: "mock-release-host", cwd: process.cwd(), args }));
@@ -430,21 +432,22 @@ export function mount(root: NativeNode): () => void {
     assert.match(componentsCss, /@layer zgui\.components/);
     assert.match(componentsCss, /\.zs-/);
 
-    // 5. zgui-js package --bytecode with ZERO explicit host flags/env/Cargo + licenses/.
+    // 5. Default IBC packaging with zero explicit host flags/env/Cargo + licenses/.
     const pkgOut = path.join(tmpDir, "packaged-app");
     const { stdout: packOut } = await execute(
       zguiBin,
-      ["package", "--bytecode", "--desktop-entry", "--out", pkgOut],
+      ["package", "--desktop-entry", "--out", pkgOut],
       { cwd: appDir, env: cleanEnv },
     );
     assert.match(packOut, /host=platform-package/);
     const bcManifest = JSON.parse(
       await readFile(path.join(pkgOut, "bundle/manifest.json"), "utf8"),
     );
-    assert.equal(bcManifest.entry, "app.v8bc");
-    assert.equal(bcManifest.bytecodeFormat, "v8-codecache-v1");
-    assert.equal(bcManifest.engineAbi, "v8-codecache-v1:mock-1");
-    assert.equal(existsSync(path.join(pkgOut, "bundle/app.v8bc")), true);
+    assert.equal(bcManifest.entry, "app.ibc");
+    assert.equal(bcManifest.bytecodeFormat, "ibex-ibc-v1");
+    assert.equal(bcManifest.engineAbi, fixtureEngineAbi);
+    assert.equal(existsSync(path.join(pkgOut, "bundle/app.ibc")), true);
+    assert.equal(existsSync(path.join(pkgOut, "bundle/app.mjs")), false);
     assert.equal(existsSync(path.join(pkgOut, "licenses/LICENSE")), true);
     assert.equal(existsSync(path.join(pkgOut, "licenses/NOTICE")), true);
     assert.equal(existsSync(path.join(pkgOut, "licenses/THIRD_PARTY_NOTICES.md")), true);
@@ -589,7 +592,8 @@ test(
     t.after(() => rm(checkout, { recursive: true, force: true }));
 
     // Minimal checkout mirror with Cargo.lock/bun.lock/package.json and fresh packages/{ui,services} without dist/.
-    for (const file of ["Cargo.lock", "bun.lock", "package.json"]) {
+    await mkdir(path.join(checkout, "vendor/ibex"), { recursive: true });
+    for (const file of ["Cargo.lock", "bun.lock", "package.json", "vendor/ibex/REVISION"]) {
       await writeFile(path.join(checkout, file), await readFile(path.join(workspaceRoot, file)));
     }
 
@@ -750,7 +754,8 @@ test(
     await mkdir(path.join(consumer, "src"), { recursive: true });
     await mkdir(path.join(consumer, "node_modules/@hewel"), { recursive: true });
 
-    for (const file of ["Cargo.lock", "bun.lock", "package.json"]) {
+    await mkdir(path.join(checkout, "vendor/ibex"), { recursive: true });
+    for (const file of ["Cargo.lock", "bun.lock", "package.json", "vendor/ibex/REVISION"]) {
       await writeFile(path.join(checkout, file), await readFile(path.join(workspaceRoot, file)));
     }
 

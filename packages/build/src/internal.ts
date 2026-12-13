@@ -15,6 +15,7 @@ export {
   SUPPORTED_HOST_PACKAGES,
   platformHostPackageName,
   platformId,
+  requireIbexHostAbi,
   stageHostPackage,
   verifyHostPackage,
   type StagedHostManifest,

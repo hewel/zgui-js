@@ -1,39 +1,48 @@
 #![deny(unsafe_code)]
-//! Owner-thread V8 runtime with bounded entries, explicit microtask checkpoints,
+//! Owner-thread Ibex runtime with bounded entries, explicit microtask checkpoints,
 //! and verified module loading. Not a browser or a hostile-code sandbox.
 
 mod brands;
-mod buffer_accounting;
 mod callbacks;
 mod code_cache;
+pub mod helpers;
 mod isolate_owner;
+pub mod js;
 mod memory;
 mod modules;
 mod panic_boundary;
-mod platform;
 mod rejections;
 mod runtime;
-pub mod v8_helpers;
+mod state;
+mod time_zone;
 mod watchdog;
 mod web_globals;
 
+use state::State;
 use std::{fmt, time::Duration};
+
+/// Revision of the Ibex compiler and VM embedded in the host.
+#[must_use]
+pub fn engine_version() -> &'static str {
+    include_str!("../../../vendor/ibex/REVISION").trim()
+}
 
 pub use brands::{
     Brand, new_branded, read_brand, read_brand_with, release_brand, try_read_brand,
     try_read_brand_with,
 };
-pub use callbacks::{NativeCallback, new_closure, register_teardown_hook, set_tracked_slot};
+pub use callbacks::{
+    CallbackMetrics, NativeCallback, new_closure, register_teardown_hook, set_tracked_slot,
+};
 pub use code_cache::{
-    BYTECODE_FORMAT, MAX_CODE_CACHE_CONTAINER_BYTES, compile_module_bytecode,
+    BYTECODE_FORMAT, MAX_CODE_CACHE_CONTAINER_BYTES, bytecode_origin, compile_module_bytecode,
     compile_module_bytecode_in_dir, compile_verified_module_bytecode, engine_abi_tag,
 };
-pub use memory::{MAX_MEMORY_LIMIT_BYTES, MIN_MEMORY_LIMIT_BYTES};
+pub use helpers::{JsResult, PendingException};
+pub use memory::{JsMemoryBreakdown, MAX_MEMORY_LIMIT_BYTES, MIN_MEMORY_LIMIT_BYTES};
 pub use modules::{VerifiedModulePayload, VerifiedModuleProvider};
-pub use platform::{V8PlatformMode, ensure_v8_initialized, init_v8_platform};
-pub use runtime::{JsRuntime, JsTurn};
-pub use v8;
-pub use v8_helpers::{JsResult, PendingException};
+pub use runtime::{JsRuntime, JsTurn, StackMetrics};
+pub use time_zone::{set_preview_time, system_locale};
 pub use web_globals::{
     CRYPTO_STREAM_TAG, fill_splitmix64_bytes, set_abort_timeout_scheduler,
     set_deterministic_crypto, splitmix64_next,
@@ -71,6 +80,8 @@ pub const MAX_TURN_TIMEOUT_MS: u64 = 60_000;
 /// Resource policy for one JavaScript runtime. Durations bound JS, not native callbacks.
 #[derive(Clone, Debug)]
 pub struct RuntimeLimits {
+    /// Permit guest `eval` and dynamic function constructors. Host scripts are independent.
+    pub allow_eval: bool,
     /// Synchronous script and callback budget.
     pub entry_timeout: Duration,
     /// Independent budget for initial module evaluation and `mount()` tree construction.
@@ -98,6 +109,7 @@ impl RuntimeLimits {
     #[must_use]
     pub fn standard() -> Self {
         Self {
+            allow_eval: false,
             entry_timeout: STANDARD_TURN_TIMEOUT,
             mount_timeout: STANDARD_MOUNT_TIMEOUT,
             bootstrap_timeout: STANDARD_MOUNT_TIMEOUT,
@@ -144,10 +156,28 @@ pub enum DiagnosticKind {
     Io,
 }
 
+/// Resource that caused a JavaScript allocation to fail.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MemoryFailure {
+    ManagedHeapExhausted,
+    BufferQuotaExceeded,
+    CodeBudgetExceeded,
+}
+
+/// Reason execution was interrupted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InterruptReason {
+    Cancelled,
+    Timeout,
+    Terminated,
+}
+
 /// An owned diagnostic independent of the originating runtime.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Diagnostic {
     pub kind: DiagnosticKind,
+    pub memory_failure: Option<MemoryFailure>,
+    pub interrupt_reason: Option<InterruptReason>,
     pub phase: &'static str,
     pub message: String,
     pub stack: Option<String>,
@@ -156,14 +186,40 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
-    fn new(kind: DiagnosticKind, phase: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(kind: DiagnosticKind, phase: &'static str, message: impl Into<String>) -> Self {
         Self {
             kind,
+            memory_failure: None,
+            interrupt_reason: None,
             phase,
             message: message.into(),
             stack: None,
             generated_stack: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_memory_failure(mut self, failure: MemoryFailure) -> Self {
+        self.memory_failure = Some(failure);
+        self
+    }
+
+    #[must_use]
+    pub fn with_interrupt_reason(mut self, reason: InterruptReason) -> Self {
+        self.interrupt_reason = Some(reason);
+        self
+    }
+
+    pub fn is_oom(&self) -> bool {
+        self.memory_failure.is_some()
+    }
+
+    /// Unlike a backing-store quota denial, these failures poison the runtime.
+    pub fn is_fatal_oom(&self) -> bool {
+        matches!(
+            self.memory_failure,
+            Some(MemoryFailure::ManagedHeapExhausted | MemoryFailure::CodeBudgetExceeded)
+        )
     }
 }
 

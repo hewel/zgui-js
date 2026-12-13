@@ -8,7 +8,7 @@ use crate::{
         make_mount_region, no_retry,
     },
 };
-use js_runtime::{PendingException, v8, v8_helpers};
+use js_runtime::{PendingException, js, helpers};
 use std::{sync::mpsc, time::Duration};
 use zgui::{
     geom::{DevicePx, Point, Size},
@@ -614,8 +614,8 @@ fn pure_shell_frame_callbacks_isolate_occlusion_migrate_on_close_and_tick_per_su
     let check = |sh: &PureShell, expected: &str| {
         sh.session().engine.borrow_mut().as_mut().unwrap().with_module(|s, module| {
             let check = crate::session::module_function(s, module, "check")?;
-            let expected = v8_helpers::alloc_string(s, expected)?;
-            let receiver = v8::undefined(s);
+            let expected = helpers::alloc_string(s, expected)?;
+            let receiver = js::undefined(s);
             check.call(s, receiver.into(), &[expected.into()]).ok_or(PendingException)?;
             Ok(())
         }).unwrap();
@@ -1047,8 +1047,8 @@ fn memory_ledger_capture_tracks_session_raw_blob_across_zero_one_two_windows_and
             .unwrap()
             .with_module(|s, module| {
                 let func = crate::session::module_function(s, module, "openSurface")?;
-                let arg = v8_helpers::alloc_string(s, name)?;
-                let recv = v8::undefined(s);
+                let arg = helpers::alloc_string(s, name)?;
+                let recv = js::undefined(s);
                 func.call(s, recv.into(), &[arg.into()])
                     .ok_or(PendingException)?;
                 Ok(())

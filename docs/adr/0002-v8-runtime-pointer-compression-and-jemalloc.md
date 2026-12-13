@@ -1,8 +1,10 @@
 ---
-status: accepted
+status: deprecated
 ---
 
 # V8 158 runtime with pointer compression and static Linux glibc jemalloc
+
+This records the previous engine. See the [Ibex execution model](../specs/runtime-and-build.md#ibex-execution-model) for the current runtime.
 
 `zgui-js` embeds `v8` `158.0.0` with `v8_enable_pointer_compression` instead of QuickJS-NG (`rquickjs`), governs V8 managed heap and `ArrayBuffer` backing stores under one unified per-tier budget (`128 MiB` standard / `256 MiB` extended), and replaces glibc `malloc`/`free` in `crates/zgui-host` on Linux glibc builds with statically linked `tikv-jemallocator` (`unprefixed_malloc_on_supported_platforms`, `malloc_conf = "narenas:4,dirty_decay_ms:1000,muzzy_decay_ms:0"`). Enabling pointer compression in `rusty_v8 158` bundles Chromium's PartitionAlloc libc allocator shim without initializing `ThreadCache`, which caused multi-threaded native allocations across layout, HarfBuzz, Skia, and Vulkan drivers to contend on a global spinlock and incur 3–4x page faults; static unprefixed `jemalloc` evicts `allocator_shim.o` completely while retaining 4-byte compressed V8 pointers and returning dirty pages via `MADV_DONTNEED` without spawning background threads.
 

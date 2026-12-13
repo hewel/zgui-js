@@ -149,12 +149,12 @@ test("published app, lazy, and worker modules use the selected profile's byte bu
   await writePayload(large, 2);
   await build();
   assert.equal(warnings.length, 1);
-  assert.match(warnings.pop(), /app\.mjs.*standard.*2 MiB.*V8/i);
+  assert.match(warnings.pop(), /app\.mjs.*standard.*2 MiB/i);
 
   await writePayload(large, 6);
   await assert.rejects(
     build({ bytecode: true, hostExecutable: path.join(dir, "not-a-host") }),
-    /app\.mjs.*standard.*6 MiB.*V8.*assets\/.*extended/is,
+    /app\.mjs.*standard.*6 MiB.*assets\/.*extended/is,
   );
   assert.deepEqual(warnings, []);
 
@@ -178,7 +178,7 @@ test("published app, lazy, and worker modules use the selected profile's byte bu
   assert.match(warnings.pop(), /extended.*6 MiB/i);
 
   await writePayload(path.join(dir, "src/worker.mjs"), 16);
-  await assert.rejects(build(), /workers\/compute\.mjs.*extended.*16 MiB.*V8/is);
+  await assert.rejects(build(), /workers\/compute\.mjs.*extended.*16 MiB/is);
 });
 
 test("local TypeScript CLI checks project paths literally, never emits, and preserves diagnostics", async t => {
@@ -341,9 +341,14 @@ test("real TSX bundles have one reactive runtime, composed maps, resources, and 
     Object.keys(info.packages).some(n => n.includes("babel")),
     false,
   );
-  assert.equal(info.engine.name, "V8");
-  assert.equal(info.engine.rustyV8Version, "158.0.0");
-  assert.match(info.engine.rustyV8Checksum, /^[a-f0-9]{64}$/);
+  assert.deepEqual(info.engine, {
+    name: "Ibex",
+    revision: "268e3c896c5f43aaaef7de769fb6caf51cadbe67",
+  });
+  assert.equal(
+    info.cargoLock.digest,
+    sha256(await readFile(path.join(workspaceRoot, "Cargo.lock"))),
+  );
   assert.deepEqual(
     [
       info.graph.chunks.length,
@@ -368,30 +373,16 @@ test("real TSX bundles have one reactive runtime, composed maps, resources, and 
   assert.equal(await readFile(path.join(root, "app.mjs"), "utf8"), code);
 });
 
-test("publication rejects missing or invalid V8 provenance even when neighboring packages have it", async t => {
+test("publication does not seal build provenance with an abbreviated Ibex revision", async t => {
   const appDirectory = await fixture(t);
   const root = path.join(appDirectory, "checkout");
-  await mkdir(root);
+  await mkdir(path.join(root, "vendor/ibex"), { recursive: true });
+  await writeFile(path.join(root, "vendor/ibex/REVISION"), "268e3c8\n");
   const compiled = await bundle(path.join(appDirectory, "src/main.tsx"), { appDirectory });
-  const version = 'version = "158.0.0"';
-  const source = 'source = "registry+https://github.com/rust-lang/crates.io-index"';
-  const checksum = `checksum = "${"a".repeat(64)}"`;
-  const neighbor = `[[package]]\nname = "another-crate"\n${version}\n${source}\n${checksum}\n`;
-  for (const fields of [
-    null,
-    [source, checksum],
-    [version, checksum],
-    [version, source],
-    [version, source, 'checksum = "invalid"'],
-    [version, 'source = "registry+https://example.invalid/index"', checksum],
-  ]) {
-    const v8 = fields ? `[[package]]\nname = "v8"\n${fields.join("\n")}\n\n` : "";
-    await writeFile(path.join(root, "Cargo.lock"), v8 + neighbor);
-    await assert.rejects(
-      publishApplication("fixture", compiled, { appDirectory, root }),
-      /Cargo\.lock must contain a crates\.io v8 package with a version and 64-hex checksum/,
-    );
-  }
+  await assert.rejects(
+    publishApplication("fixture", compiled, { appDirectory, root }),
+    /must contain a full Ibex Git revision/,
+  );
 });
 
 test("Lightning CSS Modules compile scoped rules, flatten nesting, preserve --zui-* tokens, and merge deterministically", async t => {
@@ -1046,6 +1037,70 @@ test("hostEntry: false keeps component styles inline while packaged builds tree-
   assert.match(nonHost.files.get("app.mjs").toString(), /--zui-button-ring:/);
 });
 
+test("UI and worker validation reject dynamic code but allow Function reflection and local bindings", () => {
+  for (const options of [
+    { filename: "app.ts" },
+    { bundled: true },
+    { bundled: true, worker: true },
+  ]) {
+    for (const code of [
+      'eval("1+1")',
+      "const run = eval;",
+      '(0, eval)("1+1")',
+      'new Function("return 1")',
+      'Function("return 1")',
+    ]) {
+      assert.throws(
+        () => validateModule(code, options),
+        /dynamic code generation is disabled in zgui-js/i,
+        code,
+      );
+    }
+    validateModule(
+      `const fn = () => 1;
+       void (fn instanceof Function);
+       void Function.prototype.bind;
+       function local(Function) { return Function(); }`,
+      options,
+    );
+  }
+  assert.throws(
+    () => validateModule('new (Function as any)("return 1")', { filename: "app.ts" }),
+    /Function constructor/,
+  );
+  assert.throws(
+    () => validateModule("export const root = Function('return this')();", { filename: "app.ts" }),
+    /Function constructor/,
+  );
+});
+
+test("node_modules dependency lowering folds Function('return this')() to globalThis while rejecting other Function calls", async () => {
+  const { validateAndLowerDependencyModule } = await import("../../packages/build/src/validate.ts");
+  const lowered = validateAndLowerDependencyModule(
+    "const freeGlobal = false;\nvar root = freeGlobal || Function('return this')();\nexport const other = new Function(' return this; ')();\nexport { root };\n",
+    "/repo/node_modules/legacy-pkg/index.js",
+  );
+  assert.ok(lowered);
+  assert.equal(
+    lowered.code,
+    "const freeGlobal = false;\nvar root = freeGlobal || globalThis;\nexport const other = globalThis;\nexport { root };\n",
+  );
+  validateModule(lowered.code, { filename: "chunk.mjs", bundled: true });
+  assert.throws(
+    () =>
+      validateAndLowerDependencyModule(
+        "export const bad = Function('return 1')();",
+        "/repo/node_modules/legacy-pkg/index.js",
+      ),
+    /Function constructor/,
+  );
+  const shadowed = validateAndLowerDependencyModule(
+    "function wrap(Function) { return Function('return this')(); }\nexport { wrap };",
+    "/repo/node_modules/legacy-pkg/index.js",
+  );
+  assert.equal(shadowed, null);
+});
+
 test("Stage 1 TS-aware validation, Stage 2 scope/typeof narrowing, and UI/worker global allowlists enforce sound boundaries", () => {
   validateModule(
     'import type { Stats } from "node:fs";\nexport type { Stats } from "node:fs";\nexport type * from "node:path";\nexport const x: Stats | null = null;\n',
@@ -1111,7 +1166,6 @@ test("Stage 1 TS-aware validation, Stage 2 scope/typeof narrowing, and UI/worker
     ["guarded for-of target", 'if (typeof x === "object") { for (x of []) {} }', "x"],
     ["assignment inside typeof", "void typeof (x = 1);", "x"],
     ["disjunction with unknown branch", 'if (typeof x === "object" || flag) { void x; }', "x"],
-    ["ECMA-402 Intl", 'void new Intl.DateTimeFormat("en-US");', "Intl"],
   ]) {
     assert.throws(
       () =>

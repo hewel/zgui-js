@@ -7,13 +7,14 @@ use crate::{
     shell::Shell,
 };
 use host_services::Completion;
-pub(super) use js_runtime::v8_helpers::{read_uint8_array, set_method, set_prop};
+pub(super) use js_runtime::helpers::{read_uint8_array, set_method, set_prop};
 use js_runtime::{
-    JsResult, PendingException, new_closure, register_teardown_hook, v8,
-    v8_helpers::{
+    JsResult, PendingException,
+    helpers::{
         alloc_string, get_prop, read_bounded_utf8, read_uint8_array_arc, read_uint8_array_arc_vec,
         throw_range_error, throw_reference_error, throw_type_error,
     },
+    js, new_closure, register_teardown_hook,
 };
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -75,7 +76,7 @@ pub(super) enum Arguments {
 }
 pub(super) struct ScheduledCall {
     id: u64,
-    pub callback: Rc<v8::Global<v8::Function>>,
+    pub callback: Rc<js::Global<js::Function>>,
     pub arguments: Arguments,
 }
 enum IntervalSchedule {
@@ -96,7 +97,7 @@ enum NativeRegistration {
 }
 struct Registration {
     native: NativeRegistration,
-    callback: Rc<v8::Global<v8::Function>>,
+    callback: Rc<js::Global<js::Function>>,
 }
 
 struct FrameHostEntry {
@@ -150,7 +151,6 @@ pub(crate) struct Work {
     workers: workers::WorkersState,
     external: external::External,
     resolved: ResolvedCapabilities,
-    error_stack_getter: RefCell<Option<v8::Global<v8::Function>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -259,7 +259,6 @@ impl Work {
             workers,
             external,
             resolved,
-            error_stack_getter: RefCell::new(None),
             wake,
         })
     }
@@ -460,15 +459,15 @@ impl Work {
     /// effects inside that surface tick on its own Wayland/native frame cadence.
     pub(crate) fn install_region_frame_api<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        api: v8::Local<'s, v8::Object>,
+        s: &mut js::Scope<'s, '_>,
+        api: js::Local<'s, js::Object>,
         host: HostHandle,
     ) -> JsResult<()> {
         let weak = Rc::downgrade(self);
         install_fn(s, api, "requestAnimationFrame", move |s, args| {
             let callback = expect_function(s, args.get(0))?;
             let id = owner(&weak, s)?.register_frame(s, callback, Some(host.clone()))?;
-            Ok(v8::Number::new(s, id).into())
+            Ok(js::Number::new(s, id).into())
         })
     }
 
@@ -508,7 +507,7 @@ impl Work {
     /// its machine-readable code.
     pub(super) fn asset_error(
         &self,
-        s: &mut v8::PinScope<'_, '_>,
+        s: &mut js::Scope<'_, '_>,
         error: AssetError,
     ) -> PendingException {
         match error {
@@ -655,7 +654,7 @@ impl Work {
                 .is_none_or(|shell| !shell.cleanup_in_progress())
     }
 
-    pub(super) fn require_creation(&self, s: &mut v8::PinScope<'_, '_>) -> JsResult<()> {
+    pub(super) fn require_creation(&self, s: &mut js::Scope<'_, '_>) -> JsResult<()> {
         if !self.can_create_work() {
             return Err(throw_type_error(
                 s,
@@ -665,38 +664,31 @@ impl Work {
         Ok(())
     }
 
-    pub(super) fn id(&self, s: &mut v8::PinScope<'_, '_>) -> JsResult<u64> {
+    pub(super) fn id(&self, s: &mut js::Scope<'_, '_>) -> JsResult<u64> {
         self.provider
             .registration_id()
             .ok_or_else(|| throw_range_error(s, "host registration identifiers exhausted"))
     }
 
-    pub(crate) fn install<'s>(self: &Rc<Self>, s: &mut v8::PinScope<'s, '_>) -> JsResult<()> {
+    pub(crate) fn install<'s>(self: &Rc<Self>, s: &mut js::Scope<'s, '_>) -> JsResult<()> {
         let weak = Rc::downgrade(self);
         register_teardown_hook(s, move || {
             if let Some(work) = weak.upgrade() {
-                work.clear_v8_handles();
+                work.clear_js_handles();
             }
         })?;
-        // Capture V8's native frames rather than formatting a lazy .stack through guest hooks.
-        s.set_capture_stack_trace_for_uncaught_exceptions(true, MAX_CONSOLE_STACK_FRAMES as i32);
-        let getter = capture_native_error_stack_getter(s)?;
-        *self.error_stack_getter.borrow_mut() = Some(getter);
-
-        let globals = s.get_current_context().global(s);
-        let console = v8::Object::new(s);
+        let globals = s.global();
+        let console = js::Object::new(s)?;
         for level in ["log", "info", "warn", "error", "debug"] {
-            let weak = Rc::downgrade(self);
             install_fn(s, console, level, move |s, args| {
-                let getter = weak.upgrade().and_then(|work| work.error_stack_getter(s));
-                let mut values = [v8::undefined(s).into(); 32];
+                let mut values = [js::undefined(s).into(); 32];
                 let len = args.length().min(values.len() as i32) as usize;
                 for (i, value) in values[..len].iter_mut().enumerate() {
                     *value = args.get(i as i32);
                 }
-                let line = format_console_line(s, &values[..len], getter)?;
+                let line = format_console_line(s, &values[..len]);
                 eprintln!("js[{level}]: {line}");
-                Ok(v8::undefined(s).into())
+                Ok(js::undefined(s).into())
             })?;
         }
         set_prop(s, globals, "console", console.into())?;
@@ -719,7 +711,7 @@ impl Work {
                     period,
                     repeat.then_some(period),
                 )?;
-                Ok(v8::Number::new(s, id).into())
+                Ok(js::Number::new(s, id).into())
             })?;
         }
         let weak = Rc::downgrade(self);
@@ -736,7 +728,7 @@ impl Work {
         install_fn(s, globals, "requestAnimationFrame", move |s, args| {
             let callback = expect_function(s, args.get(0))?;
             let id = owner(&weak, s)?.register_frame(s, callback, None)?;
-            Ok(v8::Number::new(s, id).into())
+            Ok(js::Number::new(s, id).into())
         })?;
         for name in ["clearTimeout", "clearInterval"] {
             let weak = Rc::downgrade(self);
@@ -747,7 +739,7 @@ impl Work {
                     let number = expect_f64(s, value)?;
                     owner.cancel_registration(registration_id(s, number)?, false);
                 }
-                Ok(v8::undefined(s).into())
+                Ok(js::undefined(s).into())
             })?;
         }
         let weak = Rc::downgrade(self);
@@ -755,10 +747,10 @@ impl Work {
             let number = expect_f64(s, args.get(0))?;
             let id = registration_id(s, number)?;
             owner(&weak, s)?.cancel_registration(id, true);
-            Ok(v8::undefined(s).into())
+            Ok(js::undefined(s).into())
         })?;
 
-        let services = v8::Object::new(s);
+        let services = js::Object::new(s)?;
         let weak = Rc::downgrade(self);
         install_fn(s, services, "readTextAsset", move |s, args| {
             let work = owner(&weak, s)?;
@@ -858,37 +850,36 @@ impl Work {
 
     fn capability_snapshot<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
-        let paths = |s: &mut v8::PinScope<'s, '_>, paths: &[String]| -> JsResult<_> {
+        s: &mut js::Scope<'s, '_>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
+        let paths = |s: &mut js::Scope<'s, '_>, paths: &[String]| -> JsResult<_> {
             let len = i32::try_from(paths.len())
                 .map_err(|_| throw_range_error(s, "too many capability paths"))?;
-            let array = v8::Array::new(s, len);
+            let array = js::Array::new(s, len)?;
             for (index, path) in (0..).zip(paths) {
                 let value = alloc_string(s, path)?;
                 set_array_index(s, array, index, value.into())?;
             }
             Ok(array)
         };
-        let named_paths = |s: &mut v8::PinScope<'s, '_>,
-                           paths: &BTreeMap<String, Option<String>>|
-         -> JsResult<_> {
-            let named = v8::Object::new(s);
-            let null = v8::null(s);
-            match named.set_prototype(s, null.into()) {
-                Some(true) => {}
-                Some(false) => {
-                    return Err(throw_type_error(s, "cannot set capability map prototype"));
+        let named_paths =
+            |s: &mut js::Scope<'s, '_>, paths: &BTreeMap<String, Option<String>>| -> JsResult<_> {
+                let named = js::Object::new(s)?;
+                let null = js::null(s);
+                match named.set_prototype(s, null.into()) {
+                    Some(true) => {}
+                    Some(false) => {
+                        return Err(throw_type_error(s, "cannot set capability map prototype"));
+                    }
+                    None => return Err(PendingException),
                 }
-                None => return Err(PendingException),
-            }
-            for (name, path) in paths {
-                let value = path_value(s, path.as_deref())?;
-                set_prop(s, named, name, value)?;
-            }
-            Ok(named)
-        };
-        let snapshot = v8::Object::new(s);
+                for (name, path) in paths {
+                    let value = path_value(s, path.as_deref())?;
+                    set_prop(s, named, name, value)?;
+                }
+                Ok(named)
+            };
+        let snapshot = js::Object::new(s)?;
         let image_prefixes = paths(s, self.resolved.image_prefixes())?;
         set_prop(s, snapshot, "imagePrefixes", image_prefixes.into())?;
         let named_image_prefixes = named_paths(s, self.resolved.named_image_prefixes())?;
@@ -905,7 +896,7 @@ impl Work {
         Ok(snapshot)
     }
 
-    fn reserve_callback_id(&self, s: &mut v8::PinScope<'_, '_>) -> JsResult<u64> {
+    fn reserve_callback_id(&self, s: &mut js::Scope<'_, '_>) -> JsResult<u64> {
         self.require_creation(s)?;
         let exhausted = {
             let registrations = self.registrations.borrow();
@@ -940,8 +931,8 @@ impl Work {
 
     fn register_timer<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        callback: v8::Local<'s, v8::Function>,
+        s: &mut js::Scope<'s, '_>,
+        callback: js::Local<'s, js::Function>,
         delay: Duration,
         repeat: Option<Duration>,
     ) -> JsResult<f64> {
@@ -960,7 +951,7 @@ impl Work {
             id,
             Registration {
                 native,
-                callback: Rc::new(v8::Global::new(s, callback)),
+                callback: Rc::new(js::Global::new(s, callback)),
             },
         );
         Ok(id as f64)
@@ -1010,8 +1001,8 @@ impl Work {
 
     fn register_frame<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        callback: v8::Local<'s, v8::Function>,
+        s: &mut js::Scope<'s, '_>,
+        callback: js::Local<'s, js::Function>,
         explicit_host: Option<HostHandle>,
     ) -> JsResult<f64> {
         let id = self.reserve_callback_id(s)?;
@@ -1033,7 +1024,7 @@ impl Work {
                     id: native_id,
                     pinned,
                 },
-                callback: Rc::new(v8::Global::new(s, callback)),
+                callback: Rc::new(js::Global::new(s, callback)),
             },
         );
         Ok(id as f64)
@@ -1116,9 +1107,9 @@ impl Work {
 
     fn read_asset<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         path: String,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.provider
             .validate_request(
                 &path,
@@ -1155,14 +1146,14 @@ impl Work {
 
     fn direct_image_view<'s>(
         &self,
-        s: &mut v8::PinScope<'_, '_>,
-        value: v8::Local<'s, v8::Value>,
+        s: &mut js::Scope<'_, '_>,
+        value: js::Local<'s, js::Value>,
         expected_len: Option<usize>,
-    ) -> JsResult<v8::Local<'s, v8::Uint8Array>> {
-        let view = v8::Local::<v8::Uint8Array>::try_from(value)
+    ) -> JsResult<js::Local<'s, js::Uint8Array>> {
+        let view = js::Local::<js::Uint8Array>::try_from(value)
             .map_err(|_| throw_type_error(s, "image bytes must be a Uint8Array"))?;
-        let len = view.byte_length();
-        if len == 0 && view.has_buffer() && view.buffer(s).ok_or(PendingException)?.was_detached() {
+        let len = view.byte_length(s);
+        if len == 0 && view.buffer(s).ok_or(PendingException)?.was_detached(s) {
             return Err(throw_type_error(s, "image bytes view is detached"));
         }
         if !(1..=MAX_DIRECT_IMAGE_BYTES as usize).contains(&len) {
@@ -1185,7 +1176,7 @@ impl Work {
 
     pub(crate) fn settle<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         completion: Completion,
     ) -> JsResult<()> {
         if completion.generation != self.generation || self.mode.get() != Mode::Mounted {
@@ -1230,29 +1221,18 @@ impl Work {
         self.stop(StopStage::Finish).unwrap_or_default()
     }
 
-    pub(crate) fn error_stack_getter<'s>(
-        &self,
-        s: &mut v8::PinScope<'s, '_>,
-    ) -> Option<v8::Local<'s, v8::Function>> {
-        self.error_stack_getter
-            .borrow()
-            .as_ref()
-            .map(|getter| v8::Local::new(s, getter))
-    }
-
-    pub(super) fn clear_v8_handles(&self) {
+    pub(super) fn clear_js_handles(&self) {
         let registrations = std::mem::take(&mut *self.registrations.borrow_mut());
         for registration in registrations.into_values() {
             self.cancel_native(registration.native);
         }
         self.ready.borrow_mut().clear();
-        self.error_stack_getter.borrow_mut().take();
-        self.slots.clear_v8_handles();
-        self.invocations.clear_v8_handles();
-        self.fs.clear_v8_handles();
-        self.network.clear_v8_handles();
-        self.workers.clear_v8_handles();
-        self.external.clear_v8_handles();
+        self.slots.clear_js_handles();
+        self.invocations.clear_js_handles();
+        self.fs.clear_js_handles();
+        self.network.clear_js_handles();
+        self.workers.clear_js_handles();
+        self.external.clear_js_handles();
     }
 }
 impl Drop for Work {
@@ -1261,12 +1241,12 @@ impl Drop for Work {
     }
 }
 
-pub(super) fn owner(weak: &Weak<Work>, s: &mut v8::PinScope<'_, '_>) -> JsResult<Rc<Work>> {
+pub(super) fn owner(weak: &Weak<Work>, s: &mut js::Scope<'_, '_>) -> JsResult<Rc<Work>> {
     weak.upgrade()
         .ok_or_else(|| throw_reference_error(s, "host work session is disposed"))
 }
 
-fn validate_timer_delay(s: &mut v8::PinScope<'_, '_>, delay: f64) -> JsResult<f64> {
+fn validate_timer_delay(s: &mut js::Scope<'_, '_>, delay: f64) -> JsResult<f64> {
     if !(0.0..=f64::from(u32::MAX)).contains(&delay) {
         return Err(throw_range_error(
             s,
@@ -1276,7 +1256,7 @@ fn validate_timer_delay(s: &mut v8::PinScope<'_, '_>, delay: f64) -> JsResult<f6
     Ok(delay)
 }
 
-fn registration_id(s: &mut v8::PinScope<'_, '_>, value: f64) -> JsResult<u64> {
+fn registration_id(s: &mut js::Scope<'_, '_>, value: f64) -> JsResult<u64> {
     if value.fract() != 0.0 || !(1.0..=MAX_SAFE_ID as f64).contains(&value) {
         return Err(throw_range_error(
             s,
@@ -1287,25 +1267,25 @@ fn registration_id(s: &mut v8::PinScope<'_, '_>, value: f64) -> JsResult<u64> {
 }
 
 pub(super) fn path_value<'s>(
-    s: &mut v8::PinScope<'s, '_>,
+    s: &mut js::Scope<'s, '_>,
     path: Option<&str>,
-) -> JsResult<v8::Local<'s, v8::Value>> {
+) -> JsResult<js::Local<'s, js::Value>> {
     match path {
         Some(path) => Ok(alloc_string(s, path)?.into()),
-        None => Ok(v8::null(s).into()),
+        None => Ok(js::null(s).into()),
     }
 }
 
 pub(crate) fn service_error<'s>(
-    s: &mut v8::PinScope<'s, '_>,
+    s: &mut js::Scope<'s, '_>,
     code: &str,
     message: &str,
-) -> JsResult<v8::Local<'s, v8::Object>> {
+) -> JsResult<js::Local<'s, js::Object>> {
     if s.is_execution_terminating() {
         return Err(PendingException);
     }
     let message = alloc_string(s, message)?;
-    let error = v8::Local::<v8::Object>::try_from(v8::Exception::error(s, message))
+    let error = js::Local::<js::Object>::try_from(js::Exception::error(s, message))
         .map_err(|_| PendingException)?;
     let code = alloc_string(s, code)?;
     set_prop(s, error, "code", code.into())?;
@@ -1313,7 +1293,7 @@ pub(crate) fn service_error<'s>(
 }
 
 pub(super) fn throw_service_error(
-    s: &mut v8::PinScope<'_, '_>,
+    s: &mut js::Scope<'_, '_>,
     code: &str,
     message: &str,
 ) -> PendingException {
@@ -1324,13 +1304,13 @@ pub(super) fn throw_service_error(
 }
 
 pub(super) fn install_fn<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    target: v8::Local<'s, v8::Object>,
+    s: &mut js::Scope<'s, '_>,
+    target: js::Local<'s, js::Object>,
     name: &str,
     f: impl for<'a, 'i> Fn(
-        &mut v8::PinScope<'a, 'i>,
-        v8::FunctionCallbackArguments<'a>,
-    ) -> JsResult<v8::Local<'a, v8::Value>>
+        &mut js::Scope<'a, 'i>,
+        js::FunctionCallbackArguments<'a>,
+    ) -> JsResult<js::Local<'a, js::Value>>
     + 'static,
 ) -> JsResult<()> {
     let function = new_closure(s, move |s, args, mut rv| {
@@ -1338,20 +1318,18 @@ pub(super) fn install_fn<'s>(
             rv.set(value);
         }
     })?;
-    function.set_name(alloc_string(s, name)?);
+    let function_name = alloc_string(s, name)?;
+    function.set_name(s, function_name)?;
     set_method(s, target, name, function)
 }
 
 pub(super) fn set_array_index<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    target: v8::Local<'s, v8::Array>,
+    s: &mut js::Scope<'s, '_>,
+    target: js::Local<'s, js::Array>,
     index: u32,
-    value: v8::Local<'s, v8::Value>,
+    value: js::Local<'s, js::Value>,
 ) -> JsResult<()> {
-    let key = v8::Integer::new_from_unsigned(s, index)
-        .to_string(s)
-        .ok_or(PendingException)?;
-    match target.create_data_property(s, key.into(), value) {
+    match target.create_data_property_index(s, index, value) {
         Some(true) => Ok(()),
         Some(false) => Err(throw_type_error(s, "cannot define array element")),
         None => Err(PendingException),
@@ -1359,31 +1337,24 @@ pub(super) fn set_array_index<'s>(
 }
 
 pub(super) fn expect_string(
-    s: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
+    s: &mut js::Scope<'_, '_>,
+    value: js::Local<'_, js::Value>,
 ) -> JsResult<String> {
-    let text = v8::Local::<v8::String>::try_from(value)
+    let text = js::Local::<js::String>::try_from(value)
         .map_err(|_| throw_type_error(s, "expected a string"))?;
-    let len = text.utf8_length(s);
-    string_to_utf8(s, text, len)
+    string_to_utf8(s, text)
 }
 
-fn string_to_utf8(
-    s: &mut v8::PinScope<'_, '_>,
-    text: v8::Local<'_, v8::String>,
-    len: usize,
-) -> JsResult<String> {
-    let mut bytes = vec![0; len];
-    let written = text.write_utf8_v2(s, &mut bytes, v8::WriteFlags::empty(), None);
-    bytes.truncate(written);
-    String::from_utf8(bytes).map_err(|_| throw_type_error(s, "string contains invalid UTF-8"))
+fn string_to_utf8(s: &mut js::Scope<'_, '_>, text: js::Local<'_, js::String>) -> JsResult<String> {
+    text.to_utf8(s)
+        .ok_or_else(|| throw_type_error(s, "string contains invalid UTF-8"))
 }
 
 // Use on `Option<String>` inputs. For `Opt<String>`, check argument presence and
 // call `expect_string` on any supplied argument, including null.
 pub(super) fn optional_string(
-    s: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
+    s: &mut js::Scope<'_, '_>,
+    value: js::Local<'_, js::Value>,
 ) -> JsResult<Option<String>> {
     if value.is_null_or_undefined() {
         Ok(None)
@@ -1393,34 +1364,34 @@ pub(super) fn optional_string(
 }
 
 pub(super) fn expect_bool(
-    s: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
+    s: &mut js::Scope<'_, '_>,
+    value: js::Local<'_, js::Value>,
 ) -> JsResult<bool> {
-    v8::Local::<v8::Boolean>::try_from(value)
+    js::Local::<js::Boolean>::try_from(value)
         .map(|value| value.is_true())
         .map_err(|_| throw_type_error(s, "expected a boolean"))
 }
 
 pub(super) fn expect_f64(
-    s: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
+    s: &mut js::Scope<'_, '_>,
+    value: js::Local<'_, js::Value>,
 ) -> JsResult<f64> {
-    v8::Local::<v8::Number>::try_from(value)
+    js::Local::<js::Number>::try_from(value)
         .map(|value| value.value())
         .map_err(|_| throw_type_error(s, "expected a number"))
 }
 
 #[cfg(test)]
 pub(super) fn expect_i32(
-    s: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
+    s: &mut js::Scope<'_, '_>,
+    value: js::Local<'_, js::Value>,
 ) -> JsResult<i32> {
     Ok(expect_f64(s, value)? as i32)
 }
 
 fn unsigned_number(
-    s: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
+    s: &mut js::Scope<'_, '_>,
+    value: js::Local<'_, js::Value>,
     max: f64,
 ) -> JsResult<f64> {
     let number = expect_f64(s, value)?;
@@ -1435,39 +1406,39 @@ fn unsigned_number(
 }
 
 pub(super) fn expect_u32(
-    s: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
+    s: &mut js::Scope<'_, '_>,
+    value: js::Local<'_, js::Value>,
 ) -> JsResult<u32> {
     Ok(unsigned_number(s, value, f64::from(u32::MAX))? as u32)
 }
 
 pub(super) fn expect_object<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    value: v8::Local<'s, v8::Value>,
-) -> JsResult<v8::Local<'s, v8::Object>> {
-    v8::Local::<v8::Object>::try_from(value).map_err(|_| throw_type_error(s, "expected an object"))
+    s: &mut js::Scope<'s, '_>,
+    value: js::Local<'s, js::Value>,
+) -> JsResult<js::Local<'s, js::Object>> {
+    js::Local::<js::Object>::try_from(value).map_err(|_| throw_type_error(s, "expected an object"))
 }
 
 pub(super) fn expect_array<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    value: v8::Local<'s, v8::Value>,
-) -> JsResult<v8::Local<'s, v8::Array>> {
-    v8::Local::<v8::Array>::try_from(value).map_err(|_| throw_type_error(s, "expected an array"))
+    s: &mut js::Scope<'s, '_>,
+    value: js::Local<'s, js::Value>,
+) -> JsResult<js::Local<'s, js::Array>> {
+    js::Local::<js::Array>::try_from(value).map_err(|_| throw_type_error(s, "expected an array"))
 }
 
 pub(super) fn expect_function<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    value: v8::Local<'s, v8::Value>,
-) -> JsResult<v8::Local<'s, v8::Function>> {
-    v8::Local::<v8::Function>::try_from(value)
+    s: &mut js::Scope<'s, '_>,
+    value: js::Local<'s, js::Value>,
+) -> JsResult<js::Local<'s, js::Function>> {
+    js::Local::<js::Function>::try_from(value)
         .map_err(|_| throw_type_error(s, "expected a function"))
 }
 
 fn raw_image_dimension(
-    s: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
+    s: &mut js::Scope<'_, '_>,
+    value: js::Local<'_, js::Value>,
 ) -> JsResult<u32> {
-    let number = v8::Local::<v8::Number>::try_from(value)
+    let number = js::Local::<js::Number>::try_from(value)
         .map_err(|_| throw_type_error(s, "image dimensions must be numbers"))?
         .value();
     if !(1.0..=f64::from(u32::MAX)).contains(&number) || number.fract() != 0.0 {
@@ -1480,13 +1451,13 @@ fn raw_image_dimension(
 }
 
 fn raw_image_premultiplied<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    options: v8::Local<'s, v8::Value>,
+    s: &mut js::Scope<'s, '_>,
+    options: js::Local<'s, js::Value>,
 ) -> JsResult<bool> {
     if options.is_undefined() {
         return Ok(false);
     }
-    let object = v8::Local::<v8::Object>::try_from(options)
+    let object = js::Local::<js::Object>::try_from(options)
         .ok()
         .filter(|obj| !obj.is_array() && !obj.is_function())
         .ok_or_else(|| throw_type_error(s, "registerImagePixels options must be an object"))?;
@@ -1494,7 +1465,7 @@ fn raw_image_premultiplied<'s>(
     if flag.is_undefined() {
         return Ok(false);
     }
-    v8::Local::<v8::Boolean>::try_from(flag)
+    js::Local::<js::Boolean>::try_from(flag)
         .map(|flag| flag.is_true())
         .map_err(|_| {
             throw_type_error(
@@ -1514,169 +1485,62 @@ fn push_console_truncated(line: &mut String, text: &str) {
 }
 
 const MAX_CONSOLE_PROTO_HOPS: usize = 8;
-
 const MAX_CONSOLE_STACK_FRAMES: usize = 10;
 
-fn capture_native_error_stack_getter(
-    s: &mut v8::PinScope<'_, '_>,
-) -> JsResult<v8::Global<v8::Function>> {
-    let empty = v8::String::empty(s);
-    let error = v8::Exception::error(s, empty);
-    let error = v8::Local::<v8::Object>::try_from(error).map_err(|_| PendingException)?;
-    let stack = alloc_string(s, "stack")?;
-    let descriptor = error
-        .get_own_property_descriptor(s, stack.into())
-        .ok_or(PendingException)?;
-    let descriptor = v8::Local::<v8::Object>::try_from(descriptor)
-        .map_err(|_| throw_type_error(s, "V8 Error.stack descriptor is unavailable"))?;
-    let getter = get_prop(s, descriptor, "get")?;
-    let getter = expect_function(s, getter)?;
-    Ok(v8::Global::new(s, getter))
-}
-
-enum OwnPropKind<'s> {
-    DataString(v8::Local<'s, v8::String>),
-    NonStringData,
-    Absent,
-    NativeErrorStackGetter,
-    AccessorOrExotic,
-}
-
-fn inspect_own_prop<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    obj: v8::Local<'s, v8::Object>,
-    key: v8::Local<'s, v8::String>,
-    native_stack_getter: Option<v8::Local<'s, v8::Function>>,
-) -> JsResult<OwnPropKind<'s>> {
-    if obj.is_proxy() || obj.is_module_namespace_object() || obj.is_arguments_object() {
-        return Ok(OwnPropKind::AccessorOrExotic);
-    }
-    v8::tc_scope!(let tc, s);
-    tc.set_capture_message(false);
-    let inspected = (|| -> JsResult<OwnPropKind<'s>> {
-        let descriptor = obj
-            .get_own_property_descriptor(tc, key.into())
-            .ok_or(PendingException)?;
-        if descriptor.is_undefined() {
-            return Ok(OwnPropKind::Absent);
-        }
-        let descriptor =
-            v8::Local::<v8::Object>::try_from(descriptor).map_err(|_| PendingException)?;
-        let value_key = alloc_string(tc, "value")?;
-        if descriptor
-            .has_own_property(tc, value_key.into())
-            .ok_or(PendingException)?
-        {
-            let value = descriptor
-                .get(tc, value_key.into())
-                .ok_or(PendingException)?;
-            return Ok(match v8::Local::<v8::String>::try_from(value) {
-                Ok(text) => OwnPropKind::DataString(text),
-                Err(_) => OwnPropKind::NonStringData,
-            });
-        }
-        if let Some(expected) = native_stack_getter.filter(|_| obj.is_native_error()) {
-            let get_key = alloc_string(tc, "get")?;
-            if descriptor
-                .has_own_property(tc, get_key.into())
-                .ok_or(PendingException)?
-            {
-                let get = descriptor.get(tc, get_key.into()).ok_or(PendingException)?;
-                if get.strict_equals(expected.into()) {
-                    return Ok(OwnPropKind::NativeErrorStackGetter);
-                }
-            }
-        }
-        Ok(OwnPropKind::AccessorOrExotic)
-    })();
-    if tc.has_terminated() {
-        tc.rethrow();
-        return Err(PendingException);
-    }
-    Ok(inspected.unwrap_or(OwnPropKind::AccessorOrExotic))
-}
-
-fn error_property<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    error: v8::Local<'s, v8::Object>,
-    name: &str,
-    native_stack_getter: Option<v8::Local<'s, v8::Function>>,
-) -> JsResult<OwnPropKind<'s>> {
-    let key = alloc_string(s, name)?;
-    let mut current = error;
-    for hop in 0..MAX_CONSOLE_PROTO_HOPS {
-        let getter = if hop == 0 { native_stack_getter } else { None };
-        match inspect_own_prop(s, current, key, getter)? {
-            OwnPropKind::Absent => {
-                let proto = current.get_prototype(s).ok_or(PendingException)?;
-                let Ok(object) = v8::Local::<v8::Object>::try_from(proto) else {
-                    break;
-                };
-                current = object;
-            }
-            kind => return Ok(kind),
-        }
-    }
-    Ok(OwnPropKind::Absent)
-}
-
+// Only read descriptors on ordinary prototypes. Never call an accessor or a proxy trap.
 fn error_data_string<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    error: v8::Local<'s, v8::Object>,
+    s: &mut js::Scope<'s, '_>,
+    mut current: js::Local<'s, js::Object>,
     name: &str,
-) -> JsResult<Option<v8::Local<'s, v8::String>>> {
-    Ok(match error_property(s, error, name, None)? {
-        OwnPropKind::DataString(text) => Some(text),
-        _ => None,
-    })
-}
-
-fn push_native_stack(
-    s: &mut v8::PinScope<'_, '_>,
-    line: &mut String,
-    trace: v8::Local<'_, v8::StackTrace>,
-) {
-    for i in 0..trace.get_frame_count().min(MAX_CONSOLE_STACK_FRAMES) {
-        if line.len() >= MAX_CONSOLE_LINE_BYTES {
-            break;
+) -> Option<js::Local<'s, js::String>> {
+    for _ in 0..MAX_CONSOLE_PROTO_HOPS {
+        if current.is_proxy() {
+            return None;
         }
-        let Some(frame) = trace.get_frame(s, i) else {
-            break;
-        };
-        push_console_truncated(line, "\n    at ");
-        let function = frame.get_function_name(s).filter(|name| name.length() != 0);
-        if let Some(function) = function {
-            push_console_js_string(s, line, function);
-            push_console_truncated(line, " (");
-        }
-        match frame
-            .get_script_name_or_source_url(s)
-            .filter(|name| name.length() != 0)
-        {
-            Some(name) => push_console_js_string(s, line, name),
-            None => push_console_truncated(
-                line,
-                if frame.is_eval() {
-                    "<eval>"
-                } else {
-                    "<anonymous>"
-                },
-            ),
-        }
-        push_console_truncated(
-            line,
-            &format!(":{}:{}", frame.get_line_number(), frame.get_column()),
-        );
-        if function.is_some() {
-            push_console_truncated(line, ")");
+        match current.own_property(s, name) {
+            js::OwnProperty::Data(value) => return value.try_into().ok(),
+            js::OwnProperty::Accessor => return None,
+            js::OwnProperty::Absent => current = current.get_prototype(s)?.try_into().ok()?,
         }
     }
+    None
+}
+
+fn push_console_stack(
+    s: &mut js::Scope<'_, '_>,
+    line: &mut String,
+    stack: js::Local<'_, js::String>,
+    header_start: usize,
+) {
+    let remaining = MAX_CONSOLE_LINE_BYTES.saturating_sub(line.len());
+    if remaining == 0 {
+        return;
+    }
+    let header = &line[header_start..];
+    // Native Error stacks already include their headline. Read at most the bytes
+    // needed to compare that headline and fill the remaining output.
+    let stack = read_bounded_utf8(s, stack, remaining + header.len());
+    const FRAME_PREFIX: &str = "\n    at ";
+    if let Some(frames) = stack.strip_prefix(header) {
+        if frames.is_empty() {
+            return;
+        }
+        if let Some(frames) = frames.strip_prefix(FRAME_PREFIX) {
+            for frame in frames.split(FRAME_PREFIX).take(MAX_CONSOLE_STACK_FRAMES) {
+                push_console_truncated(line, FRAME_PREFIX);
+                push_console_truncated(line, frame);
+            }
+            return;
+        }
+    }
+    push_console_truncated(line, "\n");
+    push_console_truncated(line, &stack);
 }
 
 fn push_console_js_string(
-    s: &mut v8::PinScope<'_, '_>,
+    s: &mut js::Scope<'_, '_>,
     line: &mut String,
-    text: v8::Local<'_, v8::String>,
+    text: js::Local<'_, js::String>,
 ) {
     let remaining = MAX_CONSOLE_LINE_BYTES.saturating_sub(line.len());
     if remaining > 0 {
@@ -1685,11 +1549,10 @@ fn push_console_js_string(
     }
 }
 
-pub(crate) fn format_console_line<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    values: &[v8::Local<'s, v8::Value>],
-    native_stack_getter: Option<v8::Local<'s, v8::Function>>,
-) -> JsResult<String> {
+fn format_console_line<'s>(
+    s: &mut js::Scope<'s, '_>,
+    values: &[js::Local<'s, js::Value>],
+) -> String {
     let mut line = String::with_capacity(256);
     for &value in values.iter().take(32) {
         if line.len() >= MAX_CONSOLE_LINE_BYTES {
@@ -1698,46 +1561,33 @@ pub(crate) fn format_console_line<'s>(
         if !line.is_empty() {
             push_console_truncated(&mut line, " ");
         }
-        if let Ok(text) = v8::Local::<v8::String>::try_from(value) {
+        if let Ok(text) = js::Local::<js::String>::try_from(value) {
             push_console_js_string(s, &mut line, text);
-        } else if let Ok(number) = v8::Local::<v8::Number>::try_from(value) {
+        } else if let Ok(number) = js::Local::<js::Number>::try_from(value) {
             push_console_truncated(&mut line, &number.value().to_string());
-        } else if let Ok(flag) = v8::Local::<v8::Boolean>::try_from(value) {
+        } else if let Ok(flag) = js::Local::<js::Boolean>::try_from(value) {
             push_console_truncated(&mut line, if flag.is_true() { "true" } else { "false" });
-        } else if !value.is_proxy() && value.is_native_error() {
-            let error = v8::Local::<v8::Object>::try_from(value).map_err(|_| PendingException)?;
-            let name = error_data_string(s, error, "name")?.filter(|name| name.length() != 0);
-            let message = error_data_string(s, error, "message")?;
-            let stack = error_property(s, error, "stack", native_stack_getter)?;
-            // Calling even the genuine getter can execute Error.prepareStackTrace or
-            // look up/coerce a hostile name. Use V8's captured frames without formatting .stack.
-            let trace = if matches!(stack, OwnPropKind::NativeErrorStackGetter) {
-                v8::Exception::get_stack_trace(s, value)
-                    .filter(|trace| trace.get_frame_count() != 0)
-            } else {
-                None
-            };
-            let stack = match stack {
-                OwnPropKind::DataString(text) if text.length() != 0 => Some(text),
-                _ => None,
-            };
-            if message.is_none() && stack.is_none() && trace.is_none() {
+        } else if let Ok(error) = js::Local::<js::Object>::try_from(value)
+            && value.is_native_error(s)
+        {
+            let name = error_data_string(s, error, "name").filter(|name| name.length(s) != 0);
+            let message = error_data_string(s, error, "message");
+            let stack = error_data_string(s, error, "stack").filter(|stack| stack.length(s) != 0);
+            if message.is_none() && stack.is_none() {
                 push_console_truncated(&mut line, "<exception>");
                 continue;
             }
+            let header_start = line.len();
             match name {
                 Some(name) => push_console_js_string(s, &mut line, name),
                 None => push_console_truncated(&mut line, "Error"),
             }
-            if let Some(message) = message.filter(|message| message.length() != 0) {
+            if let Some(message) = message.filter(|message| message.length(s) != 0) {
                 push_console_truncated(&mut line, ": ");
                 push_console_js_string(s, &mut line, message);
             }
             if let Some(stack) = stack {
-                push_console_truncated(&mut line, "\n");
-                push_console_js_string(s, &mut line, stack);
-            } else if let Some(trace) = trace {
-                push_native_stack(s, &mut line, trace);
+                push_console_stack(s, &mut line, stack, header_start);
             }
         } else {
             let placeholder = if value.is_proxy() {
@@ -1760,7 +1610,7 @@ pub(crate) fn format_console_line<'s>(
             push_console_truncated(&mut line, placeholder);
         }
     }
-    Ok(line)
+    line
 }
 
 #[cfg(test)]

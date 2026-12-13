@@ -35,6 +35,7 @@ const globals = new Set([
   "BigInt",
   "Math",
   "Date",
+  "Intl",
   "String",
   "RegExp",
   "Array",
@@ -79,7 +80,6 @@ const globals = new Set([
   "encodeURIComponent",
   "escape",
   "unescape",
-  "eval",
   "isFinite",
   "isNaN",
   "parseFloat",
@@ -514,6 +514,7 @@ function unwrapTsExpressions(node: unknown): AstNode | null {
       current.type === "TSSatisfiesExpression" ||
       current.type === "TSTypeAssertion" ||
       current.type === "TSNonNullExpression" ||
+      current.type === "TSInstantiationExpression" ||
       current.type === "ParenthesizedExpression"
     ) {
       current = current.expression;
@@ -522,6 +523,23 @@ function unwrapTsExpressions(node: unknown): AstNode | null {
     return current;
   }
   return null;
+}
+
+function isGlobalThisFunctionShim(node: AstNode, scope: Scope): boolean {
+  if (node.type !== "CallExpression") return false;
+  const outerArgs = node.arguments as unknown[] | undefined;
+  if (!Array.isArray(outerArgs) || outerArgs.length !== 0) return false;
+  const inner = unwrapTsExpressions(node.callee);
+  if (!inner || (inner.type !== "CallExpression" && inner.type !== "NewExpression")) return false;
+  const innerCallee = unwrapTsExpressions(inner.callee);
+  if (innerCallee?.type !== "Identifier" || innerCallee.name !== "Function") return false;
+  if (hasBinding(scope, "Function")) return false;
+  const innerArgs = inner.arguments as unknown[] | undefined;
+  if (!Array.isArray(innerArgs) || innerArgs.length !== 1) return false;
+  const body = unwrapTsExpressions(innerArgs[0]);
+  if (body?.type !== "Literal" || typeof body.value !== "string") return false;
+  const trimmed = body.value.trim();
+  return trimmed === "return this" || trimmed === "return this;";
 }
 
 export function validateModule(
@@ -533,6 +551,7 @@ export function validateModule(
     worker = false,
     allowedChunks,
     lang,
+    globalThisShimSpans,
   }: {
     filename?: string;
     bundled?: boolean;
@@ -540,6 +559,7 @@ export function validateModule(
     worker?: boolean;
     allowedChunks?: ReadonlySet<string>;
     lang?: ParserOptions["lang"];
+    globalThisShimSpans?: Array<{ start: number; end: number }>;
   } = {},
 ): ParseResult {
   const allowedGlobals = worker ? workerGlobals : globals;
@@ -566,6 +586,11 @@ export function validateModule(
   };
 
   function checkIdentifierReference(name: string, scope: Scope, allowTypeofGuard = true): void {
+    if (name === "eval" && !hasBinding(scope, name)) {
+      throw new Error(
+        "Unsupported runtime global: eval. Dynamic code generation is disabled in zgui-js",
+      );
+    }
     if (allowTypeofGuard && isTypeofGuarded(name, ancestors)) return;
     if (
       bundled &&
@@ -869,14 +894,25 @@ export function validateModule(
         pushAndWalk(node, "body", node.body, forScope);
         break;
       }
-      case "CallExpression": {
+      case "CallExpression":
+      case "NewExpression": {
         if (
-          isAstNode(node.callee) &&
-          node.callee.type === "Identifier" &&
-          node.callee.name === "require" &&
-          !hasBinding(scope, "require")
+          globalThisShimSpans &&
+          isGlobalThisFunctionShim(node, scope) &&
+          typeof node.start === "number" &&
+          typeof node.end === "number"
         ) {
-          throw new Error("Runtime require is unsupported");
+          globalThisShimSpans.push({ start: node.start, end: node.end });
+          break;
+        }
+        const callee = unwrapTsExpressions(node.callee);
+        if (callee?.type === "Identifier") {
+          if (callee.name === "Function" && !hasBinding(scope, "Function")) {
+            throw new Error("Function constructor: dynamic code generation is disabled in zgui-js");
+          }
+          if (callee.name === "require" && !hasBinding(scope, "require")) {
+            throw new Error("Runtime require is unsupported");
+          }
         }
         pushAndWalk(node, "callee", node.callee, scope);
         for (const arg of (node.arguments as unknown[]) ?? []) {
@@ -884,12 +920,6 @@ export function validateModule(
         }
         break;
       }
-      case "NewExpression":
-        pushAndWalk(node, "callee", node.callee, scope);
-        for (const arg of (node.arguments as unknown[]) ?? []) {
-          pushAndWalk(node, "arguments", arg, scope);
-        }
-        break;
       case "Identifier":
         checkIdentifierReference(node.name as string, scope);
         break;
@@ -1086,6 +1116,37 @@ export function validateModule(
     }
   }
   return parsed;
+}
+
+export function validateAndLowerDependencyModule(
+  code: string,
+  filename: string,
+): {
+  code: string;
+  map: { version: 3; sources: string[]; names: string[]; mappings: string };
+} | null {
+  const spans: Array<{ start: number; end: number }> = [];
+  validateModule(code, { filename, globalThisShimSpans: spans });
+  if (spans.length === 0) return null;
+  spans.sort((a, b) => b.start - a.start);
+  let output = code;
+  for (const span of spans) {
+    let newlines = 0;
+    for (let i = span.start; i < span.end; i += 1) {
+      if (code.charCodeAt(i) === 10) newlines += 1;
+    }
+    const replacement = newlines === 0 ? "globalThis" : `globalThis${"\n".repeat(newlines)}`;
+    output = `${output.slice(0, span.start)}${replacement}${output.slice(span.end)}`;
+  }
+  let lineCount = 1;
+  for (let i = 0; i < output.length; i += 1) {
+    if (output.charCodeAt(i) === 10) lineCount += 1;
+  }
+  const mappings = lineCount === 1 ? "AAAA" : `AAAA${";AACA".repeat(lineCount - 1)}`;
+  return {
+    code: output,
+    map: { version: 3, sources: [filename], names: [], mappings },
+  };
 }
 
 export function validateGraph(

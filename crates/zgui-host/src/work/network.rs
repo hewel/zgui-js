@@ -19,11 +19,12 @@ use host_services::network::{
     WebSocketEvent, WebSocketHandle, WebSocketSpec,
 };
 use js_runtime::{
-    JsResult, PendingException, v8,
-    v8_helpers::{
+    JsResult, PendingException,
+    helpers::{
         alloc_bytes, alloc_string, get_prop, new_resolver, parse_json_bytes, reject, resolve,
         throw_type_error,
     },
+    js,
 };
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -81,27 +82,24 @@ struct HttpEntry {
 
 #[derive(Default)]
 struct StreamCallbacks {
-    on_open: Option<v8::Global<v8::Function>>,
-    on_message: Option<v8::Global<v8::Function>>,
-    on_error: Option<v8::Global<v8::Function>>,
-    on_close: Option<v8::Global<v8::Function>>,
+    on_open: Option<js::Global<js::Function>>,
+    on_message: Option<js::Global<js::Function>>,
+    on_error: Option<js::Global<js::Function>>,
+    on_close: Option<js::Global<js::Function>>,
 }
 
 impl StreamCallbacks {
-    fn new<'s>(
-        s: &mut v8::PinScope<'s, '_>,
-        callbacks: v8::Local<'s, v8::Object>,
-    ) -> JsResult<Self> {
+    fn new<'s>(s: &mut js::Scope<'s, '_>, callbacks: js::Local<'s, js::Object>) -> JsResult<Self> {
         let message = get_prop(s, callbacks, "onMessage")?;
         let on_message = expect_function(s, message)?;
         let on_open = optional_callback(s, callbacks, "onOpen")?;
         let on_error = optional_callback(s, callbacks, "onError")?;
         let on_close = optional_callback(s, callbacks, "onClose")?;
         Ok(Self {
-            on_open: on_open.map(|f| v8::Global::new(s, f)),
-            on_message: Some(v8::Global::new(s, on_message)),
-            on_error: on_error.map(|f| v8::Global::new(s, f)),
-            on_close: on_close.map(|f| v8::Global::new(s, f)),
+            on_open: on_open.map(|f| js::Global::new(s, f)),
+            on_message: Some(js::Global::new(s, on_message)),
+            on_error: on_error.map(|f| js::Global::new(s, f)),
+            on_close: on_close.map(|f| js::Global::new(s, f)),
         })
     }
 }
@@ -535,7 +533,7 @@ impl NetworkState {
         }
     }
 
-    pub(super) fn clear_v8_handles(&self) {
+    pub(super) fn clear_js_handles(&self) {
         for entry in self.sse.borrow_mut().values_mut() {
             entry.callbacks = StreamCallbacks::default();
         }
@@ -811,13 +809,13 @@ fn from_delivery(delivery: NetworkDelivery) -> NetworkEvent {
     }
 }
 
-fn throw_network_error(s: &mut v8::PinScope<'_, '_>, err: &NetworkError) -> PendingException {
+fn throw_network_error(s: &mut js::Scope<'_, '_>, err: &NetworkError) -> PendingException {
     throw_service_error(s, err.code, &err.message)
 }
 
 fn optional_number_prop<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    obj: v8::Local<'s, v8::Object>,
+    s: &mut js::Scope<'s, '_>,
+    obj: js::Local<'s, js::Object>,
     key: &str,
 ) -> JsResult<Option<f64>> {
     let value = get_prop(s, obj, key)?;
@@ -829,10 +827,10 @@ fn optional_number_prop<'s>(
 }
 
 fn optional_callback<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    obj: v8::Local<'s, v8::Object>,
+    s: &mut js::Scope<'s, '_>,
+    obj: js::Local<'s, js::Object>,
     key: &str,
-) -> JsResult<Option<v8::Local<'s, v8::Function>>> {
+) -> JsResult<Option<js::Local<'s, js::Function>>> {
     let value = get_prop(s, obj, key)?;
     if value.is_null_or_undefined() {
         Ok(None)
@@ -842,20 +840,20 @@ fn optional_callback<'s>(
 }
 
 fn parse_headers<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    value: v8::Local<'s, v8::Value>,
+    s: &mut js::Scope<'s, '_>,
+    value: js::Local<'s, js::Value>,
 ) -> JsResult<Vec<(String, String)>> {
     if value.is_null_or_undefined() {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    if let Ok(array) = v8::Local::<v8::Array>::try_from(value) {
-        for idx in 0..array.length() {
+    if let Ok(array) = js::Local::<js::Array>::try_from(value) {
+        for idx in 0..array.length(s) {
             let item = array.get_index(s, idx).ok_or(PendingException)?;
-            let pair = v8::Local::<v8::Array>::try_from(item).map_err(|_| {
+            let pair = js::Local::<js::Array>::try_from(item).map_err(|_| {
                 throw_type_error(s, "headers array entries must be [name, value] tuples")
             })?;
-            if pair.length() != 2 {
+            if pair.length(s) != 2 {
                 return Err(throw_type_error(s, "headers tuple must have length 2"));
             }
             let key = pair.get_index(s, 0).ok_or(PendingException)?;
@@ -863,19 +861,9 @@ fn parse_headers<'s>(
             let val = pair.get_index(s, 1).ok_or(PendingException)?;
             out.push((key, expect_string(s, val)?));
         }
-    } else if let Ok(obj) = v8::Local::<v8::Object>::try_from(value) {
-        let names = obj
-            .get_own_property_names(
-                s,
-                v8::GetPropertyNamesArgsBuilder::new()
-                    .property_filter(
-                        v8::PropertyFilter::ONLY_ENUMERABLE | v8::PropertyFilter::SKIP_SYMBOLS,
-                    )
-                    .key_conversion(v8::KeyConversionMode::ConvertToString)
-                    .build(),
-            )
-            .ok_or(PendingException)?;
-        for idx in 0..names.length() {
+    } else if let Ok(obj) = js::Local::<js::Object>::try_from(value) {
+        let names = obj.own_keys(s).ok_or(PendingException)?;
+        for idx in 0..names.length(s) {
             let key = names.get_index(s, idx).ok_or(PendingException)?;
             let val = obj.get(s, key).ok_or(PendingException)?;
             if !val.is_null_or_undefined() {
@@ -891,26 +879,26 @@ fn parse_headers<'s>(
     Ok(out)
 }
 
-fn parse_body(s: &mut v8::PinScope<'_, '_>, value: v8::Local<'_, v8::Value>) -> JsResult<Vec<u8>> {
+fn parse_body(s: &mut js::Scope<'_, '_>, value: js::Local<'_, js::Value>) -> JsResult<Vec<u8>> {
     if value.is_null_or_undefined() {
         return Ok(Vec::new());
     }
-    let limit_error = |s: &mut v8::PinScope<'_, '_>| {
+    let limit_error = |s: &mut js::Scope<'_, '_>| {
         throw_service_error(
             s,
             "E_LIMIT",
             &format!("request body exceeds limit of {MAX_REQUEST_BODY_BYTES} bytes"),
         )
     };
-    if let Ok(text) = v8::Local::<v8::String>::try_from(value) {
+    if let Ok(text) = js::Local::<js::String>::try_from(value) {
         let len = text.utf8_length(s);
         if len > MAX_REQUEST_BODY_BYTES {
             return Err(limit_error(s));
         }
-        return string_to_utf8(s, text, len).map(String::into_bytes);
+        return string_to_utf8(s, text).map(String::into_bytes);
     }
-    if let Ok(view) = v8::Local::<v8::Uint8Array>::try_from(value) {
-        if view.byte_length() > MAX_REQUEST_BODY_BYTES {
+    if let Ok(view) = js::Local::<js::Uint8Array>::try_from(value) {
+        if view.byte_length(s) > MAX_REQUEST_BODY_BYTES {
             return Err(limit_error(s));
         }
         return read_uint8_array(s, view, MAX_REQUEST_BODY_BYTES, "request body Uint8Array");
@@ -922,8 +910,8 @@ fn parse_body(s: &mut v8::PinScope<'_, '_>, value: v8::Local<'_, v8::Value>) -> 
 }
 
 fn set_text<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    obj: v8::Local<'s, v8::Object>,
+    s: &mut js::Scope<'s, '_>,
+    obj: js::Local<'s, js::Object>,
     key: &str,
     text: &str,
 ) -> JsResult<()> {
@@ -932,10 +920,10 @@ fn set_text<'s>(
 }
 
 fn headers_to_js<'s>(
-    s: &mut v8::PinScope<'s, '_>,
+    s: &mut js::Scope<'s, '_>,
     headers: &[(String, String)],
-) -> JsResult<v8::Local<'s, v8::Object>> {
-    let obj = v8::Object::new(s);
+) -> JsResult<js::Local<'s, js::Object>> {
+    let obj = js::Object::new(s)?;
     for (key, val) in headers {
         set_text(s, obj, key, val)?;
     }
@@ -943,10 +931,10 @@ fn headers_to_js<'s>(
 }
 
 fn body_value<'s>(
-    s: &mut v8::PinScope<'s, '_>,
+    s: &mut js::Scope<'s, '_>,
     kind: BodyDrainKind,
     bytes: &[u8],
-) -> JsResult<v8::Local<'s, v8::Value>> {
+) -> JsResult<js::Local<'s, js::Value>> {
     match kind {
         BodyDrainKind::Bytes => alloc_bytes(s, bytes).map(Into::into),
         BodyDrainKind::Text => alloc_string(s, &String::from_utf8_lossy(bytes)).map(Into::into),
@@ -955,13 +943,12 @@ fn body_value<'s>(
 }
 
 fn completed_drain<'s>(
-    s: &mut v8::PinScope<'s, '_>,
+    s: &mut js::Scope<'s, '_>,
     kind: BodyDrainKind,
-) -> JsResult<v8::Local<'s, v8::Promise>> {
+) -> JsResult<js::Local<'s, js::Promise>> {
     let resolver = new_resolver(s)?;
     let outcome = {
-        v8::tc_scope!(let tc, s);
-        tc.set_capture_message(false);
+        let tc = &mut s.catch_scope();
         let result = body_value(tc, kind, &[]);
         if tc.has_terminated() {
             tc.rethrow();
@@ -988,11 +975,11 @@ fn completed_drain<'s>(
 }
 
 fn call_callback<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    callback: v8::Local<'s, v8::Function>,
-    args: &[v8::Local<'s, v8::Value>],
+    s: &mut js::Scope<'s, '_>,
+    callback: js::Local<'s, js::Function>,
+    args: &[js::Local<'s, js::Value>],
 ) -> JsResult<()> {
-    let receiver = v8::undefined(s);
+    let receiver = js::undefined(s);
     callback
         .call(s, receiver.into(), args)
         .ok_or(PendingException)?;
@@ -1018,8 +1005,8 @@ impl Work {
 
     pub(super) fn install_network<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        services: v8::Local<'s, v8::Object>,
+        s: &mut js::Scope<'s, '_>,
+        services: js::Local<'s, js::Object>,
     ) -> JsResult<()> {
         let weak = Rc::downgrade(self);
         install_fn(s, services, "httpRequest", move |s, args| {
@@ -1042,9 +1029,9 @@ impl Work {
 
     fn start_http<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        options: v8::Local<'s, v8::Object>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        s: &mut js::Scope<'s, '_>,
+        options: js::Local<'s, js::Object>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.require_creation(s)?;
         if self.network.http.borrow().len() >= MAX_CONCURRENT_HTTP {
             return Err(throw_service_error(
@@ -1080,6 +1067,28 @@ impl Work {
         let id = self.id(s)?;
         let (head_slot, head_promise, _) =
             self.slots.alloc(s, SlotSpec::covered(ClockTag::Virtual))?;
+        let handle_obj = (|| -> JsResult<_> {
+            let handle = js::Object::new(s)?;
+            set_prop(s, handle, "headPromise", head_promise.into())?;
+            let weak = Rc::downgrade(self);
+            install_fn(s, handle, "readChunk", move |s, _| {
+                Ok(owner(&weak, s)?.pull_http_chunk(s, id)?.into())
+            })?;
+            let weak = Rc::downgrade(self);
+            install_fn(s, handle, "drainBody", move |s, args| {
+                let kind = expect_string(s, args.get(0))?;
+                Ok(owner(&weak, s)?.drain_http_body(s, id, &kind)?.into())
+            })?;
+            let weak = Rc::downgrade(self);
+            install_fn(s, handle, "cancel", move |s, _| {
+                if let Some(owner) = weak.upgrade() {
+                    owner.cancel_http(s, id)?;
+                }
+                Ok(js::undefined(s).into())
+            })?;
+            Ok(handle)
+        })()
+        .inspect_err(|_| self.slots.drop_silently(head_slot, &self.images))?;
         let spec = HttpRequestSpec {
             method,
             url,
@@ -1110,37 +1119,19 @@ impl Work {
                 .dispatch_http(self.generation, id, spec, &self.wake);
         }
 
-        let handle_obj = v8::Object::new(s);
-        set_prop(s, handle_obj, "headPromise", head_promise.into())?;
-        let weak = Rc::downgrade(self);
-        install_fn(s, handle_obj, "readChunk", move |s, _| {
-            Ok(owner(&weak, s)?.pull_http_chunk(s, id)?.into())
-        })?;
-        let weak = Rc::downgrade(self);
-        install_fn(s, handle_obj, "drainBody", move |s, args| {
-            let kind = expect_string(s, args.get(0))?;
-            Ok(owner(&weak, s)?.drain_http_body(s, id, &kind)?.into())
-        })?;
-        let weak = Rc::downgrade(self);
-        install_fn(s, handle_obj, "cancel", move |s, _| {
-            if let Some(owner) = weak.upgrade() {
-                owner.cancel_http(s, id)?;
-            }
-            Ok(v8::undefined(s).into())
-        })?;
         Ok(handle_obj)
     }
 
     fn pull_http_chunk<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         id: u64,
-    ) -> JsResult<v8::Local<'s, v8::Promise>> {
+    ) -> JsResult<js::Local<'s, js::Promise>> {
         let mut map = self.network.http.borrow_mut();
         let Some(entry) = map.get_mut(&id) else {
             drop(map);
             let resolver = new_resolver(s)?;
-            let value = v8::null(s);
+            let value = js::null(s);
             resolve(s, resolver, value.into())?;
             return Ok(resolver.get_promise(s));
         };
@@ -1170,10 +1161,10 @@ impl Work {
 
     fn drain_http_body<'s>(
         &self,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         id: u64,
         raw_kind: &str,
-    ) -> JsResult<v8::Local<'s, v8::Promise>> {
+    ) -> JsResult<js::Local<'s, js::Promise>> {
         let kind = match raw_kind {
             "bytes" => BodyDrainKind::Bytes,
             "text" => BodyDrainKind::Text,
@@ -1244,7 +1235,7 @@ impl Work {
         Ok(promise)
     }
 
-    fn cancel_http(&self, s: &mut v8::PinScope<'_, '_>, id: u64) -> JsResult<()> {
+    fn cancel_http(&self, s: &mut js::Scope<'_, '_>, id: u64) -> JsResult<()> {
         let removed = self.network.http.borrow_mut().remove(&id);
         let Some(entry) = removed else {
             return Ok(());
@@ -1269,10 +1260,10 @@ impl Work {
 
     fn start_sse<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        options: v8::Local<'s, v8::Object>,
-        callbacks: v8::Local<'s, v8::Object>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        s: &mut js::Scope<'s, '_>,
+        options: js::Local<'s, js::Object>,
+        callbacks: js::Local<'s, js::Object>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.require_creation(s)?;
         if self.network.sse.borrow().len() >= MAX_CONCURRENT_SSE {
             return Err(throw_service_error(
@@ -1305,6 +1296,14 @@ impl Work {
             .map_err(|err| throw_network_error(s, &err))?;
 
         let id = self.id(s)?;
+        let handle_obj = js::Object::new(s)?;
+        let weak = Rc::downgrade(self);
+        install_fn(s, handle_obj, "close", move |s, _| {
+            if let Some(owner) = weak.upgrade() {
+                owner.close_sse(id);
+            }
+            Ok(js::undefined(s).into())
+        })?;
         let spec = EventStreamSpec {
             url,
             headers,
@@ -1330,14 +1329,6 @@ impl Work {
                 .dispatch_sse(self.generation, id, spec, &self.wake);
         }
 
-        let handle_obj = v8::Object::new(s);
-        let weak = Rc::downgrade(self);
-        install_fn(s, handle_obj, "close", move |s, _| {
-            if let Some(owner) = weak.upgrade() {
-                owner.close_sse(id);
-            }
-            Ok(v8::undefined(s).into())
-        })?;
         Ok(handle_obj)
     }
 
@@ -1354,10 +1345,10 @@ impl Work {
 
     fn start_ws<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        options: v8::Local<'s, v8::Object>,
-        callbacks: v8::Local<'s, v8::Object>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
+        s: &mut js::Scope<'s, '_>,
+        options: js::Local<'s, js::Object>,
+        callbacks: js::Local<'s, js::Object>,
+    ) -> JsResult<js::Local<'s, js::Object>> {
         self.require_creation(s)?;
         if self.network.ws.borrow().len() >= MAX_CONCURRENT_WS {
             return Err(throw_service_error(
@@ -1374,7 +1365,7 @@ impl Work {
         let mut protocols = Vec::new();
         if !protocols_value.is_null_or_undefined() {
             let array = expect_array(s, protocols_value)?;
-            for idx in 0..array.length() {
+            for idx in 0..array.length(s) {
                 let item = array.get_index(s, idx).ok_or(PendingException)?;
                 protocols.push(expect_string(s, item)?);
             }
@@ -1397,6 +1388,35 @@ impl Work {
             .map_err(|err| throw_network_error(s, &err))?;
 
         let id = self.id(s)?;
+        let handle_obj = js::Object::new(s)?;
+        let weak = Rc::downgrade(self);
+        install_fn(s, handle_obj, "sendText", move |s, args| {
+            let text = expect_string(s, args.get(0))?;
+            owner(&weak, s)?.ws_send_text(s, id, text)?;
+            Ok(js::undefined(s).into())
+        })?;
+        let weak = Rc::downgrade(self);
+        install_fn(s, handle_obj, "sendBinary", move |s, args| {
+            owner(&weak, s)?.ws_send_binary(s, id, args.get(0))?;
+            Ok(js::undefined(s).into())
+        })?;
+        let weak = Rc::downgrade(self);
+        install_fn(s, handle_obj, "close", move |s, args| {
+            let code = if args.length() > 0 {
+                expect_f64(s, args.get(0))?.clamp(1000.0, 4999.0) as u16
+            } else {
+                1000
+            };
+            let reason = if args.length() > 1 {
+                expect_string(s, args.get(1))?
+            } else {
+                String::new()
+            };
+            if let Some(owner) = weak.upgrade() {
+                owner.ws_close(id, code, reason);
+            }
+            Ok(js::undefined(s).into())
+        })?;
         let spec = WebSocketSpec {
             url: url.clone(),
             headers,
@@ -1424,40 +1444,10 @@ impl Work {
             self.network
                 .dispatch_ws(self.generation, id, spec, &self.wake);
         }
-
-        let handle_obj = v8::Object::new(s);
-        let weak = Rc::downgrade(self);
-        install_fn(s, handle_obj, "sendText", move |s, args| {
-            let text = expect_string(s, args.get(0))?;
-            owner(&weak, s)?.ws_send_text(s, id, text)?;
-            Ok(v8::undefined(s).into())
-        })?;
-        let weak = Rc::downgrade(self);
-        install_fn(s, handle_obj, "sendBinary", move |s, args| {
-            owner(&weak, s)?.ws_send_binary(s, id, args.get(0))?;
-            Ok(v8::undefined(s).into())
-        })?;
-        let weak = Rc::downgrade(self);
-        install_fn(s, handle_obj, "close", move |s, args| {
-            let code = if args.length() > 0 {
-                expect_f64(s, args.get(0))?.clamp(1000.0, 4999.0) as u16
-            } else {
-                1000
-            };
-            let reason = if args.length() > 1 {
-                expect_string(s, args.get(1))?
-            } else {
-                String::new()
-            };
-            if let Some(owner) = weak.upgrade() {
-                owner.ws_close(id, code, reason);
-            }
-            Ok(v8::undefined(s).into())
-        })?;
         Ok(handle_obj)
     }
 
-    fn ws_send_text(&self, s: &mut v8::PinScope<'_, '_>, id: u64, text: String) -> JsResult<()> {
+    fn ws_send_text(&self, s: &mut js::Scope<'_, '_>, id: u64, text: String) -> JsResult<()> {
         if self.network.staging.get() {
             let mut map = self.network.ws.borrow_mut();
             let Some(entry) = map.get_mut(&id) else {
@@ -1487,11 +1477,11 @@ impl Work {
 
     fn ws_send_binary(
         &self,
-        s: &mut v8::PinScope<'_, '_>,
+        s: &mut js::Scope<'_, '_>,
         id: u64,
-        value: v8::Local<'_, v8::Value>,
+        value: js::Local<'_, js::Value>,
     ) -> JsResult<()> {
-        let view = v8::Local::<v8::Uint8Array>::try_from(value)
+        let view = js::Local::<js::Uint8Array>::try_from(value)
             .map_err(|_| throw_type_error(s, "WebSocket binary payload must be a Uint8Array"))?;
         if self.network.staging.get() {
             let mut map = self.network.ws.borrow_mut();
@@ -1500,7 +1490,7 @@ impl Work {
                 return Err(throw_service_error(s, "E_CLOSED", "WebSocket is closed"));
             };
             let remaining = entry.max_outbound_bytes.saturating_sub(entry.staged_bytes);
-            if view.byte_length() > remaining {
+            if view.byte_length(s) > remaining {
                 drop(map);
                 return Err(throw_service_error(
                     s,
@@ -1540,7 +1530,7 @@ impl Work {
     /// immediately before invoking JS so retired or cancelled streams receive zero callbacks.
     pub(crate) fn settle_network_event<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         event: NetworkEvent,
     ) -> JsResult<()> {
         if self.mode.get() != Mode::Mounted {
@@ -1573,12 +1563,12 @@ impl Work {
                     return Ok(());
                 };
                 self.resolve_slot_with(s, slot, |s| {
-                    let obj = v8::Object::new(s);
-                    let status = v8::Integer::new(s, i32::from(head.status));
+                    let obj = js::Object::new(s)?;
+                    let status = js::Integer::new(s, i32::from(head.status));
                     set_prop(s, obj, "status", status.into())?;
                     set_text(s, obj, "statusText", &head.status_text)?;
                     set_text(s, obj, "url", &head.url)?;
-                    let redirected = v8::Boolean::new(s, head.redirected);
+                    let redirected = js::Boolean::new(s, head.redirected);
                     set_prop(s, obj, "redirected", redirected.into())?;
                     let headers = headers_to_js(s, &head.headers)?;
                     set_prop(s, obj, "headers", headers.into())?;
@@ -1678,7 +1668,7 @@ impl Work {
                     self.slots.drop_silently(head, &self.images);
                 }
                 if let Some(chunk) = entry.chunk {
-                    let value = v8::null(s);
+                    let value = js::null(s);
                     self.resolve_slot_value(s, chunk, value.into())?;
                 }
                 if let Some(drain) = entry.drain {
@@ -1745,12 +1735,12 @@ impl Work {
                     .borrow()
                     .get(&id)
                     .and_then(|entry| entry.callbacks.on_open.as_ref())
-                    .map(|f| v8::Local::new(s, f));
+                    .map(|f| js::Local::new(s, f));
                 let Some(cb) = cb else {
                     return Ok(());
                 };
-                let info = v8::Object::new(s);
-                let status = v8::Integer::new(s, i32::from(status));
+                let info = js::Object::new(s)?;
+                let status = js::Integer::new(s, i32::from(status));
                 set_prop(s, info, "status", status.into())?;
                 set_text(s, info, "url", &url)?;
                 let headers = headers_to_js(s, &headers)?;
@@ -1771,18 +1761,18 @@ impl Work {
                     .borrow()
                     .get(&id)
                     .and_then(|entry| entry.callbacks.on_message.as_ref())
-                    .map(|f| v8::Local::new(s, f));
+                    .map(|f| js::Local::new(s, f));
                 let Some(cb) = cb else {
                     return Ok(());
                 };
-                let obj = v8::Object::new(s);
+                let obj = js::Object::new(s)?;
                 set_text(s, obj, "event", &message.event)?;
                 set_text(s, obj, "data", &message.data)?;
                 if let Some(ev_id) = message.id {
                     set_text(s, obj, "id", &ev_id)?;
                 }
                 if let Some(retry_ms) = message.retry_ms {
-                    let retry_ms = v8::Number::new(s, retry_ms as f64);
+                    let retry_ms = js::Number::new(s, retry_ms as f64);
                     set_prop(s, obj, "retryMs", retry_ms.into())?;
                 }
                 call_callback(s, cb, &[obj.into()])
@@ -1800,7 +1790,7 @@ impl Work {
                     return Ok(());
                 };
                 if let Some(on_error) = entry.callbacks.on_error {
-                    let cb = v8::Local::new(s, &on_error);
+                    let cb = js::Local::new(s, &on_error);
                     let js_err = service_error(s, error.code, &error.message)?;
                     call_callback(s, cb, &[js_err.into()])?;
                 }
@@ -1815,7 +1805,7 @@ impl Work {
                     return Ok(());
                 };
                 if let Some(on_close) = entry.callbacks.on_close {
-                    let cb = v8::Local::new(s, &on_close);
+                    let cb = js::Local::new(s, &on_close);
                     call_callback(s, cb, &[])?;
                 }
                 Ok(())
@@ -1835,15 +1825,15 @@ impl Work {
                     .borrow()
                     .get(&id)
                     .and_then(|entry| entry.callbacks.on_open.as_ref())
-                    .map(|f| v8::Local::new(s, f));
+                    .map(|f| js::Local::new(s, f));
                 let Some(cb) = cb else {
                     return Ok(());
                 };
-                let info = v8::Object::new(s);
+                let info = js::Object::new(s)?;
                 set_text(s, info, "url", &url)?;
                 let proto = match protocol {
                     Some(p) => alloc_string(s, &p)?.into(),
-                    None => v8::null(s).into(),
+                    None => js::null(s).into(),
                 };
                 set_prop(s, info, "protocol", proto)?;
                 call_callback(s, cb, &[info.into()])
@@ -1862,11 +1852,11 @@ impl Work {
                     .borrow()
                     .get(&id)
                     .and_then(|entry| entry.callbacks.on_message.as_ref())
-                    .map(|f| v8::Local::new(s, f));
+                    .map(|f| js::Local::new(s, f));
                 let Some(cb) = cb else {
                     return Ok(());
                 };
-                let msg = v8::Object::new(s);
+                let msg = js::Object::new(s)?;
                 set_text(s, msg, "kind", "text")?;
                 set_text(s, msg, "data", &text)?;
                 call_callback(s, cb, &[msg.into()])
@@ -1885,11 +1875,11 @@ impl Work {
                     .borrow()
                     .get(&id)
                     .and_then(|entry| entry.callbacks.on_message.as_ref())
-                    .map(|f| v8::Local::new(s, f));
+                    .map(|f| js::Local::new(s, f));
                 let Some(cb) = cb else {
                     return Ok(());
                 };
-                let msg = v8::Object::new(s);
+                let msg = js::Object::new(s)?;
                 set_text(s, msg, "kind", "binary")?;
                 let bytes = alloc_bytes(s, &data)?;
                 set_prop(s, msg, "data", bytes.into())?;
@@ -1908,7 +1898,7 @@ impl Work {
                     return Ok(());
                 };
                 if let Some(on_error) = entry.callbacks.on_error {
-                    let cb = v8::Local::new(s, &on_error);
+                    let cb = js::Local::new(s, &on_error);
                     let js_err = service_error(s, error.code, &error.message)?;
                     call_callback(s, cb, &[js_err.into()])?;
                 }
@@ -1928,9 +1918,9 @@ impl Work {
                     return Ok(());
                 };
                 if let Some(on_close) = entry.callbacks.on_close {
-                    let cb = v8::Local::new(s, &on_close);
-                    let info = v8::Object::new(s);
-                    let code = v8::Integer::new(s, i32::from(code));
+                    let cb = js::Local::new(s, &on_close);
+                    let info = js::Object::new(s)?;
+                    let code = js::Integer::new(s, i32::from(code));
                     set_prop(s, info, "code", code.into())?;
                     set_text(s, info, "reason", &reason)?;
                     call_callback(s, cb, &[info.into()])?;

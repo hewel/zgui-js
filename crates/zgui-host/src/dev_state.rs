@@ -13,8 +13,8 @@ use std::{
 
 use js_runtime::{
     JsResult, PendingException, new_closure,
-    v8::{self, Local, PinScope},
-    v8_helpers::{alloc_string, set_method, set_prop, throw_range_error, throw_type_error},
+    js::{self, Local, Scope},
+    helpers::{alloc_string, set_method, set_prop, throw_range_error, throw_type_error},
 };
 use sha2::{Digest, Sha256};
 
@@ -172,14 +172,14 @@ impl DevStateStore {
     }
 
     /// Install the frozen host-owned `__zguiDevState` object.
-    pub(crate) fn install(store: &Rc<RefCell<Self>>, s: &mut PinScope<'_, '_>) -> JsResult<()> {
-        let obj = v8::Object::new(s);
+    pub(crate) fn install(store: &Rc<RefCell<Self>>, s: &mut Scope<'_, '_>) -> JsResult<()> {
+        let obj = js::Object::new(s)?;
 
         let read_store = Rc::downgrade(store);
         let read = new_closure(s, move |s, args, mut rv| {
             let result = (|| -> JsResult<_> {
                 let key = string_arg(s, args.get(0), "dev state key")?;
-                if key.length() == 0 || key.utf8_length(s) > MAX_DEV_STATE_KEY_BYTES {
+                if key.length(s) == 0 || key.utf8_length(s) > MAX_DEV_STATE_KEY_BYTES {
                     return Err(throw_range_error(
                         s,
                         "dev state key must be a non-empty string within 128 bytes",
@@ -211,7 +211,7 @@ impl DevStateStore {
                 if !store.borrow().active {
                     return Ok(());
                 }
-                if key.length() == 0 || key.utf8_length(s) > MAX_DEV_STATE_KEY_BYTES {
+                if key.length(s) == 0 || key.utf8_length(s) > MAX_DEV_STATE_KEY_BYTES {
                     return Err(throw_range_error(s, "dev state key length out of bounds"));
                 }
                 if json.utf8_length(s) > MAX_DEV_STATE_VALUE_BYTES {
@@ -237,29 +237,29 @@ impl DevStateStore {
         })?;
         set_method(s, obj, "remove", remove)?;
 
-        match obj.set_integrity_level(s, v8::IntegrityLevel::Frozen) {
+        match obj.set_integrity_level(s, js::IntegrityLevel::Frozen) {
             Some(true) => {}
             Some(false) => return Err(throw_type_error(s, "cannot freeze dev state channel")),
             None => return Err(PendingException),
         }
-        let globals = s.get_current_context().global(s);
+        let globals = s.global();
         set_prop(s, globals, "__zguiDevState", obj.into())
     }
 }
 
 fn string_arg<'s>(
-    s: &mut PinScope<'s, '_>,
-    value: Local<'s, v8::Value>,
+    s: &mut Scope<'s, '_>,
+    value: Local<'s, js::Value>,
     label: &str,
-) -> JsResult<Local<'s, v8::String>> {
+) -> JsResult<Local<'s, js::String>> {
     Local::try_from(value).map_err(|_| throw_type_error(s, &format!("{label} must be a string")))
 }
 
-fn parse_version(s: &mut PinScope<'_, '_>, value: Local<'_, v8::Value>) -> JsResult<Option<i64>> {
+fn parse_version(s: &mut Scope<'_, '_>, value: Local<'_, js::Value>) -> JsResult<Option<i64>> {
     if value.is_null_or_undefined() {
         return Ok(None);
     }
-    let num = Local::<v8::Number>::try_from(value)
+    let num = Local::<js::Number>::try_from(value)
         .map_err(|_| throw_type_error(s, "dev state version must be a safe integer"))?
         .value();
     if !num.is_finite() || num.fract() != 0.0 || num.abs() > 9_007_199_254_740_991.0 {

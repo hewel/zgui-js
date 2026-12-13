@@ -8,8 +8,21 @@ license.workspace = true
 [lints]
 workspace = true
 
+[build-dependencies]
+ibex-compile.workspace = true
+sha2 = { workspace = true }
+
 [dependencies]
-v8.workspace = true
+ibex-vm.workspace = true
+ibex-heap.workspace = true
+ibex-value.workspace = true
+ibex-compile.workspace = true
+ibex-bc.workspace = true
+ibex-shared-mem.workspace = true
+icu_locale.workspace = true
+jiff.workspace = true
+serde.workspace = true
+sha2.workspace = true
 libc.workspace = true
 serde_json.workspace = true
 url.workspace = true

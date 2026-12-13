@@ -7,7 +7,7 @@ use std::{
 use crate::js::S;
 use js_runtime::{
     JsResult,
-    v8_helpers::{throw_range_error, throw_reference_error},
+    helpers::{throw_range_error, throw_reference_error},
 };
 use zgui::view::{DomHandle, EventCx, ListenerId, NodeId, OverlayLayer};
 use zgui::vocab::{EventKind, ListenerOptions};

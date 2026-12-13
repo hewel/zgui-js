@@ -85,12 +85,14 @@ function isZguiCrateName(name) {
   return name === "zgui" || name.startsWith("zgui-");
 }
 
-function resolveMetadataAndUpstream(root, vendorCrateSet, cratesIoForkSet) {
+function auditMetadata(root, crate, inventory, errors) {
+  const { vendorCrates, cratesIoForks, engineWorkspaces, dependencies } = inventory;
+  const label = crate ? `vendor/${crate}` : "root";
   const proc = Bun.spawnSync(
     [
       "cargo",
       "metadata",
-      "--locked",
+      ...(crate ? ["--manifest-path", `${label}/Cargo.toml`] : ["--locked"]),
       "--offline",
       "--format-version",
       "1",
@@ -105,28 +107,37 @@ function resolveMetadataAndUpstream(root, vendorCrateSet, cratesIoForkSet) {
     },
   );
   if (!proc.success) {
-    throw new Error(`cargo metadata failed: ${proc.stderr.toString("utf8").trim()}`);
+    errors.push(`${label} cargo metadata failed: ${proc.stderr.toString("utf8").trim()}`);
+    return null;
   }
   const metadata = JSON.parse(proc.stdout.toString("utf8"));
   let upstreamDir = null;
   const seenWatchedCrates = new Map();
-  const duplicatePackages = [];
-  const unpatchedPackages = [];
-  for (const pkg of metadata.packages ?? []) {
-    const watchedZgui = isZguiCrateName(pkg.name);
-    const watchedFork = cratesIoForkSet.has(pkg.name);
-    if (watchedZgui || watchedFork) {
+  for (const pkg of metadata.packages) {
+    // Twin gates intentionally compare a fork against its upstream dev-dependency.
+    const fork = cratesIoForks.has(pkg.name);
+    if (fork && crate === pkg.name) continue;
+    const engine = engineWorkspaces.find(name => pkg.name.startsWith(`${name}-`));
+    if (isZguiCrateName(pkg.name) || fork || engine) {
       const prev = seenWatchedCrates.get(pkg.name);
-      if (prev && prev !== pkg.id) {
-        duplicatePackages.push(`root: ${pkg.name}: ${prev} vs ${pkg.id}`);
-      } else {
-        seenWatchedCrates.set(pkg.name, pkg.id);
+      if (prev && prev.id !== pkg.id) {
+        errors.push(`Duplicate vendored package in ${label}: ${pkg.name}: ${prev.id} vs ${pkg.id}`);
       }
-      if ((vendorCrateSet.has(pkg.name) || watchedFork) && pkg.source !== null) {
-        unpatchedPackages.push(`root: ${pkg.name} resolved from ${pkg.source}`);
+      seenWatchedCrates.set(pkg.name, pkg);
+      if ((vendorCrates.has(pkg.name) || fork || engine) && pkg.source !== null) {
+        errors.push(
+          `Unpatched vendored package in ${label}: ${pkg.name} resolved from ${pkg.source}`,
+        );
+      }
+      if (
+        engine &&
+        !pkg.manifest_path.startsWith(path.resolve(root, "vendor", engine, "crates") + path.sep)
+      ) {
+        errors.push(`${label}: ${pkg.name} resolved outside vendor/${engine}/crates`);
       }
     }
     if (
+      !crate &&
       upstreamDir === null &&
       typeof pkg.source === "string" &&
       pkg.source.startsWith("git+https://github.com/zortax/zgui") &&
@@ -138,64 +149,22 @@ function resolveMetadataAndUpstream(root, vendorCrateSet, cratesIoForkSet) {
       }
     }
   }
-  return { upstreamDir, duplicatePackages, unpatchedPackages };
-}
-
-function auditVendorWorkspaceMetadata(root, crate, vendorCrateSet, cratesIoForkSet) {
-  const manifestPath = path.join(root, "vendor", crate, "Cargo.toml");
-  const proc = Bun.spawnSync(
-    [
-      "cargo",
-      "metadata",
-      "--manifest-path",
-      manifestPath,
-      "--offline",
-      "--format-version",
-      "1",
-      "--filter-platform",
-      "x86_64-unknown-linux-gnu",
-    ],
-    {
-      cwd: root,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
-  if (!proc.success) {
-    return {
-      duplicatePackages: [],
-      unpatchedPackages: [],
-      error: `vendor/${crate}/Cargo.toml cargo metadata failed: ${proc.stderr.toString("utf8").trim()}`,
-    };
-  }
-  const metadata = JSON.parse(proc.stdout.toString("utf8"));
-  const seenWatchedCrates = new Map();
-  const duplicatePackages = [];
-  const unpatchedPackages = [];
-  for (const pkg of metadata.packages ?? []) {
-    const watchedZgui = isZguiCrateName(pkg.name);
-    const watchedFork = cratesIoForkSet.has(pkg.name);
-    // Standalone crates.io forks (such as `vendor/parley`) intentionally pull their unmodified
-    // upstream counterpart (`parley_upstream`) in `[dev-dependencies]` for bit-for-bit twin gates.
-    if (watchedFork && crate === pkg.name) {
-      continue;
-    }
-    if (watchedZgui || watchedFork) {
-      const prev = seenWatchedCrates.get(pkg.name);
-      if (prev && prev !== pkg.id) {
-        duplicatePackages.push(`vendor/${crate}: ${pkg.name}: ${prev} vs ${pkg.id}`);
-      } else {
-        seenWatchedCrates.set(pkg.name, pkg.id);
-      }
-      if ((vendorCrateSet.has(pkg.name) || watchedFork) && pkg.source !== null) {
-        unpatchedPackages.push(
-          `vendor/${crate}/Cargo.toml: missing sibling [patch] for ${pkg.name} (resolved from ${pkg.source})`,
+  if (!crate) {
+    for (const [key, dep] of Object.entries(dependencies)) {
+      const name = dep.package ?? key;
+      const engine = engineWorkspaces.find(
+        item => name.startsWith(`${item}-`) || dep.path?.startsWith(`vendor/${item}/crates/`),
+      );
+      if (!engine) continue;
+      const pkg = seenWatchedCrates.get(name);
+      if (!dep.path || pkg?.manifest_path !== path.resolve(root, dep.path, "Cargo.toml")) {
+        errors.push(
+          `root [workspace.dependencies].${key} must resolve to its vendor/${engine}/crates path`,
         );
       }
     }
   }
-  return { duplicatePackages, unpatchedPackages, error: null };
+  return upstreamDir;
 }
 
 function computeFileDiff(upstreamPath, vendorPath) {
@@ -292,10 +261,8 @@ export async function checkVendorDrift({
   }
   const expectedRev = revMatch?.[1] ?? "";
 
-  const excludeMatch = rootCargoToml.match(/exclude\s*=\s*\[([^\]]+)\]/s);
-  const excluded = new Set(
-    excludeMatch ? [...excludeMatch[1].matchAll(/"vendor\/([^"]+)"/g)].map(m => m[1]) : [],
-  );
+  const { workspace } = Bun.TOML.parse(rootCargoToml);
+  const excluded = new Set(workspace.exclude);
   const rootPatches = parsePatchSection(rootCargoToml);
   const rootCratesIoPatches = parseCratesIoPathPatches(rootCargoToml);
 
@@ -309,12 +276,28 @@ export async function checkVendorDrift({
   }
   allVendorDirs.sort();
   const vendorCrates = allVendorDirs.filter(isZguiCrateName);
-  const cratesIoForks = allVendorDirs.filter(name => !isZguiCrateName(name));
+  const cratesIoForks = [];
+  const engineWorkspaces = [];
+  const manifests = new Map();
+  for (const crate of allVendorDirs) {
+    const text = await readFile(path.join(vendorDir, crate, "Cargo.toml"), "utf8");
+    manifests.set(crate, text);
+    const manifest = Bun.TOML.parse(text);
+    if (!manifest.workspace) {
+      errors.push(`vendor/${crate}/Cargo.toml must declare standalone [workspace]`);
+    }
+    if (isZguiCrateName(crate)) continue;
+    if (!manifest.package && Array.isArray(manifest.workspace?.members)) {
+      engineWorkspaces.push(crate);
+    } else {
+      cratesIoForks.push(crate);
+    }
+  }
   const vendorCrateSet = new Set(vendorCrates);
   const cratesIoForkSet = new Set(cratesIoForks);
 
   for (const crate of allVendorDirs) {
-    if (!excluded.has(crate)) {
+    if (!excluded.has(`vendor/${crate}`)) {
       errors.push(`vendor/${crate} missing from root Cargo.toml [workspace].exclude`);
     }
     if (isZguiCrateName(crate)) {
@@ -323,16 +306,24 @@ export async function checkVendorDrift({
           `vendor/${crate} missing or mismatched in root [patch."https://github.com/zortax/zgui"]`,
         );
       }
+    } else if (engineWorkspaces.includes(crate)) {
+      const revision = path.join(vendorDir, crate, "REVISION");
+      if (
+        !existsSync(revision) ||
+        !/^[0-9a-f]{40}$/.test((await readFile(revision, "utf8")).trim())
+      ) {
+        errors.push(`vendor/${crate}/REVISION must contain a 40-character lowercase hex commit`);
+      }
+      if (!existsSync(path.join(vendorDir, crate, "PATCHES.md"))) {
+        errors.push(`vendor/${crate} is missing PATCHES.md`);
+      }
     } else if (rootCratesIoPatches.get(crate) !== `vendor/${crate}`) {
       errors.push(`vendor/${crate} missing or mismatched in root [patch.crates-io]`);
     }
     if (!existsSync(path.join(vendorDir, crate, "LICENSE"))) {
       errors.push(`vendor/${crate} is missing LICENSE`);
     }
-    const crateToml = await readFile(path.join(vendorDir, crate, "Cargo.toml"), "utf8");
-    if (!/^\[workspace\]/m.test(crateToml)) {
-      errors.push(`vendor/${crate}/Cargo.toml must declare standalone [workspace]`);
-    }
+    const crateToml = manifests.get(crate);
     for (const gitRef of crateToml.matchAll(
       /git\s*=\s*"https:\/\/github\.com\/zortax\/zgui",\s*rev\s*=\s*"([^"]+)"/g,
     )) {
@@ -386,27 +377,14 @@ export async function checkVendorDrift({
     }
   }
 
-  const {
-    upstreamDir: metadataUpstream,
-    duplicatePackages,
-    unpatchedPackages,
-  } = resolveMetadataAndUpstream(root, vendorCrateSet, cratesIoForkSet);
-  for (const dup of duplicatePackages) {
-    errors.push(`Duplicate vendored package in cargo metadata graph: ${dup}`);
-  }
-  for (const unpatched of unpatchedPackages) {
-    errors.push(`Unpatched vendored package in cargo metadata graph: ${unpatched}`);
-  }
-  for (const crate of allVendorDirs) {
-    const vendorAudit = auditVendorWorkspaceMetadata(root, crate, vendorCrateSet, cratesIoForkSet);
-    if (vendorAudit.error) errors.push(vendorAudit.error);
-    for (const dup of vendorAudit.duplicatePackages) {
-      errors.push(`Duplicate vendored package in cargo metadata graph: ${dup}`);
-    }
-    for (const unpatched of vendorAudit.unpatchedPackages) {
-      errors.push(unpatched);
-    }
-  }
+  const inventory = {
+    vendorCrates: vendorCrateSet,
+    cratesIoForks: cratesIoForkSet,
+    engineWorkspaces,
+    dependencies: workspace.dependencies,
+  };
+  const metadataUpstream = auditMetadata(root, null, inventory, errors);
+  for (const crate of allVendorDirs) auditMetadata(root, crate, inventory, errors);
   const upstreamDir = explicitUpstreamDir ? path.resolve(explicitUpstreamDir) : metadataUpstream;
   if (!upstreamDir || !existsSync(path.join(upstreamDir, "crates"))) {
     errors.push("Unable to locate pinned upstream zortax/zgui checkout");
@@ -573,6 +551,7 @@ export async function checkVendorDrift({
     upstreamDir,
     vendorCrates: vendorCrates.length,
     cratesIoForks: cratesIoForks.length,
+    engineWorkspaces: engineWorkspaces.length,
     identicalFilesCount,
     extFilesCount,
     thinHookFilesCount,
@@ -608,7 +587,7 @@ if (import.meta.main) {
   if (result.stats) {
     const s = result.stats;
     console.log(
-      `vendor-drift: crates=${s.vendorCrates} cratesIoForks=${s.cratesIoForks} identical=${s.identicalFilesCount} ext=${s.extFilesCount} thinHooks=${s.thinHookFilesCount} baselined=${s.baselinedFilesCount} (+${s.totalAdded}/-${s.totalRemoved}) rev=${s.upstreamRevision.slice(0, 8)}`,
+      `vendor-drift: crates=${s.vendorCrates} cratesIoForks=${s.cratesIoForks} engineWorkspaces=${s.engineWorkspaces} identical=${s.identicalFilesCount} ext=${s.extFilesCount} thinHooks=${s.thinHookFilesCount} baselined=${s.baselinedFilesCount} (+${s.totalAdded}/-${s.totalRemoved}) rev=${s.upstreamRevision.slice(0, 8)}`,
     );
   }
   if (!result.ok) {

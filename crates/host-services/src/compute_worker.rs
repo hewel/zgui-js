@@ -1,6 +1,6 @@
 //! Isolated background JavaScript compute workers.
 //!
-//! Each live worker owns a dedicated OS thread and a dedicated V8 isolate
+//! Each live worker owns a dedicated OS thread and a dedicated Ibex VM
 //! with zero UI bridge, zero Solid graph, zero inherited host capabilities, and
 //! no inbound native handles. Workers exchange bounded plain JSON values,
 //! bounded binary `Uint8Array` payloads, or raw RGBA8 rasters (`postImagePixels`)
@@ -12,12 +12,12 @@
 
 use js_runtime::{
     Diagnostic, DiagnosticKind, JsResult, JsRuntime, PendingException, RejectionPolicy,
-    RuntimeLimits, v8,
-    v8_helpers::{
+    RuntimeLimits,
+    helpers::{
         alloc_bytes, alloc_string, get_prop, new_closure, parse_json_bytes, read_uint8_array,
-        read_uint8_array_arc_vec, set_method, set_prop, throw_error, throw_range_error,
-        throw_type_error,
+        read_uint8_array_arc_vec, set_method, set_prop, throw_range_error, throw_type_error,
     },
+    js,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -26,12 +26,12 @@ use std::{
     ops::ControlFlow,
     rc::Rc,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const MAX_WORKERS_PER_SESSION: usize = 8;
@@ -104,9 +104,7 @@ impl WorkerError {
     fn from_diagnostic(diagnostic: Diagnostic) -> Self {
         let code = match diagnostic.kind {
             DiagnosticKind::Interrupted | DiagnosticKind::BudgetExceeded => "E_WORKER_TIMEOUT",
-            DiagnosticKind::Engine if diagnostic.message.contains("out of memory") => {
-                "E_WORKER_OOM"
-            }
+            _ if diagnostic.is_oom() => "E_WORKER_OOM",
             _ => "E_WORKER_EXCEPTION",
         };
         Self {
@@ -115,10 +113,6 @@ impl WorkerError {
             stack: diagnostic.stack,
         }
     }
-}
-
-fn is_managed_heap_oom(diagnostic: &Diagnostic) -> bool {
-    diagnostic.kind == DiagnosticKind::Engine && diagnostic.message == "out of memory"
 }
 
 impl fmt::Display for WorkerError {
@@ -299,10 +293,14 @@ impl ByteBudget {
     fn reserve(self: &Arc<Self>, bytes: usize) -> Option<ByteReservation> {
         self.used_bytes
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(bytes).filter(|&total| total <= self.limit_bytes)
+                used.checked_add(bytes)
+                    .filter(|&total| total <= self.limit_bytes)
             })
             .ok()?;
-        Some(ByteReservation { budget: Arc::clone(self), bytes })
+        Some(ByteReservation {
+            budget: Arc::clone(self),
+            bytes,
+        })
     }
 }
 
@@ -313,7 +311,9 @@ struct ByteReservation {
 
 impl Drop for ByteReservation {
     fn drop(&mut self) {
-        self.budget.used_bytes.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.budget
+            .used_bytes
+            .fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
 
@@ -325,7 +325,10 @@ struct QueuedPayload {
 impl QueuedPayload {
     fn new(payload: WorkerPayload, budget: &Arc<ByteBudget>) -> Option<Self> {
         let reservation = budget.reserve(payload.byte_len())?;
-        Some(Self { payload, reservation })
+        Some(Self {
+            payload,
+            reservation,
+        })
     }
 
     fn into_payload(self) -> WorkerPayload {
@@ -354,6 +357,7 @@ impl QueuedEvent {
 #[derive(Clone)]
 pub struct WorkerSessionMemoryBudget {
     inner: Arc<ByteBudget>,
+    workers: Arc<LiveWorkers>,
 }
 
 impl Default for WorkerSessionMemoryBudget {
@@ -376,23 +380,34 @@ impl WorkerSessionMemoryBudget {
     pub fn new(limit_bytes: usize) -> Self {
         Self {
             inner: ByteBudget::new(limit_bytes),
+            workers: Arc::default(),
         }
     }
 
     pub fn try_reserve(&self, bytes: usize) -> Result<WorkerMemoryLease, WorkerError> {
-        self.inner.reserve(bytes)
-            .map(|reservation| WorkerMemoryLease { _reservation: reservation })
-            .ok_or_else(|| WorkerError::new(
-                "E_RESOURCE_LIMIT",
-                format!(
-                    "aggregate session worker heap budget ({} bytes) exceeded",
-                    self.inner.limit_bytes
-                ),
-            ))
+        self.inner
+            .reserve(bytes)
+            .map(|reservation| WorkerMemoryLease {
+                _reservation: reservation,
+            })
+            .ok_or_else(|| {
+                WorkerError::new(
+                    "E_RESOURCE_LIMIT",
+                    format!(
+                        "aggregate session worker heap budget ({} bytes) exceeded",
+                        self.inner.limit_bytes
+                    ),
+                )
+            })
     }
 
     pub fn reserved_bytes(&self) -> usize {
         self.inner.used_bytes.load(Ordering::Acquire)
+    }
+
+    /// Live workers still shutting down after an owner cancellation request.
+    pub fn cancelling_workers(&self) -> usize {
+        self.workers.cancelling.load(Ordering::Acquire)
     }
 }
 
@@ -527,7 +542,7 @@ impl JsonValidator<'_> {
     fn string(&mut self) -> Result<(), JsonError> {
         self.expect(b'"')?;
         // Input is already UTF-8. Check escapes without decoding UTF-16 code units:
-        // V8 JSON.parse accepts unpaired surrogates, both in values and in keys.
+        // JSON.parse accepts unpaired surrogates, both in values and in keys.
         while let Some((&byte, rest)) = self.0.split_first() {
             self.0 = rest;
             match byte {
@@ -590,8 +605,8 @@ impl JsonValidator<'_> {
 /// Throws for unsupported values, cycles, or exceeded limits. Exceptions from
 /// property getters propagate unchanged.
 pub fn serialize_plain_js_payload<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    value: v8::Local<'s, v8::Value>,
+    s: &mut js::Scope<'s, '_>,
+    value: js::Local<'s, js::Value>,
 ) -> JsResult<String> {
     if value.is_undefined() {
         return Err(throw_type_error(
@@ -600,15 +615,10 @@ pub fn serialize_plain_js_payload<'s>(
         ));
     }
     let mut serializer = PlainPayload {
-        object_prototype: v8::Object::new(s)
-            .get_prototype(s)
-            .ok_or(PendingException)?,
-        array_prototype: v8::Array::new(s, 0)
-            .get_prototype(s)
-            .ok_or(PendingException)?,
+        object_prototype: s.object_prototype(),
+        array_prototype: s.array_prototype(),
         visited_entries: 0,
         out: String::new(),
-        text: String::new(),
     };
     serializer.value(s, value, &Ancestors::Root)?;
     Ok(serializer.out)
@@ -617,7 +627,7 @@ pub fn serialize_plain_js_payload<'s>(
 enum Ancestors<'s> {
     Root,
     Node {
-        obj: v8::Local<'s, v8::Object>,
+        obj: js::Local<'s, js::Object>,
         parent: &'s Ancestors<'s>,
         depth: usize,
     },
@@ -631,7 +641,7 @@ impl Ancestors<'_> {
         }
     }
 
-    fn contains(&self, obj: v8::Local<'_, v8::Object>) -> bool {
+    fn contains(&self, s: &js::Scope<'_, '_>, obj: js::Local<'_, js::Object>) -> bool {
         let mut ancestors = self;
         while let Self::Node {
             obj: ancestor,
@@ -639,7 +649,7 @@ impl Ancestors<'_> {
             ..
         } = ancestors
         {
-            if *ancestor == obj {
+            if ancestor.strict_equals(s, obj.into()) {
                 return true;
             }
             ancestors = parent;
@@ -649,15 +659,14 @@ impl Ancestors<'_> {
 }
 
 struct PlainPayload<'s> {
-    object_prototype: v8::Local<'s, v8::Value>,
-    array_prototype: v8::Local<'s, v8::Value>,
+    object_prototype: js::Local<'s, js::Value>,
+    array_prototype: js::Local<'s, js::Value>,
     visited_entries: usize,
     out: String,
-    text: String,
 }
 
 impl PlainPayload<'_> {
-    fn visit_entry(&mut self, s: &mut v8::PinScope<'_, '_>) -> JsResult<()> {
+    fn visit_entry(&mut self, s: &mut js::Scope<'_, '_>) -> JsResult<()> {
         if self.visited_entries == MAX_MESSAGE_BYTES {
             return Err(throw_range_error(s, "worker message exceeds byte limit"));
         }
@@ -665,14 +674,14 @@ impl PlainPayload<'_> {
         Ok(())
     }
 
-    fn check_capacity(&self, s: &mut v8::PinScope<'_, '_>, bytes: usize) -> JsResult<()> {
+    fn check_capacity(&self, s: &mut js::Scope<'_, '_>, bytes: usize) -> JsResult<()> {
         if bytes > MAX_MESSAGE_BYTES - self.out.len() {
             return Err(throw_range_error(s, "worker message exceeds byte limit"));
         }
         Ok(())
     }
 
-    fn append(&mut self, s: &mut v8::PinScope<'_, '_>, text: &str) -> JsResult<()> {
+    fn append(&mut self, s: &mut js::Scope<'_, '_>, text: &str) -> JsResult<()> {
         self.check_capacity(s, text.len())?;
         self.out.push_str(text);
         Ok(())
@@ -680,39 +689,32 @@ impl PlainPayload<'_> {
 
     fn string<'s>(
         &mut self,
-        s: &mut v8::PinScope<'s, '_>,
-        value: v8::Local<'s, v8::String>,
+        s: &mut js::Scope<'s, '_>,
+        value: js::Local<'s, js::String>,
     ) -> JsResult<()> {
         // UTF-16 length is a cheap lower bound; reject oversized ropes before flattening.
-        self.check_capacity(s, value.length().saturating_add(2))?;
-        self.check_capacity(s, value.utf8_length(s) + 2)?;
-        value.write_utf8_into(s, &mut self.text);
-        if self.text.contains('\u{fffd}') {
-            // Preserve lone surrogates as escapes rather than collapsing distinct JS keys.
-            return self.stringify_primitive(s, value.into());
-        }
-        let escaped =
-            serde_json::to_string(&self.text).map_err(|err| throw_error(s, &err.to_string()))?;
-        self.append(s, &escaped)
+        self.check_capacity(s, value.length(s).saturating_add(2))?;
+        self.check_capacity(s, value.utf8_length(s).saturating_add(2))?;
+        self.stringify_primitive(s, value.into())
     }
 
     fn stringify_primitive<'s>(
         &mut self,
-        s: &mut v8::PinScope<'s, '_>,
-        value: v8::Local<'s, v8::Value>,
+        s: &mut js::Scope<'s, '_>,
+        value: js::Local<'s, js::Value>,
     ) -> JsResult<()> {
-        // Only primitive numbers and strings reach here; V8 cannot call toJSON on them.
-        let encoded = v8::json::stringify(s, value).ok_or(PendingException)?;
+        // Native JSON escaping preserves lone surrogates and does not consult
+        // toJSON for primitive strings or numbers.
+        let encoded = js::json::stringify(s, value).ok_or(PendingException)?;
         self.check_capacity(s, encoded.utf8_length(s))?;
-        encoded.write_utf8_into(s, &mut self.text);
-        self.out.push_str(&self.text);
+        encoded.with_utf8(s, |text| self.out.push_str(text));
         Ok(())
     }
 
     fn value<'s>(
         &mut self,
-        s: &mut v8::PinScope<'s, '_>,
-        value: v8::Local<'s, v8::Value>,
+        s: &mut js::Scope<'s, '_>,
+        value: js::Local<'s, js::Value>,
         ancestors: &Ancestors<'_>,
     ) -> JsResult<()> {
         let depth = ancestors.depth();
@@ -728,30 +730,26 @@ impl PlainPayload<'_> {
         if value.is_boolean() {
             return self.append(s, if value.is_true() { "true" } else { "false" });
         }
-        if let Ok(text) = v8::Local::<v8::String>::try_from(value) {
+        if let Ok(text) = js::Local::<js::String>::try_from(value) {
             return self.string(s, text);
         }
-        if let Ok(number) = v8::Local::<v8::Number>::try_from(value) {
+        if let Ok(number) = js::Local::<js::Number>::try_from(value) {
             if !number.value().is_finite() {
                 return Err(throw_type_error(s, "worker message numbers must be finite"));
             }
             return self.stringify_primitive(s, value);
         }
-        if is_non_plain_value(value) {
-            return Err(throw_type_error(
-                s,
-                "worker message must contain only plain JSON data",
-            ));
+        if !value.is_plain_data(s) {
+            let reason = if value.is_host_handle(s) {
+                "worker message cannot transfer host handles"
+            } else {
+                "worker message must contain only plain JSON data"
+            };
+            return Err(throw_type_error(s, reason));
         }
-        let obj = v8::Local::<v8::Object>::try_from(value)
+        let obj = js::Local::<js::Object>::try_from(value)
             .map_err(|_| throw_type_error(s, "worker message must contain only plain JSON data"))?;
-        if obj.internal_field_count() != 0 || obj.is_api_wrapper() {
-            return Err(throw_type_error(
-                s,
-                "worker message cannot transfer host handles",
-            ));
-        }
-        if ancestors.contains(obj) {
+        if ancestors.contains(s, obj) {
             return Err(throw_type_error(
                 s,
                 "worker message cannot contain circular references",
@@ -763,8 +761,8 @@ impl PlainPayload<'_> {
             parent: ancestors,
             depth: depth + 1,
         };
-        if let Ok(array) = v8::Local::<v8::Array>::try_from(value) {
-            if proto == self.array_prototype {
+        if let Ok(array) = js::Local::<js::Array>::try_from(value) {
+            if proto.strict_equals(s, self.array_prototype) {
                 self.array(s, array, &ancestors)
             } else {
                 Err(throw_type_error(
@@ -772,7 +770,7 @@ impl PlainPayload<'_> {
                     "worker message arrays must be plain Arrays",
                 ))
             }
-        } else if proto == self.object_prototype || proto.is_null() {
+        } else if proto.strict_equals(s, self.object_prototype) || proto.is_null() {
             self.object(s, obj, &ancestors)
         } else {
             Err(throw_type_error(
@@ -784,23 +782,17 @@ impl PlainPayload<'_> {
 
     fn array<'s>(
         &mut self,
-        s: &mut v8::PinScope<'s, '_>,
-        array: v8::Local<'s, v8::Array>,
+        s: &mut js::Scope<'s, '_>,
+        array: js::Local<'s, js::Array>,
         ancestors: &Ancestors<'_>,
     ) -> JsResult<()> {
-        let len = array.length();
+        let len = array.length(s);
         self.check_capacity(s, len as usize)?;
         self.append(s, "[")?;
         for i in 0..len {
-            v8::scope!(let item_scope, s);
+            let item_scope = &mut s.child();
             self.visit_entry(item_scope)?;
-            let key = v8::Integer::new_from_unsigned(item_scope, i)
-                .to_string(item_scope)
-                .ok_or(PendingException)?;
-            if !array
-                .has_own_property(item_scope, key.into())
-                .ok_or(PendingException)?
-            {
+            if !array.has_own_index(item_scope, i).ok_or(PendingException)? {
                 return Err(throw_type_error(
                     item_scope,
                     "worker message cannot contain sparse arrays",
@@ -823,32 +815,21 @@ impl PlainPayload<'_> {
 
     fn object<'s>(
         &mut self,
-        s: &mut v8::PinScope<'s, '_>,
-        obj: v8::Local<'s, v8::Object>,
+        s: &mut js::Scope<'s, '_>,
+        obj: js::Local<'s, js::Object>,
         ancestors: &Ancestors<'_>,
     ) -> JsResult<()> {
-        let keys = obj
-            .get_own_property_names(
-                s,
-                v8::GetPropertyNamesArgs {
-                    mode: v8::KeyCollectionMode::OwnOnly,
-                    property_filter: v8::PropertyFilter::ONLY_ENUMERABLE
-                        | v8::PropertyFilter::SKIP_SYMBOLS,
-                    index_filter: v8::IndexFilter::IncludeIndices,
-                    key_conversion: v8::KeyConversionMode::ConvertToString,
-                },
-            )
-            .ok_or(PendingException)?;
+        let keys = obj.own_keys(s).ok_or(PendingException)?;
         self.append(s, "{")?;
         let mut first = true;
-        for i in 0..keys.length() {
-            v8::scope!(let item_scope, s);
+        for i in 0..keys.length(s) {
+            let item_scope = &mut s.child();
             self.visit_entry(item_scope)?;
             let key = keys.get_index(item_scope, i).ok_or(PendingException)?;
-            let key = v8::Local::<v8::String>::try_from(key).map_err(|_| PendingException)?;
+            let key = js::Local::<js::String>::try_from(key).map_err(|_| PendingException)?;
             // A previous getter may have deleted this key. Don't fall back to its prototype.
             if !obj
-                .has_own_property(item_scope, key.into())
+                .has_own_property(item_scope, key)
                 .ok_or(PendingException)?
             {
                 continue;
@@ -869,44 +850,22 @@ impl PlainPayload<'_> {
     }
 }
 
-fn is_non_plain_value(value: v8::Local<'_, v8::Value>) -> bool {
-    // Check intrinsic brands before inspecting prototypes, which JS can replace.
-    value.is_proxy()
-        || value.is_function()
-        || value.is_external()
-        || value.is_date()
-        || value.is_reg_exp()
-        || value.is_map()
-        || value.is_set()
-        || value.is_map_iterator()
-        || value.is_set_iterator()
-        || value.is_weak_map()
-        || value.is_weak_set()
-        || value.is_weak_ref()
-        || value.is_promise()
-        || value.is_array_buffer()
-        || value.is_shared_array_buffer()
-        || value.is_array_buffer_view()
-        || value.is_native_error()
-        || value.is_module_namespace_object()
-        || value.is_arguments_object()
-        || value.is_generator_object()
-        || value.is_number_object()
-        || value.is_boolean_object()
-        || value.is_string_object()
-        || value.is_symbol_object()
-        || value.is_big_int_object()
-        || value.is_wasm_memory_object()
-        || value.is_wasm_module_object()
-}
-
-/// Single-threaded V8 worker instance shared by live and deterministic lockstep execution.
+/// Single-threaded worker engine shared by live and deterministic lockstep execution.
 struct WorkerEngine {
     runtime: JsRuntime,
+    deadline: Rc<Cell<Instant>>,
     cancel: Arc<AtomicBool>,
     outbound: Rc<RefCell<WorkerOutbox>>,
-    virtual_now_ms: Option<Rc<Cell<u64>>>,
+    virtual_now_ms: Option<Arc<AtomicU64>>,
     poisoned: bool,
+}
+
+struct WorkerTurn<'a>(&'a mut WorkerEngine);
+
+impl Drop for WorkerTurn<'_> {
+    fn drop(&mut self) {
+        self.0.runtime.clear_enclosing_deadline();
+    }
 }
 
 struct WorkerOutbox {
@@ -916,14 +875,30 @@ struct WorkerOutbox {
 }
 
 impl WorkerEngine {
+    fn with_deadline<T>(
+        &mut self,
+        start: Instant,
+        timeout: Duration,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.deadline
+            .set(start.checked_add(timeout).unwrap_or(start));
+        self.runtime
+            .set_enclosing_deadline(Rc::clone(&self.deadline));
+        let turn = WorkerTurn(self);
+        run(turn.0)
+    }
+
     fn initialize(
         config: &WorkerConfig,
         cancel: Arc<AtomicBool>,
         lease: WorkerMemoryLease,
         outbound_budget: Arc<ByteBudget>,
     ) -> Result<(Self, Vec<QueuedEvent>), WorkerError> {
+        let start = Instant::now();
         let heap = config.effective_heap_bytes();
         let limits = RuntimeLimits {
+            allow_eval: false,
             entry_timeout: config.turn_timeout,
             mount_timeout: config.init_timeout,
             bootstrap_timeout: config.init_timeout,
@@ -945,44 +920,54 @@ impl WorkerEngine {
         }));
         let virtual_now_ms = config
             .deterministic_env
-            .map(|env| Rc::new(Cell::new(env.initial_epoch_ms)));
-
-        runtime
-            .with_context(|s| {
-                install_worker_globals(
-                    s,
-                    Rc::clone(&outbound),
-                    config.max_binary_message_bytes,
-                    config.deterministic_env.zip(virtual_now_ms.clone()),
-                )
-            })
-            .map_err(WorkerError::from_diagnostic)?;
-
-        if let Some(bytecode) = &config.bytecode {
-            runtime.load_named_bytecode_module(&config.module_id, &config.module_id, bytecode)
-        } else {
-            runtime.load_module(&config.module_id, &config.source)
-        }
-        .map_err(WorkerError::from_diagnostic)?;
+            .map(|env| Arc::new(AtomicU64::new(env.initial_epoch_ms)));
 
         let mut engine = Self {
             runtime,
+            deadline: Rc::new(Cell::new(start)),
             cancel,
             outbound,
             virtual_now_ms,
             poisoned: false,
         };
-        let events = engine.pump_and_collect();
+        let events = engine.with_deadline(start, config.init_timeout, |engine| {
+            let runtime = &mut engine.runtime;
+            runtime
+                .with_context(|s| {
+                    install_worker_globals(
+                        s,
+                        Rc::clone(&engine.outbound),
+                        config.max_binary_message_bytes,
+                        config.deterministic_env.zip(engine.virtual_now_ms.clone()),
+                    )
+                })
+                .map_err(WorkerError::from_diagnostic)?;
+
+            if let Some(bytecode) = &config.bytecode {
+                runtime.load_named_bytecode_module(&config.module_id, &config.module_id, bytecode)
+            } else {
+                runtime.load_module(&config.module_id, &config.source)
+            }
+            .map_err(WorkerError::from_diagnostic)?;
+            Ok::<_, WorkerError>(engine.pump_and_collect())
+        })?;
         Ok((engine, events))
     }
 
     fn set_virtual_now_ms(&self, now_ms: u64) {
         if let Some(cell) = &self.virtual_now_ms {
-            cell.set(now_ms);
+            cell.store(now_ms, Ordering::Relaxed);
         }
     }
 
     fn deliver_message(&mut self, payload: WorkerPayload) -> Vec<QueuedEvent> {
+        let timeout = self.runtime.limits().entry_timeout;
+        self.with_deadline(Instant::now(), timeout, |engine| {
+            engine.invoke_and_collect(payload)
+        })
+    }
+
+    fn invoke_and_collect(&mut self, payload: WorkerPayload) -> Vec<QueuedEvent> {
         if self.poisoned || self.cancel.load(Ordering::Acquire) {
             return vec![QueuedEvent::Terminated];
         }
@@ -1001,17 +986,17 @@ impl WorkerEngine {
                 };
                 let exported = get_prop(s, module, "onMessage")?;
                 let handler =
-                    if let Ok(handler) = v8::Local::<v8::Function>::try_from(exported) {
+                    if let Ok(handler) = js::Local::<js::Function>::try_from(exported) {
                         handler
                     } else {
-                        let global = s.get_current_context().global(s);
-                        v8::Local::<v8::Function>::try_from(get_prop(s, global, "onmessage")?)
+                        let global = s.global();
+                        js::Local::<js::Function>::try_from(get_prop(s, global, "onmessage")?)
                     .map_err(|_| throw_type_error(
                         s,
                         "worker must export onMessage(payload) or assign self.onmessage",
                     ))?
                     };
-                let receiver = v8::undefined(s);
+                let receiver = js::undefined(s);
                 handler
                     .call(s, receiver.into(), &[value])
                     .ok_or(PendingException)?;
@@ -1019,7 +1004,7 @@ impl WorkerEngine {
             });
 
         let diagnostic = invoke.err();
-        if diagnostic.as_ref().is_some_and(is_managed_heap_oom) {
+        if diagnostic.as_ref().is_some_and(Diagnostic::is_fatal_oom) {
             let mut events = Vec::new();
             self.collect_phase(&mut events, diagnostic);
             return events;
@@ -1040,18 +1025,37 @@ impl WorkerEngine {
             return vec![QueuedEvent::Terminated];
         }
         let mut events = Vec::new();
-        let diagnostics = self.runtime.pump_jobs().diagnostics;
-        if !self.collect_phase(&mut events, diagnostics) {
+        if !self.drain_jobs(&mut events) || Instant::now() >= self.deadline.get() {
             return events;
         }
+        let result = self.runtime.pump_platform_tasks_until(self.deadline.get());
+        // A throwing cleanup can also have posted messages and queued jobs.
+        let follow_up = !matches!(result, Ok(false));
+        if self.collect_phase(&mut events, result.err())
+            && follow_up
+            && Instant::now() < self.deadline.get()
+        {
+            self.drain_jobs(&mut events);
+        }
+        events
+    }
+
+    fn drain_jobs(&mut self, events: &mut Vec<QueuedEvent>) -> bool {
+        let diagnostics = self.runtime.pump_jobs().diagnostics;
+        if !self.collect_phase(events, diagnostics) {
+            return false;
+        }
         let rejection = self.runtime.drain_rejections(RejectionPolicy::Strict).err();
-        if self.collect_phase(&mut events, rejection) && self.runtime.checkpoint_due() {
+        if !self.collect_phase(events, rejection) {
+            return false;
+        }
+        if self.runtime.checkpoint_due() {
             // Diagnostic getters can post messages and schedule jobs. Run one checkpoint
             // without reentering rejection formatting, which could schedule more work.
             let diagnostics = self.runtime.pump_jobs().diagnostics;
-            self.collect_phase(&mut events, diagnostics);
+            return self.collect_phase(events, diagnostics);
         }
-        events
+        true
     }
 
     /// Collect events even if this phase poisoned the isolate, but never enter it again.
@@ -1072,7 +1076,7 @@ impl WorkerEngine {
             events.push(QueuedEvent::Error(outbound_full()));
         }
         for diag in diagnostics {
-            let fatal = is_managed_heap_oom(&diag);
+            let fatal = diag.is_fatal_oom();
             events.push(QueuedEvent::Error(WorkerError::from_diagnostic(diag)));
             if fatal {
                 self.poisoned = true;
@@ -1085,10 +1089,10 @@ impl WorkerEngine {
 }
 
 fn parse_worker_image_dimension(
-    s: &mut v8::PinScope<'_, '_>,
-    value: v8::Local<'_, v8::Value>,
+    s: &mut js::Scope<'_, '_>,
+    value: js::Local<'_, js::Value>,
 ) -> JsResult<u32> {
-    let number = v8::Local::<v8::Number>::try_from(value)
+    let number = js::Local::<js::Number>::try_from(value)
         .map_err(|_| throw_type_error(s, "worker image dimensions must be numbers"))?
         .value();
     if !(1.0..=f64::from(MAX_WORKER_IMAGE_DIMENSION)).contains(&number) || number.fract() != 0.0 {
@@ -1101,15 +1105,15 @@ fn parse_worker_image_dimension(
 }
 
 fn parse_worker_image_premultiplied<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    options: v8::Local<'s, v8::Value>,
+    s: &mut js::Scope<'s, '_>,
+    options: js::Local<'s, js::Value>,
 ) -> JsResult<bool> {
     if options.is_null_or_undefined() {
         return Ok(false);
     }
-    let object = v8::Local::<v8::Object>::try_from(options)
+    let object = js::Local::<js::Object>::try_from(options)
         .ok()
-        .filter(|obj| !obj.is_array() && !obj.is_callable())
+        .filter(|obj| !obj.is_array() && !obj.is_function())
         .ok_or_else(|| throw_type_error(s, "postImagePixels options must be an object"))?;
     let flag = get_prop(s, object, "premultiplied")?;
     if flag.is_undefined() || flag.is_boolean() {
@@ -1122,7 +1126,7 @@ fn parse_worker_image_premultiplied<'s>(
 }
 
 fn push_worker_outbound(
-    s: &mut v8::PinScope<'_, '_>,
+    s: &mut js::Scope<'_, '_>,
     outbound: &RefCell<WorkerOutbox>,
     payload: WorkerPayload,
 ) -> JsResult<()> {
@@ -1136,15 +1140,18 @@ fn push_worker_outbound(
         }
         queue.overflow = true;
     }
-    Err(throw_range_error(s, "worker outbound mailbox capacity exceeded"))
+    Err(throw_range_error(
+        s,
+        "worker outbound mailbox capacity exceeded",
+    ))
 }
 
 fn decode_worker_message<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    payload: v8::Local<'s, v8::Value>,
+    s: &mut js::Scope<'s, '_>,
+    payload: js::Local<'s, js::Value>,
     max_binary_message_bytes: usize,
 ) -> JsResult<WorkerPayload> {
-    if let Ok(view) = v8::Local::<v8::Uint8Array>::try_from(payload) {
+    if let Ok(view) = js::Local::<js::Uint8Array>::try_from(payload) {
         let bytes = read_uint8_array(s, view, max_binary_message_bytes, "worker binary message")?;
         return Ok(WorkerPayload::Binary(bytes));
     }
@@ -1154,8 +1161,8 @@ fn decode_worker_message<'s>(
 }
 
 fn decode_worker_image<'s>(
-    s: &mut v8::PinScope<'s, '_>,
-    args: v8::FunctionCallbackArguments<'s>,
+    s: &mut js::Scope<'s, '_>,
+    args: js::FunctionCallbackArguments<'s>,
 ) -> JsResult<WorkerPayload> {
     if !(3..=4).contains(&args.length()) {
         return Err(throw_type_error(
@@ -1174,7 +1181,7 @@ fn decode_worker_image<'s>(
     }
     // An options getter can detach the buffer; read it before taking the snapshot.
     let premultiplied = parse_worker_image_premultiplied(s, args.get(3))?;
-    let view = v8::Local::<v8::Uint8Array>::try_from(args.get(0))
+    let view = js::Local::<js::Uint8Array>::try_from(args.get(0))
         .map_err(|_| throw_type_error(s, "postImagePixels bytes must be a Uint8Array"))?;
     let pixels = read_uint8_array_arc_vec(
         s,
@@ -1200,12 +1207,12 @@ fn decode_worker_image<'s>(
 }
 
 fn install_worker_globals(
-    s: &mut v8::PinScope<'_, '_>,
+    s: &mut js::Scope<'_, '_>,
     outbound: Rc<RefCell<WorkerOutbox>>,
     max_binary_message_bytes: usize,
-    deterministic: Option<(DeterministicWorkerEnv, Rc<Cell<u64>>)>,
+    deterministic: Option<(DeterministicWorkerEnv, Arc<AtomicU64>)>,
 ) -> JsResult<()> {
-    let globals = s.get_current_context().global(s);
+    let globals = s.global();
 
     let post_out = Rc::clone(&outbound);
     let post = new_closure(s, move |s, args, _| {
@@ -1223,31 +1230,28 @@ fn install_worker_globals(
     set_method(s, globals, "postImagePixels", post_image)?;
     set_prop(s, globals, "self", globals.into())?;
     let performance = alloc_string(s, "performance")?;
-    if !globals
-        .delete(s, performance.into())
-        .ok_or(PendingException)?
-    {
+    if !globals.delete(s, performance).ok_or(PendingException)? {
         return Err(throw_type_error(
             s,
             "cannot remove worker performance global",
         ));
     }
 
-    let console = v8::Object::new(s);
+    let console = js::Object::new(s)?;
     for level in ["log", "info", "warn", "error", "debug"] {
-        let noop = v8::Function::new(s, console_noop).ok_or(PendingException)?;
+        let noop = new_closure(s, |_, _, _| {})?;
         set_method(s, console, level, noop)?;
     }
     set_prop(s, globals, "console", console.into())?;
 
     if let Some((env, now_cell)) = deterministic {
-        let date = v8::Local::<v8::Object>::try_from(get_prop(s, globals, "Date")?)
-            .map_err(|_| throw_type_error(s, "expected Date constructor"))?;
-        let now = new_closure(s, move |_, _, mut rv| rv.set_double(now_cell.get() as f64))?;
-        set_method(s, date, "now", now)?;
+        js_runtime::set_preview_time(
+            s,
+            Some(Arc::new(move || now_cell.load(Ordering::Relaxed) as i64)),
+        );
 
         let rng_state = Cell::new(env.rng_seed ^ 0x9e37_79b9_7f4a_7c15);
-        let math = v8::Local::<v8::Object>::try_from(get_prop(s, globals, "Math")?)
+        let math = js::Local::<js::Object>::try_from(get_prop(s, globals, "Math")?)
             .map_err(|_| throw_type_error(s, "expected Math object"))?;
         let random = new_closure(s, move |_, _, mut rv| {
             let mut state = rng_state.get();
@@ -1263,17 +1267,93 @@ fn install_worker_globals(
     Ok(())
 }
 
-fn console_noop<'s>(
-    _: &mut v8::PinScope<'s, '_>,
-    _: v8::FunctionCallbackArguments<'s>,
-    _: v8::ReturnValue<'s, v8::Value>,
-) {
+/// Execution state independent of whether the owner has drained the mailbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WorkerLifecycleState {
+    Running,
+    Cancelling,
+    Exited,
+}
+
+#[derive(Default)]
+struct LiveWorkers {
+    cancelling: AtomicUsize,
+    reaper: Mutex<Option<mpsc::Sender<thread::JoinHandle<()>>>>,
+}
+
+impl LiveWorkers {
+    fn reaper(&self) -> Result<mpsc::Sender<thread::JoinHandle<()>>, WorkerError> {
+        let mut slot = self.reaper.lock().expect("worker reaper lock");
+        if let Some(sender) = slot.as_ref() {
+            return Ok(sender.clone());
+        }
+        let (tx, rx) = mpsc::channel::<thread::JoinHandle<()>>();
+        thread::Builder::new()
+            .name("zgui-worker-reaper".into())
+            .spawn(move || {
+                for worker in rx {
+                    let _ = worker.join();
+                }
+            })
+            .map_err(|err| WorkerError::new("E_RESOURCE_LIMIT", err.to_string()))?;
+        *slot = Some(tx.clone());
+        Ok(tx)
+    }
+}
+
+struct WorkerExit {
+    state: AtomicU8,
+    workers: Arc<LiveWorkers>,
+    thread: Mutex<Option<thread::JoinHandle<()>>>,
+    exited: Condvar,
+}
+
+impl WorkerExit {
+    fn request_cancel(&self) {
+        use WorkerLifecycleState::{Cancelling, Running};
+
+        // Publish the charge before the worker can observe Cancelling and refund it.
+        self.workers.cancelling.fetch_add(1, Ordering::Relaxed);
+        if self
+            .state
+            .compare_exchange(
+                Running as u8,
+                Cancelling as u8,
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            self.workers.cancelling.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+struct WorkerExitGuard {
+    exit: Arc<WorkerExit>,
+    reaper: mpsc::Sender<thread::JoinHandle<()>>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        use WorkerLifecycleState::{Cancelling, Exited};
+
+        let mut slot = self.exit.thread.lock().expect("worker thread lock");
+        let worker = slot.take().expect("worker registered before exit");
+        if self.exit.state.swap(Exited as u8, Ordering::AcqRel) == Cancelling as u8 {
+            self.exit.workers.cancelling.fetch_sub(1, Ordering::Release);
+        }
+        self.exit.exited.notify_all();
+        let _ = self.reaper.send(worker);
+    }
 }
 
 /// Live OS-thread-backed isolated compute worker handle.
-/// Dropping or terminating closes admission immediately, requests a V8 interrupt,
+/// Dropping or terminating closes admission immediately, requests a VM interrupt,
 /// and never blocks the owner thread on `thread::join`.
 pub struct LiveWorkerHandle {
+    exit: Arc<WorkerExit>,
     inbound: Option<SyncSender<QueuedPayload>>,
     inbound_budget: Arc<ByteBudget>,
     outbound: Option<Receiver<QueuedEvent>>,
@@ -1303,10 +1383,24 @@ impl LiveWorkerHandle {
         let thread_error = Arc::clone(&terminal_error);
         let thread_name = format!("zgui-worker-{}", config.name);
 
-        let spawned = thread::Builder::new()
+        let reaper = budget.workers.reaper()?;
+        let exit = Arc::new(WorkerExit {
+            state: AtomicU8::new(WorkerLifecycleState::Running as u8),
+            workers: Arc::clone(&budget.workers),
+            thread: Mutex::new(None),
+            exited: Condvar::new(),
+        });
+        let thread_exit = Arc::clone(&exit);
+        // Even an immediate startup failure must hand its own handle to the reaper.
+        let mut slot = exit.thread.lock().expect("worker thread lock");
+        let worker = thread::Builder::new()
             .name(thread_name)
             .stack_size(WORKER_OS_THREAD_STACK_BYTES)
             .spawn(move || {
+                let _guard = WorkerExitGuard {
+                    exit: thread_exit,
+                    reaper,
+                };
                 let error = run_worker_thread(
                     config,
                     &thread_cancel,
@@ -1327,15 +1421,18 @@ impl LiveWorkerHandle {
                 if !thread_cancel.load(Ordering::Acquire) {
                     wake();
                 }
-            });
-        if let Err(err) = spawned {
-            return Err(WorkerError::new(
-                "E_RESOURCE_LIMIT",
-                format!("failed to spawn worker thread: {err}"),
-            ));
-        }
+            })
+            .map_err(|err| {
+                WorkerError::new(
+                    "E_RESOURCE_LIMIT",
+                    format!("failed to spawn worker thread: {err}"),
+                )
+            })?;
+        *slot = Some(worker);
+        drop(slot);
 
         Ok(Self {
+            exit,
             inbound: Some(in_tx),
             inbound_budget,
             outbound: Some(out_rx),
@@ -1418,11 +1515,34 @@ impl LiveWorkerHandle {
             return;
         }
         self.closed = true;
+        self.exit.request_cancel();
         self.cancel.store(true, Ordering::Release);
-        // Drop channels immediately so the worker thread unblocks and exits detached.
         self.inbound = None;
         self.outbound = None;
         self.peeked = None;
+    }
+
+    /// Reports execution state, including shutdown after admission closes.
+    pub fn lifecycle_state(&self) -> WorkerLifecycleState {
+        use WorkerLifecycleState::{Cancelling, Exited, Running};
+
+        match self.exit.state.load(Ordering::Acquire) {
+            state if state == Running as u8 => Running,
+            state if state == Cancelling as u8 => Cancelling,
+            _ => Exited,
+        }
+    }
+
+    /// Wait for VM disposal and exit accounting, not the asynchronous OS join.
+    /// For shutdown diagnostics only; never call from an interactive turn.
+    pub fn wait_for_exit(&self, timeout: Duration) -> bool {
+        let slot = self.exit.thread.lock().expect("worker thread lock");
+        let (slot, _) = self
+            .exit
+            .exited
+            .wait_timeout_while(slot, timeout, |slot| slot.is_some())
+            .expect("worker thread lock");
+        slot.is_none()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -1488,7 +1608,9 @@ fn run_worker_thread(
         if cancel.load(Ordering::Acquire) {
             break;
         }
-        if let ControlFlow::Break(error) = send_events(engine.deliver_message(queued.into_payload())) {
+        if let ControlFlow::Break(error) =
+            send_events(engine.deliver_message(queued.into_payload()))
+        {
             return error;
         }
     }
@@ -1496,7 +1618,7 @@ fn run_worker_thread(
 }
 
 /// Deterministic lockstep compute worker for preview mode.
-/// Executes the same verified module in a V8 isolate without a dedicated worker thread.
+/// Executes the same verified module in a Ibex VM without a dedicated worker thread.
 pub struct LockstepWorker {
     config: Option<WorkerConfig>,
     engine: Option<WorkerEngine>,
@@ -1566,7 +1688,10 @@ impl LockstepWorker {
                 env.initial_epoch_ms = virtual_now_ms;
             }
             match WorkerEngine::initialize(
-                &config, Arc::clone(&self.cancel), lease, Arc::clone(&self.outbound_budget),
+                &config,
+                Arc::clone(&self.cancel),
+                lease,
+                Arc::clone(&self.outbound_budget),
             ) {
                 Ok((engine, events)) => {
                     self.engine = Some(engine);
@@ -1650,7 +1775,6 @@ impl Drop for LockstepWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
     fn live_worker_runs_isolated_and_exchanges_bounded_messages() {
@@ -1666,6 +1790,8 @@ mod tests {
                         typeof globalThis.__zguiDevState === "undefined" &&
                         typeof globalThis.setTimeout === "undefined" &&
                         typeof globalThis.performance === "undefined" &&
+                        typeof globalThis.print === "undefined" &&
+                        typeof globalThis.__ibex_now_ms === "undefined" &&
                         self === globalThis;
                     console.debug("worker", msg);
                     postMessage({ sum: msg.a + msg.b, isolated });
@@ -1723,8 +1849,13 @@ mod tests {
         assert!(worker.has_events());
         worker.post_message(message.clone()).unwrap();
         wait(); // The second send was attempted before the owner dequeues the first.
-        assert_eq!(worker.try_recv(), Some(WorkerEvent::Message(message.clone())));
-        assert!(matches!(worker.try_recv(), Some(WorkerEvent::Error(e)) if e.code == "E_BACKPRESSURE"));
+        assert_eq!(
+            worker.try_recv(),
+            Some(WorkerEvent::Message(message.clone()))
+        );
+        assert!(
+            matches!(worker.try_recv(), Some(WorkerEvent::Error(e)) if e.code == "E_BACKPRESSURE")
+        );
 
         worker.post_message(message.clone()).unwrap();
         wait();
@@ -1793,6 +1924,8 @@ mod tests {
             .post_message(WorkerPayload::Json("{}".into()))
             .expect("post spin");
         thread::sleep(Duration::from_millis(20));
+        assert_eq!(handle.lifecycle_state(), WorkerLifecycleState::Running);
+        assert_eq!(budget.reserved_bytes(), DEFAULT_WORKER_HEAP_BYTES);
 
         let start = Instant::now();
         handle.terminate();
@@ -1801,15 +1934,126 @@ mod tests {
             "terminate blocked UI thread"
         );
 
-        // Detached thread should observe cancel, exit, and release memory budget promptly.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while budget.reserved_bytes() != 0 {
-            assert!(
-                Instant::now() < deadline,
-                "detached worker did not exit and release budget"
-            );
-            thread::sleep(Duration::from_millis(10));
+        assert!(matches!(
+            handle.lifecycle_state(),
+            WorkerLifecycleState::Cancelling | WorkerLifecycleState::Exited
+        ));
+        assert!(handle.wait_for_exit(Duration::from_secs(2)));
+        assert_eq!(handle.lifecycle_state(), WorkerLifecycleState::Exited);
+        assert_eq!(budget.cancelling_workers(), 0);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn cancellation_keeps_the_lease_until_the_worker_can_exit() {
+        let budget = WorkerSessionMemoryBudget::default();
+        let config = WorkerConfig::new("held", "held.mjs", "postMessage(1)");
+        let (ready, started) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let wait = Mutex::new(wait);
+        let wake = Arc::new(move || {
+            ready.send(()).unwrap();
+            wait.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+        });
+        let mut handle = LiveWorkerHandle::spawn(config, &budget, wake).unwrap();
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        handle.terminate();
+        handle.terminate();
+        assert_eq!(handle.lifecycle_state(), WorkerLifecycleState::Cancelling);
+        assert!(!handle.wait_for_exit(Duration::ZERO));
+        assert_eq!(budget.cancelling_workers(), 1);
+        assert_eq!(budget.reserved_bytes(), DEFAULT_WORKER_HEAP_BYTES);
+        release.send(()).unwrap();
+        assert!(handle.wait_for_exit(Duration::from_secs(2)));
+        assert_eq!(budget.cancelling_workers(), 0);
+        assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn worker_panic_releases_the_lease_and_does_not_stop_reclamation() {
+        let budget = WorkerSessionMemoryBudget::new(DEFAULT_WORKER_HEAP_BYTES);
+        for _ in 0..3 {
+            let config = WorkerConfig::new("panic", "panic.mjs", "postMessage(1)");
+            let mut worker =
+                LiveWorkerHandle::spawn(config, &budget, Arc::new(|| panic!("wake"))).unwrap();
+            assert!(worker.wait_for_exit(Duration::from_secs(2)));
+            worker.terminate();
+            assert_eq!(worker.lifecycle_state(), WorkerLifecycleState::Exited);
+            assert_eq!(budget.cancelling_workers(), 0);
+            assert_eq!(budget.reserved_bytes(), 0);
         }
+    }
+
+    #[test]
+    fn initialization_and_first_checkpoint_share_the_init_deadline() {
+        let mut config = WorkerConfig::new(
+            "init",
+            "init.mjs",
+            r#"
+            function burn() {
+                const end = Date.now() + 70;
+                while (Date.now() < end) {}
+            }
+            burn();
+            Promise.resolve().then(() => { burn(); postMessage(1); });
+            "#,
+        );
+        config.init_timeout = Duration::from_millis(100);
+        let mut worker =
+            LockstepWorker::new(config, &WorkerSessionMemoryBudget::default()).unwrap();
+        assert!(worker.step_quantum(0));
+        let event = worker.try_recv();
+        assert!(
+            matches!(&event, Some(WorkerEvent::Error(err)) if err.code == "E_WORKER_TIMEOUT"),
+            "{event:?}"
+        );
+    }
+
+    #[test]
+    fn worker_handler_and_promise_share_one_turn_deadline() {
+        let mut config = WorkerConfig::new(
+            "deadline",
+            "deadline.mjs",
+            r#"
+            function burn() {
+                const end = Date.now() + 70;
+                while (Date.now() < end) {}
+            }
+            export function onMessage(slow) {
+                if (slow) burn();
+                Promise.resolve().then(() => {
+                    if (slow) burn();
+                    postMessage(slow);
+                });
+            }
+            "#,
+        );
+        config.turn_timeout = Duration::from_millis(100);
+        let mut worker =
+            LockstepWorker::new(config, &WorkerSessionMemoryBudget::default()).unwrap();
+        assert!(worker.step_quantum(0));
+        worker
+            .post_message(WorkerPayload::Json("true".into()))
+            .unwrap();
+        assert!(worker.step_quantum(1));
+        let event = worker.try_recv();
+        assert!(
+            matches!(&event, Some(WorkerEvent::Error(err)) if err.code == "E_WORKER_TIMEOUT"),
+            "{event:?}"
+        );
+        assert_eq!(worker.try_recv(), None);
+
+        worker
+            .post_message(WorkerPayload::Json("false".into()))
+            .unwrap();
+        assert!(worker.step_quantum(2));
+        assert_eq!(
+            worker.try_recv(),
+            Some(WorkerEvent::Message(WorkerPayload::Json("false".into())))
+        );
     }
 
     #[test]
@@ -1846,6 +2090,69 @@ mod tests {
         assert_startup_error(lockstep.try_recv());
         assert_eq!(lockstep.try_recv(), Some(WorkerEvent::Terminated));
         assert!(!lockstep.has_outbound());
+    }
+
+    #[test]
+    fn worker_rejects_guest_dynamic_code() {
+        let config = WorkerConfig::new(
+            "dynamic",
+            "dynamic.mjs",
+            r#"
+                export function onMessage() {
+                    for (const compile of [() => eval("1+1"), () => new Function("return 1")]) {
+                        try { compile(); postMessage("allowed"); }
+                        catch (error) { postMessage(error.name); }
+                    }
+                }
+            "#,
+        );
+        let mut worker = LockstepWorker::new(config, &WorkerSessionMemoryBudget::default()).unwrap();
+        assert!(worker.step_quantum(0));
+        worker.post_message(WorkerPayload::Json("0".into())).unwrap();
+        assert!(worker.step_quantum(1));
+        for _ in 0..2 {
+            assert_eq!(
+                worker.try_recv(),
+                Some(WorkerEvent::Message(WorkerPayload::Json(r#""TypeError""#.into())))
+            );
+        }
+    }
+
+    #[test]
+    fn worker_finalization_delivers_messages_and_cleanup_jobs() {
+        let budget = WorkerSessionMemoryBudget::default();
+        let config = WorkerConfig::new(
+            "cleanup",
+            "cleanup.mjs",
+            r#"
+                globalThis.registry = new FinalizationRegistry(held => {
+                    postMessage(held);
+                    Promise.resolve().then(() => postMessage(held + 1));
+                });
+                registry.register({}, 41);
+                export function onMessage() {}
+            "#,
+        );
+        let mut worker = LockstepWorker::new(config, &budget).unwrap();
+        assert!(worker.step_quantum(0));
+        worker
+            .engine
+            .as_mut()
+            .unwrap()
+            .runtime
+            .collect_memory_usage_bytes()
+            .unwrap();
+        worker
+            .post_message(WorkerPayload::Json("0".into()))
+            .unwrap();
+        assert!(worker.step_quantum(1));
+        for expected in ["41", "42"] {
+            assert_eq!(
+                worker.try_recv(),
+                Some(WorkerEvent::Message(WorkerPayload::Json(expected.into())))
+            );
+        }
+        assert_eq!(worker.try_recv(), None);
     }
 
     #[test]
@@ -1952,16 +2259,24 @@ mod tests {
         let message = WorkerPayload::Binary(vec![1; 6]);
         let tail = WorkerPayload::Binary(vec![2; 4]);
         worker.post_message(message.clone()).unwrap();
-        assert_eq!(worker.post_message(message.clone()).unwrap_err().code, "E_BACKPRESSURE");
+        assert_eq!(
+            worker.post_message(message.clone()).unwrap_err().code,
+            "E_BACKPRESSURE"
+        );
         worker.post_message(tail.clone()).unwrap(); // exactly 10 bytes
         assert!(worker.step_quantum(0)); // initialize
         assert!(worker.step_quantum(1)); // move 6 bytes from inbound to outbound
         worker.post_message(message.clone()).unwrap();
         assert!(worker.step_quantum(2)); // fills outbound to exactly 10 bytes
         assert!(worker.step_quantum(3)); // outbound byte limit, only two messages queued
-        assert_eq!(worker.try_recv(), Some(WorkerEvent::Message(message.clone())));
+        assert_eq!(
+            worker.try_recv(),
+            Some(WorkerEvent::Message(message.clone()))
+        );
         assert_eq!(worker.try_recv(), Some(WorkerEvent::Message(tail)));
-        assert!(matches!(worker.try_recv(), Some(WorkerEvent::Error(e)) if e.code == "E_BACKPRESSURE"));
+        assert!(
+            matches!(worker.try_recv(), Some(WorkerEvent::Error(e)) if e.code == "E_BACKPRESSURE")
+        );
         worker.post_message(message.clone()).unwrap();
         assert!(worker.step_quantum(4));
         assert_eq!(worker.try_recv(), Some(WorkerEvent::Message(message)));
@@ -2161,9 +2476,7 @@ mod tests {
 
     fn serialize(runtime: &mut JsRuntime, source: &str) -> Result<String, Diagnostic> {
         runtime.with_context(|s| {
-            let source = alloc_string(s, source)?;
-            let script = v8::Script::compile(s, source, None).ok_or(PendingException)?;
-            let value = script.run(s).ok_or(PendingException)?;
+            let value = s.eval(source, "<worker-test>")?;
             serialize_plain_js_payload(s, value)
         })
     }
@@ -2257,7 +2570,7 @@ mod tests {
         let err = runtime
             .with_context(|s| {
                 let branded = js_runtime::new_branded(s, js_runtime::Brand::Url, ())?;
-                let proto = v8::null(s);
+                let proto = js::null(s);
                 assert_eq!(branded.set_prototype(s, proto.into()), Some(true));
                 serialize_plain_js_payload(s, branded.into())
             })
@@ -2320,16 +2633,25 @@ mod tests {
     }
 
     #[test]
-    fn plain_payload_rejects_oversized_ropes_without_managed_heap_oom() {
+    fn plain_payload_rejects_oversized_strings_without_poisoning_the_worker() {
         let mut runtime = JsRuntime::new(RuntimeLimits {
             memory_limit_bytes: MIN_WORKER_HEAP_BYTES,
             entry_timeout: Duration::from_secs(2),
             ..RuntimeLimits::standard()
         })
         .unwrap();
-        let err = serialize(&mut runtime, "'a'.repeat(64 * 1024 * 1024)").unwrap_err();
+        let err = serialize(
+            &mut runtime,
+            &format!("'a'.repeat({})", MAX_MESSAGE_BYTES + 1),
+        )
+        .unwrap_err();
         assert_eq!(err.kind, DiagnosticKind::Exception);
         assert_eq!(err.message, "worker message exceeds byte limit");
+        // Ibex stores flat strings. A 64 MiB repeat exceeds the engine's own
+        // limit before serialization runs; this must also be recoverable.
+        let err = serialize(&mut runtime, "'a'.repeat(64 * 1024 * 1024)").unwrap_err();
+        assert_eq!(err.kind, DiagnosticKind::Exception);
+        assert_eq!(serialize(&mut runtime, "'alive'").unwrap(), "\"alive\"");
     }
 
     #[test]
@@ -2438,7 +2760,7 @@ mod tests {
                     assert!(worker.is_closed());
                     assert_eq!(retained_budget.reserved_bytes(), DEFAULT_WORKER_HEAP_BYTES);
                 })?;
-                let receiver = v8::undefined(s);
+                let receiver = js::undefined(s);
                 terminate
                     .call(s, receiver.into(), &[])
                     .ok_or(PendingException)?;
@@ -2449,7 +2771,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_loads_v8_bytecode_and_rejects_invalid_containers_without_source_fallback() {
+    fn worker_loads_ibex_bytecode_and_rejects_invalid_containers_without_source_fallback() {
         let budget = WorkerSessionMemoryBudget::standard();
         let source = "export function onMessage(msg) { postMessage(msg + 1); }";
         let bytecode = js_runtime::compile_module_bytecode("cached.mjs", source).unwrap();

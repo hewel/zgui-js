@@ -91,18 +91,7 @@ impl LocaleContext {
     /// Read live desktop defaults. Unavailable or unnamed zones fall back to UTC;
     /// the POSIX C locale and unavailable/malformed locale variables use en-US.
     pub fn live() -> Self {
-        let locale = ["LC_ALL", "LC_TIME", "LANG"]
-            .into_iter()
-            .filter_map(|key| std::env::var(key).ok())
-            .find(|value| !value.is_empty())
-            .and_then(|value| {
-                let tag = value.split(['.', '@']).next()?.replace('_', "-");
-                if matches!(tag.as_str(), "C" | "POSIX") {
-                    return None;
-                }
-                parse_locale(&tag).ok()
-            })
-            .unwrap_or(locale!("en-US"));
+        let locale = js_runtime::system_locale();
         let time_zone = TimeZone::try_system()
             .ok()
             .filter(|zone| zone.iana_name().is_some())

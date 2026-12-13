@@ -9,6 +9,7 @@ members = [
   "crates/zgui-static-render",
 ]
 exclude = [
+  "vendor/ibex",
   "vendor/zgui-runtime",
   "vendor/zgui-platform",
   "vendor/zgui-platform-headless",
@@ -49,7 +50,12 @@ all = "warn"
 
 [workspace.dependencies]
 zgui = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
-v8 = { version = "158.0.0", features = ["v8_enable_pointer_compression"] }
+ibex-vm = { path = "vendor/ibex/crates/ibex-vm", features = ["shared-memory", "intl"] }
+ibex-value = { path = "vendor/ibex/crates/ibex-value" }
+ibex-heap = { path = "vendor/ibex/crates/ibex-heap", features = ["shared-memory"] }
+ibex-compile = { path = "vendor/ibex/crates/ibex-compile" }
+ibex-bc = { path = "vendor/ibex/crates/ibex-bc" }
+ibex-shared-mem = { path = "vendor/ibex/crates/ibex-shared-mem" }
 rustc-hash = "2.1"
 libc = "0.2"
 roxmltree = "0.21"

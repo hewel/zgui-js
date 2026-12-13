@@ -1,6 +1,6 @@
 use crate::js::S;
 use crate::registry::Handle;
-use js_runtime::{JsResult, v8_helpers::throw_range_error};
+use js_runtime::{JsResult, helpers::throw_range_error};
 use std::collections::{BTreeMap, HashSet};
 use zgui::view::FocusTrap;
 

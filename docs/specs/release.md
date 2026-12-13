@@ -59,7 +59,7 @@ Pushing a `v*` tag triggers `.github/workflows/release.yml`:
 
 1. `verify-rust-and-vendor` runs workspace Rust tests, Clippy, and all vendored crate suites on `ubuntu-24.04`.
 2. `build-and-verify-linux-x64` checks version lockstep, runs JS formatting, lint, typecheck, and build tests, builds release `zgui-host` and `zgui-static-render`, audits both binaries with `ldd`, packs and verifies all six tarballs, and uploads `release-artifacts`.
-3. `verify-installed-release` runs `tools/verify-release-artifacts.ts` on a clean Rust-free `ubuntu-24.04` runner over an in-process HTTP registry, installs via `bun install --linker isolated`, and verifies `create-zgui-js`, `doctor`, `build`, `package --bytecode`, headless Lavapipe Vulkan `preview`, `smoke`, `inspect --ui`, `oxlint`, `tsrs`, and `tsc`.
+3. `verify-installed-release` runs `tools/verify-release-artifacts.ts` on a clean Rust-free `ubuntu-24.04` runner over an in-process HTTP registry, installs via `bun install --linker isolated`, and verifies `create-zgui-js`, `doctor`, the default source `build`, the default IBC `package` and its headless launcher, headless Lavapipe Vulkan `preview`, `smoke`, `inspect --ui`, `oxlint`, `tsrs`, and `tsc`.
 4. `publish-oidc` publishes the exact verified tarballs from `release-artifacts` using OIDC `--provenance` with zero static npm tokens.
 
 Prerelease tags such as `v0.2.0-rc.1` publish under their prerelease dist-tag (`rc`, `beta`, `alpha`, or `next`) and cannot publish to `latest`.

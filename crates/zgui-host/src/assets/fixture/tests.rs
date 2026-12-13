@@ -4,7 +4,7 @@ use crate::{
     test_package::Fixture,
     work::{Work, WorkSession},
 };
-use js_runtime::{JsRuntime, PendingException, RuntimeLimits, v8, v8_helpers::alloc_string};
+use js_runtime::{JsRuntime, PendingException, RuntimeLimits};
 use std::{sync::Arc, time::Duration};
 use zgui::{
     platform::{SurfaceId, VirtualClock, WakeReason, Waker},
@@ -87,9 +87,7 @@ impl Harness {
     fn script(&mut self, source: &str) -> String {
         self.engine
             .with_context(|s| {
-                let source = alloc_string(s, source)?;
-                let script = v8::Script::compile(s, source, None).ok_or(PendingException)?;
-                let value = script.run(s).ok_or(PendingException)?;
+                let value = s.eval(source, "<fixture-test>")?;
                 let text = value.to_string(s).ok_or(PendingException)?;
                 Ok(text.to_rust_string_lossy(s))
             })

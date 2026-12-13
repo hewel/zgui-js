@@ -37,8 +37,8 @@ pub(crate) fn snapshot() -> Result<Value, Error> {
             "resolvedCargoPackages": cargo.package,
             "resolvedJavascriptPackages": javascript,
             "javascriptIdentityKind": "exact bun lockfile v2 package resolution keys",
-            "jsEngine": "V8",
-            "jsEngineVersion": js_runtime::v8::VERSION_STRING,
+            "jsEngine": crate::ENGINE,
+            "jsEngineVersion": js_runtime::engine_version(),
             "jsEngineAbi": js_runtime::engine_abi_tag(),
             "solidAuditedSourceRevision": "82f71fddb1340cab46167db119da5702038e65ab",
             "solidSourceRevisionMeaning": "specification audit reference, not an assertion that registry bytes are that git checkout"

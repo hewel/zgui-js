@@ -25,9 +25,12 @@ import {
   validateImport,
   validateWorkerImport,
   validateModule,
+  validateAndLowerDependencyModule,
   validateGraph,
   type CompilationGraph,
 } from "./validate.ts";
+
+const NODE_MODULES_PATH = /(?:^|[/\\])node_modules[/\\]/;
 
 export interface CompilationResult {
   files: Map<string, Buffer>;
@@ -413,13 +416,25 @@ function compilerOptions(
             }
           }
           if (!JSX_SOURCE_FILE.test(real)) {
-            validateModule(source, { filename: real });
+            let result: SourceDescription | null = null;
+            if (NODE_MODULES_PATH.test(real)) {
+              const lowered = validateAndLowerDependencyModule(source, real);
+              if (lowered) {
+                result = {
+                  code: lowered.code,
+                  map: lowered.map,
+                  moduleType: /\.[cm]?ts$/i.test(real) ? "ts" : "js",
+                };
+              }
+            } else {
+              validateModule(source, { filename: real });
+            }
             transforms.set(real, {
               source,
               identity,
-              result: null,
+              result,
             });
-            return null;
+            return result;
           }
           const jsxInput = development
             ? injectDevJsxSourceLocations(source, real, identity)
@@ -615,6 +630,18 @@ export async function compileWorkerBundle(
         name: "zgui-compute-worker",
         resolveId(source) {
           validateWorkerImport(source);
+        },
+        async transform(source, filename) {
+          if (filename.startsWith("\0") || !/\.[cm]?[jt]s$/i.test(filename)) return null;
+          const real = await realpath(filename);
+          if (!NODE_MODULES_PATH.test(real)) return null;
+          const lowered = validateAndLowerDependencyModule(source, real);
+          if (!lowered) return null;
+          return {
+            code: lowered.code,
+            map: lowered.map,
+            moduleType: /\.[cm]?ts$/i.test(real) ? "ts" : "js",
+          };
         },
         outputOptions(options) {
           return {

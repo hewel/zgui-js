@@ -109,11 +109,12 @@ fn preflight_workers(package: &Package) -> Result<(), Box<dyn Error>> {
         while let Some(event) = worker.try_recv() {
             if let WorkerEvent::Error(error) = event {
                 let diagnostic = package.remap_diagnostic(Diagnostic {
-                    kind: DiagnosticKind::Exception,
-                    phase: "worker preflight",
-                    message: format!("{name}: {}: {}", error.code, error.message),
                     stack: error.stack,
-                    generated_stack: None,
+                    ..Diagnostic::new(
+                        DiagnosticKind::Exception,
+                        "worker preflight",
+                        format!("{name}: {}: {}", error.code, error.message),
+                    )
                 });
                 return Err(diagnostic.into());
             }

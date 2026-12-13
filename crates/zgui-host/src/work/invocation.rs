@@ -8,8 +8,9 @@ use crate::{
     invocation::{Activation, ActivationInfo},
 };
 use js_runtime::{
-    JsResult, PendingException, new_closure, v8,
-    v8_helpers::{alloc_string, throw_range_error},
+    JsResult, PendingException,
+    helpers::{alloc_string, throw_range_error},
+    js, new_closure,
 };
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
 
@@ -23,7 +24,7 @@ pub(crate) struct Launch {
 pub(super) struct Invocations {
     launch: Launch,
     fixture: Option<Rc<FixtureRuntime>>,
-    handlers: RefCell<BTreeMap<u64, v8::Global<v8::Function>>>,
+    handlers: RefCell<BTreeMap<u64, js::Global<js::Function>>>,
 }
 
 impl Invocations {
@@ -41,7 +42,7 @@ impl Invocations {
     pub(super) fn len(&self) -> usize {
         self.handlers.borrow().len()
     }
-    pub(super) fn clear_v8_handles(&self) {
+    pub(super) fn clear_js_handles(&self) {
         self.handlers.borrow_mut().clear();
     }
     pub(super) fn pending(&self) -> usize {
@@ -56,8 +57,8 @@ impl Invocations {
 impl Work {
     pub(super) fn install_invocations<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
-        services: v8::Local<'s, v8::Object>,
+        s: &mut js::Scope<'s, '_>,
+        services: js::Local<'s, js::Object>,
     ) -> JsResult<()> {
         let weak = Rc::downgrade(self);
         install_fn(s, services, "getInitialActivation", move |s, _| {
@@ -93,7 +94,7 @@ impl Work {
             if let Some(fixture) = &work.invocations.fixture {
                 work.trace_invocation(s, fixture, "onActivation", id)?;
             }
-            let handler = v8::Global::new(s, handler);
+            let handler = js::Global::new(s, handler);
             work.invocations.handlers.borrow_mut().insert(id, handler);
             Ok(stop.into())
         })
@@ -101,7 +102,7 @@ impl Work {
 
     fn trace_invocation(
         &self,
-        s: &mut v8::PinScope<'_, '_>,
+        s: &mut js::Scope<'_, '_>,
         fixture: &FixtureRuntime,
         method: &'static str,
         id: u64,
@@ -130,7 +131,7 @@ impl Work {
 
     pub(crate) fn deliver_invocation<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         info: &ActivationInfo,
     ) -> JsResult<()> {
         let handlers = &self.invocations.handlers;
@@ -145,7 +146,7 @@ impl Work {
                 .borrow()
                 .range(next..=last)
                 .next()
-                .map(|(&id, handler)| (id, v8::Local::new(s, handler)))
+                .map(|(&id, handler)| (id, js::Local::new(s, handler)))
             else {
                 return Ok(());
             };
@@ -153,7 +154,7 @@ impl Work {
                 fixture.activation_delivered(self.generation, id);
             }
             let activation = self.activation_value(s, Some(info))?;
-            let receiver = v8::undefined(s);
+            let receiver = js::undefined(s);
             handler
                 .call(s, receiver.into(), &[activation.into()])
                 .ok_or(PendingException)?;
@@ -166,11 +167,11 @@ impl Work {
 
     fn activation_value<'s>(
         self: &Rc<Self>,
-        s: &mut v8::PinScope<'s, '_>,
+        s: &mut js::Scope<'s, '_>,
         info: Option<&ActivationInfo>,
-    ) -> JsResult<v8::Local<'s, v8::Object>> {
-        let value = v8::Object::new(s);
-        let args = v8::Array::new(s, 0);
+    ) -> JsResult<js::Local<'s, js::Object>> {
+        let value = js::Object::new(s)?;
+        let args = js::Array::new(s, 0)?;
         if let Some(info) = info {
             for (index, arg) in (0..).zip(&info.args) {
                 let arg = alloc_string(s, arg)?;

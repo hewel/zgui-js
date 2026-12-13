@@ -21,24 +21,8 @@ fn work_assets() -> Fixture {
     )
 }
 
-fn eval<'s>(s: &mut v8::PinScope<'s, '_>, source: &str) -> JsResult<v8::Local<'s, v8::Value>> {
-    let source = alloc_string(s, source)?;
-    let name = alloc_string(s, "<eval>")?;
-    let origin = v8::ScriptOrigin::new(
-        s,
-        name.into(),
-        0,
-        0,
-        false,
-        0,
-        None,
-        false,
-        false,
-        false,
-        None,
-    );
-    let script = v8::Script::compile(s, source, Some(&origin)).ok_or(PendingException)?;
-    script.run(s).ok_or(PendingException)
+fn eval<'s>(s: &mut js::Scope<'s, '_>, source: &str) -> JsResult<js::Local<'s, js::Value>> {
+    s.eval(source, "<eval>")
 }
 
 // StubHost only supplies registration IDs. These tests explicitly model native
@@ -142,7 +126,7 @@ impl Session {
                 let callback = new_closure(s, move |_, _, _| {
                     let _token = &retained;
                 })?;
-                let global = s.get_current_context().global(s);
+                let global = s.global();
                 set_method(s, global, "rootToken", callback)
             })
             .unwrap();
@@ -156,7 +140,7 @@ impl Session {
                 Ok(())
             })
             .unwrap();
-        // The checkpoint sweeps native callback captures once V8 clears their weak handles.
+        // The checkpoint sweeps native callback captures after garbage collection releases unrooted functions.
         self.jobs();
     }
 }
@@ -494,13 +478,23 @@ fn console_formatting_never_calls_object_getters_or_coercion_hooks() {
 fn console_formatting_surfaces_own_error_message_and_stack_without_calling_getters() {
     let assets = work_assets();
     let mut session = Session::new(assets.package(), 9);
-    let getter_ref = &session.work;
     let formatted_plain = session
         .engine
         .with_context(|s| {
-            let err = eval(s, "new TypeError('reactive boom')")?;
-            let getter = getter_ref.error_stack_getter(s);
-            format_console_line(s, &[err], getter)
+            let err = eval(
+                s,
+                r#"
+                Error.prepareStackTrace = () => { throw new Error("guest stack formatting ran"); };
+                function descend(n) {
+                    if (!n) return new TypeError("reactive boom");
+                    const error = descend(n - 1);
+                    if (error == null) throw new Error("missing error");
+                    return error;
+                }
+                descend(14);
+            "#,
+            )?;
+            Ok(format_console_line(s, &[err]))
         })
         .unwrap();
     assert!(
@@ -511,15 +505,19 @@ fn console_formatting_surfaces_own_error_message_and_stack_without_calling_gette
         formatted_plain.contains("<eval>") || formatted_plain.contains("eval"),
         "expected stack trace in console error output: {formatted_plain}"
     );
-    assert!(
-        !formatted_plain.contains("<exception>"),
-        "plain Error should not collapse: {formatted_plain}"
+    assert_eq!(
+        formatted_plain.matches("TypeError: reactive boom").count(),
+        1
+    );
+    assert_eq!(
+        formatted_plain.matches("\n    at ").count(),
+        MAX_CONSOLE_STACK_FRAMES
     );
 
     let (formatted_hostile, hits, has_exc) = session
         .engine
         .with_context(|s| {
-            v8::tc_scope!(let tc, s);
+            let tc = &mut s.catch_scope();
             eval(tc,
                 r#"
                 globalThis.__consoleHits = 0;
@@ -531,10 +529,9 @@ fn console_formatting_surfaces_own_error_message_and_stack_without_calling_gette
                 globalThis.__hostileErr = e;
                 "#,
             )?;
-            let global = tc.get_current_context().global(tc);
+            let global = tc.global();
             let err = get_prop(tc, global, "__hostileErr")?;
-            let getter = getter_ref.error_stack_getter(tc);
-            let line = format_console_line(tc, &[err], getter)?;
+            let line = format_console_line(tc, &[err]);
             let hits = get_prop(tc, global, "__consoleHits")?;
             let hits = expect_i32(tc, hits)?;
             Ok((line, hits, tc.has_caught()))

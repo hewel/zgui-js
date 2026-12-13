@@ -1,5 +1,13 @@
-Object(function installTextGlobals(encodeUtf8, createDecoder, decodeUtf8) {
-  const wellFormed = Function.call.bind(String.prototype.toWellFormed);
+Object(function installTextGlobals(encodeUtf8, createDecoder, decodeUtf8, transferToImmutable) {
+  const transfers = {
+    transferToImmutable() {
+      return transferToImmutable(this, arguments[0]);
+    },
+  };
+  Object.defineProperty(ArrayBuffer.prototype, "transferToImmutable", {
+    ...Object.getOwnPropertyDescriptor(transfers, "transferToImmutable"),
+    enumerable: false,
+  });
   const charCodeAt = Function.call.bind(
     Object.getOwnPropertyDescriptor(String.prototype, "charCodeAt").value,
   );
@@ -34,10 +42,12 @@ Object(function installTextGlobals(encodeUtf8, createDecoder, decodeUtf8) {
   function asBytes(input) {
     if (input === undefined) return empty;
     if (isView(input)) {
-      const isTyped = typedTag(input) !== undefined;
+      const tag = typedTag(input);
+      const isTyped = tag !== undefined;
       const buffer = (isTyped ? typedBuffer : viewBuffer)(input);
       requireFixedBuffer(buffer);
       if (isDetached(buffer)) return empty;
+      if (tag === "Uint8Array") return input;
       const offset = (isTyped ? typedOffset : viewOffset)(input);
       const length = (isTyped ? typedBytes : viewBytes)(input);
       return new Uint8(buffer, offset, length);
@@ -86,7 +96,7 @@ Object(function installTextGlobals(encodeUtf8, createDecoder, decodeUtf8) {
     }
     encode(input = "") {
       if (!(#brand in this)) throw new TypeError("Invalid TextEncoder receiver");
-      return encodeUtf8(wellFormed(`${input}`));
+      return encodeUtf8(`${input}`);
     }
     encodeInto(source, destination) {
       if (!(#brand in this)) throw new TypeError("Invalid TextEncoder receiver");

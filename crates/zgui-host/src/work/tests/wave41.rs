@@ -10,7 +10,7 @@ use crate::{
     test_package::{Fixture, channel_waker},
     work::WorkSession,
 };
-use js_runtime::{PendingException, v8};
+use js_runtime::PendingException;
 use serde_json::{Value, json};
 use std::{
     fs, io,
@@ -274,7 +274,7 @@ fn http_cancellation_uses_canonical_code_and_cleanup_handles_stay_idempotent_aft
     drop(work);
 
     let (invoked, has_exc) = engine.with_context(|s| {
-        v8::tc_scope!(let tc, s);
+        let tc = &mut s.catch_scope();
         let count = eval(tc, "let ran = 0; for (let p = 0; p < 2; p++) for (const fn of cleanups) { fn(); ran++; } ran")?;
         let count = count.int32_value(tc).ok_or(PendingException)?;
         Ok((count, tc.has_caught()))

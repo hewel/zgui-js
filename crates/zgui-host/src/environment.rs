@@ -1,6 +1,6 @@
 //! Application time reads the native platform clock; execution budgets never do.
 use std::{cell::Cell,rc::Rc,sync::Arc};
-use js_runtime::{JsResult, PendingException, new_closure, v8, v8_helpers::alloc_string};
+use js_runtime::{JsResult, PendingException, js, new_closure};
 use serde_json::{Value,json};
 use zgui::platform::Clock;
 
@@ -56,28 +56,26 @@ impl Environment {
             json!({"source":"os-csprng"})
         }
     }
-    pub(crate) fn install(self: &Rc<Self>, s: &mut v8::PinScope<'_, '_>) -> JsResult<()> {
+    pub(crate) fn install(self: &Rc<Self>, s: &mut js::Scope<'_, '_>) -> JsResult<()> {
+        let now = self.epoch_ms.map(|epoch| {
+            let clock = Arc::clone(&self.clock);
+            Arc::new(move || (epoch + clock.timestamp().since_origin().as_millis() as u64) as i64)
+                as Arc<dyn Fn() -> i64 + Send + Sync>
+        });
+        js_runtime::set_preview_time(s, now);
         let elapsed = Rc::clone(self);
         let performance = new_closure(s, move |_, _, mut rv| {
             rv.set_double(elapsed.clock.timestamp().since_origin().as_secs_f64() * 1000.0);
-        })?;
-        let wall = Rc::clone(self);
-        // Date uses integer milliseconds; performance retains submillisecond precision.
-        let date = new_closure(s, move |_, _, mut rv| {
-            rv.set_double(wall.virtual_now_ms() as f64);
         })?;
         let rng = Rc::clone(self);
         let random = new_closure(s, move |_, _, mut rv| {
             rv.set_double(rng.next_random());
         })?;
-        let source = alloc_string(s, INSTALL)?;
-        let script = v8::Script::compile(s, source, None).ok_or(PendingException)?;
-        let install = v8::Local::<v8::Function>::try_from(script.run(s).ok_or(PendingException)?)
+        let install = js::Local::<js::Function>::try_from(s.eval(INSTALL, "<zgui-environment>")?)
             .expect("environment bootstrap evaluates to a function");
-        let receiver = v8::undefined(s);
-        let virtual_clock = v8::Boolean::new(s, self.is_virtual());
+        let receiver = js::undefined(s);
         install
-            .call(s, receiver.into(), &[virtual_clock.into(), date.into(), performance.into(), random.into()])
+            .call(s, receiver.into(), &[performance.into(), random.into()])
             .ok_or(PendingException)?;
         if self.is_virtual() {
             js_runtime::set_deterministic_crypto(s, Rc::clone(&self.crypto_random))?;
@@ -95,24 +93,9 @@ impl Environment {
     }
 }
 
-const INSTALL:&str=r#"((virtual, now, monotonic, random) => {
+const INSTALL:&str=r#"((monotonic, random) => {
     globalThis.performance = Object.freeze({ now: monotonic });
     Object.defineProperty(Math, 'random', { value: random, writable: true, configurable: true });
-    if (!virtual) return;
-    const NativeDate = globalThis.Date;
-    function Date(...args) {
-        if (new.target) return Reflect.construct(NativeDate, args.length ? args : [now()], new.target);
-        return new NativeDate(now()).toString();
-    }
-    Object.defineProperties(Date, {
-        parse: { value: NativeDate.parse, writable: true, configurable: true },
-        UTC: { value: NativeDate.UTC, writable: true, configurable: true }
-    });
-    Date.prototype = NativeDate.prototype;
-    Object.defineProperty(Date, 'length', { value: 7, configurable: true });
-    Object.defineProperty(Date, 'now', { value: now, writable: true, configurable: true });
-    Object.defineProperty(Date.prototype, 'constructor', { value: Date, writable: true, configurable: true });
-    globalThis.Date = Date;
 })"#;
 
 #[cfg(test)]

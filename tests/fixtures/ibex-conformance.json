@@ -1,0 +1,360 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "id": "core/closure-bindings",
+      "status": "supported",
+      "script": "const f = []; for (let i=0;i<3;i++) f.push(() => ++i); return [f[1](), f[0](), f[1]()];",
+      "expected": [2, 1, 3]
+    },
+    {
+      "id": "core/destructure",
+      "status": "supported",
+      "script": "const {a:[x=4,...tail],...rest} = {a:[undefined,2,3],b:5}; return [x,tail,rest];",
+      "expected": [4, [2, 3], { "b": 5 }]
+    },
+    {
+      "id": "core/private-super",
+      "status": "supported",
+      "script": "class Base { #n=3; #inc(){return ++this.#n} next(){return this.#inc()} } class Child extends Base { next(){return super.next()*2} } const c=new Child(); return [c.next(),c.next(),Object.keys(c)];",
+      "expected": [8, 10, []]
+    },
+    {
+      "id": "core/bigint",
+      "status": "supported",
+      "script": "return [String((1n<<60n)+3n),String(BigInt.asIntN(8,255n))];",
+      "expected": ["1152921504606846979", "-1"]
+    },
+    {
+      "id": "core/symbols",
+      "status": "supported",
+      "script": "const k=Symbol.for('id'), o={[k]:7}; return [o[Symbol.for('id')],Symbol.keyFor(k),Symbol('id')===k,Object.keys(o)];",
+      "expected": [7, "id", false, []]
+    },
+    {
+      "id": "core/numbers",
+      "status": "supported",
+      "script": "return [Object.is(Math.round(-0.1),-0),Number.isNaN(0/0),Number.isSafeInteger(2**53),1/(-0)===-Infinity];",
+      "expected": [true, true, false, true]
+    },
+    {
+      "id": "core/generator",
+      "status": "supported",
+      "script": "function* g(){const x=yield 2; yield* [x,x+1]; return 9} const it=g(); return [it.next().value,it.next(5).value,it.next().value,it.next()];",
+      "expected": [2, 5, 6, { "value": 9, "done": true }]
+    },
+    {
+      "id": "core/async-generator",
+      "status": "supported",
+      "script": "async function* g(){yield Promise.resolve(2); yield 3} return (async()=>{const out=[]; for await(const n of g()) out.push(n); return out})();",
+      "expected": [2, 3]
+    },
+    {
+      "id": "core/iterator-close",
+      "status": "supported",
+      "script": "const log=[]; const it={ [Symbol.iterator](){return this}, next(){return {value:4,done:false}}, return(){log.push('close'); return {done:true}} }; for(const x of it){log.push(x); break} return log;",
+      "expected": [4, "close"]
+    },
+    {
+      "id": "promises/microtasks",
+      "status": "supported",
+      "script": "const a=[]; Promise.resolve().then(()=>a.push(1)).then(()=>a.push(3)); a.push(0); return Promise.resolve().then(()=>a.push(2)).then(()=>a);",
+      "expected": [0, 1, 2, 3]
+    },
+    {
+      "id": "promises/all",
+      "status": "supported",
+      "script": "const {promise,resolve}=Promise.withResolvers(); const all=Promise.all([promise,2,Promise.resolve(3)]); resolve(1); resolve(4); return all;",
+      "expected": [1, 2, 3]
+    },
+    {
+      "id": "promises/all-settled",
+      "status": "supported",
+      "script": "return Promise.allSettled([Promise.reject('bad'),42]);",
+      "expected": [
+        { "status": "rejected", "reason": "bad" },
+        { "status": "fulfilled", "value": 42 }
+      ]
+    },
+    {
+      "id": "promises/race-any",
+      "status": "supported",
+      "script": "const inputs=[Promise.reject('first'),Promise.resolve('second')]; return Promise.all([Promise.race(inputs).catch(e=>e),Promise.any(inputs)]);",
+      "expected": ["first", "second"]
+    },
+    {
+      "id": "promises/unhandled-order",
+      "status": "supported",
+      "script": "Promise.reject(new Error('first')); const p=Promise.reject(new Error('handled')); return Promise.resolve().then(()=>{p.catch(()=>{}); Promise.reject(new Error('second')); return 'done'});",
+      "expected": "done",
+      "unhandled": ["first", "second"]
+    },
+    {
+      "id": "promises/await-throw",
+      "status": "supported",
+      "script": "async function fail(){await 0; throw new RangeError('late')} return fail().catch(e=>[e.name,e.message]);",
+      "expected": ["RangeError", "late"]
+    },
+    {
+      "id": "proxy/property-traps",
+      "status": "supported",
+      "script": "const target={}; const p=new Proxy(target,{set(t,k,v){return Reflect.set(t,k,v*2)},get(t,k){return Reflect.get(t,k)+1},has(t,k){return k==='virtual'},deleteProperty(t,k){return false}}); p.x=4; return [p.x,'virtual' in p,Reflect.deleteProperty(p,'x'),target.x];",
+      "expected": [9, true, false, 8]
+    },
+    {
+      "id": "proxy/keys-descriptor",
+      "status": "supported",
+      "script": "const p=new Proxy({}, {ownKeys(){return ['b','a']}, getOwnPropertyDescriptor(t,k){return {value:k,enumerable:k==='a',configurable:true}}}); return [Reflect.ownKeys(p),Object.keys(p),Object.getOwnPropertyDescriptor(p,'b').value];",
+      "expected": [["b", "a"], ["a"], "b"]
+    },
+    {
+      "id": "proxy/call-construct",
+      "status": "supported",
+      "script": "const P=new Proxy(function(){},{apply(t,r,args){return r.n+args[0]},construct(t,args){return {n:args[0]*2}}}); return [P.call({n:4},2),new P(5).n];",
+      "expected": [6, 10]
+    },
+    {
+      "id": "proxy/revocable",
+      "status": "supported",
+      "script": "const {proxy,revoke}=Proxy.revocable({x:4},{}); const x=proxy.x; revoke(); try{return proxy.x}catch(e){return [x,e.name]}",
+      "expected": [4, "TypeError"]
+    },
+    {
+      "id": "buffers/endian",
+      "status": "supported",
+      "script": "const b=new ArrayBuffer(4), d=new DataView(b); d.setUint16(1,4660,true); return [d.getUint16(1),d.getUint16(1,true),Array.from(new Uint8Array(b))];",
+      "expected": [13330, 4660, [0, 52, 18, 0]]
+    },
+    {
+      "id": "buffers/subarray",
+      "status": "supported",
+      "script": "const a=new Int16Array([1,2,3]); const b=a.subarray(-2); b[0]=-5; return [b.byteOffset,b.buffer===a.buffer,Array.from(a)];",
+      "expected": [2, true, [1, -5, 3]]
+    },
+    {
+      "id": "buffers/clamp",
+      "status": "supported",
+      "script": "return Array.from(new Uint8ClampedArray([-1,1.5,2.5,256,NaN]));",
+      "expected": [0, 2, 2, 255, 0]
+    },
+    {
+      "id": "buffers/detach",
+      "status": "supported",
+      "script": "const a=new Uint8Array([7,8]),d=new DataView(a.buffer); const b=a.buffer.transfer(); try{d.getUint8(0)}catch(e){return [a.length,a.buffer.detached,new Uint8Array(b)[1],e.name]}",
+      "expected": [0, true, 8, "TypeError"]
+    },
+    {
+      "id": "buffers/bigint-views",
+      "status": "supported",
+      "script": "const a=new BigInt64Array([-1n]); return String(new BigUint64Array(a.buffer)[0]);",
+      "expected": "18446744073709551615"
+    },
+    {
+      "id": "regexp/lookaround",
+      "status": "supported",
+      "script": "return 'x12; y45; x67.'.match(/(?<=x)\\d+(?=;)/g);",
+      "expected": ["12"]
+    },
+    {
+      "id": "regexp/named-indices",
+      "status": "supported",
+      "script": "const m=/(?<word>[a-z]+)-(\\d+)/d.exec('!abc-23'); return [m.groups.word,m.indices.groups.word,m.indices[2]];",
+      "expected": ["abc", [1, 4], [5, 7]]
+    },
+    {
+      "id": "regexp/surrogate",
+      "status": "supported",
+      "script": "const text='\\u{1D11E}a'; const re=/./gu; return [re.exec(text)[0].codePointAt(0),re.lastIndex,re.exec(text)[0]];",
+      "expected": [119070, 2, "a"]
+    },
+    {
+      "id": "regexp/properties",
+      "status": "supported",
+      "script": "return [/^\\p{Script=Greek}+$/u.test('αβ'),/^\\p{Letter}+$/u.test('abc1'),/\\p{ASCII_Hex_Digit}/u.test('F')];",
+      "expected": [true, false, true]
+    },
+    {
+      "id": "date_intl/leap-day",
+      "status": "supported",
+      "script": "const d=new Date(Date.UTC(2024,1,28,23,59)); d.setUTCMinutes(d.getUTCMinutes()+2); return [d.toISOString(),d.getTimezoneOffset(),d.getHours()];",
+      "expected": ["2024-02-29T00:01:00.000Z", 0, 0]
+    },
+    {
+      "id": "date_intl/canonical",
+      "status": "supported",
+      "script": "return Intl.getCanonicalLocales(['EN-us','en-US','zh-hans-cn']);",
+      "expected": ["en-US", "zh-Hans-CN"]
+    },
+    {
+      "id": "date_intl/number",
+      "status": "supported",
+      "script": "const f=new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',useGrouping:true,minimumFractionDigits:2,maximumFractionDigits:2}); return [f.format(1234.5),f.resolvedOptions().currency];",
+      "expected": ["$1,234.50", "USD"]
+    },
+    {
+      "id": "date_intl/grouping-option",
+      "status": "knownDiff",
+      "owner": "Ibex Intl",
+      "reason": "Ibex resolves useGrouping as a boolean rather than the ECMA-402 grouping strategy string.",
+      "script": "return new Intl.NumberFormat('en-US',{useGrouping:true}).resolvedOptions().useGrouping;",
+      "ibexExpected": true,
+      "v8Expected": "always"
+    },
+    {
+      "id": "date_intl/zones",
+      "status": "supported",
+      "script": "return ['UTC','America/New_York','Asia/Shanghai'].map(timeZone=>{const f=new Intl.DateTimeFormat('en-US',{timeZone,year:'numeric',month:'numeric',day:'numeric'}); return [f.format(Date.UTC(2024,0,1,4)),f.format(Date.UTC(2024,6,1,4)),f.format(Date.UTC(2024,6,1,17))]});",
+      "expected": [
+        ["1/1/2024", "7/1/2024", "7/1/2024"],
+        ["12/31/2023", "7/1/2024", "7/1/2024"],
+        ["1/1/2024", "7/1/2024", "7/2/2024"]
+      ]
+    },
+    {
+      "id": "date_intl/two-digit-date",
+      "status": "knownDiff",
+      "owner": "Ibex Intl",
+      "reason": "Ibex formats en-US month and day without leading zeros even when both fields request two digits.",
+      "script": "return new Intl.DateTimeFormat('en-US',{timeZone:'UTC',year:'numeric',month:'2-digit',day:'2-digit'}).format(Date.UTC(2024,0,1));",
+      "ibexExpected": "1/1/2024",
+      "v8Expected": "01/01/2024"
+    },
+    {
+      "id": "collections/map",
+      "status": "supported",
+      "script": "const m=new Map([[NaN,1],[-0,2],['x',3]]); m.set(NaN,4).set(+0,5); return [m.size,m.get(-0),[...m.values()]];",
+      "expected": [3, 5, [4, 5, 3]]
+    },
+    {
+      "id": "collections/set",
+      "status": "supported",
+      "script": "const s=new Set([-0,NaN,1,+0,NaN]); s.delete(0); s.add(-0); return [s.size,s.has(NaN),[...s].map(String),Object.is([...s][2],0)];",
+      "expected": [3, true, ["NaN", "1", "0"], true]
+    },
+    {
+      "id": "collections/weak-keys",
+      "status": "supported",
+      "script": "const k={},m=new WeakMap([[k,9]]),s=new WeakSet([k]); return [m.get(k),s.has({}),s.has(k),m.delete(k),s.delete(k),m.has(k),s.has(k)];",
+      "expected": [9, false, true, true, true, false, false]
+    },
+    {
+      "id": "collections/weak-ref",
+      "status": "supported",
+      "script": "const k={},ref=new WeakRef(k),r=new FinalizationRegistry(()=>{}); r.register(k,1,k); return [ref.deref()===k,r.unregister(k),r.unregister(k)];",
+      "expected": [true, true, false]
+    },
+    {
+      "id": "esm/live",
+      "status": "supported",
+      "modules": {
+        "main.mjs": "import {n,bump} from './counter.mjs'; const before=n; bump(); globalThis.result=[before,n];",
+        "counter.mjs": "export let n=2; export function bump(){n++}"
+      },
+      "expected": [2, 3]
+    },
+    {
+      "id": "esm/cycle",
+      "status": "supported",
+      "modules": {
+        "main.mjs": "import {order} from './a.mjs'; globalThis.result=order;",
+        "a.mjs": "import {first} from './b.mjs'; export function name(){return 'a'} export const order=first+'-a';",
+        "b.mjs": "import {name} from './a.mjs'; export const first='b:'+name();"
+      },
+      "expected": "b:a-a"
+    },
+    {
+      "id": "esm/namespace",
+      "status": "supported",
+      "modules": {
+        "main.mjs": "import * as ns from './a.mjs'; const d=Object.getOwnPropertyDescriptor(ns,'x'); globalThis.result=[ns[Symbol.toStringTag],Object.isExtensible(ns),Object.getPrototypeOf(ns)===null,d.enumerable,d.configurable,Reflect.set(ns,'x',4)];",
+        "a.mjs": "export const x=1;"
+      },
+      "expected": ["Module", false, true, true, false, false]
+    },
+    {
+      "id": "esm/namespace-descriptor",
+      "status": "knownDiff",
+      "owner": "js-runtime ESM loader",
+      "reason": "Ibex exposes live exports through getters instead of the writable data descriptors reported by V8 module namespace objects.",
+      "modules": {
+        "main.mjs": "import * as ns from './a.mjs'; const d=Object.getOwnPropertyDescriptor(ns,'x'); globalThis.result=[typeof d.get,typeof d.writable,d.writable===true];",
+        "a.mjs": "export const x=1;"
+      },
+      "ibexExpected": ["function", "undefined", false],
+      "v8Expected": ["undefined", "boolean", true]
+    },
+    {
+      "id": "esm/reexport",
+      "status": "supported",
+      "modules": {
+        "main.mjs": "import {renamed,y} from './barrel.mjs'; globalThis.result=renamed+y;",
+        "barrel.mjs": "export {default as renamed} from './a.mjs'; export * from './a.mjs';",
+        "a.mjs": "export default 7; export const y=3;"
+      },
+      "expected": 10
+    },
+    {
+      "id": "esm/dynamic-throw",
+      "status": "supported",
+      "modules": {
+        "main.mjs": "globalThis.result=import('./bad.mjs').catch(e=>[e.name,e.message]);",
+        "bad.mjs": "throw new RangeError('bad module');"
+      },
+      "expected": ["RangeError", "bad module"]
+    },
+    {
+      "id": "esm/top-level-await",
+      "status": "supported",
+      "modules": {
+        "main.mjs": "import {x} from './lazy.mjs'; globalThis.result=x+1;",
+        "lazy.mjs": "export const x=await Promise.resolve(4);"
+      },
+      "expected": 5
+    },
+    {
+      "id": "unsupported/with",
+      "status": "unsupported",
+      "compile": "with ({}) {}",
+      "expected": "<script>: unsupported statement at byte 0"
+    },
+    {
+      "id": "unsupported/eval",
+      "status": "unsupported",
+      "script": "try{return eval('1')}catch(e){return e.name}",
+      "expected": "TypeError"
+    },
+    {
+      "id": "unsupported/function",
+      "status": "unsupported",
+      "script": "try{return Function('return 1')()}catch(e){return e.name}",
+      "expected": "TypeError"
+    },
+    {
+      "id": "unsupported/new-function",
+      "status": "unsupported",
+      "script": "try{return new Function('return 1')()}catch(e){return e.name}",
+      "expected": "TypeError"
+    },
+    {
+      "id": "unsupported/globals",
+      "status": "unsupported",
+      "script": "return [typeof require,typeof Atomics.waitAsync,typeof Float16Array];",
+      "expected": ["undefined", "undefined", "undefined"]
+    },
+    {
+      "id": "unsupported/intl",
+      "status": "unsupported",
+      "script": "return [typeof Intl.Collator,typeof Intl.PluralRules,typeof Intl.RelativeTimeFormat,typeof Intl.Segmenter,typeof Intl.NumberFormat.prototype.formatToParts,typeof Intl.DateTimeFormat.prototype.formatToParts];",
+      "expected": ["undefined", "undefined", "undefined", "undefined", "undefined", "undefined"]
+    },
+    {
+      "id": "unsupported/import-attributes",
+      "status": "unsupported",
+      "modules": {
+        "main.mjs": "globalThis.result=import('./a.mjs',{with:{type:'json'}}).catch(e=>[e.name,e.message]);",
+        "a.mjs": "export default 1;"
+      },
+      "expected": ["TypeError", "unsupported dynamic import attributes"]
+    }
+  ]
+}

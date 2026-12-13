@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::js::{Function, Global, L, S, Value};
-use js_runtime::{JsResult, v8, v8_helpers::throw_type_error};
+use js_runtime::{JsResult, helpers::throw_type_error, js as engine};
 use zgui::view::NodeId;
 
 use crate::registry::Handle;
@@ -45,7 +45,7 @@ impl DndEventKind {
 /// Persistent DnD callbacks keyed by `(NodeId, DndEventKind)` and indexed by owner token.
 #[derive(Default)]
 pub(crate) struct DndListeners {
-    by_node: HashMap<(NodeId, DndEventKind), Global<v8::Function>>,
+    by_node: HashMap<(NodeId, DndEventKind), Global<engine::Function>>,
     by_owner: HashMap<u64, (NodeId, u8)>,
 }
 
