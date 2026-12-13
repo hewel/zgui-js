@@ -299,6 +299,8 @@ js::property_keys! { pub(crate) GeometryKeys {
     height => "height",
     scale => "scale",
     offset => "offset",
+    pad_top => "padTop",
+    pad_bottom => "padBottom",
     content_size => "contentSize",
     scrollport => "scrollport",
     kind => "kind",

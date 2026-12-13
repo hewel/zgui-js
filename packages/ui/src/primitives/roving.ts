@@ -1,5 +1,5 @@
 import { createMemo, createSignal, onCleanup, untrack } from "#solid";
-import { focus, precedes } from "../nodes.js";
+import { focus, sortByTreeOrder } from "../nodes.js";
 import { trackTreeOrder } from "../tree-order.js";
 import type { Accessor, NativeKeyEvent, NativeNode } from "../types.js";
 
@@ -46,14 +46,17 @@ export function createRovingFocus(
   const items: Entry[] = [];
   const [version, setVersion] = createSignal(0, { ownedWrite: true });
   const [active, setActive] = createSignal<NativeNode | undefined>(undefined, { ownedWrite: true });
+  let cached: Entry[] | undefined;
+  let cachedRevision = 0;
   const ordered = () => {
-    trackTreeOrder();
+    const revision = trackTreeOrder();
     version();
-    return items.length <= 1
-      ? items
-      : items
-          .slice()
-          .sort((a, b) => (precedes(a.node, b.node) ? -1 : precedes(b.node, a.node) ? 1 : 0));
+    if (items.length <= 1) return items;
+    if (!cached || revision !== cachedRevision) {
+      cached = sortByTreeOrder(items);
+      cachedRevision = revision;
+    }
+    return cached;
   };
   const tabStop = createMemo(() => {
     version();
@@ -109,11 +112,13 @@ export function createRovingFocus(
     ): RovingFocusItem {
       const entry = { node, disabled, preferred };
       items.push(entry);
+      cached = undefined;
       setVersion(v => v + 1);
       onCleanup(() => {
         const index = items.indexOf(entry);
         if (index >= 0) {
           items.splice(index, 1);
+          cached = undefined;
           setVersion(v => v + 1);
         }
         if (untrack(active) === node) setActive(undefined);

@@ -346,7 +346,14 @@ fn geometry_delivery(options: &Options) -> Value {
                 const borderY = __zgui.getWindowRect(section).y;
                 const scroller = __zgui.getLayoutMetrics(root);
                 const metrics = __zgui.getLayoutMetrics(section);
-                total += borderY + metrics.border.top + metrics.padding.top - scroller.contentBox.y;
+                total += borderY + (metrics.border.top + metrics.padding.top) - scroller.contentBox.y;
+            }
+            return total;
+        };
+        globalThis.sectionPlacementNative = () => {
+            let total = 0;
+            for (const section of sections) {
+                total += __zgui.getSectionPlacement(root, section).offset;
             }
             return total;
         };
@@ -401,20 +408,31 @@ fn geometry_delivery(options: &Options) -> Value {
             },
         );
     }
-    report["readSectionPlacement"] = fx.measure(
-        options,
-        "readSectionPlacement",
-        32,
-        || fx.call("readSectionPlacement"),
-        |sum| {
-            assert_eq!(sum, 496 * 40);
-            sum
-        },
+    for (name, function) in [
+        ("readSectionPlacement", "readSectionPlacement"),
+        ("section_placement_native_x32", "sectionPlacementNative"),
+    ] {
+        report[name] = fx.measure(
+            options,
+            name,
+            32,
+            || fx.call(function),
+            |sum| {
+                assert_eq!(sum, 496 * 40);
+                sum
+            },
+        );
+    }
+    let native = &report["section_placement_native_x32"];
+    assert_eq!(
+        native["checksum"],
+        report["readSectionPlacement"]["checksum"]
     );
+    assert_eq!(native["bridge_calls_per_iteration"], 32.0);
     report
 }
 
-fn tree_order(options: &Options, count: i32) -> Value {
+fn tree_order(options: &Options, count: i32) -> (Value, Value) {
     let fx = Fixture::new(&format!(
         "const count = {count};\n{}",
         r#"
@@ -439,6 +457,11 @@ fn tree_order(options: &Options, count: i32) -> Value {
             sorted = arr.slice().sort((a, b) => __zgui.precedes(a, b) ? -1 : __zgui.precedes(b, a) ? 1 : 0);
             return sorted.length;
         };
+        globalThis.sortTreeNative = () => {
+            const indices = __zgui.sortNodesInTreeOrder(arr);
+            sorted = Array.from(indices, i => arr[i]);
+            return sorted.length;
+        };
         globalThis.checkTree = () => {
             let hash = 0;
             for (let i = 0; i < count; i++) {
@@ -455,16 +478,23 @@ fn tree_order(options: &Options, count: i32) -> Value {
         order.extend(fx.dom.children(group));
     }
     fx.host.set_tree_order(order);
-    fx.measure(
-        options,
-        &format!("tree_order_precedes_{count}"),
-        1,
-        || fx.call("sortTree"),
-        |len| {
-            assert_eq!(len, count);
-            fx.call("checkTree")
-        },
-    )
+    let measure = |name: &str, function: &str| {
+        fx.measure(
+            options,
+            name,
+            1,
+            || fx.call(function),
+            |len| {
+                assert_eq!(len, count);
+                fx.call("checkTree")
+            },
+        )
+    };
+    let before = measure(&format!("tree_order_precedes_{count}"), "sortTree");
+    let after = measure(&format!("tree_order_native_k{count}"), "sortTreeNative");
+    assert_eq!(before["checksum"], after["checksum"]);
+    assert_eq!(after["bridge_calls_per_iteration"], 1.0);
+    (before, after)
 }
 
 fn numeric_sort(options: &Options) -> Value {
@@ -591,13 +621,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{:<26} {:>5} {:>11} {:>11} {:>12} {:>12} {:>7}",
         "case", "batch", "p50 us", "p95 us", "p50 ns/op", "p95 ns/op", "calls/i"
     );
+    let (before32, after32) = tree_order(&options, 32);
+    let (before128, after128) = tree_order(&options, 128);
     let report = json!({
         "warmup": options.warmup, "iters": options.iters,
         "work_counts_scope": "measured iterations only, excluding verification",
         "bridge_calls": bridge_calls(&options),
         "event_dispatch_pointer": event_dispatch_pointer(&options),
         "geometry_delivery": geometry_delivery(&options),
-        "tree_order_precedes": {"32": tree_order(&options, 32), "128": tree_order(&options, 128)},
+        "tree_order_precedes": {"32": before32, "128": before128},
+        "tree_order_native_k32": after32,
+        "tree_order_native_k128": after128,
         "numeric_sort_50k": numeric_sort(&options),
     });
     if let Some(path) = options.json {

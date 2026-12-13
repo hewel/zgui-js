@@ -4,11 +4,12 @@ use std::{
 };
 
 use js_runtime::helpers::{
-    get_prop, set_method, throw_range_error, throw_reference_error, throw_type_error,
+    alloc_uint32_array, get_prop, set_method, throw_range_error, throw_reference_error,
+    throw_type_error,
 };
 use js_runtime::{JsResult, js as engine, new_closure, register_teardown_hook, set_tracked_slot};
 use rustc_hash::FxHashMap;
-use zgui::view::{NodeId, ScrollTarget};
+use zgui::view::{LayoutMetrics, NodeId, ScrollTarget};
 use zgui::vocab::EventKind;
 
 use crate::js::{
@@ -558,13 +559,8 @@ api_methods! {
     }
     "getWindowRect" => fn get_window_rect(b, s, a) -> Option<Object<'s>> {
         let handle = node(s, a.get(0))?;
-        let Some(bounds) = b.host.window_box(native(b, s, handle)?) else { return Ok(None); };
-        let scale = valid_host_scale(s, b.host.scale())?;
-        let values = [f64::from(bounds.origin.x.0) / scale, f64::from(bounds.origin.y.0) / scale,
-            f64::from(bounds.size.width.0) / scale, f64::from(bounds.size.height.0) / scale];
-        if values.iter().any(|value| !value.is_finite()) {
-            return Err(throw_range_error(s, "native window bounds must be finite"));
-        }
+        let id = native(b, s, handle)?;
+        let Some(values) = window_rect(b, s, id)? else { return Ok(None); };
         geometry::GeometryKeys::get(s)?.rect(s, values).map(Some)
     }
     "getLayoutMetrics" => fn get_layout_metrics(b, s, a) -> Option<Object<'s>> {
@@ -572,14 +568,7 @@ api_methods! {
         let (native, kind, test_id, attached) = b.registry.borrow().node_metadata(handle).map_err(|e| host_error(s, e))?;
         if !attached { return Ok(None); }
         let Some(metrics) = b.host.layout_metrics(native) else { return Ok(None); };
-        let scale = valid_host_scale(s, b.host.scale())?;
-        let to_css = |px: zgui::geom::DevicePx| f64::from(px.0) / scale;
-        let boxes = [metrics.border_box, metrics.content_box].map(|b| [b.origin.x, b.origin.y, b.size.width, b.size.height].map(to_css));
-        let edges = [metrics.padding, metrics.border, metrics.margin].map(|e| [e.top, e.right, e.bottom, e.left].map(to_css));
-        let size = [metrics.content_size.width, metrics.content_size.height].map(to_css);
-        if boxes.iter().chain(&edges).flatten().chain(&size).any(|v| !v.is_finite()) {
-            return Err(throw_range_error(s, "native layout metrics must be finite"));
-        }
+        let CssLayout { boxes, edges, size } = css_layout(b, s, &metrics)?;
         let keys = geometry::GeometryKeys::get(s)?;
         let content_size = keys.size(s, size)?;
         let out = engine::Object::new(s)?;
@@ -603,6 +592,40 @@ api_methods! {
         put_key!(s, out, keys.position, metrics.position)?;
         Ok(Some(out))
     }
+    "getSectionPlacement" => fn get_section_placement(b, s, a) -> Option<Object<'s>> {
+        require_args(s, &a, 2)?;
+        let scroller = node(s, a.get(0))?;
+        let section = node(s, a.get(1))?;
+        let scroller_id = native(b, s, scroller)?;
+        let section_id = native(b, s, section)?;
+        // A zero-size or offscreen section may still have a window box. As in
+        // readSectionPlacement, its absence (not metrics.visible) means no placement.
+        let border_y = if a.get(2).is_null_or_undefined() {
+            let Some(rect) = window_rect(b, s, section_id)? else { return Ok(None); };
+            rect[1]
+        } else {
+            js::as_number(a.get(2)).filter(|y| y.is_finite())
+                .ok_or_else(|| throw_range_error(s, "section border position must be finite"))?
+        };
+        let layout = |s: &mut S<'_, '_>, handle: Handle, id| {
+            if !b.registry.borrow().attached(handle.token()) { return Ok(None); }
+            b.host.layout_metrics(id).map(|metrics| css_layout(b, s, &metrics)).transpose()
+        };
+        let (top, pad_top, pad_bottom) = if let Some(scroll) = layout(s, scroller, scroller_id)? {
+            (scroll.boxes[1][1], scroll.edges[0][0], scroll.edges[0][2])
+        } else {
+            let Some(rect) = window_rect(b, s, scroller_id)? else { return Ok(None); };
+            (rect[1], 0.0, 0.0)
+        };
+        let inset = layout(s, section, section_id)?
+            .map_or(0.0, |section| section.edges[1][0] + section.edges[0][0]);
+        let keys = geometry::GeometryKeys::get(s)?;
+        let out = engine::Object::new(s)?;
+        put_key!(s, out, keys.offset, border_y + inset - top)?;
+        put_key!(s, out, keys.pad_top, pad_top)?;
+        put_key!(s, out, keys.pad_bottom, pad_bottom)?;
+        Ok(Some(out))
+    }
     "getTextContent" => fn get_text_content(b, s, a) -> String {
         let handle = node(s, a.get(0))?;
         let registry = b.registry.borrow();
@@ -612,6 +635,24 @@ api_methods! {
     "isAnimating" => fn is_animating(b, s, a) -> bool {
         let handle = node(s, a.get(0))?;
         Ok(b.host.running_animations(native(b, s, handle)?) != 0)
+    }
+    "findNearestScrollAncestor" => fn find_nearest_scroll_ancestor(b, s, a) -> Option<Object<'s>> {
+        let handle = node(s, a.get(0))?;
+        let ancestor = b.registry.borrow().nearest_scroll_ancestor(handle).map_err(|e| host_error(s, e))?;
+        ancestor.map(|handle| b.wrap(s, handle)).transpose()
+    }
+    "sortNodesInTreeOrder" => fn sort_nodes_in_tree_order(b, s, a) -> L<'s, engine::Uint32Array> {
+        let array = array(s, a.get(0))?;
+        let len = js::bounded_array_len(s, array, 1 << 20, "tree order batch exceeds row limit")?;
+        let mut nodes = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            // Index getters can mutate the tree. Hold no registry borrow across JS.
+            let value = js::index(s, array, i)?;
+            let handle = node(s, value)?;
+            nodes.push(native(b, s, handle)?);
+        }
+        let indices = b.registry.borrow().tree_order(&b.host, &nodes);
+        alloc_uint32_array(s, &indices)
     }
     "precedes" => fn precedes(b, s, a) -> bool {
         let first = node(s, a.get(0))?;
@@ -765,6 +806,50 @@ fn subscribe<'s>(
         .borrow_mut()
         .insert(id, Global::new(s, callback));
     Ok(unsubscribe)
+}
+
+fn window_rect(b: &UiBridge, s: &mut S<'_, '_>, id: NodeId) -> JsResult<Option<[f64; 4]>> {
+    let Some(bounds) = b.host.window_box(id) else {
+        return Ok(None);
+    };
+    let scale = valid_host_scale(s, b.host.scale())?;
+    let values = [
+        bounds.origin.x,
+        bounds.origin.y,
+        bounds.size.width,
+        bounds.size.height,
+    ]
+    .map(|px| f64::from(px.0) / scale);
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(throw_range_error(s, "native window bounds must be finite"));
+    }
+    Ok(Some(values))
+}
+
+struct CssLayout {
+    boxes: [[f64; 4]; 2],
+    edges: [[f64; 4]; 3],
+    size: [f64; 2],
+}
+
+fn css_layout(b: &UiBridge, s: &mut S<'_, '_>, metrics: &LayoutMetrics) -> JsResult<CssLayout> {
+    let scale = valid_host_scale(s, b.host.scale())?;
+    let to_css = |px: zgui::geom::DevicePx| f64::from(px.0) / scale;
+    let boxes = [metrics.border_box, metrics.content_box]
+        .map(|b| [b.origin.x, b.origin.y, b.size.width, b.size.height].map(to_css));
+    let edges = [metrics.padding, metrics.border, metrics.margin]
+        .map(|e| [e.top, e.right, e.bottom, e.left].map(to_css));
+    let size = [metrics.content_size.width, metrics.content_size.height].map(to_css);
+    if boxes
+        .iter()
+        .chain(&edges)
+        .flatten()
+        .chain(&size)
+        .any(|v| !v.is_finite())
+    {
+        return Err(throw_range_error(s, "native layout metrics must be finite"));
+    }
+    Ok(CssLayout { boxes, edges, size })
 }
 
 fn node(s: &mut S<'_, '_>, value: Value<'_>) -> JsResult<Handle> {

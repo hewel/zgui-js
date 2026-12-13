@@ -434,6 +434,11 @@ fn cross_api_rejects_fabricated_foreign_stale_and_disposed_handles() {
                 ['getTextContent', () => __zgui.getTextContent(handle)],
                 ['precedesL', () => __zgui.precedes(handle, root)],
                 ['precedesR', () => __zgui.precedes(root, handle)],
+                ['sortSingle', () => __zgui.sortNodesInTreeOrder([handle])],
+                ['sortBatch', () => __zgui.sortNodesInTreeOrder([root, handle])],
+                ['nearestScroll', () => __zgui.findNearestScrollAncestor(handle)],
+                ['placementScroller', () => __zgui.getSectionPlacement(handle, root)],
+                ['placementSection', () => __zgui.getSectionPlacement(root, handle)],
                 ['focus', () => __zgui.focus(handle)],
                 ['focusReveal', () => __zgui.focus(handle, true)],
                 ['scrollTo', () => __zgui.scrollTo(handle, 0, 0, 'instant')],
@@ -505,6 +510,9 @@ fn cross_api_rejects_fabricated_foreign_stale_and_disposed_handles() {
                 () => __zgui.getWindowRect(root),
                 () => __zgui.getLayoutMetrics(root),
                 () => __zgui.getTextContent(root),
+                () => __zgui.sortNodesInTreeOrder([root]),
+                () => __zgui.findNearestScrollAncestor(root),
+                () => __zgui.getSectionPlacement(root, root),
             ]) {
                 let ok = false;
                 try { fn(); } catch (err) { ok = err instanceof TypeError; }

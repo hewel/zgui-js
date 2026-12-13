@@ -10,7 +10,7 @@ import {
   useContext,
 } from "#solid";
 import { createElement, mergeProps, spread } from "../renderer/index.js";
-import { focus, precedes, scrollIntoView } from "../nodes.js";
+import { focus, scrollIntoView, sortByTreeOrder } from "../nodes.js";
 import { VirtualList, type VirtualListController } from "../virtual-list.js";
 import type {
   Accessor,
@@ -151,20 +151,6 @@ function findNodeById<T>(
     }
   }
   return undefined;
-}
-
-function sortEntries<T extends { readonly node: NativeNode }>(items: readonly T[]): T[] {
-  if (items.length <= 1) return [...items];
-  return [...items].sort((a, b) => {
-    if (a.node === b.node) return 0;
-    try {
-      if (precedes(a.node, b.node)) return -1;
-      if (precedes(b.node, a.node)) return 1;
-      return 0;
-    } catch {
-      return 0;
-    }
-  });
 }
 
 export function TreeView<T = unknown>(props: TreeViewProps<T> = {}): NativeNode {
@@ -393,7 +379,7 @@ export function TreeView<T = unknown>(props: TreeViewProps<T> = {}): NativeNode 
 
   const registerDeclarative = (entry: DeclarativeItemEntry): (() => void) => {
     rowNodes.set(entry.id, entry.node);
-    setDeclarativeItems(prev => sortEntries([...prev, entry]));
+    setDeclarativeItems(prev => sortByTreeOrder([...prev, entry], "keep"));
     return () => {
       if (rowNodes.get(entry.id) === entry.node) rowNodes.delete(entry.id);
       setDeclarativeItems(prev => prev.filter(item => item !== entry));

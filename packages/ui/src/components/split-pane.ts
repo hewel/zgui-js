@@ -9,7 +9,7 @@ import {
   useContext,
 } from "#solid";
 import { createElement, mergeProps, spread } from "../renderer/index.js";
-import { focus, getWindowRect, precedes } from "../nodes.js";
+import { focus, getWindowRect, sortByTreeOrder } from "../nodes.js";
 import type {
   Accessor,
   NativeChild,
@@ -101,20 +101,6 @@ function clamp(value: number, min: number, max: number): number {
 
 function roundPct(value: number): number {
   return Math.round(value * 1000) / 1000;
-}
-
-function sortByTree<T extends { readonly node: NativeNode }>(items: readonly T[]): T[] {
-  if (items.length <= 1) return [...items];
-  return [...items].sort((a, b) => {
-    if (a.node === b.node) return 0;
-    try {
-      if (precedes(a.node, b.node)) return -1;
-      if (precedes(b.node, a.node)) return 1;
-      return 0;
-    } catch {
-      return 0;
-    }
-  });
 }
 
 function computeInitialSizes(
@@ -296,12 +282,12 @@ export function SplitPane(props: SplitPaneProps = {}): NativeNode {
   );
 
   const registerPanel = (entry: PanelEntry): (() => void) => {
-    setPanels(prev => sortByTree([...prev, entry]));
+    setPanels(prev => sortByTreeOrder([...prev, entry], "keep"));
     return () => setPanels(prev => prev.filter(item => item !== entry));
   };
 
   const registerHandle = (entry: HandleEntry): (() => void) => {
-    setHandles(prev => sortByTree([...prev, entry]));
+    setHandles(prev => sortByTreeOrder([...prev, entry], "keep"));
     return () => setHandles(prev => prev.filter(item => item !== entry));
   };
 

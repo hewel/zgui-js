@@ -1007,6 +1007,138 @@ impl NodeRegistry {
         self.related(self.validate_slot(node)?.1.parent)
     }
 
+    pub(crate) fn nearest_scroll_ancestor(
+        &self,
+        node: Handle,
+    ) -> Result<Option<Handle>, BridgeError> {
+        let mut parent = self.validate_slot(node)?.1.parent;
+        while let Some(index) = parent.get() {
+            let slot = &self.slots[index as usize];
+            match slot.kind {
+                Kind::Portal => break,
+                Kind::Scroll => return self.related(parent),
+                _ => parent = slot.parent,
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn tree_order(&self, host: &zgui::view::HostHandle, nodes: &[NodeId]) -> Vec<u32> {
+        use std::cmp::Ordering;
+        use std::collections::hash_map::Entry;
+
+        let mut indices: Vec<_> = (0..nodes.len() as u32).collect();
+        if nodes.len() < 2 {
+            return indices;
+        }
+
+        // Portal markers belong to the logical tree, but precedes compares physical
+        // overlay positions. Build only the union of the requested DOM paths.
+        enum Children {
+            None,
+            One(NodeId),
+            Many(Vec<NodeId>),
+        }
+        struct Branch {
+            children: Children,
+            tree: usize,
+            rank: usize,
+        }
+        let mut branches = FxHashMap::default();
+        branches.reserve(nodes.len());
+        let mut roots = Vec::new();
+        for &node in nodes {
+            let mut current = node;
+            let mut child = None;
+            loop {
+                match branches.entry(current) {
+                    Entry::Occupied(mut entry) => {
+                        if let Some(child) = child {
+                            let branch: &mut Branch = entry.get_mut();
+                            match &mut branch.children {
+                                Children::None => branch.children = Children::One(child),
+                                Children::One(first) => {
+                                    branch.children = Children::Many(vec![*first, child]);
+                                }
+                                Children::Many(list) => list.push(child),
+                            }
+                        }
+                        break;
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(Branch {
+                            children: child.map_or(Children::None, Children::One),
+                            tree: 0,
+                            rank: 0,
+                        });
+                    }
+                }
+                let Some(parent) = self.dom.parent(current) else {
+                    roots.push(current);
+                    break;
+                };
+                child = Some(current);
+                current = parent;
+            }
+        }
+
+        let mut stack = Vec::new();
+        for (tree, root) in roots.into_iter().enumerate() {
+            stack.push(root);
+            let mut rank = 0;
+            while let Some(node) = stack.pop() {
+                let children = {
+                    let branch = branches.get_mut(&node).expect("visited branch");
+                    branch.tree = tree;
+                    branch.rank = rank;
+                    rank += 1;
+                    std::mem::replace(&mut branch.children, Children::None)
+                };
+                match children {
+                    Children::None => {}
+                    Children::One(child) => stack.push(child),
+                    Children::Many(mut list) => {
+                        let start = stack.len();
+                        if let Some(slot_idx) = self.lookup_native_slot(node) {
+                            let mut cursor = self.slots[slot_idx as usize].first;
+                            while let Some(child_slot) = cursor.get() {
+                                let child = &self.slots[child_slot as usize];
+                                // Portal boxes sit physically under overlay/parking roots, not here.
+                                if child.kind != Kind::Portal
+                                    && let Some(native) = child.native
+                                    && branches.contains_key(&native)
+                                {
+                                    stack.push(native);
+                                }
+                                cursor = child.next;
+                            }
+                        }
+                        if stack.len() - start != list.len() {
+                            stack.truncate(start);
+                            list.sort_by(|&a, &b| {
+                                if host.precedes(a, b) {
+                                    Ordering::Less
+                                } else if host.precedes(b, a) {
+                                    Ordering::Greater
+                                } else {
+                                    Ordering::Equal
+                                }
+                            });
+                            stack.extend(list);
+                        }
+                        stack[start..].reverse();
+                    }
+                }
+            }
+        }
+        // Incomparable roots are stable barriers, not a non-transitive sort comparator.
+        let branch = |i: u32| &branches[&nodes[i as usize]];
+        for run in indices.chunk_by_mut(|&a, &b| branch(a).tree == branch(b).tree) {
+            run.sort_by_key(|&i| branch(i).rank);
+        }
+        indices
+    }
+
     pub fn first_child(&self, node: Handle) -> Result<Option<Handle>, BridgeError> {
         self.related(self.validate_slot(node)?.1.first)
     }

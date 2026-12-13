@@ -10,6 +10,7 @@ import {
   useContext,
 } from "#solid";
 import type { Owner } from "#solid";
+import type { SectionPlacement } from "./nodes.js";
 import type {
   ActivationTokenOptions,
   CanvasScene,
@@ -205,6 +206,13 @@ interface RegionBridge extends SessionPreferenceBridge {
     onAttachment?: (attached: boolean) => void,
   ): () => void;
   precedes(first: NativeNode, second: NativeNode): boolean;
+  sortNodesInTreeOrder?(nodes: NativeNode[]): Uint32Array;
+  findNearestScrollAncestor?(node: NativeNode): NativeNode | null;
+  getSectionPlacement?(
+    scroller: NativeNode,
+    section: NativeNode,
+    knownSectionBorderY?: number,
+  ): SectionPlacement | null;
   setTransformOverride(node: NativeNode, value: NativeTransformOverride | null): void;
   readonly setLayoutProjection: (node: NativeNode, value: NativeProjection | null) => void;
   clearRoot(root: NativeNode): void;

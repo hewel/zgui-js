@@ -66,6 +66,32 @@ export function precedes(first: NativeNode, second: NativeNode): boolean {
   return bridgeFor(first).precedes(first, second);
 }
 
+export function sortByTreeOrder<T extends { readonly node: NativeNode }>(
+  items: readonly T[],
+  invalid: "throw" | "keep" = "throw",
+): T[] {
+  if (items.length <= 1) return items.slice();
+  const bridge = bridgeFor(items[0]!.node);
+  if (bridge.sortNodesInTreeOrder) {
+    try {
+      const order = bridge.sortNodesInTreeOrder(items.map(item => item.node));
+      return Array.from(order, index => items[index]!);
+    } catch (error) {
+      // Declarative registrations can overlap retiring entries. Compare the live pairs.
+      if (invalid === "throw" || !(error instanceof TypeError)) throw error;
+    }
+  }
+  return items.slice().sort((a, b) => {
+    if (a.node === b.node) return 0;
+    try {
+      return precedes(a.node, b.node) ? -1 : precedes(b.node, a.node) ? 1 : 0;
+    } catch (error) {
+      if (invalid === "throw") throw error;
+      return 0;
+    }
+  });
+}
+
 /**
  * Sets or clears an imperative 2D translate + uniform scale override on `node` without
  * triggering CSS restyling or Taffy relayout.
@@ -421,6 +447,10 @@ export function findNearestScrollAncestor(
 ): NativeNode | null {
   if (target === null || (target !== undefined && !sameDocument(node, target))) return null;
   const bridge = bridgeFor(node);
+  // An explicit target may be above the nearest scroller.
+  if (target === undefined && bridge.findNearestScrollAncestor) {
+    return bridge.findNearestScrollAncestor(node);
+  }
   for (let cur = bridge.getParentNode(node); cur != null; cur = bridge.getParentNode(cur)) {
     if (isKnownPortalNode(cur)) break;
     if ((target === undefined || cur === target) && isKnownScrollNode(cur)) return cur;
@@ -442,6 +472,15 @@ export function readSectionPlacement(
   knownSectionBorderY?: number,
 ): SectionPlacement | null {
   const bridge = bridgeFor(sectionNode);
+  if (bridge.getSectionPlacement) {
+    const placement = bridge.getSectionPlacement(scrollerNode, sectionNode, knownSectionBorderY);
+    if (!placement) return null;
+    return {
+      offset: sampledScrollTop + placement.offset,
+      padTop: placement.padTop,
+      padBottom: placement.padBottom,
+    };
+  }
   const borderY = knownSectionBorderY ?? bridge.getWindowRect(sectionNode)?.y;
   if (borderY === undefined) return null;
   const scroller = bridge.getLayoutMetrics?.(scrollerNode);

@@ -7,6 +7,157 @@ use zgui::{
 use super::common::{BridgeFixture, device_rect};
 
 #[test]
+fn batch_order_matches_physical_preorder_across_moves_and_portals() {
+    let mut fx = BridgeFixture::new(81, 100);
+    fx.host.set_tree_order(vec![fx.root]);
+    fx.script(r#"
+        const add = (parent, child = __zgui.createElement('box')) => {
+            __zgui.insertNode(parent, child, null);
+            return child;
+        };
+        const a = add(root), b = add(root);
+        let deep = a;
+        for (let i = 0; i < 20; i++) deep = add(deep);
+        const x = add(deep), y = add(deep);
+        const portal = add(b, __zgui.createPortal('modal'));
+        const p = add(portal);
+        const check = nodes => {
+            const expected = nodes.map((_, i) => i).sort((i, j) =>
+                __zgui.precedes(nodes[i], nodes[j]) ? -1 :
+                __zgui.precedes(nodes[j], nodes[i]) ? 1 : 0);
+            const actual = __zgui.sortNodesInTreeOrder(nodes);
+            if (!(actual instanceof Uint32Array) || actual.join() !== expected.join())
+                throw Error('expected ' + expected + ', got ' + actual);
+        };
+        check([]);
+        check([x]);
+        const d = __zgui.createElement('box'), e = __zgui.createElement('box');
+        check([d, root, e, d]);
+        for (const invalid of [null, {}, 'text', new Uint32Array(1), [null], [x, {}], Array(1)]) {
+            let rejected = false;
+            try { __zgui.sortNodesInTreeOrder(invalid); } catch (err) { rejected = err instanceof TypeError; }
+            if (!rejected) throw Error('invalid batch accepted');
+        }
+        const batch = [y, p, b, x, a, root, portal, deep, x, b];
+        'mounted'
+    "#);
+    // StubHost needs an explicit reference order, including the real overlay layer.
+    for script in [
+        "check(batch); __zgui.insertNode(root, b, a); __zgui.insertNode(deep, y, x); 'moved'",
+        "check(batch); 'ok'",
+    ] {
+        let mut order = Vec::new();
+        let mut stack = vec![fx.backend.root_node()];
+        while let Some(node) = stack.pop() {
+            order.push(node);
+            stack.extend(fx.backend.children(node).into_iter().rev());
+        }
+        fx.host.set_tree_order(order);
+        fx.script(script);
+    }
+    fx.script(
+        r#"
+        const detached = __zgui.createElement('box');
+        const mixed = __zgui.sortNodesInTreeOrder([a, b, detached, x, y]);
+        if (mixed.join() !== '1,0,2,4,3') throw Error('crossed detached node: ' + mixed);
+        'ok'
+    "#,
+    );
+    fx.bridge.dispose();
+}
+
+#[test]
+fn scroll_discovery_uses_logical_parents_and_stops_at_portals() {
+    let mut fx = BridgeFixture::new(82, 100);
+    fx.script(
+        r#"
+        const outer = __zgui.createElement('scroll'), inner = __zgui.createElement('scroll');
+        const portal = __zgui.createPortal('modal');
+        const box = __zgui.createElement('box'), section = __zgui.createElement('column');
+        __zgui.insertNode(root, outer, null);
+        __zgui.insertNode(outer, inner, null);
+        __zgui.insertNode(inner, box, null);
+        __zgui.insertNode(box, section, null);
+        const check = (node, expected) => {
+            if (__zgui.findNearestScrollAncestor(node) !== expected) throw Error('wrong scroller');
+        };
+        check(section, inner);
+        check(inner, outer);
+        check(outer, null);
+        __zgui.insertNode(outer, portal, null);
+        __zgui.insertNode(portal, inner, null);
+        check(section, inner);
+        check(inner, null);
+        __zgui.insertNode(portal, box, null);
+        check(section, null);
+        'ok'
+    "#,
+    );
+    fx.bridge.dispose();
+}
+
+#[test]
+fn section_placement_matches_scaled_window_and_box_model_reads() {
+    let mut fx = BridgeFixture::new(83, 100);
+    fx.script(
+        r#"
+        const scroll = __zgui.createElement('scroll'), section = __zgui.createElement('column');
+        __zgui.insertNode(root, scroll, null);
+        __zgui.insertNode(scroll, section, null);
+        const placement = () => __zgui.getSectionPlacement(scroll, section);
+        if (placement() !== null) throw Error('unlaid out');
+        'mounted'
+    "#,
+    );
+    let scroll = fx.child(0);
+    let section = fx.backend.children(scroll)[0];
+    fx.host.set_scale(1.75);
+    fx.host
+        .set_border_box(scroll, device_rect(0., 10., 300., 400.));
+    let mut metrics = fx.host.layout_metrics(scroll).unwrap();
+    metrics.content_box.origin.y.0 = 44.;
+    metrics.padding.top.0 = 30.;
+    metrics.padding.bottom.0 = 19.;
+    fx.host.set_layout_metrics(scroll, metrics);
+    let mut hidden = metrics;
+    hidden.visible = false;
+    hidden.display = "none";
+    fx.host.set_layout_metrics(section, hidden);
+    fx.script("if (placement() !== null) throw Error('hidden'); 'ok'");
+    fx.host
+        .set_border_box(section, device_rect(0., -75., 300., 0.));
+    metrics.border.top.0 = 3.;
+    metrics.padding.top.0 = 7.;
+    metrics.visible = false;
+    fx.host.set_layout_metrics(section, metrics);
+    fx.script(
+        r#"
+        const sm = __zgui.getLayoutMetrics(scroll), m = __zgui.getLayoutMetrics(section);
+        const inset = m.border.top + m.padding.top;
+        const check = (value, y) => {
+            if (value.offset !== y + inset - sm.contentBox.y ||
+                value.padTop !== sm.padding.top || value.padBottom !== sm.padding.bottom)
+                throw Error('placement mismatch');
+        };
+        check(placement(), __zgui.getWindowRect(section).y);
+        check(__zgui.getSectionPlacement(scroll, section, 123.5), 123.5);
+        'ok'
+    "#,
+    );
+    metrics.margin.right.0 = f32::NAN;
+    fx.host.set_layout_metrics(section, metrics);
+    fx.script(
+        r#"
+        let rejected = false;
+        try { placement(); } catch (err) { rejected = err instanceof RangeError; }
+        if (!rejected) throw Error('nonfinite layout');
+        'ok'
+    "#,
+    );
+    fx.bridge.dispose();
+}
+
+#[test]
 fn window_rect_scales_snapshots_and_rejects_nonfinite_values() {
     let mut fx = BridgeFixture::new(71, 100);
     fx.script(
