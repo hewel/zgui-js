@@ -1,7 +1,7 @@
 {
   "bun": "1.4.4",
   "cargoLock": {
-    "digest": "sha256:c01aea61d65236265395e017325c5fc80acd2e5687d689237267574e73e73c0c",
+    "digest": "sha256:8a2a484e40ba98f1b1193f88c3cf71fb1fd0603b5e251983b886f03dc0ecc860",
     "path": "Cargo.lock"
   },
   "conditions": [
@@ -27,6 +27,7 @@
           "app/src/main.tsx",
           "packages/@hewel/zgui/dist/button.js",
           "packages/@hewel/zgui/dist/host.js",
+          "packages/@hewel/zgui/dist/layout-projection.js",
           "packages/@hewel/zgui/dist/render-app.js",
           "packages/@hewel/zgui/dist/renderer/index.js",
           "packages/@hewel/zgui/dist/scroll-registry.js",
@@ -63,6 +64,8 @@
       "packages/@hewel/zgui/dist/host.js",
       "packages/@hewel/zgui/dist/image.js",
       "packages/@hewel/zgui/dist/index.js",
+      "packages/@hewel/zgui/dist/layout-projection.js",
+      "packages/@hewel/zgui/dist/motion.js",
       "packages/@hewel/zgui/dist/nodes.js",
       "packages/@hewel/zgui/dist/portal.js",
       "packages/@hewel/zgui/dist/render-app.js",

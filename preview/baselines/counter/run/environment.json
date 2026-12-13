@@ -2,16 +2,16 @@
   "application": {
     "artifactDigests": {
       "app.css": "sha256:b05068e6e801f30ac62bb436535f8dec95897b1f9a44016227a384cff0b0f425",
-      "app.mjs": "sha256:a7e2437c5a8f97aaf761d6360f0ea03e3d9acdf45abcabf1614f73db0d384071",
-      "app.mjs.map": "sha256:ea625a7cab706ec09c6ae012eca2aa1d8cec089f0c27a8565dc7c770866dddae",
-      "build-info.json": "sha256:fdb1576af7f413b01b545d416344b268c9ed39c4a14e27b9691f408536f9182f"
+      "app.mjs": "sha256:2c51b80af78d4715eaa0c4e3e9617d28d4d385c31e2d763cdb3fb552315ef6b0",
+      "app.mjs.map": "sha256:68a3b0b9e4df758b6f3c94e6c039eb82d03d618b01a68a7a9db6cad718431a26",
+      "build-info.json": "sha256:20eeb23058883b3731c94014d5fb459c02210641d016c7c4d226c3a79305adcc"
     },
-    "buildId": "sha256:12bcbb6cdf35f9307c516459f8f17ecebd895b7f0e0587284aa0b6c18118b0fd",
-    "entryDigest": "sha256:a7e2437c5a8f97aaf761d6360f0ea03e3d9acdf45abcabf1614f73db0d384071",
+    "buildId": "sha256:6031b5386a8b3477a4833acd4b8ec9c1ca6d86dd56f38e026150c6e3bed66f82",
+    "entryDigest": "sha256:2c51b80af78d4715eaa0c4e3e9617d28d4d385c31e2d763cdb3fb552315ef6b0",
     "fonts": [],
     "id": "dev.example.counter",
     "sourceMap": "app.mjs.map",
-    "sourceMapDigest": "sha256:ea625a7cab706ec09c6ae012eca2aa1d8cec089f0c27a8565dc7c770866dddae",
+    "sourceMapDigest": "sha256:68a3b0b9e4df758b6f3c94e6c039eb82d03d618b01a68a7a9db6cad718431a26",
     "styleSystem": {
       "configDigest": "sha256:864ab49f77e8240f0abc9c85c23764f2eb766d29c61091c83c908d47e69f1ee1",
       "name": "lightningcss",
@@ -64,10 +64,10 @@
   },
   "dependencies": {
     "bunLockDigest": "sha256:cf39971205e25e8807eb3ed6743af78ac56aad6b9bdc2ec5406635f58d1d5080",
-    "cargoLockDigest": "sha256:c01aea61d65236265395e017325c5fc80acd2e5687d689237267574e73e73c0c",
+    "cargoLockDigest": "sha256:8a2a484e40ba98f1b1193f88c3cf71fb1fd0603b5e251983b886f03dc0ecc860",
     "javascriptIdentityKind": "exact bun lockfile v2 package resolution keys",
     "jsEngine": "Ibex",
-    "jsEngineAbi": "ibex-ibc-v1:268e3c896c5f43aaaef7de769fb6caf51cadbe67:x86_64:linux:le:64",
+    "jsEngineAbi": "ibex-ibc-v1:268e3c896c5f43aaaef7de769fb6caf51cadbe67:33cc6988f8db2f83:esm1:x86_64:linux:le:64",
     "jsEngineVersion": "268e3c896c5f43aaaef7de769fb6caf51cadbe67",
     "resolvedCargoPackages": [
       {
@@ -1167,6 +1167,10 @@
       },
       {
         "name": "ibex-heap",
+        "version": "0.1.0"
+      },
+      {
+        "name": "ibex-intl",
         "version": "0.1.0"
       },
       {
@@ -4465,7 +4469,7 @@
   "host": {
     "profile": "debug",
     "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
-    "sourceTreeDigest": "sha256:da6ef0de89806e3011aeb8c71238043ce1b94741f3f218562946ff09c0ebf2f6",
+    "sourceTreeDigest": "sha256:7fe7157ae26233ef7cff89b2ec3fe3b07928fa84d1b4bc7e68e2d4483666c15b",
     "sourceTreeScope": "workspace Rust sources, manifests, lockfiles and local native patches; includes test sources",
     "target": "x86_64-unknown-linux-gnu",
     "version": "0.2.3"
