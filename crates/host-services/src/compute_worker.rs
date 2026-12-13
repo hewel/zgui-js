@@ -906,7 +906,7 @@ impl WorkerEngine {
             job_timeout: config.turn_timeout,
             memory_limit_bytes: heap,
             stack_limit_bytes: WORKER_STACK_BYTES,
-            diagnostic_timeout: Duration::from_millis(5),
+            diagnostic_timeout: Duration::from_millis(25),
             max_diagnostic_bytes: 8 * 1024,
             max_tracked_rejections: 64,
         };

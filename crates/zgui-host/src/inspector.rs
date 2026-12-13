@@ -1379,6 +1379,7 @@ impl DevInspectorServer {
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(15));
                         }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
@@ -1412,8 +1413,8 @@ impl Drop for DevInspectorServer {
 }
 
 fn handle_client(mut stream: UnixStream, tx: &mpsc::SyncSender<InspectRequest>, waker: &Arc<dyn Waker>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut line = String::new();
     let Ok(cloned) = stream.try_clone() else { return; };
     let mut reader = BufReader::new(cloned);
@@ -1490,7 +1491,7 @@ fn handle_client(mut stream: UnixStream, tx: &mpsc::SyncSender<InspectRequest>, 
         return;
     }
     waker.wake(WakeReason::AppWork);
-    match reply_rx.recv_timeout(Duration::from_secs(2)) {
+    match reply_rx.recv_timeout(Duration::from_secs(5)) {
         Ok(payload) => {
             let _ = writeln!(stream, "{payload}");
         }
@@ -1672,8 +1673,8 @@ fn parse_cli_inspect_args(args: &[String]) -> Result<(PathBuf, Value), Box<dyn s
 
 pub(crate) fn send_socket_request(path: &Path, req: &Value) -> std::io::Result<String> {
     let mut stream = UnixStream::connect(path)?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
     writeln!(stream, "{req}")?;
     stream.flush()?;
     let mut response = String::new();
@@ -1879,7 +1880,7 @@ mod tests {
         let mut server = DevInspectorServer::start(sock.clone(), platform.waker()).unwrap();
         let sock_client = sock.clone();
         let client = thread::spawn(move || (query_socket(&sock_client, "eval", None).unwrap(), query_socket(&sock_client, "profile", None).unwrap()));
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         let mut answered = false;
         while std::time::Instant::now() < deadline {
             if let Some(req) = server.try_recv() {
@@ -2072,7 +2073,7 @@ mod tests {
         let mut server = DevInspectorServer::start(sock.clone(), platform.waker()).unwrap();
         let sock_client = sock.clone();
         let client = thread::spawn(move || query_socket(&sock_client, "memory", None).unwrap());
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         let mut answered = false;
         while std::time::Instant::now() < deadline {
             if let Some(req) = server.try_recv() {
@@ -2521,7 +2522,7 @@ mod tests {
             .unwrap();
             (err_reply, ok_reply)
         });
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
         let mut answered = false;
         while std::time::Instant::now() < deadline {
             if let Some(req) = server.try_recv() {

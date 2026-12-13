@@ -117,7 +117,7 @@ impl RuntimeLimits {
             job_timeout: STANDARD_TURN_TIMEOUT,
             memory_limit_bytes: STANDARD_MEMORY_LIMIT_BYTES,
             stack_limit_bytes: STANDARD_STACK_LIMIT_BYTES,
-            diagnostic_timeout: Duration::from_millis(5),
+            diagnostic_timeout: Duration::from_millis(25),
             max_diagnostic_bytes: 16 * 1024,
             max_tracked_rejections: 256,
         }
