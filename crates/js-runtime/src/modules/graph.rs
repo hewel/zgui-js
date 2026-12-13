@@ -53,6 +53,7 @@ pub(super) struct Prepared {
     canonical: Rc<str>,
     display: Rc<str>,
     compiled: CompiledHostModule,
+    admission_bytes: usize,
     dependencies: Vec<LinkId>,
 }
 
@@ -67,6 +68,7 @@ impl Prepared {
         Self {
             canonical,
             display,
+            admission_bytes: ibex_vm::Vm::estimate_module_admission_bytes(&compiled.bytecode),
             compiled,
             dependencies: Vec::new(),
         }
@@ -136,7 +138,7 @@ pub(super) struct Graph {
 
 impl Graph {
     pub(super) fn build(s: &mut Scope<'_, '_>, root: Prepared, mode: Mode) -> JsResult<Self> {
-        let mut graph_bytes = root.compiled.bytecode.as_bytes().len();
+        let mut graph_bytes = root.admission_bytes;
         memory::check_code_capacity(s.vm, graph_bytes)?;
         let mut names = HashMap::from([(root.canonical.clone(), LinkId::New(0))]);
         let mut nodes = vec![root];
@@ -176,8 +178,7 @@ impl Graph {
                         LinkId::Existing(id)
                     } else {
                         let node = Prepared::load(s, &target, provider)?;
-                        graph_bytes =
-                            graph_bytes.saturating_add(node.compiled.bytecode.as_bytes().len());
+                        graph_bytes = graph_bytes.saturating_add(node.admission_bytes);
                         memory::check_code_capacity(s.vm, graph_bytes)?;
                         let link = LinkId::New(nodes.len());
                         names.insert(node.canonical.clone(), link);
@@ -253,7 +254,7 @@ impl Graph {
             set_index(s, env, metadata.requests.len() + 1, meta.raw(s))?;
             let import = dynamic_import(s, node.canonical.clone(), generation)?;
             set_index(s, env, metadata.requests.len() + 2, import.raw(s))?;
-            memory::check_entry_capacity(s.vm, node.compiled.bytecode.as_bytes().len())?;
+            memory::check_entry_capacity(s.vm, node.admission_bytes)?;
             let (vm_id, entry) =
                 s.vm.load_entry_closure(ModuleInput::Verified(node.compiled.bytecode))
                     .map_err(|err| code_cache::cache_error(s, &err.to_string()))?;

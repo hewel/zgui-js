@@ -179,7 +179,7 @@ pub struct Vm {
     /// hash table hashes a nursery object key since the last epoch bump.
     pub(crate) has_nursery_pic_holders: core::cell::Cell<bool>,
     pub obj_to_str_atoms: [u32; 8],
-    pub(crate) modules: Vec<LoadedModule>,
+    pub(crate) modules: crate::modules_rt::ModuleTable,
     pub active_module: u32,
     pub host_cap_handler: Option<HostCapFn>,
     pub(crate) runtime_profile: crate::modules_rt::RuntimeProfile,
@@ -459,7 +459,7 @@ impl Vm {
             caches_dirty: 0,
             has_nursery_pic_holders: core::cell::Cell::new(false),
             obj_to_str_atoms: [0; 8],
-            modules: Vec::new(),
+            modules: Default::default(),
             active_module: 0,
             host_cap_handler: None,
             runtime_profile: crate::modules_rt::RuntimeProfile::default(),

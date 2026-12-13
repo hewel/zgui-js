@@ -173,11 +173,49 @@ pub enum ModuleInput {
     Verified(ibex_bc::verify::VerifiedModule),
 }
 
-impl ModuleInput {
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Self::Lazy(bytes) => bytes.len(),
-            Self::Verified(module) => module.as_bytes().len(),
+/// Counters follow the VM's module table, including its separately traced roots.
+#[derive(Default)]
+pub(crate) struct ModuleTable {
+    entries: Vec<LoadedModule>,
+    bytecode_bytes: usize,
+    metadata_bytes: usize,
+    pic_bytes: usize,
+}
+
+impl std::ops::Deref for ModuleTable {
+    type Target = Vec<LoadedModule>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl std::ops::DerefMut for ModuleTable {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.entries
+    }
+}
+
+impl<'a> IntoIterator for &'a mut ModuleTable {
+    type Item = &'a mut LoadedModule;
+    type IntoIter = std::slice::IterMut<'a, LoadedModule>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter_mut()
+    }
+}
+
+impl ModuleTable {
+    pub(crate) fn recount(&mut self) {
+        self.bytecode_bytes = 0;
+        self.metadata_bytes = 0;
+        self.pic_bytes = 0;
+        for m in &self.entries {
+            self.bytecode_bytes += m.bytes.len();
+            self.metadata_bytes += m.metadata_bytes();
+            for pics in &m.ics_storage {
+                self.pic_bytes += size_of_val(&**pics);
+            }
         }
     }
 }
@@ -207,6 +245,32 @@ pub struct LoadedModule {
 }
 
 impl LoadedModule {
+    // The module record includes the outer Vec/Arc/Box headers and VerifyCache.
+    // Backing arrays have one entry per header count, including the traced roots.
+    fn fixed_bytes(h: &IbcHeader, preverified: bool) -> usize {
+        let per_func = size_of::<FuncExecMeta>() + size_of::<FunctionMeta>()
+            + size_of::<Box<[Pic4]>>() + size_of::<bool>()
+            + if preverified { 0 } else { size_of::<Option<ibex_bc::UpvalDemands>>() };
+        size_of::<Self>() + size_of::<Vec<HeapPtr32>>() + size_of::<Vec<Box<[SmallValue]>>>()
+            + h.num_functions as usize * per_func
+            + h.num_consts as usize * size_of::<f64>()
+            + h.num_strings as usize * (size_of::<u32>() + size_of::<HeapPtr32>())
+            + h.num_obj_tmpls as usize * (size_of::<ObjTmplEntry>() + size_of::<Box<[SmallValue]>>())
+            + h.num_arr_tmpls as usize * (size_of::<ArrTmplEntry>() + size_of::<Arc<[f64]>>())
+    }
+
+    fn capability_bytes(caps: &HashSet<(String, String)>) -> usize {
+        caps.capacity() * (size_of::<(String, String)>() + 1)
+            + caps.iter().map(|(pkg, cap)| pkg.capacity() + cap.capacity()).sum::<usize>()
+    }
+
+    fn metadata_bytes(&self) -> usize {
+        Self::fixed_bytes(&self.header, self.preverified)
+            + Self::capability_bytes(&self.declared_caps)
+            + self.obj_tmpls.iter().map(|t| t.inline_cap as usize * size_of::<SmallValue>()).sum::<usize>()
+            + self.arr_tmpl_doubles.iter().map(|a| size_of_val(&**a)).sum::<usize>()
+    }
+
     /// O(1) view over an already header-verified module (avoids O(N) re-verification on every lookup).
     #[inline]
     pub fn view(&self) -> ModuleView<'_> {
@@ -218,6 +282,31 @@ impl LoadedModule {
 }
 
 impl Vm {
+    /// Retained immutable module bytes, already included in the heap charge.
+    pub fn module_bytecode_bytes(&self) -> usize {
+        self.modules.bytecode_bytes
+    }
+
+    /// Module tables, verification state and materialized literal templates.
+    pub fn module_metadata_bytes(&self) -> usize {
+        self.modules.metadata_bytes
+    }
+
+    /// Materialized per-function inline caches.
+    pub fn module_pic_bytes(&self) -> usize {
+        self.modules.pic_bytes
+    }
+
+    /// Admission size of a verified module, excluding lazy templates and PICs.
+    pub fn estimate_module_admission_bytes(module: &ibex_bc::verify::VerifiedModule) -> usize {
+        let view = verify_module_header(module.as_bytes()).expect("verified module header");
+        let mut bytes = view.bytes.len() + LoadedModule::fixed_bytes(&view.header, true);
+        if let Some(manifest) = view.cap_manifest() {
+            bytes += LoadedModule::capability_bytes(&manifest.capabilities.into_iter().collect());
+        }
+        bytes
+    }
+
     /// Keep bytecode, metadata and verification state together for the lifetime
     /// of each module. Embedders can inspect them but cannot replace them.
     pub fn modules(&self) -> &[LoadedModule] {
@@ -300,10 +389,10 @@ impl Vm {
 
     /// Append a new `.ibc` module, activate it, and return its stable `module_id`.
     pub fn load_module_id(&mut self, ibc_bytes: Vec<u8>) -> Result<u32, VmError> {
-        self.load_module_input(ModuleInput::Lazy(ibc_bytes.into()))
+        self.load_module_input(ModuleInput::Lazy(ibc_bytes.into()), false)
     }
 
-    pub(crate) fn load_module_input(&mut self, input: ModuleInput) -> Result<u32, VmError> {
+    pub(crate) fn load_module_input(&mut self, input: ModuleInput, entry: bool) -> Result<u32, VmError> {
         if self.heap.is_poisoned() {
             return Err(VmError::OutOfMemory);
         }
@@ -350,6 +439,17 @@ impl Vm {
             return Err(VmError::Verify(format!(
                 "module requires capability {cap:?} for package {pkg:?} but no capability resolver is installed"
             )));
+        }
+        let metadata = LoadedModule::fixed_bytes(&header, preverified)
+            + LoadedModule::capability_bytes(&declared_caps);
+        let admission = bytes.len().saturating_add(metadata);
+        // Only entry loading permits moving GC. Snapshot restore can have
+        // as-yet unregistered roots while installing its module table.
+        if entry {
+            self.check_code_capacity(admission)?;
+        } else if admission > self.heap.max_heap_bytes.saturating_sub(self.heap.charged_bytes()) {
+            self.heap.latch_oom();
+            return Err(VmError::OutOfMemory);
         }
         let nf = view.header.num_functions as usize;
         let ns = view.header.num_strings as usize;
@@ -410,6 +510,9 @@ impl Vm {
                 ));
             }
         }
+        self.reserve_kernel_aux_bytes(admission).map_err(|_| VmError::OutOfMemory)?;
+        self.modules.bytecode_bytes += bytes.len();
+        self.modules.metadata_bytes += metadata;
         let funcs = funcs.into_boxed_slice();
         let func_metas: Arc<[FunctionMeta]> = Arc::from(func_metas.into_boxed_slice());
         let obj_tmpls = vec![ObjTmplEntry::default(); no].into_boxed_slice();
@@ -485,14 +588,24 @@ impl Vm {
             .function_code(&m.func_metas[idx])
             .ok_or_else(|| VmError::Verify("code out of bounds".into()))?;
         let ptr = code.as_ptr();
-        if m.ics_storage[idx].is_empty() {
-            let mut ics = vec![Pic4::default(); (m.func_metas[idx].num_ics as usize).max(1)].into_boxed_slice();
-            m.funcs[idx].ics = ics.as_mut_ptr();
-            m.ics_storage[idx] = ics;
-        }
+        let m = self.ensure_pics(mod_id as usize, idx)?;
         m.funcs[idx].code = ptr;
         m.verified[idx] = true;
         Ok(ptr)
+    }
+
+    fn ensure_pics(&mut self, mid: usize, idx: usize) -> Result<&mut LoadedModule, VmError> {
+        if self.modules[mid].ics_storage[idx].is_empty() {
+            let count = usize::from(self.modules[mid].func_metas[idx].num_ics).max(1);
+            let bytes = count * size_of::<Pic4>();
+            self.reserve_kernel_aux_bytes(bytes).map_err(|_| VmError::OutOfMemory)?;
+            self.modules.pic_bytes += bytes;
+            let m = &mut self.modules[mid];
+            let mut pics = vec![Pic4::default(); count].into_boxed_slice();
+            m.funcs[idx].ics = pics.as_mut_ptr();
+            m.ics_storage[idx] = pics;
+        }
+        Ok(&mut self.modules[mid])
     }
 
     /// Populate `fm->code` and `fm->ics` for a compile-time-verified, hash-authenticated AOT function
@@ -516,12 +629,9 @@ impl Vm {
         let code = view
             .function_code(&m.func_metas[idx])
             .ok_or_else(|| format!("fn#{fn_id} code out of bounds"))?;
-        if m.ics_storage[idx].is_empty() {
-            let mut ics = vec![Pic4::default(); (m.func_metas[idx].num_ics as usize).max(1)].into_boxed_slice();
-            m.funcs[idx].ics = ics.as_mut_ptr();
-            m.ics_storage[idx] = ics;
-        }
-        m.funcs[idx].code = code.as_ptr();
+        let ptr = code.as_ptr();
+        let m = self.ensure_pics(self.active_module as usize, idx).map_err(|e| e.to_string())?;
+        m.funcs[idx].code = ptr;
         m.funcs[idx].aot_fn = Some(aot_fn);
         m.verified[idx] = true;
         Ok(())
@@ -648,6 +758,12 @@ impl Vm {
             };
             self.push_root(val);
         }
+        let bytes = inline_cap as usize * size_of::<SmallValue>();
+        if let Err(error) = self.reserve_kernel_aux_bytes(bytes) {
+            self.pop_roots(saved);
+            return Err(error);
+        }
+        self.modules.metadata_bytes += bytes;
         let boxed = vec![SmallValue::EMPTY; inline_cap as usize].into_boxed_slice();
         let slots_ptr = boxed.as_ptr();
         self.roots.obj_tmpl_slots[mid][idx] = boxed;
@@ -679,8 +795,13 @@ impl Vm {
             let m = &self.modules[mid];
             m.view().arr_template(tmpl_id).expect("verified arr tmpl")
         };
-        let m = &mut self.modules[mid];
         if entries.len() <= 16 && entries.iter().all(|e| matches!(e, LiteralConst::F64(_))) {
+            let bytes = entries.len() * size_of::<f64>();
+            if self.reserve_kernel_aux_bytes(bytes).is_err() {
+                return;
+            }
+            self.modules.metadata_bytes += bytes;
+            let m = &mut self.modules[mid];
             let mut doubles = Vec::with_capacity(entries.len());
             for e in entries {
                 if let LiteralConst::F64(n) = e {
@@ -701,7 +822,7 @@ impl Vm {
                 ready: 1,
             };
         } else {
-            m.arr_tmpls[idx].ready = 2;
+            self.modules[mid].arr_tmpls[idx].ready = 2;
         }
     }
 

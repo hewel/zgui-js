@@ -68,6 +68,9 @@ impl Vm {
                 .saturating_mul(core::mem::size_of::<BoundCallback>()),
         );
         total = total.saturating_add(self.roots.bound_preset_bytes);
+        total = total.saturating_add(self.module_bytecode_bytes());
+        total = total.saturating_add(self.module_metadata_bytes());
+        total = total.saturating_add(self.module_pic_bytes());
         total = total.saturating_add(self.roots.promise_settled.capacity());
         total = total.saturating_add(self.roots.combinator_remaining.capacity().saturating_mul(4));
         total = total.saturating_add(self.regexps.approx_bytes());
@@ -97,7 +100,18 @@ impl Vm {
     /// On OOM, latches `oom_latched` and `DISPATCH_OOM` so execution fails closed while remaining
     /// in-place recoverable across `RealmTemplate` resets (`LLP 0014.001`).
     pub fn sync_kernel_aux_bytes(&mut self) -> Result<(), OutOfMemory> {
-        let current = self.kernel_aux_bytes_estimate();
+        // Realm reset clears the kernel charge after replacing/truncating modules
+        // and may preserve warmed PICs. Rebuild only on this cold path.
+        if self.kernel_aux_charged_bytes == 0 {
+            self.modules.recount();
+        }
+        self.reserve_kernel_aux_bytes(0)
+    }
+
+    /// Reserve before publishing a new table or pointer. The caller commits the
+    /// corresponding counter only on success; reconciliation never charges it twice.
+    pub(crate) fn reserve_kernel_aux_bytes(&mut self, additional: usize) -> Result<(), OutOfMemory> {
+        let current = self.kernel_aux_bytes_estimate().saturating_add(additional);
         if current > self.kernel_aux_charged_bytes {
             let delta = current - self.kernel_aux_charged_bytes;
             if let Err(e) = self.heap.charge_aux(delta) {

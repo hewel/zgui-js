@@ -551,6 +551,10 @@ impl JsRuntime {
         self.memory_limit_bytes()
             .saturating_sub(memory::usage(self.inner().vm()))
     }
+    /// Sample the current VM charge without collecting garbage or running JS.
+    pub fn memory_breakdown(&self) -> crate::JsMemoryBreakdown {
+        memory::breakdown(self.inner().vm())
+    }
     pub fn memory_usage_bytes(&mut self) -> u64 {
         memory::usage(self.inner().vm()) as u64
     }

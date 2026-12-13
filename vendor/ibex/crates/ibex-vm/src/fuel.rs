@@ -382,11 +382,8 @@ impl Vm {
     /// Load an entry without executing it or draining jobs. Embedders call the
     /// returned closure inside their own exception and microtask boundary.
     pub fn load_entry_closure(&mut self, input: ModuleInput) -> Result<(u32, Value), VmError> {
-        let size = input.len();
-        self.check_code_capacity(size)?;
         let previous = self.active_module;
-        let id = self.load_module_input(input)?;
-        self.heap.charge_aux(size).map_err(|_| VmError::OutOfMemory)?;
+        let id = self.load_module_input(input, true)?;
         let entry = self.modules[id as usize].entry_func;
         let result = self.ensure_verified_in(id, entry)
             .and_then(|_| self.entry_closure(id, entry));
@@ -1058,6 +1055,29 @@ mod tests {
         });
         mb.set_entry(fm as u32);
         mb.finish()
+    }
+
+    #[test]
+    fn module_tables_and_lazy_caches_share_one_heap_charge() {
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let bytes = build_two_microtasks_module();
+        let len = bytes.len();
+        let before = vm.heap.charged_bytes();
+        vm.load_module(bytes).unwrap();
+        assert_eq!(vm.module_bytecode_bytes(), len);
+        assert_eq!(vm.heap.charged_bytes() - before, len + vm.module_metadata_bytes());
+        assert_eq!(vm.module_pic_bytes(), 0);
+
+        vm.ensure_verified(0).unwrap();
+        let warm = vm.heap.charged_bytes();
+        assert_eq!(warm - before, len + vm.module_metadata_bytes() + vm.module_pic_bytes());
+        vm.ensure_verified(0).unwrap();
+        assert_eq!(vm.heap.charged_bytes(), warm);
+        vm.heap.max_heap_bytes = warm;
+        assert!(matches!(vm.ensure_verified(1), Err(VmError::OutOfMemory)));
+        assert!(vm.memory_exhausted());
+        assert_eq!(vm.heap.charged_bytes(), warm);
+        assert!(vm.modules()[0].ics_storage[1].is_empty());
     }
 
     #[test]

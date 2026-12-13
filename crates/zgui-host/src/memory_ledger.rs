@@ -60,11 +60,14 @@ impl From<ProcessMemory> for ProcessMemoryLedger {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionJsMemoryLedger {
     pub generation: u64,
-    /// JS managed heap + ArrayBuffer live usage (`JsRuntime::memory_usage_bytes`).
+    /// Total VM charge, including buffers, bytecode, module tables and inline caches.
     pub used_heap_bytes: u64,
     pub peak_heap_bytes: u64,
     /// Sub-attribution of `used_heap_bytes` for live ArrayBuffer backing stores.
     pub array_buffer_live_bytes: u64,
+    pub bytecode_bytes: u64,
+    pub module_metadata_bytes: u64,
+    pub inline_cache_bytes: u64,
     pub array_buffer_peak_bytes: u64,
     pub memory_limit_bytes: u64,
     pub stack_limit_bytes: u64,
@@ -78,6 +81,9 @@ pub(crate) struct JsMemoryLedger {
     pub used_heap_bytes: u64,
     pub peak_heap_bytes: u64,
     pub array_buffer_live_bytes: u64,
+    pub bytecode_bytes: u64,
+    pub module_metadata_bytes: u64,
+    pub inline_cache_bytes: u64,
     pub array_buffer_peak_bytes: u64,
     pub worker_reserved_heap_bytes: u64,
     pub sessions: Vec<SessionJsMemoryLedger>,
@@ -397,9 +403,8 @@ impl MemoryLedger {
             .iter()
             .map(|window| {
                 let doc_id = window.document_id();
-                let (surface_name, session_generation, is_lock_surface) = region_by_doc
-                    .get(&doc_id)
-                    .map_or_else(
+                let (surface_name, session_generation, is_lock_surface) =
+                    region_by_doc.get(&doc_id).map_or_else(
                         || (UNOWNED_SURFACE_NAME.to_owned(), None, false),
                         |(name, generation, is_lock)| (name.clone(), Some(*generation), *is_lock),
                     );
@@ -439,6 +444,13 @@ impl MemoryLedger {
             js.array_buffer_live_bytes = js
                 .array_buffer_live_bytes
                 .saturating_add(session.js.array_buffer_live_bytes);
+            js.bytecode_bytes = js.bytecode_bytes.saturating_add(session.js.bytecode_bytes);
+            js.module_metadata_bytes = js
+                .module_metadata_bytes
+                .saturating_add(session.js.module_metadata_bytes);
+            js.inline_cache_bytes = js
+                .inline_cache_bytes
+                .saturating_add(session.js.inline_cache_bytes);
             js.array_buffer_peak_bytes = js
                 .array_buffer_peak_bytes
                 .saturating_add(session.js.array_buffer_peak_bytes);
@@ -478,17 +490,15 @@ impl MemoryLedger {
                 if is_unique {
                     add_unique_encoded_source(&mut cpu, source);
                 } else {
-                    cpu.shared_dedup_savings_bytes = cpu
-                        .shared_dedup_savings_bytes
-                        .saturating_add(source.bytes);
+                    cpu.shared_dedup_savings_bytes =
+                        cpu.shared_dedup_savings_bytes.saturating_add(source.bytes);
                 }
             }
 
             let decoded: BytesPartitionLedger = snap.images.decoded.into();
             let paint_chunks: BytesPartitionLedger = snap.paint_chunks.into();
             let shaped_paragraphs: EntriesPartitionLedger = snap.shaped_paragraphs.into();
-            let placed_vector_drawings: EntriesPartitionLedger =
-                snap.placed_vector_drawings.into();
+            let placed_vector_drawings: EntriesPartitionLedger = snap.placed_vector_drawings.into();
             let surface_gpu = GpuMemoryLedger::from_window(snap.gpu, snap.atlas_logical);
 
             // `legacy_registered_bytes` reports the process-global `zgui-bytes:` registry on each
@@ -496,8 +506,10 @@ impl MemoryLedger {
             cpu.legacy_registered_bytes = cpu
                 .legacy_registered_bytes
                 .max(snap.images.legacy_registered_bytes);
-            cpu.decoded_images.soft_limit_bytes =
-                sum_optional(cpu.decoded_images.soft_limit_bytes, decoded.soft_limit_bytes);
+            cpu.decoded_images.soft_limit_bytes = sum_optional(
+                cpu.decoded_images.soft_limit_bytes,
+                decoded.soft_limit_bytes,
+            );
             cpu.in_flight_estimated_decoded_bytes = cpu
                 .in_flight_estimated_decoded_bytes
                 .saturating_add(snap.images.in_flight_estimated_decoded_bytes);
@@ -621,14 +633,15 @@ impl MemoryLedger {
 
             // Synthetic snapshots can report logical totals without buffer identities.
             let decoded = &images.decoded;
-            cpu.decoded_images.saturating_add_assign(BytesPartitionLedger {
-                resident_bytes: decoded
-                    .resident_bytes
-                    .saturating_sub(attr_pinned.saturating_add(attr_evictable)),
-                pinned_bytes: decoded.pinned_bytes.saturating_sub(attr_pinned),
-                evictable_bytes: decoded.evictable_bytes.saturating_sub(attr_evictable),
-                soft_limit_bytes: None,
-            });
+            cpu.decoded_images
+                .saturating_add_assign(BytesPartitionLedger {
+                    resident_bytes: decoded
+                        .resident_bytes
+                        .saturating_sub(attr_pinned.saturating_add(attr_evictable)),
+                    pinned_bytes: decoded.pinned_bytes.saturating_sub(attr_pinned),
+                    evictable_bytes: decoded.evictable_bytes.saturating_sub(attr_evictable),
+                    soft_limit_bytes: None,
+                });
         }
         for (id, pinned) in &unique_decoded {
             let bytes = id.len as u64;
@@ -664,9 +677,11 @@ impl MemoryLedger {
                         cpu.in_flight_queued_decoded_bytes.saturating_add(bytes);
                 }
             }
-            cpu.in_flight_queued_decoded_bytes = cpu
-                .in_flight_queued_decoded_bytes
-                .saturating_add(images.in_flight_queued_decoded_bytes.saturating_sub(attr_queued));
+            cpu.in_flight_queued_decoded_bytes = cpu.in_flight_queued_decoded_bytes.saturating_add(
+                images
+                    .in_flight_queued_decoded_bytes
+                    .saturating_sub(attr_queued),
+            );
         }
 
         cpu.total_tracked_bytes = cpu
@@ -694,15 +709,19 @@ fn sample_session_input(session: &Session) -> SessionSnapshotInput {
         worker_reserved_heap_bytes: session.work.worker_reserved_heap_bytes(),
         ..SessionJsMemoryLedger::default()
     };
-    if let Ok(mut guard) = session.engine.try_borrow_mut()
-        && let Some(engine) = guard.as_mut()
+    if let Ok(guard) = session.engine.try_borrow()
+        && let Some(engine) = guard.as_ref()
     {
-        let used = engine.memory_usage_bytes();
-        let ab_live = engine.array_buffer_live_bytes();
-        js.used_heap_bytes = used;
-        js.peak_heap_bytes = used.max(engine.peak_memory_usage_bytes());
-        js.array_buffer_live_bytes = ab_live;
-        js.array_buffer_peak_bytes = ab_live.max(engine.array_buffer_peak_bytes());
+        let memory = engine.memory_breakdown();
+        js.used_heap_bytes = memory.total_charged_bytes;
+        js.peak_heap_bytes = js.used_heap_bytes.max(engine.peak_memory_usage_bytes());
+        js.array_buffer_live_bytes = memory.array_buffer_bytes;
+        js.array_buffer_peak_bytes = memory
+            .array_buffer_bytes
+            .max(engine.array_buffer_peak_bytes());
+        js.bytecode_bytes = memory.bytecode_bytes;
+        js.module_metadata_bytes = memory.module_metadata_bytes;
+        js.inline_cache_bytes = memory.inline_cache_bytes;
         js.memory_limit_bytes = engine.memory_limit_bytes() as u64;
         js.stack_limit_bytes = engine.stack_limit_bytes() as u64;
     }
@@ -741,7 +760,9 @@ fn sum_optional(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 fn add_image_pools(acc: &mut ImagePoolLedgerSnapshot, other: ImagePoolLedgerSnapshot) {
-    acc.direct_live_bytes = acc.direct_live_bytes.saturating_add(other.direct_live_bytes);
+    acc.direct_live_bytes = acc
+        .direct_live_bytes
+        .saturating_add(other.direct_live_bytes);
     acc.direct_reserved_bytes = acc
         .direct_reserved_bytes
         .saturating_add(other.direct_reserved_bytes);
@@ -763,7 +784,9 @@ fn add_image_pools(acc: &mut ImagePoolLedgerSnapshot, other: ImagePoolLedgerSnap
 mod tests {
     use super::*;
     use std::sync::Arc;
-    use zgui::runtime::budget::{DecodedBufferSnapshot, EncodedSourceSnapshot, ImageMemorySnapshot};
+    use zgui::runtime::budget::{
+        DecodedBufferSnapshot, EncodedSourceSnapshot, ImageMemorySnapshot,
+    };
 
     fn make_window_snapshot(
         encoded_sources: Vec<EncodedSourceSnapshot>,
@@ -880,7 +903,9 @@ mod tests {
             }
         }
         for &bytes in queued {
-            images.in_flight_queued_buffers.push(BufferIdentity::of_slice(bytes));
+            images
+                .in_flight_queued_buffers
+                .push(BufferIdentity::of_slice(bytes));
             images.in_flight_queued_decoded_bytes += bytes.len() as u64;
         }
         SurfaceSnapshotInput {
@@ -925,8 +950,18 @@ mod tests {
     fn identical_raw_bytes_in_distinct_allocations_are_not_deduplicated() {
         let a = Arc::new(vec![0x80; RAW_BYTES]);
         let b = Arc::new(vec![0x80; RAW_BYTES]);
-        let a = image_surface("a", Some(image_source(EncodedSourceKind::BlobRawRgba, &a)), &[], &[]);
-        let b = image_surface("b", Some(image_source(EncodedSourceKind::BlobRawRgba, &b)), &[], &[]);
+        let a = image_surface(
+            "a",
+            Some(image_source(EncodedSourceKind::BlobRawRgba, &a)),
+            &[],
+            &[],
+        );
+        let b = image_surface(
+            "b",
+            Some(image_source(EncodedSourceKind::BlobRawRgba, &b)),
+            &[],
+            &[],
+        );
         let ledger = MemoryLedger::from_snapshots(None, vec![], vec![a, b], false);
         assert_eq!(ledger.cpu.encoded_unique_bytes, 131_072);
         assert_eq!(ledger.cpu.shared_dedup_savings_bytes, 0);
@@ -1012,7 +1047,12 @@ mod tests {
             vec![],
             vec![
                 image_surface("tile-loss", None, &[], &queue),
-                image_surface("other-tile-loss", None, &[], &[&queued_mip, &other_queued_mip]),
+                image_surface(
+                    "other-tile-loss",
+                    None,
+                    &[],
+                    &[&queued_mip, &other_queued_mip],
+                ),
                 image_surface("retained", Some(raw), &[(&ready, false)], &[]),
             ],
             false,
@@ -1042,7 +1082,10 @@ mod tests {
         let json = serde_json::to_value(ledger).expect("serializable ledger");
         assert_eq!(json["cpu"]["decodedAliasDedupSavingsBytes"], 0);
         assert_eq!(json["surfaces"][0]["surfaceName"], "bar");
-        assert_eq!(json["surfaces"][1]["surfaceName"], LOCK_SURFACE_REDACTED_NAME);
+        assert_eq!(
+            json["surfaces"][1]["surfaceName"],
+            LOCK_SURFACE_REDACTED_NAME
+        );
         assert_eq!(json["surfaces"][1]["redacted"], true);
         let json = json.to_string();
         assert!(!json.contains("\"ptr\""));
@@ -1128,6 +1171,9 @@ Private_Dirty:     28000 kB
                         used_heap_bytes: 2_000_000,
                         peak_heap_bytes: 3_000_000,
                         array_buffer_live_bytes: 250_000,
+                        bytecode_bytes: 120_000,
+                        module_metadata_bytes: 40_000,
+                        inline_cache_bytes: 6_400,
                         array_buffer_peak_bytes: 500_000,
                         memory_limit_bytes: 64 * 1024 * 1024,
                         stack_limit_bytes: 1024 * 1024,
@@ -1146,6 +1192,9 @@ Private_Dirty:     28000 kB
                         used_heap_bytes: 1_500_000,
                         peak_heap_bytes: 1_800_000,
                         array_buffer_live_bytes: 100_000,
+                        bytecode_bytes: 80_000,
+                        module_metadata_bytes: 10_000,
+                        inline_cache_bytes: 640,
                         array_buffer_peak_bytes: 200_000,
                         memory_limit_bytes: 64 * 1024 * 1024,
                         stack_limit_bytes: 1024 * 1024,
@@ -1223,6 +1272,13 @@ Private_Dirty:     28000 kB
         assert_eq!(ledger.js.used_heap_bytes, 3_500_000);
         assert_eq!(ledger.js.peak_heap_bytes, 4_800_000);
         assert_eq!(ledger.js.array_buffer_live_bytes, 350_000);
+        let js = serde_json::to_value(&ledger.js).unwrap();
+        assert_eq!(js["bytecodeBytes"], 200_000);
+        assert_eq!(js["moduleMetadataBytes"], 50_000);
+        assert_eq!(js["inlineCacheBytes"], 7_040);
+        assert_eq!(js["sessions"][0]["bytecodeBytes"], 120_000);
+        assert_eq!(js["sessions"][0]["moduleMetadataBytes"], 40_000);
+        assert_eq!(js["sessions"][0]["inlineCacheBytes"], 6_400);
         assert_eq!(ledger.js.worker_reserved_heap_bytes, 8 * 1024 * 1024);
         assert_eq!(ledger.js.sessions.len(), 2);
 
@@ -1293,7 +1349,12 @@ Private_Dirty:     28000 kB
             ],
             true,
         );
-        assert!(ledger.surfaces.iter().all(|s| s.redacted && s.surface_name == LOCK_SURFACE_REDACTED_NAME));
+        assert!(
+            ledger
+                .surfaces
+                .iter()
+                .all(|s| s.redacted && s.surface_name == LOCK_SURFACE_REDACTED_NAME)
+        );
         assert_eq!(ledger.surfaces[1].session_generation, None);
     }
 

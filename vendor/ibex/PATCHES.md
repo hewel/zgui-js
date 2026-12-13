@@ -39,6 +39,12 @@ None of these patches changes the IBC wire format. Changing engine sources still
 - ABI: exposes `InterruptHandle::cancel_flag`; synchronized collection stays internal and public major collection remains idle-only. Remove when upstream provides safe active-frame reclamation and cancellation through the full load path.
 - Gate: `IBEX_GC_STRESS=1 IBEX_C_ASSERTS=1 cargo test -q -p js-runtime --offline --test integration -- active_code_loads interruption_preempts`.
 
+## Module memory accounting (P1-2)
+
+- Files: `ibex-vm/src/{aux_budget,fuel,modules_rt,vm}.rs`.
+- Charge bytecode and module tables at admission, then literal backing storage and inline caches on first use. Expose the three module sub-attributions without adding them again to heap usage.
+- Gate: `bun run test:vendor ibex` and `cargo test -q -p js-runtime --offline --lib --test integration`.
+
 ## Upstream sync checklist
 
 `bun run test:vendor ibex` runs default library tests for every crate except `ibex-compile`, self-contained compiler groups, and host-feature VM and heap tests. Restore the unfiltered compiler suite when upstream's benchmark fixtures are available and its Node and Rust oracles support the emitted bytecode.

@@ -71,6 +71,72 @@ fn call(rt: &mut JsRuntime, name: &str) -> Result<String, js_runtime::Diagnostic
 }
 
 #[test]
+fn module_tables_are_charged_at_load_and_inline_caches_only_once_on_call() {
+    let mut rt = runtime();
+    let before = rt.memory_breakdown();
+    let source = format!(
+        "const values = new Uint8Array(4096);
+         const readers = [{}];
+         export function read() {{ return readers[0](values); }}",
+        "v => v.length,".repeat(512)
+    );
+    rt.load_module("readers", &source).unwrap();
+    let loaded = rt.memory_breakdown();
+    assert!(loaded.bytecode_bytes > before.bytecode_bytes);
+    assert!(loaded.module_metadata_bytes > before.module_metadata_bytes + 16_384);
+    assert!(loaded.array_buffer_bytes >= before.array_buffer_bytes + 4096);
+    assert!(rt.memory_usage_bytes() > before.total_charged_bytes);
+    assert_eq!(call(&mut rt, "read").unwrap(), "4096");
+    let warm = rt.memory_breakdown();
+    assert!(warm.inline_cache_bytes > loaded.inline_cache_bytes);
+    assert!(warm.total_charged_bytes > loaded.total_charged_bytes);
+    assert_eq!(warm.total_charged_bytes, rt.memory_usage_bytes());
+    assert_eq!(
+        warm.total_charged_bytes,
+        warm.managed_heap_bytes
+            + warm.array_buffer_bytes
+            + warm.bytecode_bytes
+            + warm.module_metadata_bytes
+            + warm.inline_cache_bytes
+    );
+    assert_eq!(call(&mut rt, "read").unwrap(), "4096");
+    assert_eq!(
+        rt.memory_breakdown().inline_cache_bytes,
+        warm.inline_cache_bytes
+    );
+}
+
+#[test]
+fn graph_preflight_rejects_metadata_even_when_bytecode_fits() {
+    let source = format!("export const f = [{}];", "() => 1,".repeat(2048));
+    let mut probe = runtime();
+    let before = probe.memory_breakdown();
+    probe.load_module("many", &source).unwrap();
+    let after = probe.memory_breakdown();
+    let code = after.bytecode_bytes - before.bytecode_bytes;
+    let tables = after.module_metadata_bytes - before.module_metadata_bytes;
+
+    let mut rt = JsRuntime::new(RuntimeLimits {
+        memory_limit_bytes: js_runtime::MIN_MEMORY_LIMIT_BYTES,
+        ..RuntimeLimits::default()
+    })
+    .unwrap();
+    rt.collect_memory_usage_bytes().unwrap();
+    let size = rt.array_buffer_limit_bytes() - (code + tables / 2) as usize;
+    rt.evaluate_script(&format!(
+        "globalThis.keep = new ArrayBuffer({size}); 'ready'"
+    ))
+    .unwrap();
+    rt.collect_memory_usage_bytes().unwrap();
+    assert!(rt.array_buffer_limit_bytes() >= code as usize);
+    let error = rt.preflight_module("many", &source).unwrap_err();
+    assert_eq!(
+        error.memory_failure,
+        Some(MemoryFailure::CodeBudgetExceeded)
+    );
+}
+
+#[test]
 fn graph_preflight_links_cycles_and_diamonds_without_evaluation_or_root_replacement() {
     let provider = Rc::new(Provider {
         payloads: HashMap::from([
@@ -287,7 +353,10 @@ fn active_code_loads_reclaim_dead_buffers_but_not_live_ones() {
                 let error = result.unwrap_err();
                 assert_eq!(error.kind, DiagnosticKind::Engine);
                 assert_eq!(error.message, "out of memory");
-                assert_eq!(error.memory_failure, Some(MemoryFailure::CodeBudgetExceeded));
+                assert_eq!(
+                    error.memory_failure,
+                    Some(MemoryFailure::CodeBudgetExceeded)
+                );
                 assert!(error.is_fatal_oom());
                 assert_eq!(
                     rt.evaluate_script("'poisoned'").unwrap_err().memory_failure,

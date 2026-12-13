@@ -4,6 +4,39 @@ use ibex_vm::{Vm, VmError};
 
 use crate::{Diagnostic, DiagnosticKind, JsResult, MemoryFailure, PendingException, State};
 
+/// Disjoint parts of the VM charge. `total_charged_bytes` is the sum of the
+/// other five fields; `managed_heap_bytes` includes all remaining heap and
+/// auxiliary allocations after subtracting buffers, code, tables and caches.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct JsMemoryBreakdown {
+    pub total_charged_bytes: u64,
+    pub managed_heap_bytes: u64,
+    pub array_buffer_bytes: u64,
+    pub bytecode_bytes: u64,
+    pub module_metadata_bytes: u64,
+    pub inline_cache_bytes: u64,
+}
+
+pub(crate) fn breakdown(vm: &Vm) -> JsMemoryBreakdown {
+    let total_charged_bytes = usage(vm) as u64;
+    let array_buffer_bytes = buffer_bytes(vm) as u64;
+    let bytecode_bytes = vm.module_bytecode_bytes() as u64;
+    let module_metadata_bytes = vm.module_metadata_bytes() as u64;
+    let inline_cache_bytes = vm.module_pic_bytes() as u64;
+    JsMemoryBreakdown {
+        total_charged_bytes,
+        managed_heap_bytes: total_charged_bytes
+            - array_buffer_bytes
+            - bytecode_bytes
+            - module_metadata_bytes
+            - inline_cache_bytes,
+        array_buffer_bytes,
+        bytecode_bytes,
+        module_metadata_bytes,
+        inline_cache_bytes,
+    }
+}
+
 /// Smallest supported shared budget for the managed heap and ArrayBuffers.
 pub const MIN_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 /// Largest supported shared budget for the managed heap and ArrayBuffers.

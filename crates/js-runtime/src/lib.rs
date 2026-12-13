@@ -37,7 +37,7 @@ pub use code_cache::{
     compile_module_bytecode_in_dir, compile_verified_module_bytecode, engine_abi_tag,
 };
 pub use helpers::{JsResult, PendingException};
-pub use memory::{MAX_MEMORY_LIMIT_BYTES, MIN_MEMORY_LIMIT_BYTES};
+pub use memory::{JsMemoryBreakdown, MAX_MEMORY_LIMIT_BYTES, MIN_MEMORY_LIMIT_BYTES};
 pub use modules::{VerifiedModulePayload, VerifiedModuleProvider};
 pub use runtime::{JsRuntime, JsTurn};
 pub use time_zone::{set_preview_time, system_locale};
