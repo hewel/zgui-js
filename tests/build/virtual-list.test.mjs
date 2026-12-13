@@ -198,18 +198,38 @@ test("200k-row VirtualList/VirtualGrid and 100k measured list compress past 4,00
     h.byTestId("mc-50001"),
   ];
   const obsOf = node =>
-    h.geometry.find(r => r.active && r.kind === "borderBox" && r.node.children.includes(node));
-  obsOf(above).emit({ x: 0, y: 0, width: 400, height: 150 });
+    h.geometry.find(r => r.active && r.kind === "borderSize" && r.node.children.includes(node));
+  obsOf(above).emit({ width: 400, height: 150 });
+  const commands = h.scrollCommands.length;
+  obsOf(above).emit({ width: 360, height: 150 });
+  assert.equal(h.scrollCommands.length, commands, "width-only resize preserves the anchor");
   assert.ok(
     Math.abs(
       h.scrollCommands.at(-1).top - ((50_000 * 54 + 100) / (5_399_996 + 100 - 400)) * maxPhysical,
     ) < 1,
   );
-  obsOf(anchor).emit({ x: 0, y: 0, width: 400, height: 50 });
-  obsOf(below).emit({ x: 0, y: 0, width: 400, height: 550 });
+  obsOf(anchor).emit({ width: 400, height: 50 });
+  obsOf(below).emit({ width: 400, height: 550 });
   assert.ok(
     Math.abs(
       h.scrollCommands.at(-1).top - ((50_000 * 54 + 100) / (5_399_996 + 600 - 400)) * maxPhysical,
+    ) < 1,
+  );
+  const old = obsOf(above);
+  h.runTurn(() => mod.jumpMeasured(0, "start"));
+  assert.equal(old.active, false);
+  h.runTurn(() => mod.jumpMeasured(50_000, "start"));
+  const remounted = obsOf(h.byTestId("mc-49999"));
+  remounted.emit({ width: 0, height: 0 });
+  assert.ok(
+    Math.abs(
+      h.scrollCommands.at(-1).top - ((50_000 * 54 - 50) / (5_399_996 + 450 - 400)) * maxPhysical,
+    ) < 1,
+  );
+  remounted.emit({ width: 400, height: 100 });
+  assert.ok(
+    Math.abs(
+      h.scrollCommands.at(-1).top - ((50_000 * 54 + 50) / (5_399_996 + 550 - 400)) * maxPhysical,
     ) < 1,
   );
 });

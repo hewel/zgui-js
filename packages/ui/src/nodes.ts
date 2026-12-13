@@ -148,6 +148,18 @@ export function attachGeometry<K extends NativeGeometryKind>(
     : bridge.observeGeometry(node, kind, deliver, onAttachment);
 }
 
+// Native observations arrive individually. Only a changed row offset needs a Solid
+// flush, and it must settle before the next sample reads the scroll anchor.
+export function observeRowHeight(node: NativeNode, measure: (height: number) => boolean): void {
+  const bridge = bridgeFor(node);
+  const dispose = bridge.observeGeometry(node, "borderSize", ({ height }) =>
+    withCallbackBridge(bridge, () => {
+      if (measure(height)) flush();
+    }),
+  );
+  onCleanup(dispose);
+}
+
 export function observeGeometry<K extends NativeGeometryKind>(
   node: NativeNodeTarget,
   kind: K,

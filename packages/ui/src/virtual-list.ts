@@ -8,6 +8,7 @@ import {
   findNearestScrollAncestor,
   getReducedMotion,
   observeGeometry,
+  observeRowHeight,
   observeSectionScrollInput,
   readSectionPlacement,
   scrollTo,
@@ -1359,14 +1360,14 @@ function mountMeasuredList<T>(
   const measure = (index: Accessor<number>, children: NativeChild) => {
     const row = createElement("column");
     setProp(row, "style", { width: "100%", flexShrink: 0 });
-    observeGeometry(row, "borderBox", ({ height }) => {
+    observeRowHeight(row, height => {
       const current = model();
       const position = index();
-      if (position < 0 || position >= current.source.length) return;
+      if (position < 0 || position >= current.source.length) return false;
       const key = keyAt(current.source, position);
       const previous = heights.get(key);
       const delta = height - (previous ?? current.estimate);
-      heights.set(key, height);
+      if (previous !== height) heights.set(key, height);
       const request = pending?.offsets === current.offsets ? pending : undefined;
       if (delta !== 0) {
         const offset = scrollTop();
@@ -1394,6 +1395,7 @@ function mountMeasuredList<T>(
         if (delta !== 0) scheduleRealignment(request);
         else cancelJump();
       }
+      return delta !== 0;
     });
     slot(row, children);
     return row;
@@ -2090,14 +2092,14 @@ function mountMeasuredSection<T>(
   const measure = (index: Accessor<number>, children: NativeChild) => {
     const row = createElement("column");
     setProp(row, "style", { width: "100%", flexShrink: 0 });
-    observeGeometry(row, "borderSize", ({ height }) => {
+    observeRowHeight(row, height => {
       const current = model();
       const position = index();
-      if (position < 0 || position >= current.source.length) return;
+      if (position < 0 || position >= current.source.length) return false;
       const key = keyAt(current.source, position);
       const previous = heights.get(key);
       const delta = height - (previous ?? current.estimate);
-      heights.set(key, height);
+      if (previous !== height) heights.set(key, height);
       const request = pending?.offsets === current.offsets ? pending : undefined;
       if (delta !== 0) {
         const curLocal = untrack(binding.localScrollTop);
@@ -2116,6 +2118,7 @@ function mountMeasuredSection<T>(
         if (delta !== 0) scheduleRealignment(request);
         else cancelJump();
       }
+      return delta !== 0;
     });
     slot(row, children);
     return row;

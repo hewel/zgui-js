@@ -11,7 +11,9 @@ use rustc_hash::FxHashMap;
 use zgui::view::{NodeId, ScrollTarget};
 use zgui::vocab::EventKind;
 
-use crate::js::{self, Args, Function, Global, L, Object, Return, S, ToValue, Value, closure, put};
+use crate::js::{
+    self, Args, Function, Global, L, Object, Return, S, ToValue, Value, closure, put, put_key,
+};
 use crate::{
     BlurSubscriptionKind, BridgeError, Handle, NodeRegistry, UiBridge, canvas, css_to_device,
     decode_native_node_handle, dismiss, events, geometry, host_error, overlay_layer,
@@ -557,7 +559,7 @@ api_methods! {
         if values.iter().any(|value| !value.is_finite()) {
             return Err(throw_range_error(s, "native window bounds must be finite"));
         }
-        rect(s, values).map(Some)
+        geometry::GeometryKeys::get(s)?.rect(s, values).map(Some)
     }
     "getLayoutMetrics" => fn get_layout_metrics(b, s, a) -> Option<Object<'s>> {
         let handle = node(s, a.get(0))?;
@@ -572,27 +574,27 @@ api_methods! {
         if boxes.iter().chain(&edges).flatten().chain(&size).any(|v| !v.is_finite()) {
             return Err(throw_range_error(s, "native layout metrics must be finite"));
         }
-        let content_size = engine::Object::new(s)?;
-        put!(s, content_size, "width", size[0])?;
-        put!(s, content_size, "height", size[1])?;
+        let keys = geometry::GeometryKeys::get(s)?;
+        let content_size = keys.size(s, size)?;
         let out = engine::Object::new(s)?;
-        put!(s, out, "kind", kind)?;
-        put!(s, out, "testId", test_id)?;
-        for (key, values) in ["borderBox", "contentBox"].into_iter().zip(boxes) {
-            put!(s, out, key, rect(s, values)?)?;
-        }
-        for (key, values) in ["padding", "border", "margin"].into_iter().zip(edges) {
+        put_key!(s, out, keys.kind, kind)?;
+        put_key!(s, out, keys.test_id, test_id)?;
+        put_key!(s, out, keys.border_box, keys.rect(s, boxes[0])?)?;
+        put_key!(s, out, keys.content_box, keys.rect(s, boxes[1])?)?;
+        for (key, values) in [&keys.padding, &keys.border, &keys.margin].into_iter().zip(edges) {
             let object = engine::Object::new(s)?;
-            for (side, value) in ["top", "right", "bottom", "left"].into_iter().zip(values) { put!(s, object, side, value)?; }
-            put!(s, out, key, object)?;
+            for (side, value) in [&keys.top, &keys.right, &keys.bottom, &keys.left].into_iter().zip(values) {
+                js::set_prop_key(s, object, side, value)?;
+            }
+            js::set_prop_key(s, out, key, object)?;
         }
-        put!(s, out, "contentSize", content_size)?;
-        put!(s, out, "scrollOverflowX", metrics.scroll_overflow_x)?;
-        put!(s, out, "scrollOverflowY", metrics.scroll_overflow_y)?;
-        put!(s, out, "textTruncated", metrics.text_truncated)?;
-        put!(s, out, "visible", metrics.visible)?;
-        put!(s, out, "display", metrics.display)?;
-        put!(s, out, "position", metrics.position)?;
+        put_key!(s, out, keys.content_size, content_size)?;
+        put_key!(s, out, keys.scroll_overflow_x, metrics.scroll_overflow_x)?;
+        put_key!(s, out, keys.scroll_overflow_y, metrics.scroll_overflow_y)?;
+        put_key!(s, out, keys.text_truncated, metrics.text_truncated)?;
+        put_key!(s, out, keys.visible, metrics.visible)?;
+        put_key!(s, out, keys.display, metrics.display)?;
+        put_key!(s, out, keys.position, metrics.position)?;
         Ok(Some(out))
     }
     "getTextContent" => fn get_text_content(b, s, a) -> String {
@@ -908,14 +910,6 @@ fn dismiss_options<'s>(
         exclude,
         leaving,
     })
-}
-
-fn rect<'s>(s: &mut S<'s, '_>, values: [f64; 4]) -> JsResult<Object<'s>> {
-    let obj = engine::Object::new(s)?;
-    for (key, value) in ["x", "y", "width", "height"].into_iter().zip(values) {
-        put!(s, obj, key, value)?;
-    }
-    Ok(obj)
 }
 
 fn transform_component<'s>(s: &mut S<'s, '_>, obj: Object<'s>, key: &str) -> JsResult<f32> {

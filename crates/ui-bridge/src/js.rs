@@ -205,13 +205,47 @@ pub(crate) fn set<'s>(
     set_prop(s, obj, key, value)
 }
 
+macro_rules! property_keys {
+    ($vis:vis $keys:ident { $($field:ident => $name:literal),+ $(,)? }) => {
+        $vis struct $keys {
+            $($vis $field: js_runtime::js::Global<js_runtime::js::String>,)+
+        }
+
+        impl $keys {
+            $vis fn get(ctx: &mut $crate::js::S<'_, '_>) -> js_runtime::JsResult<std::rc::Rc<Self>> {
+                if let Some(keys) = ctx.get_slot::<std::rc::Rc<Self>>() {
+                    return Ok(std::rc::Rc::clone(keys));
+                }
+                let keys = std::rc::Rc::new(Self {
+                    $($field: {
+                        let key = js_runtime::helpers::alloc_string(ctx, $name)?;
+                        js_runtime::js::Global::new(ctx, key)
+                    },)+
+                });
+                js_runtime::set_tracked_slot(ctx, std::rc::Rc::clone(&keys))?;
+                Ok(keys)
+            }
+        }
+    };
+}
+pub(crate) use property_keys;
+
+macro_rules! put_key {
+    ($ctx:expr, $obj:expr, $key:expr, $value:expr) => {{
+        let value = $value;
+        $crate::js::set_prop_key($ctx, $obj, &$key, value)
+    }};
+}
+pub(crate) use put_key;
+
 pub(crate) fn set_prop_key<'s>(
     s: &mut S<'s, '_>,
     obj: Object<'s>,
-    key: L<'s, engine::String>,
+    key: &Global<engine::String>,
     value: impl ToValue<'s>,
 ) -> JsResult<()> {
     let value = value.to_value(s)?;
+    let key = L::new(s, key);
     match obj.create_data_property(s, key.into(), value) {
         Some(true) => Ok(()),
         Some(false) => Err(throw_type_error(s, "cannot define property")),

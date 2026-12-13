@@ -637,6 +637,45 @@ fn synchronous_action_methods_apply_once_and_reject_wrong_kinds_or_expiry() {
 }
 
 #[test]
+fn retained_pointer_events_do_not_grow_native_callback_high_water() {
+    let h = SyncFixture::synchronous(8, 100);
+    h.script(
+        r#"
+        globalThis.retained = [];
+        __zgui.setProperty(root, 'onPointerDown', e => {
+            retained.push(e);
+            const { activateNow, capturePointer, releasePointer, preventDefault,
+                    stopPropagation, stopImmediatePropagation } = e;
+            activateNow(); capturePointer(); releasePointer();
+            preventDefault(); stopPropagation(); stopImmediatePropagation();
+        });
+        'armed'
+    "#,
+    );
+    let payload = Payload::Pointer(PointerEvent::mouse(Point::new(CssPx(1.0), CssPx(2.0))));
+    let dispatch = || {
+        let result = fire_event(
+            &h,
+            h.mount,
+            h.mount,
+            EventKind::PointerDown,
+            Phase::Target,
+            &payload,
+        );
+        assert_eq!(
+            result,
+            (DefaultAction::Prevented, Propagation::StopImmediate)
+        );
+    };
+    dispatch();
+    let warm = h.runner.engine.borrow().callback_metrics().high_water;
+    for _ in 1..500 {
+        dispatch();
+    }
+    assert_eq!(h.runner.engine.borrow().callback_metrics().high_water, warm);
+}
+
+#[test]
 fn event_control_callbacks_increment_bridge_calls() {
     let h = SyncFixture::synchronous(8, 100);
     h.script(

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::js::{self, Function, Global, L, Object, S, put};
+use crate::js::{self, Function, Global, L, Object, S, put_key};
 use js_runtime::{
     JsResult,
     helpers::{throw_range_error, throw_type_error},
@@ -292,6 +292,60 @@ impl Drop for Geometry {
     }
 }
 
+js::property_keys! { pub(crate) GeometryKeys {
+    x => "x",
+    y => "y",
+    width => "width",
+    height => "height",
+    scale => "scale",
+    offset => "offset",
+    content_size => "contentSize",
+    scrollport => "scrollport",
+    kind => "kind",
+    test_id => "testId",
+    border_box => "borderBox",
+    content_box => "contentBox",
+    padding => "padding",
+    border => "border",
+    margin => "margin",
+    top => "top",
+    right => "right",
+    bottom => "bottom",
+    left => "left",
+    scroll_overflow_x => "scrollOverflowX",
+    scroll_overflow_y => "scrollOverflowY",
+    text_truncated => "textTruncated",
+    visible => "visible",
+    display => "display",
+    position => "position",
+}}
+
+impl GeometryKeys {
+    pub(crate) fn rect<'s>(
+        &self,
+        s: &mut S<'s, '_>,
+        [x, y, width, height]: [f64; 4],
+    ) -> JsResult<Object<'s>> {
+        let object = engine::Object::new(s)?;
+        put_key!(s, object, self.x, x)?;
+        put_key!(s, object, self.y, y)?;
+        put_key!(s, object, self.width, width)?;
+        put_key!(s, object, self.height, height)?;
+        Ok(object)
+    }
+
+    pub(crate) fn size<'s>(
+        &self,
+        s: &mut S<'s, '_>,
+        [width, height]: [f64; 2],
+    ) -> JsResult<Object<'s>> {
+        let object = engine::Object::new(s)?;
+        put_key!(s, object, self.width, width)?;
+        put_key!(s, object, self.height, height)?;
+        Ok(object)
+    }
+}
+
 impl Measurement {
     fn of(ctx: &mut S<'_, '_>, value: ObservedValue, scale: f32) -> JsResult<Self> {
         let scale = f64::from(scale);
@@ -332,7 +386,7 @@ impl Measurement {
     }
 
     pub(crate) fn into_js<'js>(self, ctx: &mut S<'js, '_>) -> JsResult<Object<'js>> {
-        let object = engine::Object::new(ctx)?;
+        let keys = GeometryKeys::get(ctx)?;
         match self {
             Self::Rect {
                 x,
@@ -347,15 +401,13 @@ impl Measurement {
                 height,
                 ..
             } => {
-                put!(ctx, object, "x", x)?;
-                put!(ctx, object, "y", y)?;
-                put!(ctx, object, "width", width)?;
-                put!(ctx, object, "height", height)?;
+                let object = keys.rect(ctx, [x, y, width, height])?;
+                if let Self::Viewport { scale, .. } = self {
+                    put_key!(ctx, object, keys.scale, scale)?;
+                }
+                Ok(object)
             }
-            Self::Size { width, height } => {
-                put!(ctx, object, "width", width)?;
-                put!(ctx, object, "height", height)?;
-            }
+            Self::Size { width, height } => keys.size(ctx, [width, height]),
             Self::Scroll {
                 x,
                 y,
@@ -364,23 +416,17 @@ impl Measurement {
                 port_width,
                 port_height,
             } => {
+                let object = engine::Object::new(ctx)?;
                 let offset = engine::Object::new(ctx)?;
-                put!(ctx, offset, "x", x)?;
-                put!(ctx, offset, "y", y)?;
-                put!(ctx, object, "offset", offset)?;
-                let content = engine::Object::new(ctx)?;
-                put!(ctx, content, "width", content_width)?;
-                put!(ctx, content, "height", content_height)?;
-                put!(ctx, object, "contentSize", content)?;
-                let port = engine::Object::new(ctx)?;
-                put!(ctx, port, "width", port_width)?;
-                put!(ctx, port, "height", port_height)?;
-                put!(ctx, object, "scrollport", port)?;
+                put_key!(ctx, offset, keys.x, x)?;
+                put_key!(ctx, offset, keys.y, y)?;
+                put_key!(ctx, object, keys.offset, offset)?;
+                let content = keys.size(ctx, [content_width, content_height])?;
+                put_key!(ctx, object, keys.content_size, content)?;
+                let port = keys.size(ctx, [port_width, port_height])?;
+                put_key!(ctx, object, keys.scrollport, port)?;
+                Ok(object)
             }
         }
-        if let Self::Viewport { scale, .. } = self {
-            put!(ctx, object, "scale", scale)?;
-        }
-        Ok(object)
     }
 }
