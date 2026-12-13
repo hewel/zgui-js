@@ -135,6 +135,8 @@ pub(crate) struct Arena<T> {
     epoch: u64,
     cursor: usize,
     allocations: usize,
+    active: usize,
+    high_water: usize,
 }
 
 impl<T> Default for Arena<T> {
@@ -145,6 +147,8 @@ impl<T> Default for Arena<T> {
             epoch: 0,
             cursor: 0,
             allocations: 0,
+            active: 0,
+            high_water: 0,
         }
     }
 }
@@ -166,6 +170,8 @@ impl<T> Arena<T> {
             assert_eq!(self.free.pop(), Some(index));
             self.entries[index] = entry;
         }
+        self.active += 1;
+        self.high_water = self.high_water.max(self.active);
     }
 
     pub fn get(&self, id: usize) -> Option<&T> {
@@ -179,6 +185,7 @@ impl<T> Arena<T> {
 
     pub fn remove(&mut self, vm: &mut Vm, id: usize) {
         if let Some(entry) = self.entries[id].take() {
+            self.active -= 1;
             self.free.push(id);
             vm.unpin_host_root(entry.weak);
             catch_and_absorb(|| drop(entry.item));
@@ -194,6 +201,16 @@ impl<T> Arena<T> {
             self.epoch = epoch;
         }
         let end = (self.cursor + SWEEP_BUDGET).min(self.entries.len());
+        self.sweep_until(vm, end);
+    }
+
+    pub fn sweep_all(&mut self, vm: &mut Vm) {
+        self.epoch = vm.heap.major_gcs;
+        self.cursor = 0;
+        self.sweep_until(vm, self.entries.len());
+    }
+
+    fn sweep_until(&mut self, vm: &mut Vm, end: usize) {
         for i in self.cursor..end {
             if self.target(vm, i).is_none() {
                 self.remove(vm, i);
@@ -205,6 +222,18 @@ impl<T> Arena<T> {
     fn clear(&mut self, vm: &mut Vm) {
         for i in 0..self.entries.len() {
             self.remove(vm, i);
+        }
+    }
+}
+
+impl Arena<Callback> {
+    pub fn metrics(&self) -> crate::CallbackMetrics {
+        crate::CallbackMetrics {
+            active: self.active,
+            allocated: self.entries.len(),
+            free: self.free.len(),
+            high_water: self.high_water,
+            limit: crate::callbacks::CALLBACK_LIMIT,
         }
     }
 }

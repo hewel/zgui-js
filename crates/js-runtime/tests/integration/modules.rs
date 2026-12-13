@@ -20,6 +20,22 @@ use js_runtime::{
 
 use super::runtime::runtime;
 
+#[test]
+fn module_function_limit_reports_the_chunk_and_how_to_split_it() {
+    let name = "chunks/oversized.mjs";
+    let source = "(()=>{});\n".repeat(32_769);
+    for error in [
+        compile_module_bytecode(name, &source).unwrap_err(),
+        runtime().load_module(name, &source).unwrap_err(),
+    ] {
+        for detail in [
+            name, "32,768", "closures", "JSX", "generators", "split", "import()",
+        ] {
+            assert!(error.message.contains(detail), "{error}");
+        }
+    }
+}
+
 #[derive(Default)]
 struct Provider {
     payloads: HashMap<&'static str, Payload>,

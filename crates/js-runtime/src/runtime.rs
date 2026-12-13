@@ -28,6 +28,17 @@ use crate::{
     watchdog, web_globals,
 };
 
+/// Runtime stack bounds. The native window also depends on available thread stack at entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StackMetrics {
+    /// Byte budget used for frame sizing and as the upper bound on native stack use.
+    pub stack_limit_bytes: usize,
+    /// Allocated JS frames, including the entry frame.
+    pub max_frames: usize,
+    /// Register slots shared by all active JS frames.
+    pub register_stack_slots: usize,
+}
+
 /// Owner-thread Ibex realm. Entries never nest, even across separate runtimes.
 pub struct JsRuntime(Option<Box<RuntimeInner>>);
 
@@ -563,6 +574,10 @@ impl JsRuntime {
     pub fn memory_breakdown(&self) -> crate::JsMemoryBreakdown {
         memory::breakdown(self.inner().vm())
     }
+    /// Sample callback ID occupancy without running a collection or sweep.
+    pub fn callback_metrics(&self) -> crate::CallbackMetrics {
+        self.inner().state().callbacks.borrow().metrics()
+    }
     pub fn memory_usage_bytes(&mut self) -> u64 {
         memory::usage(self.inner().vm()) as u64
     }
@@ -594,6 +609,15 @@ impl JsRuntime {
     }
     pub fn stack_limit_bytes(&self) -> usize {
         self.limits().stack_limit_bytes
+    }
+    /// Report the actual VM capacities after applying the engine's frame ceiling.
+    pub fn stack_metrics(&self) -> StackMetrics {
+        let roots = &self.inner().vm().roots;
+        StackMetrics {
+            stack_limit_bytes: self.stack_limit_bytes(),
+            max_frames: roots.frames.len(),
+            register_stack_slots: roots.reg_stack.len(),
+        }
     }
     pub fn max_entry_duration(&self) -> Duration {
         self.inner().max_entry_duration
@@ -666,17 +690,13 @@ impl RuntimeInner {
         let state = self.state.as_ref().expect("runtime owns state");
         let marker = 0u8;
         let sp = (&raw const marker) as usize;
-        let stack_limit =
-            isolate_owner::entry_stack_bytes(self.stack_low, state.limits.stack_limit_bytes, sp)?;
+        let native_floor =
+            isolate_owner::native_stack_floor(self.stack_low, state.limits.stack_limit_bytes, sp)?;
         let vm = self.vm.as_mut().expect("runtime owns a VM");
         self.interrupt.clear();
         state.terminated.set(false);
         state.take_callback_fault();
-        vm.begin_host_entry(
-            end,
-            isolate_owner::stack_frames(stack_limit),
-            sp - stack_limit,
-        );
+        vm.begin_host_entry(end, vm.roots.frames.len(), native_floor);
         if let Some(provider) = self.pending_providers.pop() {
             let changes = self.pending_providers.len() + 1;
             let previous = state

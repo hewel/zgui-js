@@ -31,6 +31,7 @@ use std::collections::VecDeque;
 
 pub const DEFAULT_REG_STACK_LEN: usize = 65_536;
 pub const DEFAULT_MAX_FRAMES: usize = 4_096;
+const MAX_CONFIGURABLE_FRAMES: usize = 16_384;
 pub const DEFAULT_FUEL_SLICE: u32 = 16_384;
 pub const DEFAULT_NESTED_OVERDRAW_CAP: u64 = 65_536;
 
@@ -294,7 +295,7 @@ impl Vm {
         // SAFETY: `Value(0)` (+0.0) and `CallFrame::zeroed()` are all-zero bit patterns.
         let mut reg_stack: Box<[Value]> =
             unsafe { Box::<[Value]>::new_zeroed_slice(DEFAULT_REG_STACK_LEN).assume_init() };
-        let max_frames = cfg.max_frames.clamp(8, DEFAULT_MAX_FRAMES);
+        let max_frames = cfg.max_frames.clamp(8, MAX_CONFIGURABLE_FRAMES);
         let mut frames: Box<[CallFrame]> =
             unsafe { Box::<[CallFrame]>::new_zeroed_slice(max_frames).assume_init() };
         let cage_base = heap.cage_base();

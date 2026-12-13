@@ -156,6 +156,39 @@ fn intl_abrupt_completion_preserves_identity_and_stops_reads() {
 }
 
 #[test]
+fn callback_pressure_reclaims_collected_ids_behind_live_callbacks() {
+    let mut rt = JsRuntime::new(RuntimeLimits::extended()).unwrap();
+    let initial = rt.callback_metrics();
+    assert_eq!(initial.limit, 32_768);
+    // Incremental sweeps encounter the rooted prefix before the dead suffix.
+    let retained = rt
+        .with_context(|s| {
+            let mut retained = Vec::with_capacity(10_000);
+            for i in initial.active..initial.limit {
+                let f = new_closure(s, |_, _, _| {})?;
+                if i < initial.active + 10_000 {
+                    retained.push(Global::new(s, f));
+                }
+            }
+            Ok(retained)
+        })
+        .unwrap();
+    rt.collect_memory_usage_bytes().unwrap();
+    rt.with_context(|s| {
+        for _ in 0..3_000 {
+            new_closure(s, |_, _, _| {})?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let metrics = rt.callback_metrics();
+    assert_eq!(metrics.active, initial.active + retained.len() + 3_000);
+    assert_eq!(metrics.allocated, initial.limit);
+    assert_eq!(metrics.high_water, initial.limit);
+    assert_eq!(metrics.free, metrics.allocated - metrics.active);
+}
+
+#[test]
 fn script_calls_native_function_and_preserves_exceptions() {
     let mut runtime = runtime();
     let text = Rc::new(RefCell::new(String::new()));
@@ -1285,6 +1318,39 @@ fn at_deep_rust_stack<R>(depth: usize, f: impl FnOnce() -> R) -> R {
 }
 
 #[test]
+fn lightweight_recursion_obeys_the_profile_frame_limit() {
+    // The shared register stack can run out before the frame table does.
+    for (limits, min_depth, frames) in [
+        (RuntimeLimits::standard(), 4_000, 4_096),
+        (RuntimeLimits::extended(), 5_000, 8_192),
+    ] {
+        let mut rt = JsRuntime::new(limits).unwrap();
+        let metrics = rt.stack_metrics();
+        assert_eq!(metrics.stack_limit_bytes, rt.stack_limit_bytes());
+        assert_eq!(metrics.max_frames, frames);
+        assert_eq!(metrics.register_stack_slots, 65_536);
+        let result = rt
+            .evaluate_script(
+                r#"
+                let depth = 0;
+                function dive() { ++depth; dive(); }
+                let overflow;
+                try { dive(); } catch (error) { overflow = String(error); }
+                overflow;
+                "#,
+            )
+            .unwrap();
+        assert_eq!(result, "RangeError: Maximum call stack size exceeded");
+        let depth = rt
+            .evaluate_script("String(depth)")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        assert!((min_depth..frames).contains(&depth), "{depth} of {frames}");
+    }
+}
+
+#[test]
 fn stack_limit_measures_from_entry_not_creation_depth_and_still_bounds_js_recursion() {
     let mut rt = JsRuntime::new(RuntimeLimits {
         stack_limit_bytes: 256 * 1024,
@@ -2209,6 +2275,9 @@ fn limits_reject_out_of_range_reservations_and_invalid_deadlines() {
         )
         .unwrap();
         assert_eq!(rt.evaluate_script("String(6 * 7)").unwrap(), "42");
+        if stack_limit_bytes == MAX_STACK_LIMIT_BYTES {
+            assert_eq!(rt.stack_metrics().max_frames, 16_384);
+        }
     }
 }
 

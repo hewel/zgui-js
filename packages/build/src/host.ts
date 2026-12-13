@@ -788,6 +788,22 @@ export async function verifyHostPackage(
   return { manifest, binaryPath, ...(abi ? { abi } : {}) };
 }
 
+// Rust's main prints a returned Diagnostic with Debug formatting. Prefer the
+// complete syntax stack (message and location) when it can be decoded losslessly.
+function compilerStderr(stderr: string): string {
+  if (!stderr.startsWith("Error: Diagnostic {") || stderr.includes("\n")) return stderr;
+  const match = /, stack: Some\(("SyntaxError: (?:[^"\\]|\\.)*")\), generated_stack: None \}$/.exec(
+    stderr,
+  );
+  if (!match) return stderr;
+  try {
+    return JSON.parse(match[1]!) as string;
+  } catch {
+    // Rust also supports escapes outside JSON, such as \u{...}.
+    return stderr;
+  }
+}
+
 export async function compileModuleBytecode(
   host: ResolvedNativeHost,
   {
@@ -822,9 +838,11 @@ export async function compileModuleBytecode(
   );
   signal?.throwIfAborted();
   if (code !== 0) {
-    const detail = `${capture.stderr.join("")}${capture.stdout.join("")}`.trim();
+    const detail = [compilerStderr(capture.stderr.join("").trim()), capture.stdout.join("").trim()]
+      .filter(Boolean)
+      .join("\n");
     throw hostFailure(
-      `zgui-host compile-bytecode failed for ${moduleName} (exit ${code})${detail ? `: ${detail}` : ""}`,
+      `zgui-host compile-bytecode failed for ${moduleName} (exit ${code})${detail ? `\n${detail}` : ""}`,
     );
   }
   const artifact = Bun.file(output);

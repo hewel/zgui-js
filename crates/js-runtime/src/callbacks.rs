@@ -18,6 +18,24 @@ pub type NativeCallback =
     dyn for<'s, 'i> Fn(&mut Scope<'s, 'i>, FunctionCallbackArguments<'s>, ReturnValue<'s, Value>);
 pub(crate) type Callback = Rc<NativeCallback>;
 
+// Ibex reserves bit 15 to distinguish methods from constructors.
+pub(crate) const CALLBACK_LIMIT: usize = 1 << 15;
+
+/// Snapshot of the runtime's native callback IDs, without forcing GC or a sweep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CallbackMetrics {
+    /// Occupied IDs, including collected callbacks not yet swept.
+    pub active: usize,
+    /// Total slots allocated, including reusable IDs.
+    pub allocated: usize,
+    /// Slots immediately available for reuse.
+    pub free: usize,
+    /// Peak occupied IDs since runtime creation.
+    pub high_water: usize,
+    /// Maximum number of simultaneous callback IDs.
+    pub limit: usize,
+}
+
 /// Bind a function to a numeric Ibex native operation. Unlike the singleton
 /// FnMut HostCap handler, an external native can be called reentrantly by a
 /// getter, proxy trap, or a callback that synchronously enters JS again.
@@ -26,9 +44,13 @@ where
     F: for<'a, 'b> Fn(&mut Scope<'a, 'b>, FunctionCallbackArguments<'a>, ReturnValue<'a, Value>)
         + 'static,
 {
-    let index = s.state.callbacks.borrow_mut().next(s.vm);
-    // Ibex reserves bit 15 to distinguish methods from constructors.
-    if index > 0x7fff {
+    let mut index = s.state.callbacks.borrow_mut().next(s.vm);
+    if index >= CALLBACK_LIMIT {
+        let mut callbacks = s.state.callbacks.borrow_mut();
+        callbacks.sweep_all(s.vm);
+        index = callbacks.next(s.vm);
+    }
+    if index >= CALLBACK_LIMIT {
         return Err(throw_range_error(s, "native callback IDs exhausted"));
     }
     let ptr = alloc_external_native_method(s.vm, "", s.state.dispatcher.get(), index as u16)

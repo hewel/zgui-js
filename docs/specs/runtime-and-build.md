@@ -86,11 +86,20 @@ The live host and preview accept JS memory overrides of 16 MiB–1 GiB and stack
 
 For a process-wide memory ceiling, use systemd/cgroup `MemoryMax=` sized for the UI, workers, and native resources (including renderer and I/O). `LimitAS=` bounds virtual address space, not resident memory.
 
+### Stack limits
+
+`JsRuntime::stack_metrics()` reports the byte budget, JS frame capacity and register slots. Recursion stops at the first bound reached, with `RangeError: Maximum call stack size exceeded`.
+
+- **JS frames.** Each 256 bytes of `--max-js-stack-bytes` buys one logical frame, including the entry frame. Standard allows 4,096 frames and Extended 8,192. The ceiling is 16,384 frames (4 MiB); larger overrides can only increase the native window.
+- **Registers.** All active frames share 65,536 register slots. Functions with many locals or temporaries can exhaust these before the frame limit.
+- **Native stack.** At each entry, native calls and reentry into JS have at most the byte budget or the remaining OS thread stack minus a 128 KiB reserve, whichever is smaller. This window does not reduce the VM's JS frame capacity.
+
 ### Engine GC hygiene and boundary caps
 
 - The managed heap and `ArrayBuffer` backing stores share the JS memory budget. If the runtime cannot stay within budget after collecting unreachable values, it faults the affected session or worker.
 - Whole-body `HttpResponse.bytes()`, `text()`, and `json()` materialization and HTTP request bodies cap at 16 MiB with Rust-side UTF-8 and JSON parsing. Streaming `readChunk()` supports responses up to 64 MiB.
-- Source loading and build-time IBC compilation accept up to 16 MiB of source and 32,768 compiled functions per module. The selected resource profile may set a lower size limit.
+- Native callbacks share 32,768 IDs per runtime. `JsRuntime::callback_metrics()` reports occupied, allocated and free slots, peak occupancy and the limit. Occupancy includes collected callbacks until a sweep reclaims their IDs. At capacity, the runtime checks all slots before reporting exhaustion.
+- Source loading and build-time IBC compilation accept up to 16 MiB of source and 32,768 compiled functions per module. Closures, JSX-generated functions and generators count toward the function limit. Split oversized bundles into lazy chunks with dynamic `import()`; increasing the resource profile can raise the byte budget but not the per-module function limit.
 
 ### Four-layer memory guardrails
 

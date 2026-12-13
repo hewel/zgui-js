@@ -57,6 +57,12 @@ None of these patches changes the IBC wire format. Changing engine sources still
 - Discard the WeakMap and WeakSet hash index when GC compacts entries. Buckets refer to physical slots, which can shift even when all surviving keys stay at the same address. Growth copies the live length after any collection triggered by allocation.
 - Gates: `bun run test:vendor ibex` and `IBEX_GC_STRESS=1 IBEX_C_ASSERTS=1 cargo test -q -p js-runtime --offline --lib --test integration -- weak finalization`.
 
+## Configurable call frames (P1-4)
+
+- File: `ibex-vm/src/vm.rs`.
+- Keep the 4,096-frame default but allow explicit budgets up to 16,384 frames. The Extended profile needs 8,192. Dispatch bounds calls by the allocated frame and register end pointers; the register stack stays at 65,536 slots.
+- Gates: `bun run test:vendor ibex` and `cargo test -p js-runtime --offline --test integration lightweight_recursion`.
+
 ## Upstream sync checklist
 
 `bun run test:vendor ibex` runs default library tests for every crate except `ibex-compile`, self-contained compiler groups, and host-feature VM and heap tests. Restore the unfiltered compiler suite when upstream's benchmark fixtures are available and its Node and Rust oracles support the emitted bytecode.

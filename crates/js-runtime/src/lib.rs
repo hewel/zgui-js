@@ -31,7 +31,9 @@ pub use brands::{
     Brand, new_branded, read_brand, read_brand_with, release_brand, try_read_brand,
     try_read_brand_with,
 };
-pub use callbacks::{NativeCallback, new_closure, register_teardown_hook, set_tracked_slot};
+pub use callbacks::{
+    CallbackMetrics, NativeCallback, new_closure, register_teardown_hook, set_tracked_slot,
+};
 pub use code_cache::{
     BYTECODE_FORMAT, MAX_CODE_CACHE_CONTAINER_BYTES, bytecode_origin, compile_module_bytecode,
     compile_module_bytecode_in_dir, compile_verified_module_bytecode, engine_abi_tag,
@@ -39,7 +41,7 @@ pub use code_cache::{
 pub use helpers::{JsResult, PendingException};
 pub use memory::{JsMemoryBreakdown, MAX_MEMORY_LIMIT_BYTES, MIN_MEMORY_LIMIT_BYTES};
 pub use modules::{VerifiedModulePayload, VerifiedModuleProvider};
-pub use runtime::{JsRuntime, JsTurn};
+pub use runtime::{JsRuntime, JsTurn, StackMetrics};
 pub use time_zone::{set_preview_time, system_locale};
 pub use web_globals::{
     CRYPTO_STREAM_TAG, fill_splitmix64_bytes, set_abort_timeout_scheduler,

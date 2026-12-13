@@ -103,7 +103,7 @@ pub(crate) fn stack_low() -> Result<usize, Diagnostic> {
     Ok(base as usize + NATIVE_STACK_RESERVE_BYTES)
 }
 
-pub(crate) fn entry_stack_bytes(low: usize, budget: usize, sp: usize) -> Result<usize, Diagnostic> {
+pub(crate) fn native_stack_floor(low: usize, budget: usize, sp: usize) -> Result<usize, Diagnostic> {
     let available = sp.saturating_sub(low);
     if available < MIN_STACK_LIMIT_BYTES {
         return Err(Diagnostic::new(
@@ -112,7 +112,7 @@ pub(crate) fn entry_stack_bytes(low: usize, budget: usize, sp: usize) -> Result<
             "insufficient native stack",
         ));
     }
-    Ok(budget.min(available))
+    Ok(sp - budget.min(available))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

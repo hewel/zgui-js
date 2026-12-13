@@ -262,6 +262,20 @@ pub(crate) fn compile_source(
     result.map_err(|err| {
         let location = err.diagnostics.first();
         let message = location.map_or(err.message.as_str(), |d| &d.message);
+        // Ibex reports this analysis limit as an untyped compiler diagnostic.
+        let guidance;
+        let message = if message.starts_with("module defines ")
+            && message.contains(" functions, exceeding max_functions limit (")
+        {
+            guidance = format!(
+                "{name} exceeds the limit of 32,768 compiled functions per module. \
+                 This includes closures, JSX-generated functions and generators; \
+                 split the bundle into lazy chunks with dynamic import()."
+            );
+            guidance.as_str()
+        } else {
+            message
+        };
         let raw = s.vm.make_syntax_error(message);
         let value = s.local(raw);
         if let (Some(d), Ok(object)) = (location, Local::<Object>::try_from(value)) {
