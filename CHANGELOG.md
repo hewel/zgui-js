@@ -7,9 +7,30 @@ packages version in lockstep using [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-13
+
+### Added
+
+- Add interruptible native layout and content transitions in `@hewel/zgui`, projected across `ui-bridge` and `zgui-host`.
+- Add `VirtualSection`, lazy `VirtualList` data sources, radix sorting, and hardened pooled slot focus tracking in `@hewel/zgui`.
+- Add tiered JS turn timeout profiles (`standard`, `extended`, `shell`) and compute worker timeout overrides across `js-runtime`, `zgui-host`, `host-services`, and `@hewel/zgui-cli`.
+- Enable native `Intl` and system time zone rules in Ibex UI sessions and compute workers, raise bundled module function capacity to 32,768, and add an Ibex support matrix with V8 differential conformance verification.
+- Add `mode=canary` prerelease publishing and version stamping (`bun run release:version -- --canary`) in `.github/workflows/release.yml` and `tools/release.ts`.
+- Add native bulk numeric index sorting (`DataTable` / `sortVirtualIndices`) and batch tree-order, nearest scroll-ancestor, and section-placement queries in `ui-bridge`.
+
 ### Changed
 
-- **Breaking:** `zgui-host` now uses Ibex. Rebuild V8 bytecode packages as `.ibc` (`ibex-ibc-v1`). `zgui-js package` emits Ibex bytecode by default; use `package --source` for ES modules. Development and plain `build` still use ES modules, and `build --bytecode` explicitly emits IBC.
+- **Breaking:** `zgui-host` and compute workers now run on the vendored **Ibex** JavaScript engine (`expo/ibex`, MIT) instead of V8. Rebuild V8 bytecode packages (`.v8bc`) as `.ibc` (`ibex-ibc-v1`) with patch-aware `engineAbi` verification. `zgui-js package` emits `.ibc` bytecode by default (`package --source` for ES modules); development and plain `build` still emit ES modules, and `build --bytecode` explicitly emits `.ibc`.
+- **Breaking:** Disable guest `eval()` and dynamic `Function` / `AsyncFunction` / `GeneratorFunction` / `AsyncGeneratorFunction` constructors by default (`RuntimeLimits.allow_eval = false`); host scripts remain unaffected and guests requiring dynamic code generation must explicitly opt in.
+- Eliminate per-event native closure allocations in `ui-bridge`, cache geometry property keys, and narrow `VirtualList` row observations to `borderSize` with no-op flush skipping.
+- Batch template slots over a compact `NodeRegistry`, enable SDK bundle tree-shaking (`sideEffects: false`), reuse `ThemeProvider` stylesheets in portals, audit inline styles incrementally, and gate runtime font validation.
+- Accelerate parallel layout, hit order, raw text runs, and twin-gated `vendor/cephal` + `vendor/parley` layout and text-shaping fast paths alongside automated vendor drift checks.
+
+### Fixed
+
+- Harden Ibex GC, heap accounting, and lifecycle guarantees: charge module metadata and inline caches against the shared heap budget, reclaim heap on active code loads, invalidate `WeakMap`/`WeakSet` hash indices on GC compaction, enforce `WeakRef` job retention and bounded finalization, root `Intl` reads across moving GC, align stack caps and callback sweeping, distinguish OOM/interrupt causes cleanly, share turn deadlines with compute worker exit tracking, exclude native module compilation from `max_entry_duration`, and eliminate `Array.from` numeric-atom leaks.
+- Isolate compiled JSX child slots from sibling prop effects in `@hewel/zgui-build`, wait for dimension probes before decoding `cover`/`none` images in `vendor/zgui-runtime`, and converge probed validation frames with sibling surface redraws on shared visual changes.
+- Relax debug-build `entry_timeout` ceilings in bulk `URLSearchParams` and memory-budget integration tests to avoid false timeouts on 4-core CI runners.
 
 ## [0.2.3] - 2026-12-06
 
