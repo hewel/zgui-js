@@ -1829,6 +1829,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ibex-intl"
+version = "0.1.0"
+dependencies = [
+ "fixed_decimal",
+ "icu_calendar",
+ "icu_datetime",
+ "icu_decimal",
+ "icu_locale",
+ "icu_time",
+ "writeable",
+]
+
+[[package]]
 name = "ibex-shared-mem"
 version = "0.1.0"
 dependencies = [
@@ -1848,6 +1861,7 @@ dependencies = [
  "cc",
  "ibex-bc",
  "ibex-heap",
+ "ibex-intl",
  "ibex-value",
 ]
 
@@ -2424,6 +2438,7 @@ dependencies = [
  "ibex-shared-mem",
  "ibex-value",
  "ibex-vm",
+ "icu_locale",
  "jiff",
  "libc",
  "serde",

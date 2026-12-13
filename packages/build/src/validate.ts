@@ -35,6 +35,7 @@ const globals = new Set([
   "BigInt",
   "Math",
   "Date",
+  "Intl",
   "String",
   "RegExp",
   "Array",

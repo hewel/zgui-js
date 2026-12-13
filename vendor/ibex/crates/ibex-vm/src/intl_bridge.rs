@@ -74,13 +74,17 @@ impl IntlState {
         key
     }
 
-    pub fn get_or_rebuild_dtf(&mut self, key: &str) -> Result<&DateTimeFormatter, IntlError> {
+    pub fn get_or_rebuild_dtf(
+        &mut self,
+        key: &str,
+        resolver: Option<ibex_intl::TimeZoneResolver>,
+    ) -> Result<&DateTimeFormatter, IntlError> {
         if let Some(pos) = self.dtf_cache.iter().position(|(k, _)| k == key) {
             let entry = self.dtf_cache.remove(pos);
             self.dtf_cache.push(entry);
             return Ok(&self.dtf_cache.last().unwrap().1);
         }
-        let dtf = DateTimeFormatter::from_cache_key(key)?;
+        let dtf = DateTimeFormatter::from_cache_key(key, resolver)?;
         if self.dtf_cache.len() >= MAX_INTL_CACHE {
             self.dtf_cache.remove(0);
         }
@@ -380,12 +384,13 @@ fn parse_nf_options(vm: &mut Vm, opts_val: Option<Value>) -> Result<NumberFormat
 }
 
 fn parse_dtf_options(vm: &mut Vm, opts_val: Option<Value>) -> Result<DateTimeFormatOptions, Value> {
-    let Some(opts) = opts_val else {
-        return Ok(DateTimeFormatOptions::default());
+    let zone_resolver = vm.host_env.intl_time_zone;
+    let Some(opts) = opts_val.filter(|v| !v.is_undefined()) else {
+        return Ok(DateTimeFormatOptions {
+            zone_resolver,
+            ..Default::default()
+        });
     };
-    if opts.is_undefined() {
-        return Ok(DateTimeFormatOptions::default());
-    }
     if !opts.is_object() {
         return Err(vm.make_type_error("Intl.DateTimeFormat options must be an object"));
     }
@@ -407,6 +412,7 @@ fn parse_dtf_options(vm: &mut Vm, opts_val: Option<Value>) -> Result<DateTimeFor
         minute: opt_str_prop(vm, opts, "minute"),
         second: opt_str_prop(vm, opts, "second"),
         time_zone: opt_str_prop(vm, opts, "timeZone"),
+        zone_resolver,
     })
 }
 
@@ -485,7 +491,7 @@ pub(crate) fn format_date_locale(
     )
     .map_err(|e| intl_err_to_vm(vm, e))?;
     let key = vm.intl_state.insert_dtf(dtf);
-    let out = match vm.intl_state.get_or_rebuild_dtf(&key) {
+    let out = match vm.intl_state.get_or_rebuild_dtf(&key, vm.host_env.intl_time_zone) {
         Ok(f) => f.format(ms).map_err(|e| vm.make_range_error(&e))?,
         Err(e) => return Err(intl_err_to_vm(vm, e)),
     };
@@ -720,7 +726,7 @@ pub(crate) fn dispatch_intl(
                 Some(v) if v.is_undefined() => vm.host_env.clock.now_ms() as f64,
                 Some(v) => crate::coerce::to_number(vm, v)?,
             };
-            let s = match vm.intl_state.get_or_rebuild_dtf(&key) {
+            let s = match vm.intl_state.get_or_rebuild_dtf(&key, vm.host_env.intl_time_zone) {
                 Ok(f) => f.format(ms),
                 Err(e) => return Err(intl_err_to_vm(vm, e)),
             }
@@ -737,7 +743,7 @@ pub(crate) fn dispatch_intl(
                 return Err(vm.make_type_error("this is not an Intl.DateTimeFormat object"));
             }
             let key = vm.format_value(spec_v);
-            let res = match vm.intl_state.get_or_rebuild_dtf(&key) {
+            let res = match vm.intl_state.get_or_rebuild_dtf(&key, vm.host_env.intl_time_zone) {
                 Ok(f) => f.resolved_options().clone(),
                 Err(e) => return Err(intl_err_to_vm(vm, e)),
             };

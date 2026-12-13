@@ -27,7 +27,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     },
     thread,
@@ -854,7 +854,7 @@ struct WorkerEngine {
     runtime: JsRuntime,
     cancel: Arc<AtomicBool>,
     outbound: Rc<RefCell<WorkerOutbox>>,
-    virtual_now_ms: Option<Rc<Cell<u64>>>,
+    virtual_now_ms: Option<Arc<AtomicU64>>,
     poisoned: bool,
 }
 
@@ -894,7 +894,7 @@ impl WorkerEngine {
         }));
         let virtual_now_ms = config
             .deterministic_env
-            .map(|env| Rc::new(Cell::new(env.initial_epoch_ms)));
+            .map(|env| Arc::new(AtomicU64::new(env.initial_epoch_ms)));
 
         runtime
             .with_context(|s| {
@@ -927,7 +927,7 @@ impl WorkerEngine {
 
     fn set_virtual_now_ms(&self, now_ms: u64) {
         if let Some(cell) = &self.virtual_now_ms {
-            cell.set(now_ms);
+            cell.store(now_ms, Ordering::Relaxed);
         }
     }
 
@@ -1155,7 +1155,7 @@ fn install_worker_globals(
     s: &mut js::Scope<'_, '_>,
     outbound: Rc<RefCell<WorkerOutbox>>,
     max_binary_message_bytes: usize,
-    deterministic: Option<(DeterministicWorkerEnv, Rc<Cell<u64>>)>,
+    deterministic: Option<(DeterministicWorkerEnv, Arc<AtomicU64>)>,
 ) -> JsResult<()> {
     let globals = s.global();
 
@@ -1190,11 +1190,9 @@ fn install_worker_globals(
     set_prop(s, globals, "console", console.into())?;
 
     if let Some((env, now_cell)) = deterministic {
-        js_runtime::set_utc_time_zone(s);
-        let date = js::Local::<js::Object>::try_from(get_prop(s, globals, "Date")?)
-            .map_err(|_| throw_type_error(s, "expected Date constructor"))?;
-        let now = new_closure(s, move |_, _, mut rv| rv.set_double(now_cell.get() as f64))?;
-        set_method(s, date, "now", now)?;
+        js_runtime::set_preview_time(s, Some(Arc::new(move || {
+            now_cell.load(Ordering::Relaxed) as i64
+        })));
 
         let rng_state = Cell::new(env.rng_seed ^ 0x9e37_79b9_7f4a_7c15);
         let math = js::Local::<js::Object>::try_from(get_prop(s, globals, "Math")?)

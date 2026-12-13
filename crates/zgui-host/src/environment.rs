@@ -57,15 +57,15 @@ impl Environment {
         }
     }
     pub(crate) fn install(self: &Rc<Self>, s: &mut js::Scope<'_, '_>) -> JsResult<()> {
-        js_runtime::set_utc_time_zone(s);
+        let now = self.epoch_ms.map(|epoch| {
+            let clock = Arc::clone(&self.clock);
+            Arc::new(move || (epoch + clock.timestamp().since_origin().as_millis() as u64) as i64)
+                as Arc<dyn Fn() -> i64 + Send + Sync>
+        });
+        js_runtime::set_preview_time(s, now);
         let elapsed = Rc::clone(self);
         let performance = new_closure(s, move |_, _, mut rv| {
             rv.set_double(elapsed.clock.timestamp().since_origin().as_secs_f64() * 1000.0);
-        })?;
-        let wall = Rc::clone(self);
-        // Date uses integer milliseconds; performance retains submillisecond precision.
-        let date = new_closure(s, move |_, _, mut rv| {
-            rv.set_double(wall.virtual_now_ms() as f64);
         })?;
         let rng = Rc::clone(self);
         let random = new_closure(s, move |_, _, mut rv| {
@@ -74,9 +74,8 @@ impl Environment {
         let install = js::Local::<js::Function>::try_from(s.eval(INSTALL, "<zgui-environment>")?)
             .expect("environment bootstrap evaluates to a function");
         let receiver = js::undefined(s);
-        let virtual_clock = js::Boolean::new(s, self.is_virtual());
         install
-            .call(s, receiver.into(), &[virtual_clock.into(), date.into(), performance.into(), random.into()])
+            .call(s, receiver.into(), &[performance.into(), random.into()])
             .ok_or(PendingException)?;
         if self.is_virtual() {
             js_runtime::set_deterministic_crypto(s, Rc::clone(&self.crypto_random))?;
@@ -94,24 +93,9 @@ impl Environment {
     }
 }
 
-const INSTALL:&str=r#"((virtual, now, monotonic, random) => {
+const INSTALL:&str=r#"((monotonic, random) => {
     globalThis.performance = Object.freeze({ now: monotonic });
     Object.defineProperty(Math, 'random', { value: random, writable: true, configurable: true });
-    if (!virtual) return;
-    const NativeDate = globalThis.Date;
-    function Date(...args) {
-        if (new.target) return Reflect.construct(NativeDate, args.length ? args : [now()], new.target);
-        return new NativeDate(now()).toString();
-    }
-    Object.defineProperties(Date, {
-        parse: { value: NativeDate.parse, writable: true, configurable: true },
-        UTC: { value: NativeDate.UTC, writable: true, configurable: true }
-    });
-    Date.prototype = NativeDate.prototype;
-    Object.defineProperty(Date, 'length', { value: 7, configurable: true });
-    Object.defineProperty(Date, 'now', { value: now, writable: true, configurable: true });
-    Object.defineProperty(Date.prototype, 'constructor', { value: Date, writable: true, configurable: true });
-    globalThis.Date = Date;
 })"#;
 
 #[cfg(test)]

@@ -50,7 +50,7 @@ all = "warn"
 
 [workspace.dependencies]
 zgui = { git = "https://github.com/zortax/zgui", rev = "e5ee44fb3c2bdeaf78364330ff24e8ed62677a18" }
-ibex-vm = { path = "vendor/ibex/crates/ibex-vm", features = ["shared-memory"] }
+ibex-vm = { path = "vendor/ibex/crates/ibex-vm", features = ["shared-memory", "intl"] }
 ibex-value = { path = "vendor/ibex/crates/ibex-value" }
 ibex-heap = { path = "vendor/ibex/crates/ibex-heap", features = ["shared-memory"] }
 ibex-compile = { path = "vendor/ibex/crates/ibex-compile" }

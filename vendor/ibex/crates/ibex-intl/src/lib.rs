@@ -380,6 +380,15 @@ impl StyleLength {
     }
 }
 
+/// A canonical zone identifier and its per-instant offset in seconds east of UTC.
+pub struct NamedTimeZone {
+    pub name: String,
+    pub offset_at: Box<dyn Fn(i64) -> i32 + Send + Sync>,
+}
+
+/// Resolve an IANA identifier, or the realm default when no identifier was supplied.
+pub type TimeZoneResolver = fn(Option<&str>) -> Option<NamedTimeZone>;
+
 #[derive(Clone, Debug, Default)]
 pub struct DateTimeFormatOptions {
     pub date_style: Option<StyleLength>,
@@ -391,6 +400,7 @@ pub struct DateTimeFormatOptions {
     pub minute: Option<String>,
     pub second: Option<String>,
     pub time_zone: Option<String>,
+    pub zone_resolver: Option<TimeZoneResolver>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -539,6 +549,7 @@ fn validate_month_opt(v: Option<&str>) -> Result<(), IntlError> {
 pub struct DateTimeFormatter {
     locale: Locale,
     mode: DtfMode,
+    offset_at: Option<Box<dyn Fn(i64) -> i32 + Send + Sync>>,
     resolved: ResolvedDateTimeFormatOptions,
 }
 
@@ -551,9 +562,15 @@ impl DateTimeFormatter {
     ) -> Result<Self, IntlError> {
         let (locale, locale_str) =
             resolve_locale(requested_locales, default_locale).map_err(IntlError::Range)?;
-        let (tz_name, tz_offset_minutes) =
-            resolve_time_zone(opts.time_zone.as_deref(), default_tz_offset_minutes)
-                .map_err(IntlError::Range)?;
+        let zone = opts.time_zone.as_deref();
+        let (tz_name, tz_offset_minutes, offset_at) = match opts.zone_resolver.and_then(|f| f(zone)) {
+            Some(named) => (named.name, 0, Some(named.offset_at)),
+            None => {
+                let (name, minutes) = resolve_time_zone(zone, default_tz_offset_minutes)
+                    .map_err(IntlError::Range)?;
+                (name, minutes, None)
+            }
+        };
 
         validate_num_or_2digit("year", opts.year.as_deref())?;
         validate_month_opt(opts.month.as_deref())?;
@@ -702,6 +719,7 @@ impl DateTimeFormatter {
         Ok(Self {
             locale,
             mode,
+            offset_at,
             resolved: ResolvedDateTimeFormatOptions {
                 locale: locale_str,
                 calendar: "gregory".to_string(),
@@ -737,8 +755,8 @@ impl DateTimeFormatter {
         )
     }
 
-    /// Reconstruct a `DateTimeFormatter` from a canonical cache key.
-    pub fn from_cache_key(key: &str) -> Result<Self, IntlError> {
+    /// Reconstruct the pinned zone after the formatter leaves the bounded cache.
+    pub fn from_cache_key(key: &str, zone_resolver: Option<TimeZoneResolver>) -> Result<Self, IntlError> {
         let parts: Vec<&str> = key.split('|').collect();
         if parts.len() != 10 {
             return Err(IntlError::Range("invalid DateTimeFormat key".into()));
@@ -774,6 +792,7 @@ impl DateTimeFormatter {
                 minute: opt_s(parts[8]),
                 second: opt_s(parts[9]),
                 time_zone: opt_s(parts[1]),
+                zone_resolver,
             },
         )
     }
@@ -782,13 +801,17 @@ impl DateTimeFormatter {
         &self.resolved
     }
 
-    /// Format a UTC epoch millisecond timestamp deterministically using the configured
-    /// locale and pinned `tz_offset_minutes`.
+    /// Format a UTC instant using the pinned zone's rules at that instant.
     pub fn format(&self, utc_ms: f64) -> Result<String, String> {
         if !utc_ms.is_finite() || utc_ms.abs() > 8.64e15 {
             return Err("Invalid time value".to_string());
         }
-        let local_ms = (utc_ms.trunc() as i64) + (self.resolved.tz_offset_minutes as i64) * 60_000;
+        let instant = utc_ms.trunc() as i64;
+        let offset = match &self.offset_at {
+            Some(offset_at) => i64::from(offset_at(instant)) * 1_000,
+            None => i64::from(self.resolved.tz_offset_minutes) * 60_000,
+        };
+        let local_ms = instant + offset;
         let (year, month, day, hour, minute, second, ns) = split_epoch_ms(local_ms);
         let date = Date::try_new_gregorian(year, month, day)
             .map_err(|e| format!("Invalid Gregorian date: {e}"))?;
@@ -1283,7 +1306,7 @@ mod tests {
         assert_eq!(dtf_long.format(epoch_ms).unwrap(), "January 15, 2025");
 
         // Cache key roundtrip for DateTimeFormatter
-        let dtf_full_rt = DateTimeFormatter::from_cache_key(&dtf_full.to_cache_key()).unwrap();
+        let dtf_full_rt = DateTimeFormatter::from_cache_key(&dtf_full.to_cache_key(), None).unwrap();
         assert_eq!(dtf_full_rt.format(epoch_ms).unwrap(), full_s);
 
         // Mixing dateStyle + component options must raise TypeError

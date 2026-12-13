@@ -242,15 +242,58 @@ fn live_date_uses_system_rules_for_instants_and_civil_times() {
 }
 
 #[test]
+fn intl_uses_desktop_defaults_and_keeps_zone_rules_across_dates() {
+    let dir = TempDir::new("intl");
+    let path = dir.0.join("intl.mjs");
+    fs::write(&path, r#"
+        export function runSmoke() {
+            function eq(a, b) { if (a !== b) throw Error(`expected ${b}, got ${a}`); }
+            eq(Intl.getCanonicalLocales(["ZH-cn", "zh-CN"]).join(","), "zh-CN");
+            eq(new Intl.NumberFormat().format(1234.5), "1.234,5");
+            const opts = { timeStyle: "short" };
+            const local = new Intl.DateTimeFormat(undefined, opts);
+            eq(local.resolvedOptions().locale, "de-DE");
+            eq(local.resolvedOptions().timeZone, "Asia/Shanghai");
+            const winter = Date.UTC(2026, 0, 1, 17, 30);
+            const summer = Date.UTC(2026, 6, 1, 17, 30);
+            eq(local.format(winter), "01:30");
+            eq(new Date(winter).toLocaleTimeString(undefined, opts), "01:30");
+            const ny = new Intl.DateTimeFormat("en-GB", { ...opts, timeZone: "America/New_York" });
+            eq(ny.format(winter), "12:30");
+            eq(ny.format(summer), "13:30");
+            for (let i = 0; i < 70; ++i) {
+                new Intl.DateTimeFormat("en-GB", { timeZone: "+" + String(i % 24).padStart(2, "0") + ":0" + Math.floor(i / 24) });
+            }
+            eq(ny.format(summer), "13:30");
+            eq(ny.resolvedOptions().timeZone, "America/New_York");
+            let invalid = false;
+            try { new Intl.DateTimeFormat("en", { timeZone: "Not/AZone" }); }
+            catch (err) { invalid = err instanceof RangeError; }
+            eq(invalid, true);
+            return "solid-smoke:ok";
+        }
+    "#).unwrap();
+    passes(host().env("TZ", "Asia/Shanghai").env("LC_ALL", "de_DE.UTF-8")
+        .arg("--smoke-module").arg(path).output().unwrap());
+}
+
+#[test]
 fn preflight_date_ignores_the_live_time_zone_in_ui_and_workers() {
-    let check = r#"if (new Date(0).getTimezoneOffset() !== 0 || new Date(1970, 0, 1).getTime() !== 0)
-        throw Error("ambient Date time zone leaked");"#;
+    let check = r#"
+        if (new Date(0).getTimezoneOffset() !== 0 || new Date(1970, 0, 1).getTime() !== 0)
+            throw Error("ambient Date time zone leaked");
+        const fmt = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
+        if (fmt.resolvedOptions().timeZone !== "UTC" || fmt.resolvedOptions().locale !== "en-US")
+            throw Error("ambient Intl defaults leaked");
+        if (fmt.format() !== fmt.format(0) || new Date().getTime() !== 0)
+            throw Error("ambient clock leaked");
+    "#;
     let bundle = Bundle::new(
         &format!("{check}\n{ENTRY}"),
         json!({"workers":[{"name":"bg","path":"worker.mjs","sourceMap":"worker.mjs.map"}]}),
         &[("worker.mjs", check), ("worker.mjs.map", MAP)],
     );
-    passes(bundle.command().env("TZ", "Asia/Shanghai").output().unwrap());
+    passes(bundle.command().env("TZ", "Asia/Shanghai").env("LC_ALL", "zh_CN.UTF-8").output().unwrap());
 }
 
 #[test]

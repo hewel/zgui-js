@@ -1102,7 +1102,6 @@ test("Stage 1 TS-aware validation, Stage 2 scope/typeof narrowing, and UI/worker
     ["guarded for-of target", 'if (typeof x === "object") { for (x of []) {} }', "x"],
     ["assignment inside typeof", "void typeof (x = 1);", "x"],
     ["disjunction with unknown branch", 'if (typeof x === "object" || flag) { void x; }', "x"],
-    ["ECMA-402 Intl", 'void new Intl.DateTimeFormat("en-US");', "Intl"],
   ]) {
     assert.throws(
       () =>

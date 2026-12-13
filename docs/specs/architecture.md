@@ -24,7 +24,7 @@ Live desktop windows, multi-surface Wayland shells, and headless offscreen previ
 
 Each boundary below reflects an explicit engineering tradeoff.
 
-- **No browser DOM or WebView.** Application code mutates opaque native node handles through `crates/ui-bridge`. There is no `window`, `document`, `fetch`, `process`, or `Intl`.
+- **No browser DOM or WebView.** Application code mutates opaque native node handles through `crates/ui-bridge`. There is no `window`, `document`, `fetch`, or `process`.
 - **Single JS session across all surfaces.** A desktop shell with multiple monitors, bars, popups, and lock screens shares one Solid 2.0 reactive graph, one theme state, and one IPC pool. Splitting surfaces into separate JS runtimes would force JSON serialization across theme and selection updates.
 - **Domain-agnostic runtime.** `zgui-js` owns pixel, input, layer-shell, popup, and session-lock protocols plus generic IPC transports (Unix sockets, allowlisted commands, control messages, and DMA-BUF frame streams). Desktop daemons such as NetworkManager, BlueZ, PipeWire, PAM, CalDAV sync, and media codecs live outside `zgui-host` in separate processes.
 - **No AST hot module replacement.** Live AST signal patching cannot preserve native node handles, focus traps, scroll locks, or host service leases across arbitrary edits. `zgui-host` hot-swaps CSS-only edits in place and uses atomic staged reload with opt-in `createDevState` snapshots for JS edits.

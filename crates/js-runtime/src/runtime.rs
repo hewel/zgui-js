@@ -179,7 +179,7 @@ impl JsRuntime {
         });
         let state = inner.state.as_ref().expect("new runtime owns state");
         let vm = inner.vm.as_mut().expect("new runtime owns a VM");
-        vm.host_env_mut().time_zone = Some(crate::time_zone::SYSTEM);
+        crate::time_zone::install(vm.host_env_mut());
         vm.set_weak_collection_enabled(true);
         vm.set_interrupt_handle(Some(inner.interrupt.clone()));
         vm.set_microtask_error_limit(state.limits.max_tracked_rejections);

@@ -16,6 +16,8 @@ use ibex_heap::{ArrayBufferCell, CellHeader, CellKind, FLAG_EXTERNAL, FLAG_HOST_
 use ibex_value::HeapPtr32;
 use ibex_value::Value;
 use std::sync::Arc;
+#[cfg(feature = "intl")]
+pub use ibex_intl::{NamedTimeZone, TimeZoneResolver};
 
 /// Deterministic or wall-clock time source for `Date.now()`, `new Date()`, and `Intl`.
 ///
@@ -299,6 +301,9 @@ pub struct HostEnv {
     pub tz_offset_minutes: i32,
     /// Optional time-dependent rules for local `Date` operations.
     pub time_zone: Option<HostTimeZone>,
+    /// Resolve named time zones and the realm default for Intl.DateTimeFormat.
+    #[cfg(feature = "intl")]
+    pub intl_time_zone: Option<TimeZoneResolver>,
     /// Optional pluggable RNG backing `Math.random()` and `Vm::host_random_bytes`.
     pub rng: Option<HostRng>,
     /// Dedicated cryptographic RNG backing Web Crypto (`Vm::host_crypto_random_bytes`).
@@ -324,6 +329,8 @@ impl HostEnv {
             default_locale: "en-US".to_string(),
             tz_offset_minutes: 0,
             time_zone: None,
+            #[cfg(feature = "intl")]
+            intl_time_zone: None,
             rng: None,
             crypto_rng: HostCryptoRng::Disabled,
             console: Some(HostConsole::silent()),
@@ -346,6 +353,8 @@ impl Default for HostEnv {
             default_locale: "en-US".to_string(),
             tz_offset_minutes: 0,
             time_zone: None,
+            #[cfg(feature = "intl")]
+            intl_time_zone: None,
             rng: None,
             crypto_rng: HostCryptoRng::OsCsprng,
             console: None,

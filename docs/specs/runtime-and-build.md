@@ -49,7 +49,9 @@ Each application generation runs in one embedded Ibex VM on the Rust host's owne
 
 ### Runtime globals
 
-Live UI sessions and compute workers use the system time zone for JavaScript `Date`, including daylight saving rules for the date being read or constructed. Preview and package preflight keep `Date` in UTC. A preview fixture's `timeZone` overrides the locale services, not JavaScript `Date`.
+UI sessions and compute workers provide `Intl.getCanonicalLocales` and a subset of `Intl.NumberFormat` and `Intl.DateTimeFormat` with `format` and `resolvedOptions`. Date formatting accepts IANA time zones, UTC and numeric offsets. Use the locale services for collation; `Intl.Collator` and `formatToParts` are not available.
+
+Live `Intl` defaults to the desktop locale. `Date` and `Intl.DateTimeFormat` use the system time zone, including daylight saving rules for the date being formatted. Preview and package preflight pin JavaScript defaults to `en-US` and UTC. Virtual time applies to both `new Date()` and `Intl.DateTimeFormat().format()`. Fixture `locale` and `timeZone` overrides apply to the locale services only.
 
 The host runs ES2022 bundles without browser or Node globals such as `window`, `document`, `fetch`, and `process`. Both UI sessions and compute workers expose these zero-authority Web globals:
 
