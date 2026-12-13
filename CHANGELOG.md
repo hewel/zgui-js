@@ -7,6 +7,15 @@ packages version in lockstep using [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-13
+
+> Note: `0.3.0` was skipped prior to npm publication (`v0.3.1` includes all changes since `0.2.3`).
+
+### Fixed
+
+- Raise default `RuntimeLimits.diagnostic_timeout` from `5 ms` to `25 ms` across UI sessions and compute workers so unhandled-rejection diagnostic getters are not spuriously preempted on 4-core CI runners.
+- Handle `EINTR` in `DevInspectorServer`'s accept loop and widen dev-inspector socket timeouts and test deadlines so parallel software-Vulkan (`offscreen_capture`) execution in the same test binary does not starve inspector round-trips.
+
 ## [0.3.0] - 2026-12-13
 
 ### Added
