@@ -1,9 +1,9 @@
 use std::{borrow::Borrow, marker::PhantomData, string::String as Text};
 
 use super::{Global, Scope};
-use ibex_heap::{CellHeader, CellKind, FLAG_AB_SHARED, TypedArrayKind};
+use ibex_heap::TypedArrayKind;
 use ibex_value::{HeapPtr32, Value as Raw};
-use ibex_vm::{Vm, coerce, dataview, object, proxy, string, typed_array};
+use ibex_vm::{coerce, embed, embed::ValueKind as Kind, object};
 
 macro_rules! markers {
     ($($ty:ident),*) => {$(#[derive(Debug)] pub enum $ty {})*};
@@ -28,55 +28,6 @@ markers!(
     Uint32Array,
     Float32Array
 );
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Primitive,
-    Plain,
-    Array,
-    Callable,
-    Proxy,
-    CallableProxy,
-    Promise,
-    Buffer,
-    SharedBuffer,
-    View,
-    Typed(TypedArrayKind),
-    Exotic,
-}
-
-fn header(vm: &Vm, ptr: HeapPtr32) -> CellHeader {
-    // SAFETY: callers only pass a current, rooted Ibex cell from this VM. Copy
-    // the header, never keep a heap borrow over an allocating operation.
-    #[allow(unsafe_code)]
-    unsafe {
-        *vm.heap.ptr_to_raw(ptr).cast::<CellHeader>()
-    }
-}
-
-impl Kind {
-    fn of(vm: &Vm, raw: Raw) -> Self {
-        if !raw.is_object() {
-            return Self::Primitive;
-        }
-        let hdr = header(vm, raw.as_ptr().expect("object pointer"));
-        match hdr.kind() {
-            Some(CellKind::Object) if dataview::is_dataview(vm, raw) => Self::View,
-            Some(CellKind::Object) => Self::Plain,
-            Some(CellKind::Array) => Self::Array,
-            Some(CellKind::Closure | CellKind::NativeFn) => Self::Callable,
-            Some(CellKind::Proxy) if proxy::is_callable(vm, raw) => Self::CallableProxy,
-            Some(CellKind::Proxy) => Self::Proxy,
-            Some(CellKind::Promise) => Self::Promise,
-            Some(CellKind::ArrayBuffer) if hdr.flags() & FLAG_AB_SHARED != 0 => Self::SharedBuffer,
-            Some(CellKind::ArrayBuffer) => Self::Buffer,
-            Some(CellKind::TypedArray) => Self::Typed(
-                typed_array::typed_array_kind_from_u16(hdr.aux()).expect("typed array kind"),
-            ),
-            _ => Self::Exotic,
-        }
-    }
-}
 
 /// Copyable value scoped to one host entry. `tag` is used only for primitive
 /// payloads and type predicates. Never dereference the original tagged pointer.
@@ -107,7 +58,7 @@ impl<'s, T> Local<'s, T> {
         if !raw.is_pointer() {
             return Self::immediate(raw);
         }
-        let kind = Kind::of(s.vm, raw);
+        let kind = embed::value_kind(s.vm, raw);
         let slot = u32::try_from(s.vm.push_root(raw)).expect("Ibex root stack overflow");
         Self {
             tag: raw,
@@ -140,9 +91,6 @@ impl<'s, T> Local<'s, T> {
     }
     pub(crate) fn ptr(self, s: &Scope<'_, '_>) -> HeapPtr32 {
         self.raw(s).as_ptr().expect("Ibex heap reference")
-    }
-    pub(super) fn header(self, s: &Scope<'_, '_>) -> CellHeader {
-        header(s.vm, self.ptr(s))
     }
     pub(super) fn cast<U>(self) -> Local<'s, U> {
         Local {
@@ -229,12 +177,7 @@ impl<'s, T> Local<'s, T> {
         object::js_strict_eq(s.vm, self.raw(s), other.raw(s))
     }
     pub fn boolean_value(self, s: &Scope<'_, '_>) -> bool {
-        // SAFETY: raw reloads from this scope's root stack; the heap stays
-        // immutably borrowed throughout the non-allocating primitive coercion.
-        #[allow(unsafe_code)]
-        unsafe {
-            string::value_to_bool(s.vm.heap.cage_base(), self.raw(s))
-        }
+        embed::value_to_bool(s.vm, self.raw(s))
     }
     pub fn number_value(self, s: &mut Scope<'_, '_>) -> Option<f64> {
         coerce::to_number(s.vm, self.raw(s))
@@ -269,7 +212,8 @@ impl<'s, T> Local<'s, T> {
             return None;
         }
         let atom = s.vm.roots.atoms.lookup_internal(key)?;
-        let desc = s.vm.shapes.lookup(self.header(s).extra, atom)?;
+        let shape = embed::object_shape(s.vm, self.raw(s))?;
+        let desc = s.vm.shapes.lookup(shape, atom)?;
         Some(object::read_own_slot(s.vm, self.ptr(s), desc.slot))
     }
     pub fn is_native_error(self, s: &Scope<'_, '_>) -> bool {
@@ -285,7 +229,7 @@ impl<'s, T> Local<'s, T> {
         self.kind == Kind::Plain
             && !self.is_host_handle(s)
             && !self.is_native_error(s)
-            && !s.vm.shapes.is_iterator(self.header(s).extra)
+            && embed::object_shape(s.vm, self.raw(s)).is_some_and(|id| !s.vm.shapes.is_iterator(id))
             && !crate::modules::is_namespace(s, self.raw(s))
             && self.internal(s, "\0@date_ms").is_none()
             && self
@@ -380,39 +324,26 @@ impl String {
     }
 }
 impl Local<'_, String> {
-    fn parts<'a>(self, s: &'a Scope<'_, '_>) -> (&'a [u8], bool, u32, u32) {
-        // SAFETY: the typed root is a current string cell from this VM. The
-        // slice borrows the scope, preventing allocation and reentry during use.
-        #[allow(unsafe_code)]
-        unsafe {
-            string::string_parts(&s.vm.heap, self.ptr(s))
-        }
+    pub(crate) fn parts<'a>(self, s: &'a Scope<'_, '_>) -> (&'a [u8], bool, u32) {
+        embed::string_parts(s.vm, self.raw(s)).expect("rooted string")
     }
     pub fn length(self, s: &Scope<'_, '_>) -> usize {
-        self.header(s).extra as usize
+        self.parts(s).2 as usize
     }
     pub fn with_utf8<R>(self, s: &Scope<'_, '_>, f: impl FnOnce(&str) -> R) -> R {
-        let (bytes, wide, _, _) = self.parts(s);
+        let (bytes, wide, _) = self.parts(s);
         if !wide && bytes.is_ascii() {
             return f(std::str::from_utf8(bytes).expect("ASCII"));
         }
         let mut text = Text::with_capacity(bytes.len());
-        // SAFETY: as in parts(), this is a live string with an immutable VM borrow.
-        #[allow(unsafe_code)]
-        unsafe {
-            string::push_heap_string(&mut text, &s.vm.heap, self.ptr(s));
-        }
+        embed::push_string_utf8(s.vm, self.raw(s), &mut text);
         f(&text)
     }
     pub fn to_utf16(self, s: &Scope<'_, '_>) -> Vec<u16> {
-        // SAFETY: only called on a typed, rooted string while borrowing the VM.
-        #[allow(unsafe_code)]
-        unsafe {
-            string::heap_string_to_utf16_units(&s.vm.heap, self.ptr(s))
-        }
+        embed::string_to_utf16(s.vm, self.raw(s)).expect("rooted string")
     }
     pub fn to_utf8(self, s: &Scope<'_, '_>) -> Option<Text> {
-        let (bytes, wide, _, _) = self.parts(s);
+        let (bytes, wide, _) = self.parts(s);
         if !wide {
             return Some(bytes.iter().copied().map(char::from).collect());
         }
@@ -428,7 +359,7 @@ impl Local<'_, String> {
         .ok()
     }
     pub fn utf8_length(self, s: &Scope<'_, '_>) -> usize {
-        let (bytes, wide, _, _) = self.parts(s);
+        let (bytes, wide, _) = self.parts(s);
         if !wide {
             return bytes.len() + bytes.iter().filter(|b| !b.is_ascii()).count();
         }

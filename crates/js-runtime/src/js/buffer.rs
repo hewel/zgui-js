@@ -2,51 +2,18 @@
 
 use std::sync::Arc;
 
-use ibex_heap::{
-    ArrayBufferCell, CellHeader, CellKind, FLAG_AB_SHARED, SharedBacking, TypedArrayCell,
-    TypedArrayKind,
-};
-use ibex_value::{HeapPtr32, Value as RawValue};
+use ibex_heap::{SharedBacking, TypedArrayKind};
+use ibex_value::Value as RawValue;
 use ibex_vm::{
-    Vm,
-    builtin_ids::BuiltinId,
-    dataview::{dispatch_dataview, try_dataview_parts},
+    embed,
     typed_array::{
         alloc_array_buffer, alloc_array_buffer_from_box, alloc_shared_array_buffer,
-        alloc_typed_array_view, is_array_buffer_resizable, is_typed_array_detached,
-        typed_array_effective_byte_len, typed_array_elem_size,
+        alloc_typed_array_view, typed_array_elem_size,
     },
 };
 
 use super::{ArrayBuffer, ArrayBufferView, Float32Array, Local, Scope, Uint8Array, Uint32Array};
 use crate::helpers::{JsResult, PendingException, throw_buffer_quota_error, throw_type_error};
-
-#[allow(unsafe_code)]
-fn buffer_cell(vm: &Vm, ptr: HeapPtr32) -> &ArrayBufferCell {
-    // SAFETY: callers obtain `ptr` from a rooted ArrayBuffer or an intrinsic view's buffer slot.
-    unsafe { &*vm.heap.ptr_to_raw(ptr).cast::<ArrayBufferCell>() }
-}
-
-#[allow(unsafe_code)]
-fn buffer_bytes(vm: &Vm, handle: u32, start: usize, len: usize) -> Option<&[u8]> {
-    let (ptr, capacity) = vm.heap.ept.resolve_buffer_ro(handle)?;
-    if start.checked_add(len)? > capacity {
-        return None;
-    }
-    // SAFETY: EPT admits only attached local/immutable storage, and the range fits its extent.
-    // The slice borrows the VM, preventing JS entry, detachment, GC, and guest mutation.
-    Some(unsafe { std::slice::from_raw_parts(ptr.add(start), len) })
-}
-
-#[allow(unsafe_code)]
-fn typed_array_cell(vm: &Vm, raw: RawValue) -> Option<&TypedArrayCell> {
-    let ptr = vm.heap.ptr_to_raw(raw.as_ptr()?);
-    // SAFETY: `raw` is a rooted object with a live cell; check the header before casting.
-    unsafe {
-        ((*ptr.cast::<CellHeader>()).kind() == Some(CellKind::TypedArray))
-            .then(|| &*ptr.cast::<TypedArrayCell>())
-    }
-}
 
 impl ArrayBuffer {
     /// Allocate zeroed, mutable storage subject to the runtime's memory budget.
@@ -71,47 +38,35 @@ impl ArrayBuffer {
     }
 }
 
-const BUFFER_METADATA_BYTES: usize = size_of::<ArrayBufferCell>() + size_of::<TypedArrayCell>();
-
 fn admit_owned_bytes(s: &mut Scope<'_, '_>, len: usize) -> JsResult<()> {
-    let result = s.vm.admit_buffer_allocation(len, BUFFER_METADATA_BYTES);
+    let result = embed::admit_buffer_with_view(s.vm, len);
     result.map_err(|err| s.error(err))
 }
 
 impl Local<'_, ArrayBuffer> {
     /// Return the current byte length (zero once detached).
     pub fn byte_length(self, s: &Scope<'_, '_>) -> usize {
-        let cell = buffer_cell(s.vm, self.ptr(s));
-        if s.vm.heap.ept.is_buffer_attached(cell.ept_handle) {
-            cell.header.extra as usize
-        } else {
-            0
-        }
+        embed::array_buffer_byte_len(s.vm, self.raw(s)).unwrap_or(0)
     }
 
     /// Whether the backing allocation has been detached.
     pub fn was_detached(self, s: &Scope<'_, '_>) -> bool {
-        !s.vm
-            .heap
-            .ept
-            .is_buffer_attached(buffer_cell(s.vm, self.ptr(s)).ept_handle)
+        embed::array_buffer_byte_len(s.vm, self.raw(s)).is_none()
     }
 
     /// Whether this buffer can be observed by another agent.
-    pub fn is_shared(self, s: &Scope<'_, '_>) -> bool {
-        (buffer_cell(s.vm, self.ptr(s)).header.flags() & FLAG_AB_SHARED) != 0
+    pub fn is_shared(self, _: &Scope<'_, '_>) -> bool {
+        self.is_shared_array_buffer()
     }
 
     /// Whether the guest can change the buffer's length.
     pub fn is_resizable(self, s: &Scope<'_, '_>) -> bool {
-        is_array_buffer_resizable(buffer_cell(s.vm, self.ptr(s)))
+        embed::is_resizable_buffer(s.vm, self.raw(s))
     }
 
     /// Whether this buffer's backing storage is read-only.
     pub fn is_immutable(self, s: &Scope<'_, '_>) -> bool {
-        s.vm.heap
-            .ept
-            .is_readonly_buffer(buffer_cell(s.vm, self.ptr(s)).ept_handle)
+        embed::is_immutable_buffer(s.vm, self.raw(s))
     }
 
     /// Detach a non-shared buffer and invalidate its views.
@@ -147,12 +102,10 @@ impl Local<'_, ArrayBuffer> {
     }
 
     pub(crate) fn bytes<'a>(self, s: &'a Scope<'_, '_>) -> Option<&'a [u8]> {
-        let cell = buffer_cell(s.vm, self.ptr(s));
-        buffer_bytes(s.vm, cell.ept_handle, 0, cell.header.extra as usize)
+        embed::array_buffer_bytes(s.vm, self.raw(s))
     }
 
     /// Mutate a range in attached non-shared writable storage without exposing an alias to JS.
-    #[allow(unsafe_code)]
     pub fn with_buffer_bytes_mut<R>(
         self,
         s: &mut Scope<'_, '_>,
@@ -160,91 +113,35 @@ impl Local<'_, ArrayBuffer> {
         len: usize,
         f: impl FnOnce(&mut [u8]) -> R,
     ) -> Option<R> {
-        let cell = buffer_cell(s.vm, self.ptr(s));
-        let (ptr, capacity) = s.vm.heap.ept.resolve_buffer_rw(cell.ept_handle)?;
-        if offset.checked_add(len)? > capacity.min(cell.header.extra as usize) {
-            return None;
-        }
-        // SAFETY: EPT admits only attached, local writable storage. The range is in bounds;
-        // the exclusive scope borrow rules out reentering the VM or accessing overlapping bytes.
-        Some(f(unsafe {
-            std::slice::from_raw_parts_mut(ptr.add(offset), len)
-        }))
+        embed::with_array_buffer_bytes_mut(s.vm, self.raw(s), offset, len, f)
     }
 }
 
 impl Local<'_, ArrayBufferView> {
-    fn parts(self, s: &Scope<'_, '_>) -> Option<(HeapPtr32, usize, usize)> {
-        let raw = self.raw(s);
-        if let Some(cell) = typed_array_cell(s.vm, raw) {
-            if !is_typed_array_detached(s.vm, cell) {
-                return Some((
-                    cell.buffer,
-                    cell.byte_offset as usize,
-                    typed_array_effective_byte_len(s.vm, cell),
-                ));
-            }
-            return None;
-        }
-        try_dataview_parts(s.vm, raw).filter(|&(ptr, _, _)| {
-            s.vm.heap
-                .ept
-                .is_buffer_attached(buffer_cell(s.vm, ptr).ept_handle)
-        })
-    }
-
     /// Return the view's original backing buffer, including after detachment.
     pub fn buffer<'s>(self, s: &mut Scope<'s, '_>) -> Option<Local<'s, ArrayBuffer>> {
-        let raw = self.raw(s);
-        let buffer = match typed_array_cell(s.vm, raw) {
-            Some(cell) => RawValue::from_object(cell.buffer),
-            None => dispatch_dataview(s.vm, BuiltinId::DataViewGetBuffer, raw, &[]).ok()?,
-        };
+        let buffer = embed::view_buffer(s.vm, self.raw(s))?;
         Some(s.bind(buffer))
     }
 
     /// Return the accessible byte length (zero for detached or out-of-bounds views).
     pub fn byte_length(self, s: &Scope<'_, '_>) -> usize {
-        self.parts(s).map_or(0, |(_, _, len)| len)
+        embed::buffer_view_range(s.vm, self.raw(s)).map_or(0, |(_, range)| range.len())
     }
 
     /// Return the accessible byte offset (zero for detached or out-of-bounds views).
     pub fn byte_offset(self, s: &Scope<'_, '_>) -> usize {
-        self.parts(s).map_or(0, |(_, start, _)| start)
+        embed::buffer_view_range(s.vm, self.raw(s)).map_or(0, |(_, range)| range.start)
     }
 
     pub(crate) fn bytes<'a>(self, s: &'a Scope<'_, '_>) -> Option<&'a [u8]> {
-        let (ab, start, len) = self.parts(s)?;
-        buffer_bytes(s.vm, buffer_cell(s.vm, ab).ept_handle, start, len)
+        let (ab, range) = embed::buffer_view_range(s.vm, self.raw(s))?;
+        embed::array_buffer_bytes(s.vm, ab)?.get(range)
     }
 
     /// Snapshot up to `dst.len()` bytes, including from shared storage using atomic reads.
-    #[allow(unsafe_code)]
     pub fn copy_contents(self, s: &Scope<'_, '_>, dst: &mut [u8]) -> usize {
-        let Some((ab, start, len)) = self.parts(s) else {
-            return 0;
-        };
-        let len = len.min(dst.len());
-        if len == 0 {
-            return 0;
-        }
-        let handle = buffer_cell(s.vm, ab).ept_handle;
-        if let Some(bytes) = buffer_bytes(s.vm, handle, start, len) {
-            dst[..len].copy_from_slice(bytes);
-            return len;
-        }
-        let Some((ptr, capacity)) = s.vm.heap.ept.resolve_buffer_shared(handle) else {
-            return 0;
-        };
-        if start.checked_add(len).is_none_or(|end| end > capacity) {
-            return 0;
-        }
-        // SAFETY: EPT resolved live shared storage; both regions are in bounds. The primitive
-        // reads shared memory atomically without aliasing it as a Rust slice.
-        unsafe {
-            ibex_heap::shared_mem::raw_copy_from_shared(ptr.add(start), dst.as_mut_ptr(), len)
-        };
-        len
+        embed::copy_buffer_bytes(s.vm, self.raw(s), dst)
     }
 }
 

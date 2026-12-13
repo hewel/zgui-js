@@ -69,6 +69,12 @@ None of these patches changes the IBC wire format. Changing engine sources still
 - `eval` previously ignored `allow_eval` outside lockdown. Direct and indirect `eval` and all `Function` constructors now throw `TypeError` unless both permission and a compiler hook are present. Async and generator constructors share `FunctionCtor`.
 - Gates: `bun run test:vendor ibex` and `cargo test -p js-runtime --offline --test integration guest_dynamic_code`.
 
+## Checked embedder accessors (P1-7a)
+
+- Files: `ibex-vm/src/{embed,lib}.rs`.
+- `ibex_vm::embed` checks tags and cell kinds for intrinsic value, string, promise and buffer access. Local byte borrows stay scoped to the VM; shared views support bounded atomic copies only. Remove when upstream offers equivalent checked access and the host has migrated.
+- Gates: `bun run test:vendor ibex` and `cargo test -q -p js-runtime -p host-services -p ui-bridge --offline`.
+
 ## Upstream sync checklist
 
 `bun run test:vendor ibex` runs default library tests for every crate except `ibex-compile`, self-contained compiler groups, and host-feature VM and heap tests. Restore the unfiltered compiler suite when upstream's benchmark fixtures are available and its Node and Rust oracles support the emitted bytecode.

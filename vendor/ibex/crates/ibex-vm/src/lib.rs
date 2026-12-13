@@ -25,6 +25,7 @@ pub mod dataview;
 pub mod date;
 pub mod descriptor;
 pub mod diagnostics;
+pub mod embed;
 pub mod es2024_ops;
 pub mod es2024_wave;
 mod es2024_wave2;

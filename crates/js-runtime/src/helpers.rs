@@ -55,14 +55,8 @@ pub fn alloc_string<'s>(s: &mut S<'s, '_>, text: &str) -> JsResult<L<'s, js::Str
 }
 
 /// Read no more than `max_bytes`, stopping on a scalar boundary.
-#[allow(unsafe_code)]
 pub fn read_bounded_utf8(s: &mut S<'_, '_>, value: L<'_, js::String>, max_bytes: usize) -> String {
-    let ptr = value
-        .raw(s)
-        .as_ptr()
-        .expect("string handle contains a heap pointer");
-    // SAFETY: the rooted string is live, and we only inspect its payload without reentering the VM.
-    let (bytes, two_byte, units, _) = unsafe { ibex_vm::string::string_parts(&s.vm.heap, ptr) };
+    let (bytes, two_byte, units) = value.parts(s);
     let mut output = String::with_capacity(max_bytes.min((units as usize).saturating_mul(3)));
     if two_byte {
         let units = bytes

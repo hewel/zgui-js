@@ -4,9 +4,9 @@ use ibex_bc::spec::{
     DEFINE_ENUMERABLE, DEFINE_HAS_WRITABLE, DEFINE_KIND_GET, DEFINE_KIND_VALUE,
     DEFINE_NON_CONFIGURABLE, DEFINE_WRITABLE,
 };
-use ibex_heap::{CellKind, ElementsKind};
+use ibex_heap::ElementsKind;
 use ibex_value::{HeapPtr32, Value as Raw};
-use ibex_vm::{compact_slow, descriptor, es2024_ops, object, proxy, shape};
+use ibex_vm::{compact_slow, descriptor, embed, es2024_ops, object, proxy, shape};
 
 pub enum IntegrityLevel {
     Frozen,
@@ -56,16 +56,7 @@ impl<'s> Scope<'s, '_> {
             return Some(self.vm.roots.atoms.intern_symbol(sym));
         }
         let string = key.to_string(self)?;
-        // SAFETY: only the atom table is mutated; the rooted string stays in
-        // the same immutably borrowed heap throughout interning.
-        #[allow(unsafe_code)]
-        let atom = unsafe {
-            self.vm
-                .roots
-                .atoms
-                .intern_heap_string(&self.vm.heap, string.ptr(self))
-        };
-        Some(atom)
+        embed::intern_string_atom(self.vm, string.raw(self))
     }
 }
 
@@ -122,7 +113,7 @@ impl<T> Local<'_, T> {
     }
     pub fn get_index<'s>(self, s: &mut Scope<'s, '_>, index: u32) -> Option<Local<'s, Value>> {
         if self.is_array()
-            && self.header(s).flags() & ibex_heap::cell::FLAG_ARRAY_HAS_INDEX_PROPS == 0
+            && embed::array_has_simple_indices(s.vm, self.raw(s))
             && object::array_has(s.vm, self.ptr(s), index as usize)
         {
             return Some(s.local(object::array_get(s.vm, self.ptr(s), index as usize)));
@@ -222,13 +213,13 @@ impl<T> Local<'_, T> {
     }
     /// Read ordinary own slots only. Never calls an accessor, prototype or proxy.
     pub fn own_property<'s>(self, s: &mut Scope<'s, '_>, name: &str) -> OwnProperty<'s> {
-        if !self.is_object() || self.header(s).kind() != Some(CellKind::Object) {
+        let Some(shape) = embed::object_shape(s.vm, self.raw(s)) else {
             return OwnProperty::Absent;
-        }
+        };
         let Some(atom) = s.vm.roots.atoms.lookup(name) else {
             return OwnProperty::Absent;
         };
-        let Some(desc) = s.vm.shapes.lookup(self.header(s).extra, atom) else {
+        let Some(desc) = s.vm.shapes.lookup(shape, atom) else {
             return OwnProperty::Absent;
         };
         if desc.attrs & shape::PROP_ACCESSOR != 0 {

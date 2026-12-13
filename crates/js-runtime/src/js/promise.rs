@@ -1,8 +1,7 @@
 use super::{Function, Local, Promise, PromiseResolver, Scope, Value};
 use crate::JsResult;
-use ibex_heap::PromiseCell;
 use ibex_value::Value as Raw;
-use ibex_vm::promise;
+use ibex_vm::{embed, promise};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PromiseState {
@@ -38,18 +37,15 @@ impl<'s> Local<'s, PromiseResolver> {
 
 impl Local<'_, Promise> {
     pub fn state(self, s: &Scope<'_, '_>) -> PromiseState {
-        match self.header(s).aux() {
+        match embed::promise_state(s.vm, self.raw(s)).expect("rooted promise") {
             promise::PROMISE_REJECTED => PromiseState::Rejected,
             promise::PROMISE_FULFILLED => PromiseState::Fulfilled,
             _ => PromiseState::Pending,
         }
     }
     pub fn result<'s>(self, s: &mut Scope<'s, '_>) -> Local<'s, Value> {
-        // SAFETY: only Promise cells can be converted to this type, and the
-        // field is copied before the VM can allocate or move the cell.
-        #[allow(unsafe_code)]
-        let value = unsafe { (*s.vm.heap.ptr_to_raw(self.ptr(s)).cast::<PromiseCell>()).result };
-        s.local(s.vm.unpack_small_value(value))
+        let value = embed::promise_result(s.vm, self.raw(s)).expect("rooted promise");
+        s.local(value)
     }
     /// Observe settlement without looking up a guest-controlled `.then` or
     /// creating a second promise for the native callback's return value.
