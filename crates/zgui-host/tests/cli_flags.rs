@@ -191,6 +191,69 @@ fn smoke_module_accepts_reduced_motion_and_path_binding_flags() {
 }
 
 #[test]
+fn live_date_uses_system_rules_for_instants_and_civil_times() {
+    let dir = TempDir::new("date");
+    let path = dir.0.join("date.mjs");
+    let check = |zone: &str, script: &str| {
+        fs::write(&path, format!(r#"
+            export function runSmoke() {{
+                function eq(a, b) {{ if (a !== b) throw Error(`expected ${{b}}, got ${{a}}`); }}
+                {script}
+                return 'solid-smoke:ok';
+            }}
+        "#)).unwrap();
+        passes(host().env("TZ", zone).arg("--smoke-module").arg(&path).output().unwrap());
+    };
+    for zone in ["Asia/Shanghai", "CST-8"] {
+        check(zone, r#"
+            const d = new Date("2026-01-31T17:02:03Z");
+            eq(d.getTimezoneOffset(), -480);
+            eq(d.getHours(), 1);
+            eq(d.getDate(), 1);
+            eq(d.getMonth(), 1);
+            eq(d.getUTCHours(), 17);
+            eq(d.toString().includes("01:02:03 GMT+0800"), true);
+            eq(Date.parse(d.toString()), d.getTime());
+            eq(Date.parse("2026-02-01T01:02:03"), d.getTime());
+            eq(Date.parse("2026-02-01"), Date.UTC(2026, 1, 1));
+            eq(Date.parse("2026-02-01T01:02:03+08:00"), d.getTime());
+        "#);
+    }
+    check("Asia/Shanghai", r#"
+        eq(new Date("1991-07-01T00:00Z").getTimezoneOffset(), -540);
+        eq(new Date("1992-07-01T00:00Z").getTimezoneOffset(), -480);
+        eq(new Date(8640000000000000).getHours(), 8);
+        eq(new Date(275760, 8, 13, 8).getTime(), 8640000000000000);
+        eq(new Date(-8640000000000000).getHours(), 8);
+        eq(new Date(NaN).toString(), "Invalid Date");
+    "#);
+    check("America/New_York", r#"
+        const d = new Date(2026, 2, 7, 12);
+        eq(d.getTimezoneOffset(), 300);
+        const before = d.getTime();
+        d.setDate(8);
+        eq(d.getHours(), 12);
+        eq(d.getTimezoneOffset(), 240);
+        eq(d.getTime() - before, 23 * 3600000);
+        eq(new Date(2026, 2, 8, 2, 30).toISOString(), "2026-03-08T07:30:00.000Z");
+        eq(Date.parse("2026-11-01T01:30"), Date.UTC(2026, 10, 1, 5, 30));
+        eq(new Date("2026-11-01T06:30Z").getTimezoneOffset(), 300);
+    "#);
+}
+
+#[test]
+fn preflight_date_ignores_the_live_time_zone_in_ui_and_workers() {
+    let check = r#"if (new Date(0).getTimezoneOffset() !== 0 || new Date(1970, 0, 1).getTime() !== 0)
+        throw Error("ambient Date time zone leaked");"#;
+    let bundle = Bundle::new(
+        &format!("{check}\n{ENTRY}"),
+        json!({"workers":[{"name":"bg","path":"worker.mjs","sourceMap":"worker.mjs.map"}]}),
+        &[("worker.mjs", check), ("worker.mjs.map", MAP)],
+    );
+    passes(bundle.command().env("TZ", "Asia/Shanghai").output().unwrap());
+}
+
+#[test]
 fn preflight_validates_startup_globals_authority_and_font_hermeticity() {
     passes(Bundle::new(ENTRY, json!({}), &[]).run(&[]));
     passes(Bundle::new(ENTRY, json!({"capabilities":{"shellSurfaces":true}}), &[]).run(&[]));

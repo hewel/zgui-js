@@ -49,6 +49,8 @@ Each application generation runs in one embedded Ibex VM on the Rust host's owne
 
 ### Runtime globals
 
+Live UI sessions and compute workers use the system time zone for JavaScript `Date`, including daylight saving rules for the date being read or constructed. Preview and package preflight keep `Date` in UTC. A preview fixture's `timeZone` overrides the locale services, not JavaScript `Date`.
+
 The host runs ES2022 bundles without browser or Node globals such as `window`, `document`, `fetch`, and `process`. Both UI sessions and compute workers expose these zero-authority Web globals:
 
 - `URL` and `URLSearchParams`

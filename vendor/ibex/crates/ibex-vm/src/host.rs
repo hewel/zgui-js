@@ -274,6 +274,15 @@ fn os_csprng_fill(dest: &mut [u8]) -> Result<(), String> {
     }
 }
 
+/// Time zone rules for `Date`. Both callbacks return seconds east of UTC.
+#[derive(Clone, Copy, Debug)]
+pub struct HostTimeZone {
+    /// UTC epoch milliseconds to the offset at that instant.
+    pub offset_at: fn(i64) -> i32,
+    /// Civil fields encoded as if UTC. Use the offset before a gap or fold.
+    pub offset_for_local: fn(i64) -> i32,
+}
+
 /// Deterministic realm host environment inputs (clock, RNG, structured console sink, default
 /// BCP 47 locale, and time zone offset) living strictly outside the GC heap (snapshot-safe).
 ///
@@ -286,9 +295,10 @@ pub struct HostEnv {
     /// When `Some`, `performance.timeOrigin` returns this value and advancing `clock` does not reset it.
     pub time_origin_ms: Option<f64>,
     pub default_locale: String,
-    /// Local time zone offset in minutes east of UTC (e.g. `0` for UTC, `-480` for UTC-8,
-    /// `+540` for UTC+9). JS `Date.prototype.getTimezoneOffset()` returns `-tz_offset_minutes`.
+    /// Fixed offset in minutes east of UTC when no time zone rules are supplied.
     pub tz_offset_minutes: i32,
+    /// Optional time-dependent rules for local `Date` operations.
+    pub time_zone: Option<HostTimeZone>,
     /// Optional pluggable RNG backing `Math.random()` and `Vm::host_random_bytes`.
     pub rng: Option<HostRng>,
     /// Dedicated cryptographic RNG backing Web Crypto (`Vm::host_crypto_random_bytes`).
@@ -313,6 +323,7 @@ impl HostEnv {
             time_origin_ms: Some(fixed_epoch_ms as f64),
             default_locale: "en-US".to_string(),
             tz_offset_minutes: 0,
+            time_zone: None,
             rng: None,
             crypto_rng: HostCryptoRng::Disabled,
             console: Some(HostConsole::silent()),
@@ -334,6 +345,7 @@ impl Default for HostEnv {
             time_origin_ms: None,
             default_locale: "en-US".to_string(),
             tz_offset_minutes: 0,
+            time_zone: None,
             rng: None,
             crypto_rng: HostCryptoRng::OsCsprng,
             console: None,

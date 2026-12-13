@@ -2424,6 +2424,7 @@ dependencies = [
  "ibex-shared-mem",
  "ibex-value",
  "ibex-vm",
+ "jiff",
  "libc",
  "serde",
  "serde_json",

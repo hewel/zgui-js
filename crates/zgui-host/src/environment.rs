@@ -57,6 +57,7 @@ impl Environment {
         }
     }
     pub(crate) fn install(self: &Rc<Self>, s: &mut js::Scope<'_, '_>) -> JsResult<()> {
+        js_runtime::set_utc_time_zone(s);
         let elapsed = Rc::clone(self);
         let performance = new_closure(s, move |_, _, mut rv| {
             rv.set_double(elapsed.clock.timestamp().since_origin().as_secs_f64() * 1000.0);

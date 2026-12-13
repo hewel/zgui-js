@@ -1190,6 +1190,7 @@ fn install_worker_globals(
     set_prop(s, globals, "console", console.into())?;
 
     if let Some((env, now_cell)) = deterministic {
+        js_runtime::set_utc_time_zone(s);
         let date = js::Local::<js::Object>::try_from(get_prop(s, globals, "Date")?)
             .map_err(|_| throw_type_error(s, "expected Date constructor"))?;
         let now = new_closure(s, move |_, _, mut rv| rv.set_double(now_cell.get() as f64))?;

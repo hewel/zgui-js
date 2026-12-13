@@ -16,6 +16,7 @@ mod panic_boundary;
 mod rejections;
 mod runtime;
 mod state;
+mod time_zone;
 mod watchdog;
 mod web_globals;
 
@@ -41,6 +42,7 @@ pub use helpers::{JsResult, PendingException};
 pub use memory::{MAX_MEMORY_LIMIT_BYTES, MIN_MEMORY_LIMIT_BYTES};
 pub use modules::{VerifiedModulePayload, VerifiedModuleProvider};
 pub use runtime::{JsRuntime, JsTurn};
+pub use time_zone::set_utc_time_zone;
 pub use web_globals::{
     CRYPTO_STREAM_TAG, fill_splitmix64_bytes, set_abort_timeout_scheduler,
     set_deterministic_crypto, splitmix64_next,
