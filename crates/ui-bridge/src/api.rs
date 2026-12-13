@@ -165,6 +165,12 @@ macro_rules! api_methods {
 
 api_methods! {
     's;
+    "sortNumericIndices" => fn sort_numeric_indices(_bridge, s, a) -> Value<'s> {
+        let count = L::<engine::Uint32>::try_from(a.get(0))
+            .map_err(|_| throw_range_error(s, "expected an unsigned sort count"))?.value() as usize;
+        let descending = js::as_bool(a.get(2)).ok_or_else(|| throw_range_error(s, "expected a boolean sort direction"))?;
+        crate::numeric_sort::sort(s, count, a.get(1), descending, a.get(3)).map(Into::into)
+    }
     "setProperty" => fn set_property(b, s, a) -> () {
         require_args(s, &a, 3)?;
         let node = node(s, a.get(0))?;

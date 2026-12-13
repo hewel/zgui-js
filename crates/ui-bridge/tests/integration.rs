@@ -14,6 +14,8 @@ mod geometry;
 mod js_nodes;
 #[path = "integration/node_queries.rs"]
 mod node_queries;
+#[path = "integration/numeric_sort.rs"]
+mod numeric_sort;
 #[path = "integration/portals.rs"]
 mod portals;
 #[path = "integration/projection.rs"]

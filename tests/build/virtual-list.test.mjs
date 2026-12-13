@@ -558,6 +558,69 @@ test("VirtualList lazy count/itemAt, sortVirtualIndices, 1-arg index-free callba
   assert.throws(() => mod.sortVirtualIndices(3, new Uint32Array(2)), RangeError);
 });
 
+test("DataTable extracts keys once and activates rows in displayed order", async t => {
+  const h = createHost();
+  const mod = await moduleFor(
+    t,
+    `
+    import { renderApp } from "@hewel/zgui";
+    import { DataTable, ThemeProvider } from "@hewel/zgui/components";
+    export const calls = {};
+    export const activated = [];
+    export const mount = root => renderApp(() => <ThemeProvider>
+      {["numeric", "mixed", "strings", "nan", "custom"].map(name => {
+        const keys = {
+          numeric: Array.from({ length: 70 }, (_, i) => i % 5),
+          mixed: [2, 10, "11", "0"],
+          strings: ["z", "a", "a"],
+          nan: [NaN, 2, 1],
+          custom: [3, 2, 1],
+        }[name];
+        calls[name] = 0;
+        return <DataTable testId={name} itemHeight={24}
+          data={keys.map((value, id) => ({value, id}))}
+          columns={[{id:"v", header:"Value", sortable:true,
+            sortAccessor: row => { calls[name]++; return row.value; },
+            cell: row => <text testId={name + "-" + row.id}>{String(row.value)}</text>}]}
+          defaultSort={{columnId:"v",direction:name === "numeric" ? "desc" : "asc"}}
+          sortRows={name === "custom" ? (a,b) => b.id-a.id : undefined}
+          onRowActivate={(row,index) => activated.push([name,row.id,index])} />;
+      })}
+    </ThemeProvider>, root);
+  `,
+  );
+  mountHost(t, h)(() => mod.mount(h.makeNode("root")));
+  assert.deepEqual(mod.calls, { numeric: 70, mixed: 4, strings: 3, nan: 3, custom: 0 });
+  assert.ok(h.byTestId("numeric-4"));
+  assert.equal(h.byTestId("numeric-0"), undefined);
+  for (const name of Object.keys(mod.calls)) {
+    const target = h.byTestId(name);
+    const press = key =>
+      h.runTurn(() =>
+        target.callbacks.onKeyDown({
+          key,
+          target,
+          currentTarget: target,
+          modifiers: {},
+          preventDefault() {},
+        }),
+      );
+    press("Enter");
+    if (name === "numeric") {
+      press("ArrowDown");
+      press("Space");
+    }
+  }
+  assert.deepEqual(mod.activated, [
+    ["numeric", 4, 0],
+    ["numeric", 9, 1],
+    ["mixed", 3, 0],
+    ["strings", 1, 0],
+    ["nan", 0, 0],
+    ["custom", 2, 0],
+  ]);
+});
+
 test("VirtualSection shares an outer <scroll>, unmounts offscreen sections to 0 rows, reacts to header resizes, and supports slot pooling + measured rows", async t => {
   const h = createHost();
   const mod = await moduleFor(

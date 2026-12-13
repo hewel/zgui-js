@@ -233,6 +233,112 @@ pub fn with_uint8_array<R>(
     f(bytes)
 }
 
+/// Native-endian words borrowed from a fixed view. Byte arrays require no alignment.
+#[derive(Debug)]
+pub enum NumericWords<'a> {
+    Int32(&'a [[u8; 4]]),
+    Uint32(&'a [[u8; 4]]),
+    Float64(&'a [[u8; 8]]),
+}
+
+fn numeric_buffer<'s>(
+    s: &mut S<'s, '_>,
+    view: L<'_, ArrayBufferView>,
+    len: usize,
+) -> JsResult<L<'s, ArrayBuffer>> {
+    let buffer = view
+        .buffer(s)
+        .ok_or_else(|| throw_range_error(s, "missing numeric buffer"))?;
+    if buffer.was_detached(s)
+        || buffer.is_shared(s)
+        || buffer.is_resizable(s)
+        || view.byte_length(s) < len
+    {
+        return Err(throw_range_error(
+            s,
+            "expected a sufficiently large fixed, attached, non-shared view",
+        ));
+    }
+    Ok(buffer)
+}
+
+/// Transform a checked input prefix, then fill a fresh or reused Uint32Array prefix.
+/// The VM cannot be reentered during either borrow. Only owned state crosses phases.
+///
+/// # Errors
+/// Raises RangeError for invalid, overlapping or inaccessible views or allocation failure.
+pub fn map_numeric_indices<'s, T>(
+    s: &mut S<'s, '_>,
+    keys: L<'s, Value>,
+    out: L<'s, Value>,
+    count: usize,
+    prepare: impl FnOnce(NumericWords<'_>) -> Result<T, &'static str>,
+    write: impl FnOnce(T, &mut [[u8; 4]]) -> Result<(), &'static str>,
+) -> JsResult<L<'s, Uint32Array>> {
+    use ibex_heap::TypedArrayKind::{Float64, Int32, Uint32};
+
+    let keys = L::<ArrayBufferView>::try_from(keys)
+        .map_err(|_| throw_range_error(s, "expected numeric keys"))?;
+    let kind = keys.element_kind(s);
+    let width = match kind {
+        Some(Int32 | Uint32) => 4,
+        Some(Float64) => 8,
+        _ => {
+            return Err(throw_range_error(
+                s,
+                "expected Int32Array, Uint32Array or Float64Array",
+            ));
+        }
+    };
+    let input_len = count
+        .checked_mul(width)
+        .ok_or_else(|| throw_range_error(s, "numeric length overflow"))?;
+    let input = numeric_buffer(s, keys, input_len)?;
+    let len = count * 4;
+    let result = if out.is_undefined() {
+        let buffer = ArrayBuffer::new(s, len)?;
+        Uint32Array::new(s, buffer, 0, count).ok_or_else(|| throw_buffer_quota_error(s))?
+    } else {
+        let view = L::<Uint32Array>::try_from(out)
+            .map_err(|_| throw_range_error(s, "expected Uint32Array output"))?;
+        let buffer = numeric_buffer(s, view.into(), len)?;
+        let offset = view.byte_offset(s);
+        let start = keys.byte_offset(s);
+        if buffer.is_immutable(s)
+            || (input.strict_equals(s, buffer.into())
+                && offset < start + input_len
+                && start < offset + len)
+        {
+            return Err(throw_range_error(
+                s,
+                "output must be writable and disjoint from keys",
+            ));
+        }
+        if view.byte_length(s) == len {
+            view
+        } else {
+            Uint32Array::new(s, buffer, offset, count).ok_or_else(|| throw_buffer_quota_error(s))?
+        }
+    };
+    let Some(bytes) = keys.bytes(s).and_then(|bytes| bytes.get(..input_len)) else {
+        return Err(throw_range_error(s, "inaccessible numeric keys"));
+    };
+    let words = match kind {
+        Some(Int32) => NumericWords::Int32(bytes.as_chunks().0),
+        Some(Uint32) => NumericWords::Uint32(bytes.as_chunks().0),
+        _ => NumericWords::Float64(bytes.as_chunks().0),
+    };
+    let state = prepare(words).map_err(|message| throw_range_error(s, message))?;
+    let buffer = result.buffer(s).ok_or(PendingException)?;
+    buffer
+        .with_buffer_bytes_mut(s, result.byte_offset(s), len, |bytes| {
+            write(state, bytes.as_chunks_mut().0)
+        })
+        .ok_or_else(|| throw_range_error(s, "inaccessible numeric output"))?
+        .map_err(|message| throw_range_error(s, message))?;
+    Ok(result)
+}
+
 /// Copy the bytes of a fixed, attached view, honoring its byte offset.
 pub fn read_view_bytes(
     s: &mut S<'_, '_>,

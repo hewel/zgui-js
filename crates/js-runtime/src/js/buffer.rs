@@ -118,6 +118,13 @@ impl Local<'_, ArrayBuffer> {
 }
 
 impl Local<'_, ArrayBufferView> {
+    pub(crate) fn element_kind(self, s: &Scope<'_, '_>) -> Option<TypedArrayKind> {
+        match embed::value_kind(s.vm, self.raw(s)) {
+            embed::ValueKind::Typed(kind) => Some(kind),
+            _ => None,
+        }
+    }
+
     /// Return the view's original backing buffer, including after detachment.
     pub fn buffer<'s>(self, s: &mut Scope<'s, '_>) -> Option<Local<'s, ArrayBuffer>> {
         let buffer = embed::view_buffer(s.vm, self.raw(s))?;

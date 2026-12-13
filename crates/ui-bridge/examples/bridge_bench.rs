@@ -527,6 +527,20 @@ fn numeric_sort(options: &Options) -> Value {
             indices = radix(keys);
             return indices.length;
         };
+        let packed;
+        globalThis.native_packed_keys_50k = () => {
+            visible = filterRows();
+            packed = new Float64Array(visible.length);
+            for (let i = 0; i < visible.length; i++) {
+                const row = visible[i];
+                packed[i] = row.priority * 1048576 + row.updated;
+            }
+            return native_sort_only_50k();
+        };
+        globalThis.native_sort_only_50k = () => {
+            indices = __zgui.sortNumericIndices(packed.length, packed, true);
+            return indices.length;
+        };
         globalThis.checkIds = () => {
             if (!reference) reference = visible.map(row => row.id);
             let hash = 0;
@@ -548,7 +562,13 @@ fn numeric_sort(options: &Options) -> Value {
         hash.wrapping_mul(31).wrapping_add(id as i32)
     });
     let mut report = json!({"visible_rows": ids.len()});
-    for name in ["comparator_objects_50k", "radix_packed_keys_50k"] {
+    assert_eq!(expected, -1_312_565_648);
+    for name in [
+        "comparator_objects_50k",
+        "radix_packed_keys_50k",
+        "native_packed_keys_50k",
+        "native_sort_only_50k",
+    ] {
         report[name] = fx.measure(
             options,
             name,

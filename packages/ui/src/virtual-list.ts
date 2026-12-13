@@ -2,7 +2,7 @@ import { For, createEffect, createMemo, createSignal, omit, onCleanup, untrack }
 import { createElement, mergeProps, setProp, spread } from "./renderer/index.js";
 import { append, exclusiveSlot, slot, withDefaults } from "./components/shared.js";
 import { callHandler } from "./components/state.js";
-import { bridgeFor } from "./host.js";
+import { bridgeFor, tryBridgeFor } from "./host.js";
 import {
   attachGeometry,
   findNearestScrollAncestor,
@@ -42,6 +42,8 @@ const RADIX_BITS = 11;
 const RADIX_BUCKETS = 1 << RADIX_BITS;
 const RADIX_MASK = RADIX_BUCKETS - 1;
 const MAX_SORT_COUNT = 0xffff_ffff;
+// Larger inputs remain supported by the JS path outside the native scratch budget.
+const MAX_NATIVE_SORT_COUNT = 8 * 1024 * 1024;
 
 const LITTLE_ENDIAN = /*#__PURE__*/ (() => {
   const probe = new Uint16Array(1);
@@ -145,22 +147,51 @@ export function sortVirtualIndices(
   if (direction !== "asc" && direction !== "desc") {
     throw new TypeError(`unsupported sortVirtualIndices direction: ${String(direction)}`);
   }
-  let out: Uint32Array;
+  let out: Uint32Array | undefined;
   if (options?.out !== undefined) {
     if (!(options.out instanceof Uint32Array) || options.out.length < count) {
       throw new RangeError("sortVirtualIndices out must be a Uint32Array with length >= count");
     }
     out = options.out.length === count ? options.out : options.out.subarray(0, count);
-  } else {
-    out = new Uint32Array(count);
   }
 
+  const descending = direction === "desc";
+  const native =
+    count >= 64 &&
+    count <= MAX_NATIVE_SORT_COUNT &&
+    (!out || isFixedArrayBuffer(out.buffer)) &&
+    tryBridgeFor()?.sortNumericIndices;
+  if (native) {
+    if (keys instanceof Int32Array || keys instanceof Uint32Array || keys instanceof Float64Array) {
+      // The JS path snapshots keys before writing, including in-place permutations
+      // and views over shared or resizable buffers.
+      if (
+        isFixedArrayBuffer(keys.buffer) &&
+        (!out ||
+          keys.buffer !== out.buffer ||
+          out.byteOffset >= keys.byteOffset + count * keys.BYTES_PER_ELEMENT ||
+          keys.byteOffset >= out.byteOffset + out.byteLength)
+      ) {
+        return native(count, keys, descending, out);
+      }
+    } else {
+      const packed = new Float64Array(count);
+      if (typeof keys === "function") {
+        for (let i = 0; i < count; i += 1) packed[i] = keys(i);
+      } else {
+        checkArrayKeys(keys, count);
+        for (let i = 0; i < count; i += 1) packed[i] = keys[i]!;
+      }
+      return native(count, packed, descending, out);
+    }
+  }
+
+  out ??= new Uint32Array(count);
   if (count <= 1) {
     if (count === 1) out[0] = 0;
     return out;
   }
 
-  const descending = direction === "desc";
   if (keys instanceof Int32Array || keys instanceof Uint32Array) {
     if (keys.length < count) {
       throw new RangeError("sortVirtualIndices keys length must be >= count");
@@ -203,10 +234,8 @@ export function sortVirtualIndices(
         }
       }
     }
-  } else if (keys !== null && typeof keys === "object" && typeof keys.length === "number") {
-    if (keys.length < count) {
-      throw new RangeError("sortVirtualIndices keys length must be >= count");
-    }
+  } else {
+    checkArrayKeys(keys, count);
     for (let i = 0; i < count; i += 1) {
       const v = keys[i]!;
       rawKeys[i] = v;
@@ -219,8 +248,6 @@ export function sortVirtualIndices(
         }
       }
     }
-  } else {
-    throw new TypeError("sortVirtualIndices keys must be a function or ArrayLike<number>");
   }
 
   if (allIntegers && max - min <= MAX_SORT_COUNT) {
@@ -240,6 +267,21 @@ export function sortVirtualIndices(
 
   radixSortF64(count, rawKeys, descending, out);
   return out;
+}
+
+function isFixedArrayBuffer(buffer: ArrayBufferLike): boolean {
+  return (
+    buffer instanceof ArrayBuffer && !(buffer as ArrayBuffer & { resizable?: boolean }).resizable
+  );
+}
+
+function checkArrayKeys(keys: ArrayLike<number>, count: number): void {
+  if (keys === null || typeof keys !== "object" || typeof keys.length !== "number") {
+    throw new TypeError("sortVirtualIndices keys must be a function or ArrayLike<number>");
+  }
+  if (keys.length < count) {
+    throw new RangeError("sortVirtualIndices keys length must be >= count");
+  }
 }
 
 function fillIdentity(out: Uint32Array, count: number): void {

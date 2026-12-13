@@ -9,7 +9,7 @@ import type {
   NativeNode,
   NativePointerEvent,
 } from "../types.js";
-import { VirtualList } from "../virtual-list.js";
+import { VirtualList, createVirtualItems, sortVirtualIndices } from "../virtual-list.js";
 import type { VirtualListController, VirtualListRowSizing } from "../virtual-list.js";
 import { sheet as dataSheet } from "./generated/DataTableStyle.js";
 import { sheet as tableSheet } from "./generated/TableStyle.js";
@@ -141,6 +141,40 @@ function resizeGrip<T>(
   return grip;
 }
 
+function sortedIndices<T>(
+  data: readonly T[],
+  key: (item: T) => string | number,
+  direction: DataTableSortDirection,
+): Uint32Array | number[] {
+  const count = data.length;
+  let numeric: Float64Array | undefined;
+  let mixed: (number | string)[] | undefined;
+  let hasNaN = false;
+  for (let i = 0; i < count; i += 1) {
+    const value = key(data[i]!);
+    if (!mixed && typeof value === "number") {
+      numeric ??= new Float64Array(count);
+      numeric[i] = value;
+      hasNaN ||= Number.isNaN(value);
+    } else {
+      mixed ??= numeric ? Array.from(numeric.subarray(0, i)) : [];
+      mixed.push(value);
+    }
+  }
+  // Array.sort treats a NaN comparator result as a tie, not as NaNs-last.
+  if (numeric && !mixed && !hasNaN) return sortVirtualIndices(count, numeric, { direction });
+  const keys = mixed ?? numeric!;
+  const sign = direction === "asc" ? 1 : -1;
+  return Array.from({ length: count }, (_, i) => i).sort((a, b) => {
+    const av = keys[a]!;
+    const bv = keys[b]!;
+    if (typeof av === "number" && typeof bv === "number") return (av - bv) * sign;
+    const left = String(av);
+    const right = String(bv);
+    return (left < right ? -1 : left > right ? 1 : 0) * sign;
+  });
+}
+
 export function DataTable<T>(props: DataTableProps<T>): NativeNode {
   const [fixed, measured] = untrack(() => [
     props.itemHeight !== undefined,
@@ -188,16 +222,9 @@ export function DataTable<T>(props: DataTableProps<T>): NativeNode {
     const compare = props.sortRows;
     if (compare) return [...data].sort((a, b) => compare(a, b, current));
     const key = column.sortAccessor;
-    if (!key) return data;
-    const direction = current.direction === "asc" ? 1 : -1;
-    return [...data].sort((a, b) => {
-      const av = key(a);
-      const bv = key(b);
-      if (typeof av === "number" && typeof bv === "number") return (av - bv) * direction;
-      const left = String(av);
-      const right = String(bv);
-      return (left < right ? -1 : left > right ? 1 : 0) * direction;
-    });
+    if (!key || !data.length) return data;
+    const indices = sortedIndices(data, key, current.direction);
+    return createVirtualItems(indices.length, i => data[indices[i]!]!);
   });
   const [active, setActive] = createSignal(0);
   const activeIndex = createMemo(() => Math.min(active(), rows().length - 1));
@@ -244,7 +271,8 @@ export function DataTable<T>(props: DataTableProps<T>): NativeNode {
       else if (event.key === "Enter" || event.key === "Space" || event.key === " ") {
         if (!props.onRowActivate) return;
         event.preventDefault();
-        if (!event.repeat) props.onRowActivate(data[index]!, index);
+        if (!event.repeat)
+          props.onRowActivate("itemAt" in data ? data.itemAt(index) : data[index]!, index);
         return;
       } else return;
       event.preventDefault();

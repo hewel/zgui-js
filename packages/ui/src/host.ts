@@ -131,6 +131,12 @@ interface SessionPreferenceBridge {
 }
 
 interface RegionBridge extends SessionPreferenceBridge {
+  readonly sortNumericIndices?: (
+    count: number,
+    keys: Int32Array | Uint32Array | Float64Array,
+    descending: boolean,
+    out?: Uint32Array,
+  ) => Uint32Array;
   createPortal(layer: NativeOverlayLayer): NativeNode;
   createCanvasScene(): CanvasScene;
   registerDismissLayer(
