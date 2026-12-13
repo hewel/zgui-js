@@ -1314,6 +1314,40 @@ fn stack_limit_measures_from_entry_not_creation_depth_and_still_bounds_js_recurs
 }
 
 #[test]
+fn weak_collections_retain_live_entries_across_compaction() {
+    let mut rt = runtime();
+    rt.with_context(|s| {
+        eval(
+            s,
+            "globalThis.keys = Array.from({length: 32}, () => ({}));
+             globalThis.map = new WeakMap();
+             globalThis.set = new WeakSet();",
+        )?;
+        s.low_memory_notification();
+        eval(
+            s,
+            "for (let i = 0; i < keys.length; ++i) {
+                 map.set(keys[i], {index: i});
+                 set.add(keys[i]);
+                 if (i % 3 === 0) { map.delete(keys[i]); set.delete(keys[i]); }
+             }",
+        )?;
+        s.low_memory_notification();
+        assert!(
+            eval(
+                s,
+                "keys.every((k, i) => i % 3 === 0
+                    ? !map.has(k) && !set.has(k)
+                    : map.get(k)?.index === i && set.has(k))",
+            )?
+            .is_true()
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
 fn weak_ref_keeps_created_and_dereferenced_targets_until_entry_exit() {
     let mut rt = runtime();
     rt.with_context(|s| {

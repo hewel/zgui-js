@@ -67,7 +67,7 @@ jobs:
       - run: bun test --timeout=30000 tests/build/vendor-suites.test.mjs
       - run: bun run test:rust
       - name: Stress Ibex GC and C dispatch assertions
-        run: IBEX_GC_STRESS=1 IBEX_C_ASSERTS=1 cargo test -q -p js-runtime --offline --test integration -- intl active_code_loads interruption_preempts
+        run: IBEX_GC_STRESS=1 IBEX_C_ASSERTS=1 cargo test -q -p js-runtime --offline --lib --test integration -- weak finalization intl active_code_loads interruption_preempts
       - run: bun run test:vendor
       # Run all cross-renderer headless preview suites (including strict visual comparison).
       # The hardware-pinned counter baseline gate requires a runner-matched preview/baselines/counter.

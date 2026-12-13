@@ -147,16 +147,17 @@ pub(super) fn ensure_entries_cap(
             return Ok(entries);
         }
     }
-    let len = if entries.is_null() {
-        0
-    } else {
-        unsafe { (*(scope.vm_ref().heap.ptr_to_raw(entries) as *const SmallValueArrayCell)).len }
-    };
     let new_cap = (cap * 2).max(8).max(need);
     let new_entries = scope.vm().alloc_gc(sv_array_size(new_cap))?;
     let col_live = scope.get_ptr(h_col);
     let vm = scope.vm();
     let old_entries = unsafe { (*(vm.heap.ptr_to_raw(col_live) as *const CollectionCell)).entries };
+    // Allocating the replacement can compact weak entries as well as move them.
+    let len = if old_entries.is_null() {
+        0
+    } else {
+        unsafe { (*(vm.heap.ptr_to_raw(old_entries) as *const SmallValueArrayCell)).len }
+    };
     let flags = if is_weak { FLAG_WEAK_ENTRIES } else { 0 };
     unsafe {
         let dst_raw = vm.heap.ptr_to_raw(new_entries);

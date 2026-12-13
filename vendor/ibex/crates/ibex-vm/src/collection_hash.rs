@@ -552,6 +552,42 @@ mod wave14_tests {
     }
 
     #[test]
+    fn minor_compaction_preserves_hashed_weak_keys_without_an_epoch_change() {
+        use crate::collections::{alloc_collection, map_delete, map_get, map_set, set_add, set_delete, set_has};
+        use ibex_heap::CellKind;
+        use ibex_value::HeapPtr32;
+
+        let mut vm = Vm::new(VmConfig::default()).unwrap();
+        let mut scope = vm.root_scope();
+        let map = alloc_collection(scope.vm(), CellKind::WeakMap, HeapPtr32::NULL).unwrap();
+        let map = scope.root(Value::from_object(map));
+        let set = alloc_collection(scope.vm(), CellKind::WeakSet, HeapPtr32::NULL).unwrap();
+        let set = scope.root(Value::from_object(set));
+        let keys = [(); 4].map(|_| {
+            let key = crate::object::alloc_object_with_proto(scope.vm(), HeapPtr32::NULL, 0).unwrap();
+            scope.root(Value::from_object(key))
+        });
+
+        // Tenure the keys first. Only the new hash tables need promotion, so
+        // moving the surviving slots cannot rely on an object-address epoch bump.
+        scope.vm().collect_major().unwrap();
+        for (i, key) in keys.iter().enumerate() {
+            let (m, k) = (scope.get_ptr(map), scope.get(*key));
+            map_set(scope.vm(), m, k, Value::from_f64(i as f64), true).unwrap();
+            let (s, k) = (scope.get_ptr(set), scope.get(*key));
+            set_add(scope.vm(), s, k, true).unwrap();
+        }
+        let (m, s, first) = (scope.get_ptr(map), scope.get_ptr(set), scope.get(keys[0]));
+        assert!(map_delete(scope.vm(), m, first));
+        assert!(set_delete(scope.vm(), s, first));
+        scope.vm().collect_minor().unwrap();
+
+        let last = scope.get(keys[3]);
+        assert_eq!(map_get(scope.vm_ref(), scope.get_ptr(map), last), Some(Value::from_f64(3.0)));
+        assert!(set_has(scope.vm_ref(), scope.get_ptr(set), last));
+    }
+
+    #[test]
     fn wave14_object_key_collections_survive_minor_and_major_gc() {
         let src = r#"
             const m = new Map();

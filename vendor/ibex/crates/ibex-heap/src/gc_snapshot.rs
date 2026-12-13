@@ -35,7 +35,14 @@ impl Heap {
             slots[write..elen].fill(SmallValue::EMPTY);
             unsafe {
                 (*(ep as *mut SmallValueArrayCell)).len = write as u32;
-                (*(wp as *mut CollectionCell)).header.extra = (write / step) as u32;
+                let collection = &mut *(wp as *mut CollectionCell);
+                collection.header.extra = (write / step) as u32;
+                // Buckets name physical slots. Even a minor GC that moves no
+                // keys can shift entries when it removes deletion tombstones.
+                if write != elen {
+                    collection.hash_table = HeapPtr32::NULL;
+                    collection.pad = 0;
+                }
             }
         }
     }

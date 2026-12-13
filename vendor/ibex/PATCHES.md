@@ -51,6 +51,12 @@ None of these patches changes the IBC wire format. Changing engine sources still
 - JavaScript WeakRef creation and successful dereference keep targets live through moving collections until the host ends the job. Charge the root storage to the VM budget. Native weak handles remain weak throughout.
 - Gate: `bun run test:vendor ibex` and `IBEX_GC_STRESS=1 IBEX_C_ASSERTS=1 cargo test -q -p js-runtime --offline --test integration -- weak finalization intl`.
 
+## Weak collection compaction
+
+- Files: `ibex-heap/src/gc_snapshot.rs`, `ibex-vm/src/{collections,collection_hash}.rs`.
+- Discard the WeakMap and WeakSet hash index when GC compacts entries. Buckets refer to physical slots, which can shift even when all surviving keys stay at the same address. Growth copies the live length after any collection triggered by allocation.
+- Gates: `bun run test:vendor ibex` and `IBEX_GC_STRESS=1 IBEX_C_ASSERTS=1 cargo test -q -p js-runtime --offline --lib --test integration -- weak finalization`.
+
 ## Upstream sync checklist
 
 `bun run test:vendor ibex` runs default library tests for every crate except `ibex-compile`, self-contained compiler groups, and host-feature VM and heap tests. Restore the unfiltered compiler suite when upstream's benchmark fixtures are available and its Node and Rust oracles support the emitted bytecode.
