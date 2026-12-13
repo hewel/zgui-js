@@ -613,11 +613,6 @@ fn verified_bytecode_keeps_logical_source_coordinates_and_canonical_provenance()
         &bytes[28 + DISPLAY.len()..28 + DISPLAY.len() + text.len()],
         text.as_bytes()
     );
-    let abi = engine_abi_tag();
-    assert!(
-        abi.starts_with("ibex-ibc-v1:268e3c896c5f43aaaef7de769fb6caf51cadbe67:"),
-        "{abi}"
-    );
     let mut rt = runtime();
     let chunk =
         compile_module_bytecode("chunk-display", "export const value = 'from cache';").unwrap();
@@ -682,6 +677,81 @@ fn verified_bytecode_keeps_logical_source_coordinates_and_canonical_provenance()
             .iter()
             .any(|(from, _)| from == CANONICAL)
     );
+}
+
+#[test]
+fn engine_abi_binds_bytecode_to_ibex_patches_and_host_esm() {
+    use std::env::consts::{ARCH, OS};
+
+    let abi = engine_abi_tag();
+    let fields: Vec<_> = abi.split(':').collect();
+    let [
+        "ibex-ibc-v1",
+        revision,
+        patch,
+        "esm1",
+        ARCH,
+        OS,
+        endian,
+        bits,
+    ] = fields[..]
+    else {
+        panic!("unexpected engine ABI: {abi}");
+    };
+    assert_eq!(revision, js_runtime::engine_version());
+    for (value, len) in [(revision, 40), (patch, 16)] {
+        assert_eq!(value.len(), len);
+        assert!(
+            value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+    }
+    assert_eq!(
+        endian,
+        if cfg!(target_endian = "little") {
+            "le"
+        } else {
+            "be"
+        }
+    );
+    assert_eq!(bits, usize::BITS.to_string());
+
+    let text = "export const value = 7;";
+    let good = compile_module_bytecode("lazy", text).unwrap();
+    let other_patch = u64::from_str_radix(patch, 16).unwrap() ^ 1;
+    for foreign in [
+        abi.replace(&format!(":{patch}:"), &format!(":{other_patch:016x}:")),
+        abi.replace(":esm1:", ":esm2:"),
+    ] {
+        let mut stale = good.clone();
+        stale[8..12].copy_from_slice(&Sha256::digest(&foreign)[..4]);
+        seal_digest(&mut stale, &foreign);
+        assert!(bytecode_origin(&stale).is_err());
+        let mut rt = runtime();
+        assert_eq!(
+            rt.load_bytecode_module(&stale).unwrap_err().kind,
+            DiagnosticKind::Engine
+        );
+        let provider = Rc::new(Provider {
+            payloads: HashMap::from([(
+                "lazy",
+                Payload::CachedSource {
+                    source: text.into(),
+                    cache: Some(stale),
+                },
+            )]),
+            ..Provider::default()
+        });
+        rt.set_module_provider(provider.clone());
+        rt.load_module("root", "export {value} from './lazy';")
+            .unwrap();
+        assert_eq!(export(&mut rt, "value"), "7");
+        assert_eq!(
+            bytecode_origin(&provider.written.borrow()["lazy"]),
+            Ok("lazy")
+        );
+    }
 }
 
 #[test]
@@ -841,9 +911,13 @@ fn change_source_length(good: &[u8]) -> Vec<u8> {
 }
 
 fn renew_digest(bytes: &mut [u8]) {
+    seal_digest(bytes, &engine_abi_tag());
+}
+
+fn seal_digest(bytes: &mut [u8], abi: &str) {
     let offset = bytes.len() - 32;
     let mut sum = Sha256::new();
-    sum.update(Sha256::digest(engine_abi_tag().as_bytes()));
+    sum.update(Sha256::digest(abi.as_bytes()));
     sum.update(&bytes[..offset]);
     bytes[offset..].copy_from_slice(&sum.finalize());
 }

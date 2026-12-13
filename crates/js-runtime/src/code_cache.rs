@@ -27,25 +27,27 @@ const MAGIC: &[u8; 4] = b"ZGIB";
 const HEADER: usize = 28;
 const DIGEST_BYTES: usize = 32;
 const VERSION: u32 = 1;
+const HOST_ESM_ABI: &str = "esm1";
 const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 // Bundled ESM gets four times Ibex's standalone source and function budgets.
 // Keep a finite bound below the 16-bit function ID space.
 const MAX_MODULE_FUNCTIONS: usize = 32_768;
 
-/// Fingerprint of the pinned Ibex compiler, bytecode format, and runtime target.
+/// Bytecode compatibility tag for the patched Ibex engine, host ESM protocol, and target.
 pub fn engine_abi_tag() -> String {
     ABI.clone()
 }
 
 static ABI: LazyLock<String> = LazyLock::new(|| {
-    let revision = include_str!("../../../vendor/ibex/REVISION").trim();
+    let revision = crate::engine_version();
+    let patch_fingerprint = env!("ZGUI_IBEX_ABI_FINGERPRINT");
     let endian = if cfg!(target_endian = "little") {
         "le"
     } else {
         "be"
     };
     format!(
-        "{BYTECODE_FORMAT}:{revision}:{ARCH}:{OS}:{endian}:{}",
+        "{BYTECODE_FORMAT}:{revision}:{patch_fingerprint}:{HOST_ESM_ABI}:{ARCH}:{OS}:{endian}:{}",
         usize::BITS
     )
 });

@@ -10,6 +10,7 @@ workspace = true
 
 [build-dependencies]
 ibex-compile.workspace = true
+sha2 = { workspace = true }
 
 [dependencies]
 ibex-vm.workspace = true
