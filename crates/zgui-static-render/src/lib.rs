@@ -9,8 +9,8 @@ mod selection;
 mod wire;
 
 pub use api::{
-    PrepareOptions, PreparedLayout, RasterBackground, RasterFormat, RasterImage, RasterOptions,
-    RasterPixels, RasterReceipt, Rasterizer,
+    FrameTime, PrepareOptions, PreparedLayout, RasterBackground, RasterFormat, RasterImage,
+    RasterOptions, RasterPixels, RasterReceipt, Rasterizer,
 };
 pub use raster_socket::RasterSocket;
 pub use resources::{FontFace, FontFamily, ResourceSet};
@@ -54,9 +54,7 @@ use std::{
     path::Path,
 };
 
-use crate::{
-    wire::{Delivery, Nodes, Op, Raster, RasterResult, Result},
-};
+use crate::wire::{Delivery, Nodes, Op, Raster, RasterResult, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -84,7 +82,10 @@ pub fn serve_with_raster_socket(
     serve_control(UnixStream::connect(control_path)?, Some(socket))
 }
 
-fn serve_control(mut connection: UnixStream, raster_socket: Option<RasterSocket>) -> io::Result<()> {
+fn serve_control(
+    mut connection: UnixStream,
+    raster_socket: Option<RasterSocket>,
+) -> io::Result<()> {
     let mut state = State::new(raster_socket);
     let mut request_bytes = Vec::new();
     let mut response = Response::default();
@@ -297,7 +298,7 @@ impl State {
                     layout_id: &'a str, logical_key: &'a str, logical_width: f64, logical_height: f64,
                     has_secure_nodes: bool, secure_keys: &'a [String], missing_assets: Vec<MissingAsset<'a>>, nodes: Nodes,
                 }
-                let prepared = PreparedLayout::prepare_spec(spec, 1.0, || {
+                let prepared = PreparedLayout::prepare_spec(spec, 1.0, FrameTime::default(), || {
                     self.resources(resource_set_id.as_deref()).cloned()
                 })?;
                 let Extent { width: logical_width, height: logical_height } = prepared.logical_size();
@@ -426,7 +427,8 @@ fn rasterize_wire<'a>(
             None => {
                 // Run geometry, working-limit, and secure-ink checks before reporting missing peer.
                 let scale_f32 = raster::validate_scale(request.scale)?;
-                let target = raster::raster_target(&layout.baseline, &request.target_key, options.crop)?;
+                let target =
+                    raster::raster_target(&layout.baseline, &request.target_key, options.crop)?;
                 let scaled;
                 let frame = if scale_f32 == layout.baseline.scale {
                     &layout.baseline
@@ -478,7 +480,8 @@ fn rasterize_wire<'a>(
             return Err(Fault::limit("base64 RGBA exceeds the control frame limit"));
         }
     }
-    let image = rasterizer.rasterize_at_scale(layout, &request.target_key, request.scale, options)?;
+    let image =
+        rasterizer.rasterize_at_scale(layout, &request.target_key, request.scale, options)?;
     let mut output = RasterResult {
         layout_id,
         raster_key: None,
@@ -492,6 +495,7 @@ fn rasterize_wire<'a>(
         raw_rgba_base64: None,
     };
     match image.pixels {
+        RasterPixels::StraightRgba(_) => unreachable!("v1 requests only PNG or premultiplied RGBA"),
         RasterPixels::Png(png) => {
             if base64_exceeds_limit(png.len()) {
                 return Err(Fault::limit("base64 PNG exceeds the control frame limit"));

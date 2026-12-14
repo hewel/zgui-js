@@ -77,7 +77,12 @@ pub(super) fn load(path: &Path) -> io::Result<()> {
             let compiled = compile(mode, &snippet).map_err(|error| {
                 io::Error::new(io::ErrorKind::InvalidData, format!("{} {error}", label()))
             })?;
-            Ok((entry.name, mode, entry.reach.unwrap_or(0.0) as f32, compiled))
+            Ok((
+                entry.name,
+                mode,
+                entry.reach.unwrap_or(0.0) as f32,
+                compiled,
+            ))
         })
         .collect::<io::Result<Vec<_>>>()?;
 
@@ -122,12 +127,15 @@ fn manifest_entries(path: &Path, json: &str) -> io::Result<Vec<Entry>> {
             format!("shader manifest {}: {message}", path.display()),
         )
     };
-    let entries: Vec<Entry> = serde_json::from_str(json).map_err(|error| invalid(error.to_string()))?;
+    let entries: Vec<Entry> =
+        serde_json::from_str(json).map_err(|error| invalid(error.to_string()))?;
     let mut names = HashSet::with_capacity(entries.len());
     for entry in &entries {
         let invalid_entry = |message: &str| invalid(format!("shader {:?}: {message}", entry.name));
         if !valid_name(&entry.name) {
-            return Err(invalid_entry("expected a non-reserved ASCII CSS identifier"));
+            return Err(invalid_entry(
+                "expected a non-reserved ASCII CSS identifier",
+            ));
         }
         if !names.insert(entry.name.as_str()) || zgui_scene::shader_named(&entry.name).is_some() {
             return Err(invalid_entry("duplicate effect name"));
@@ -156,10 +164,16 @@ fn valid_name(name: &str) -> bool {
         .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
         && ![
-            "none", "initial", "inherit", "unset", "revert", "revert-layer", "default",
+            "none",
+            "initial",
+            "inherit",
+            "unset",
+            "revert",
+            "revert-layer",
+            "default",
         ]
         .iter()
-            .any(|keyword| name.eq_ignore_ascii_case(keyword))
+        .any(|keyword| name.eq_ignore_ascii_case(keyword))
 }
 
 fn compile(mode: ShaderMode, snippet: &str) -> Result<Compiled, String> {
@@ -250,7 +264,9 @@ fn check_interface(
                 .any(|entry| entry.stage == stage && entry.name == name)
         })
     {
-        return Err("WGSL snippets cannot add shader stages; use the mode's effect function".into());
+        return Err(
+            "WGSL snippets cannot add shader stages; use the mode's effect function".into(),
+        );
     }
     if !module.overrides.is_empty() {
         return Err("WGSL snippets cannot declare pipeline overrides".into());
@@ -349,7 +365,9 @@ fn reflect_params(module: &Module, custom_params: bool) -> Result<Params, String
         }
         let offset = member.offset as usize;
         if member.binding.is_some() || !offset.is_multiple_of(width) || offset + width > size {
-            return Err(format!("WGSL `Params.{name}` has an invalid uniform layout"));
+            return Err(format!(
+                "WGSL `Params.{name}` has an invalid uniform layout"
+            ));
         }
         fields.push((name.clone(), offset));
     }
@@ -366,6 +384,58 @@ mod tests {
             return vec4<f32>(0.0);
         }
     ";
+
+    #[test]
+    fn shader_clock_tracks_prepared_time_across_scaled_captures() {
+        use zgui_static_render::{
+            Extent, FrameTime, PrepareOptions, PreparedLayout, RasterOptions, RasterPixels,
+            Rasterizer, ResourceConfig, ResourceSet, StaticNode, Tag,
+        };
+        let dir = std::env::temp_dir().join(format!("static-clock-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("clock.wgsl"),
+            r#"
+            fn shade(in: ShaderInput, p: Params) -> vec4<f32> {
+                return vec4<f32>(in.time, in.delta, in.scale / 4.0, 1.0);
+            }"#,
+        )
+        .unwrap();
+        let manifest = dir.join("effects.json");
+        std::fs::write(
+            &manifest,
+            r#"[{"name":"clock","mode":"paint","path":"clock.wgsl"}]"#,
+        )
+        .unwrap();
+        super::load(&manifest).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        let resources = ResourceSet::load(ResourceConfig::default()).unwrap();
+        let mut gpu = Rasterizer::new();
+        for (seconds, delta, scale, pixel) in [
+            (0.0, 0.0, 1.0, [0, 0, 64, 255]),
+            (0.5, 0.25, 2.0, [128, 64, 128, 255]),
+            (0.25, 0.5, 1.0, [64, 128, 64, 255]),
+        ] {
+            let mut options = PrepareOptions::new(Extent {
+                width: 8.0,
+                height: 8.0,
+            });
+            options.frame_time = FrameTime { seconds, delta };
+            options
+                .stylesheets
+                .push(".paint{width:8px;height:8px;--zgui-shader:clock}".into());
+            let mut root = StaticNode::new("root", Tag::Box);
+            root.classes.push("paint".into());
+            let mut layout = PreparedLayout::prepare(root, options, &resources).unwrap();
+            let image = gpu
+                .rasterize_at_scale(&mut layout, "root", scale, RasterOptions::default())
+                .unwrap();
+            let RasterPixels::PremultipliedRgba(bytes) = image.pixels else {
+                panic!("expected raw pixels")
+            };
+            assert_eq!(bytes[..4], pixel);
+        }
+    }
 
     #[test]
     fn wgsl_is_parsed_and_validated_before_registration() {
@@ -417,7 +487,10 @@ mod tests {
         let oversized = format!("struct Params {{ @size(68) amount: f32 }}\n{PAINT}");
         let error =
             compile(ShaderMode::Paint, &integer).expect_err("a CSS float cannot be sent to u32");
-        assert!(error.contains("`Params.amount` must be an `f32` scalar"), "{error}");
+        assert!(
+            error.contains("`Params.amount` must be an `f32` scalar"),
+            "{error}"
+        );
         assert!(
             compile(ShaderMode::Paint, &oversized).is_err(),
             "parameters cannot overrun their uniform block"
@@ -431,9 +504,12 @@ mod tests {
             {"name":"glow","mode":"paint","path":"a.wgsl"},
             {"name":"glow","mode":"filter","path":"b.wgsl"}
         ]"#;
-        let error =
-            manifest_entries(path, duplicates).expect_err("effect names must be unique across modes");
-        assert!(error.to_string().contains("duplicate effect name"), "{error}");
+        let error = manifest_entries(path, duplicates)
+            .expect_err("effect names must be unique across modes");
+        assert!(
+            error.to_string().contains("duplicate effect name"),
+            "{error}"
+        );
         for name in ["NoNe", "inherit", "12glow", "two words"] {
             let invalid = format!(r#"[{{"name":"{name}","mode":"paint","path":"a.wgsl"}}]"#);
             let error = manifest_entries(path, &invalid)

@@ -12,11 +12,22 @@ use crate::{
     wire::{Prepare, Result},
 };
 
+/// Absolute animation sample and shader frame interval, both in seconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameTime {
+    /// Time from the start of this document, independent of previous captures.
+    pub seconds: f64,
+    /// Interval supplied to shaders, not added to `seconds`.
+    pub delta: f64,
+}
+
 /// Viewport and author styling for a static document.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrepareOptions {
     /// Viewport in logical CSS pixels, independent of the eventual raster crop.
     pub viewport: Extent,
+    /// Animation and shader time. Both components must be finite and nonnegative.
+    pub frame_time: FrameTime,
     /// Device pixels per logical CSS pixel, fixed for this layout and its raster captures.
     pub scale: f64,
     /// Scheme for CSS media queries and native scrollbar styling.
@@ -32,6 +43,7 @@ impl PrepareOptions {
     pub fn new(viewport: Extent) -> Self {
         Self {
             viewport,
+            frame_time: FrameTime::default(),
             scale: 1.0,
             color_scheme: ColorScheme::default(),
             text_aa: TextAa::default(),
@@ -43,7 +55,7 @@ impl PrepareOptions {
 /// A static layout with retained image content, line geometry, and hit-test data.
 ///
 /// Preparation does not open a graphics device or create a window. The document is
-/// frozen at animation time zero; rasterization does not modify its logical layout.
+/// frozen at the requested frame time (zero by default), including scaled captures.
 pub struct PreparedLayout {
     pub(crate) spec: Arc<Prepare>,
     pub(crate) root_style_patch: Arc<[(String, String)]>,
@@ -71,19 +83,32 @@ impl PreparedLayout {
             text_aa: options.text_aa,
             stylesheets: options.stylesheets,
         };
-        Self::prepare_spec(spec, options.scale, || Ok(resources.clone()))
+        Self::prepare_spec(spec, options.scale, options.frame_time, || {
+            Ok(resources.clone())
+        })
     }
 
     pub(crate) fn prepare_spec(
         spec: Prepare,
         scale: f64,
+        frame_time: FrameTime,
         load_resources: impl FnOnce() -> Result<ResourceSet>,
     ) -> Result<Self> {
+        if [frame_time.seconds, frame_time.delta]
+            .into_iter()
+            .any(|value| !value.is_finite() || value < 0.0)
+        {
+            return Err(Fault::invalid("frame time must be finite and nonnegative"));
+        }
         let scale = raster::validate_scale(scale)?;
         spec.viewport.validate(scale)?;
         let resources = load_resources()?;
-        let images = Arc::new(resources.inner().load_images(&spec.root));
-        let source = DocumentSource { resources, images };
+        let images = resources.inner().load_images(&spec.root);
+        let source = DocumentSource {
+            resources,
+            images,
+            frame_time,
+        };
         let baseline = source.compose(&spec, spec.viewport, &[], scale)?;
         Ok(Self {
             spec: Arc::new(spec),
@@ -103,12 +128,9 @@ impl PreparedLayout {
         viewport: Extent,
         root_style_patch: &[(String, String)],
     ) -> Result<Self> {
-        let baseline = self.source.compose(
-            &self.spec,
-            viewport,
-            root_style_patch,
-            self.baseline.scale,
-        )?;
+        let baseline =
+            self.source
+                .compose(&self.spec, viewport, root_style_patch, self.baseline.scale)?;
         Ok(Self {
             spec: Arc::clone(&self.spec),
             root_style_patch: Arc::from(root_style_patch),
@@ -199,11 +221,31 @@ impl Rasterizer {
         target_key: &str,
         options: RasterOptions,
     ) -> Result<RasterImage> {
+        let mut bytes = Vec::new();
+        let receipt = self.rasterize_into(layout, target_key, options, &mut bytes)?;
+        Ok(receipt.into_image(options.format, bytes))
+    }
+
+    /// Replaces `out` with tightly packed RGBA8 or encoded PNG bytes, reusing capacity.
+    ///
+    /// # Errors
+    /// The same capture checks as [`Self::rasterize`] apply. On failure, discard `out`'s contents.
+    pub fn rasterize_into(
+        &mut self,
+        layout: &mut PreparedLayout,
+        target_key: &str,
+        options: RasterOptions,
+        out: &mut Vec<u8>,
+    ) -> Result<RasterReceipt> {
         let target = raster::raster_target(&layout.baseline, target_key, options.crop)?;
         let region = RasterRegion::verify_prepared(&layout.baseline, target)?;
-        layout
-            .source
-            .raster(&mut self.graphics, &mut layout.baseline, region, options)
+        layout.source.raster(
+            &mut self.graphics,
+            &mut layout.baseline,
+            region,
+            options,
+            out,
+        )
     }
 
     /// Renders a target border box or crop at `scale`, reusing the layout's retained fonts
@@ -242,9 +284,12 @@ impl Rasterizer {
             let region = RasterRegion::verify_scaled(&scaled, target, scale)?;
             (&mut scaled, region)
         };
-        layout
-            .source
-            .raster(&mut self.graphics, frame, region, options)
+        let mut bytes = Vec::new();
+        let receipt =
+            layout
+                .source
+                .raster(&mut self.graphics, frame, region, options, &mut bytes)?;
+        Ok(receipt.into_image(options.format, bytes))
     }
 
     /// Renders a target border box or crop at `scale` and streams premultiplied RGBA8 pixels
@@ -296,25 +341,17 @@ impl Rasterizer {
         let (width, height) = region.dimensions();
         let header = raster_socket::image_frame(ticket, raster_key, width, height)?;
         socket.require_peer()?;
-        let image = layout
-            .source
-            .raster(&mut self.graphics, frame, region, options)?;
-        let RasterPixels::PremultipliedRgba(pixels) = &image.pixels else {
-            unreachable!("validated PremultipliedRgba format")
-        };
-        socket.send(&header, pixels)?;
-        Ok(RasterReceipt {
-            pixel_x: image.pixel_x,
-            pixel_y: image.pixel_y,
-            pixel_width: image.pixel_width,
-            pixel_height: image.pixel_height,
-            logical_rect: image.logical_rect,
-            scale: image.scale,
-        })
+        let mut pixels = Vec::new();
+        let receipt =
+            layout
+                .source
+                .raster(&mut self.graphics, frame, region, options, &mut pixels)?;
+        socket.send(&header, &pixels)?;
+        Ok(receipt)
     }
 }
 
-/// Geometry metadata for an offscreen capture streamed over a [`RasterSocket`].
+/// Geometry metadata for an offscreen capture.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -333,6 +370,24 @@ pub struct RasterReceipt {
     pub scale: f64,
 }
 
+impl RasterReceipt {
+    fn into_image(self, format: RasterFormat, bytes: Vec<u8>) -> RasterImage {
+        RasterImage {
+            pixel_x: self.pixel_x,
+            pixel_y: self.pixel_y,
+            pixel_width: self.pixel_width,
+            pixel_height: self.pixel_height,
+            logical_rect: self.logical_rect,
+            scale: self.scale,
+            pixels: match format {
+                RasterFormat::PremultipliedRgba => RasterPixels::PremultipliedRgba(bytes),
+                RasterFormat::StraightRgba => RasterPixels::StraightRgba(bytes),
+                RasterFormat::Png => RasterPixels::Png(bytes),
+            },
+        }
+    }
+}
+
 impl fmt::Debug for Rasterizer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Rasterizer").finish_non_exhaustive()
@@ -345,6 +400,8 @@ pub enum RasterFormat {
     /// Tightly packed premultiplied sRGB RGBA8 pixels.
     #[default]
     PremultipliedRgba,
+    /// Tightly packed straight-alpha sRGB RGBA8 pixels.
+    StraightRgba,
     /// An RGBA8 PNG with straight alpha.
     Png,
 }
@@ -375,6 +432,8 @@ pub struct RasterOptions {
 pub enum RasterPixels {
     /// Tightly packed, top-to-bottom premultiplied sRGB RGBA8 pixels.
     PremultipliedRgba(Vec<u8>),
+    /// Tightly packed, top-to-bottom straight-alpha sRGB RGBA8 pixels.
+    StraightRgba(Vec<u8>),
     /// Encoded RGBA8 PNG bytes with straight alpha.
     Png(Vec<u8>),
 }
@@ -436,6 +495,7 @@ impl RasterImage {
 pub(crate) struct DocumentSource {
     resources: ResourceSet,
     images: Arc<Images>,
+    frame_time: FrameTime,
 }
 
 impl DocumentSource {
@@ -453,6 +513,7 @@ impl DocumentSource {
             viewport,
             patch,
             scale,
+            self.frame_time,
         )
     }
 
@@ -462,7 +523,15 @@ impl DocumentSource {
         frame: &mut Frame,
         region: RasterRegion,
         options: RasterOptions,
-    ) -> Result<RasterImage> {
-        graphics.raster(frame, self.resources.inner(), &self.images, region, options)
+        out: &mut Vec<u8>,
+    ) -> Result<RasterReceipt> {
+        graphics.raster(
+            frame,
+            self.resources.inner(),
+            &self.images,
+            region,
+            options,
+            out,
+        )
     }
 }

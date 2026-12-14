@@ -40,6 +40,7 @@ pub(crate) struct Frame {
     pub document: Document,
     pub layout: LayoutStore,
     pub scene: Scene,
+    pub vectors: zgui_paint::VectorCache,
     pub placements: Placements,
     pub text: Paragraphs<Shaper>,
     pub scale: f32,
@@ -66,6 +67,7 @@ impl Frame {
         viewport: Extent,
         patch: &[(String, String)],
         scale: f32,
+        frame_time: crate::FrameTime,
     ) -> Result<Self> {
         viewport.validate(scale)?;
         let css_width = viewport.width as f32;
@@ -165,9 +167,9 @@ impl Frame {
         engine.animation_tick(&document, AnimationTime(0.0));
         engine.restyle(&mut document, None);
         apply_brushes(&mut text, &engine);
-        let tick = engine.animation_tick(&document, AnimationTime(0.0));
+        // Start the cascade at zero above so a direct seek doesn't shift animation delays.
+        let tick = engine.animation_tick(&document, AnimationTime(frame_time.seconds));
         if !tick.elements.is_empty() {
-            // There is no previous frame to optimize: cascade every active animation at t=0.
             for animation in &tick.elements {
                 engine.mark_animation_restyle(&document, animation.index);
             }
@@ -178,7 +180,8 @@ impl Frame {
         let mut scene = Scene::new();
         scene.set_frame_clock(zgui_scene::FrameClock {
             scale,
-            ..Default::default()
+            seconds: frame_time.seconds as f32,
+            delta: frame_time.delta as f32,
         });
         // Give even upright and fixed boxes a movable document space without changing the device
         // viewport slot (which the GPU and clip tables intentionally treat as identity).
@@ -230,6 +233,7 @@ impl Frame {
             document,
             layout,
             scene,
+            vectors: zgui_paint::VectorCache::new(),
             placements,
             text,
             scale,
@@ -554,8 +558,16 @@ mod tests {
         }))
         .expect("parse prepare spec");
         let images = Images::new();
-        let frame = Frame::build(&spec, &resources, &images, spec.viewport, &[], 1.0)
-            .expect("build static frame");
+        let frame = Frame::build(
+            &spec,
+            &resources,
+            &images,
+            spec.viewport,
+            &[],
+            1.0,
+            crate::FrameTime::default(),
+        )
+        .expect("build static frame");
         let root_key = frame.keys["root"];
         let root_index = frame
             .document

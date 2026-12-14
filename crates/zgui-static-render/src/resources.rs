@@ -1,17 +1,21 @@
 use std::{
     borrow::Cow,
+    cell::RefCell,
     collections::{BTreeSet, HashMap},
     fmt, fs, io,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zgui_image::{Decoded, Limits};
 use zgui_static_core::{
-    files::FilePrefixes,
+    files::{FilePrefixes, denied_file_uri},
     svg::{SvgFonts, SvgImage},
 };
 use zgui_text::{FontData, FontSource};
@@ -127,7 +131,8 @@ pub(crate) struct Resources {
     families: Vec<FontFamily>,
     fingerprint: String,
     svg_fonts: Arc<SvgFonts>,
-    image_prefixes: FilePrefixes,
+    image_prefixes: Vec<(String, FilePrefixes)>,
+    previous_images: RefCell<Arc<Images>>,
 }
 
 impl Resources {
@@ -201,11 +206,19 @@ impl Resources {
             families,
             svg_fonts,
             fingerprint: format!("{:x}", fingerprint.finalize()),
-            image_prefixes: FilePrefixes::new(&config.allowed_image_prefixes),
+            image_prefixes: config
+                .allowed_image_prefixes
+                .into_iter()
+                .map(|prefix| {
+                    let grant = FilePrefixes::new(std::slice::from_ref(&prefix));
+                    (prefix, grant)
+                })
+                .collect(),
+            previous_images: RefCell::default(),
         })
     }
 
-    pub fn load_images(&self, root: &StaticNode) -> Images {
+    pub fn load_images(&self, root: &StaticNode) -> Arc<Images> {
         let mut images = HashMap::new();
         let mut pending = vec![root];
         while let Some(node) = pending.pop() {
@@ -214,21 +227,45 @@ impl Resources {
                 && let Some(src) = node.src.as_ref().or_else(|| node.attrs.get("src"))
                 && !images.contains_key(src)
             {
-                let handle = images.len() as u64 + 1;
-                images.insert(
-                    src.clone(),
-                    self.load_image(src).map(|data| Image { handle, data }),
-                );
+                images.insert(src.clone(), self.load_image(src));
             }
         }
+        // Retain a single working set, not every file ever used by a long-running daemon.
+        let images = Arc::new(images);
+        self.previous_images.replace(Arc::clone(&images));
         images
     }
 
-    fn load_image(&self, src: &str) -> std::result::Result<ImageData, String> {
-        let bytes = self
+    fn load_image(&self, src: &str) -> std::result::Result<Arc<Image>, String> {
+        let (prefix, _) = self
             .image_prefixes
-            .read(src)
-            .map_err(|err| err.to_string())?;
+            .iter()
+            .filter(|(_, grant)| grant.permits(src))
+            .min_by_key(|(prefix, _)| prefix.len())
+            .ok_or_else(|| denied_file_uri(src).to_string())?;
+        let (file, revision) = open_image(prefix, src).map_err(|err| err.to_string())?;
+        if let Some(Ok(image)) = self.previous_images.borrow().get(src)
+            && image.revision == revision
+        {
+            return Ok(Arc::clone(image));
+        }
+        let bytes = read_image(file, revision.len).map_err(|err| err.to_string())?;
+        let data = self.decode_image(bytes)?;
+        // The atlas reserves the top two handle bits. Never wrap into an existing revision.
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let handle = NEXT
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < 1 << 30).then_some(n + 1)
+            })
+            .map_err(|_| "image handle space exhausted")?;
+        Ok(Arc::new(Image {
+            handle: u64::from(handle),
+            revision,
+            data,
+        }))
+    }
+
+    fn decode_image(&self, bytes: Vec<u8>) -> std::result::Result<ImageData, String> {
         if let Some(svg) = SvgImage::sniff(&bytes, IMAGE_LIMITS, Some(&self.svg_fonts)) {
             return svg
                 .map(|svg| ImageData::Svg(Box::new(svg)))
@@ -316,9 +353,108 @@ fn collect_fonts(dir: &Path, paths: &mut BTreeSet<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) type Images = HashMap<String, std::result::Result<Image, String>>;
+pub(crate) type Images = HashMap<String, std::result::Result<Arc<Image>, String>>;
+
+#[derive(PartialEq)]
+struct Revision {
+    device: u64,
+    inode: u64,
+    len: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+// FilePrefixes validates the URI and the grant, but read() does not expose the inode.
+// Resolve with the same confinement before every cache lookup, and on a miss read only
+// that descriptor: stat(path) followed by read(path) would race symlink replacement.
+#[cfg(target_os = "linux")]
+fn open_image(prefix: &str, src: &str) -> io::Result<(fs::File, Revision)> {
+    use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+
+    let path = &src["file://".len()..];
+    let mut decoded = Vec::new();
+    let path = if path.contains('%') {
+        let mut rest = path.as_bytes();
+        while let Some((&byte, tail)) = rest.split_first() {
+            rest = tail;
+            if byte == b'%' {
+                let (hex, tail) = rest.split_at(2);
+                let hex = std::str::from_utf8(hex).map_err(|_| denied_file_uri(src))?;
+                decoded.push(u8::from_str_radix(hex, 16).map_err(|_| denied_file_uri(src))?);
+                rest = tail;
+            } else {
+                decoded.push(byte);
+            }
+        }
+        std::str::from_utf8(&decoded).map_err(|_| denied_file_uri(src))?
+    } else {
+        path
+    };
+    let flags = OFlags::PATH | OFlags::CLOEXEC;
+    let dir = openat2(
+        CWD,
+        prefix,
+        flags | OFlags::DIRECTORY,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )?;
+    let relative = path[prefix.len()..].trim_start_matches('/');
+    let fd = openat2(
+        dir,
+        relative,
+        flags,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_MAGICLINKS,
+    )?;
+    let source = fs::File::from(fd);
+    let meta = source.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "image source is not a regular file",
+        ));
+    }
+    let file = fs::File::open(format!("/proc/self/fd/{}", source.as_raw_fd()))?;
+    Ok((
+        file,
+        Revision {
+            device: meta.dev(),
+            inode: meta.ino(),
+            len: meta.len(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        },
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_image(_: &str, src: &str) -> io::Result<(fs::File, Revision)> {
+    Err(denied_file_uri(src))
+}
+
+fn read_image(file: fs::File, len: u64) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    const MAX: u64 = 64 * 1024 * 1024;
+    let too_large = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "image file exceeds the 64 MiB encoded size limit",
+        )
+    };
+    if len > MAX {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(len as usize + 1);
+    file.take(MAX + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
 
 pub(crate) struct Image {
+    revision: Revision,
     pub handle: u64,
     pub data: ImageData,
 }

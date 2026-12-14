@@ -5,17 +5,17 @@ use zgui_bits::DamageSet;
 use zgui_color::Color;
 use zgui_dom::host::replaced::ReplacedId;
 use zgui_geom::{Device, DevicePx, Matrix4, Point, Rect, Scale, Size};
-use zgui_paint::{ContentCache, PaintInput, Painter, VectorCache};
+use zgui_paint::{ContentCache, PaintInput, Painter, content::MipLevel};
 use zgui_render::{FrameOutcome, RenderTarget, Renderer};
-use zgui_render_wgpu::{SharedGraphics, wgpu::TextureFormat};
+use zgui_render_wgpu::{Pixels, SharedGraphics, WgpuRenderer, wgpu::TextureFormat};
 use zgui_scene::{Paint, Placements, Quad};
 use zgui_static_core::capture::{
     AlphaPolicy, BufferOrigin, CaptureCoreError, ClearedRegion, PixelFormat, PixelView,
-    SceneGeometry, WorkingLimits,
+    SceneGeometry, WorkingLimits, straight_channel,
 };
 
 use crate::{
-    RasterBackground, RasterFormat, RasterImage, RasterOptions, RasterPixels,
+    RasterBackground, RasterFormat, RasterOptions, RasterReceipt,
     document::Frame,
     resources::{ImageData, Images, Resources},
     wire::{self, ColorScheme, Fault, Result, TextAa},
@@ -168,7 +168,20 @@ impl RasterRegion {
 
 #[derive(Default)]
 pub(crate) struct Graphics {
-    gpu: Option<SharedGraphics>,
+    offscreen: Option<Offscreen>,
+}
+
+struct Offscreen {
+    renderer: WgpuRenderer,
+    content: ContentCache,
+    pixels: Pixels,
+    variants: HashMap<u64, Variant>,
+}
+
+struct Variant {
+    decoded: zgui_image::Decoded,
+    mips: Vec<MipLevel>,
+    used: bool,
 }
 
 impl Graphics {
@@ -179,41 +192,82 @@ impl Graphics {
         images: &Images,
         region: RasterRegion,
         options: RasterOptions,
-    ) -> Result<RasterImage> {
-        let (pixel_width, pixel_height) = region.dimensions();
-        let working = region.cleared.working();
-        let size = working.size;
-        let opaque = matches!(options.background, RasterBackground::Opaque);
-        let graphics = self.gpu.get_or_insert_with(SharedGraphics::new);
+        out: &mut Vec<u8>,
+    ) -> Result<RasterReceipt> {
+        let target = RenderTarget {
+            size: region.cleared.working().size,
+            scale: Scale::new(frame.scale),
+            opaque: options.background == RasterBackground::Opaque,
+        };
+        let state = match &mut self.offscreen {
+            Some(state) => state,
+            None => self.offscreen.insert(Offscreen::new(target)?),
+        };
+        // A failed submission invalidates the atlas just as much as the device.
+        if let Err(error) = state.draw(frame, resources, images, &region, target) {
+            if error.code == DEVICE_LOST {
+                self.offscreen = None;
+            }
+            return Err(error);
+        }
+        region.capture(&state.pixels, options.format, out)
+    }
+}
+
+impl Offscreen {
+    fn new(target: RenderTarget) -> Result<Self> {
+        let graphics = SharedGraphics::new();
         let gpu = graphics
             .open_gpu()
             .map_err(|error| Fault::new(GPU_UNAVAILABLE, error.to_string()))?;
-        let dimension = gpu.device().limits().max_texture_dimension_2d;
-        if size.width as u32 > dimension || size.height as u32 > dimension {
-            return Err(Fault::limit(
-                "working rectangle exceeds the adapter texture limit",
-            ));
-        }
-        let target = RenderTarget {
-            size,
-            scale: Scale::new(frame.scale),
-            opaque,
-        };
+        check_size(target, gpu.device().limits().max_texture_dimension_2d)?;
         let mut renderer = graphics
             .renderer_offscreen(target, TextureFormat::Bgra8Unorm, false)
             .map_err(|error| Fault::new(GPU_UNAVAILABLE, error.to_string()))?;
-        zgui_render_vector_vello::attach(&mut renderer, size);
+        zgui_render_vector_vello::attach(&mut renderer, target.size);
+        let mut content = ContentCache::new(AtlasLimits {
+            max_texture_size: renderer.capabilities().max_texture_size,
+            max_textures_per_pool: 512,
+            ..AtlasLimits::default()
+        });
+        content.set_soft_bytes(Some(wire::MAX_RASTER_BYTES as u64));
+        Ok(Self {
+            renderer,
+            content,
+            pixels: Pixels::nothing(),
+            variants: HashMap::new(),
+        })
+    }
+
+    fn draw(
+        &mut self,
+        frame: &mut Frame,
+        resources: &Resources,
+        images: &Images,
+        region: &RasterRegion,
+        target: RenderTarget,
+    ) -> Result<()> {
+        let Self {
+            renderer,
+            content,
+            pixels,
+            variants,
+        } = self;
+        let working = region.cleared.working();
+        let RenderTarget { size, opaque, .. } = target;
+        let dimension = renderer.gpu().device().limits().max_texture_dimension_2d;
+        if renderer.target() != Some(target) {
+            check_size(target, dimension)?;
+            renderer.configure(target);
+        }
         let mut capabilities = renderer.capabilities();
         capabilities.subpixel_text &= matches!(frame.text_aa, TextAa::Subpixel) && opaque;
         if capabilities.subpixel_text {
             renderer.set_subpixel_order(zgui_render_wgpu::SubpixelOrder::RedToBlue);
         }
-        let mut content = ContentCache::new(AtlasLimits {
-            max_texture_size: capabilities.max_texture_size,
-            max_textures_per_pool: 512,
-            ..AtlasLimits::default()
-        });
-        bind_images(frame, images, &mut content, dimension, working)?;
+        // ReplacedIds are document-local. Detach them without discarding shared atlas tiles.
+        content.forget_images();
+        bind_images(frame, images, content, variants, dimension, working)?;
 
         let document_space = frame.scene.spatial.document();
         let original = frame
@@ -240,8 +294,7 @@ impl Graphics {
                 .push_quad(Quad::filled(device_rect(surface), black));
         }
         content.begin_frame();
-        let vectors = VectorCache::new();
-        let vectors = vectors.frame(&frame.document);
+        let vectors = frame.vectors.frame(&frame.document);
         let content_frame = content.frame(&frame.layout, &frame.text, &resources.raster);
         let input = PaintInput {
             scale: frame.scale,
@@ -264,8 +317,12 @@ impl Graphics {
             )),
             ..PaintInput::new(&frame.layout, &damage)
         };
-        let report = Painter::new().emit(&input, &mut frame.scene);
-        let pixels = (|| {
+        let mut painter = Painter::new();
+        let report = painter.emit(&input, &mut frame.scene);
+        // Painter revisions restart at one. Never install document-local chunks in the
+        // persistent GPU store: draw from this scene's transient primitive arrays instead.
+        frame.scene.clear_chunk_notes();
+        let result = (|| {
             if !report.layers_owed.is_empty()
                 && !content.settle_layers(&mut frame.scene, &damage).is_empty()
             {
@@ -285,46 +342,110 @@ impl Graphics {
                     format!("offscreen frame was not presented: {outcome:?}"),
                 ));
             }
-            renderer
-                .read_presented()
-                .ok_or_else(|| Fault::new(DEVICE_LOST, "offscreen readback failed"))
+            let band = 0..size.height as u32;
+            if !renderer.read_presented_bands(pixels, std::slice::from_ref(&band))
+                || renderer.gpu().loss().is_lost()
+            {
+                return Err(Fault::new(DEVICE_LOST, "offscreen readback failed"));
+            }
+            Ok(())
         })();
+        painter.clear_records(&mut frame.scene, &content.tile_owner());
+        frame.scene.clear_chunk_notes();
         frame.scene.spatial.place(document_space, original);
-        let readback = pixels?;
-        let format = if readback.is_bgra() {
-            PixelFormat::BgraPremul
+        content.end_frame();
+        content.enforce_soft_limit();
+        result
+    }
+}
+
+fn check_size(target: RenderTarget, dimension: u32) -> Result<()> {
+    if target.size.width as u32 > dimension || target.size.height as u32 > dimension {
+        return Err(Fault::limit(
+            "working rectangle exceeds the adapter texture limit",
+        ));
+    }
+    Ok(())
+}
+
+impl RasterRegion {
+    fn capture(
+        &self,
+        readback: &Pixels,
+        format: RasterFormat,
+        out: &mut Vec<u8>,
+    ) -> Result<RasterReceipt> {
+        let (pixel_width, pixel_height) = self.dimensions();
+        let working = self.cleared.working();
+        if format == RasterFormat::Png
+            || (format == RasterFormat::StraightRgba && out.capacity() < self.raw_bytes())
+        {
+            let view = PixelView::new(
+                readback.bytes(),
+                working.size.width as u32,
+                working.size.height as u32,
+                if readback.is_bgra() {
+                    PixelFormat::BgraPremul
+                } else {
+                    PixelFormat::RgbaPremul
+                },
+            )
+            .map_err(map_capture_error)?;
+            if format == RasterFormat::Png {
+                out.clear();
+                self.cleared
+                    .crop_png_into(view, BufferOrigin::Working, AlphaPolicy::StraightAlpha, out)
+                    .map_err(map_capture_error)?;
+            } else {
+                *out = self
+                    .cleared
+                    .crop_rgba(view, BufferOrigin::Working, AlphaPolicy::StraightAlpha)
+                    .map_err(map_capture_error)?;
+            }
         } else {
-            PixelFormat::RgbaPremul
-        };
-        let view = PixelView::new(
-            readback.bytes(),
-            readback.size().width as u32,
-            readback.size().height as u32,
-            format,
-        )
-        .map_err(map_capture_error)?;
-        let pixels = match options.format {
-            RasterFormat::Png => RasterPixels::Png(
-                region
-                    .cleared
-                    .crop_png(view, BufferOrigin::Working, AlphaPolicy::StraightAlpha)
-                    .map_err(map_capture_error)?,
-            ),
-            RasterFormat::PremultipliedRgba => RasterPixels::PremultipliedRgba(
-                region
-                    .cleared
-                    .crop_premultiplied_rgba(view, BufferOrigin::Working)
-                    .map_err(map_capture_error)?,
-            ),
-        };
-        Ok(RasterImage {
-            pixel_x: region.interior.origin.x,
-            pixel_y: region.interior.origin.y,
+            // ClearedRegion guarantees containment. Crop, swizzle and unpremultiply directly
+            // into the caller's storage; the core Vec-returning crop APIs cannot reuse it.
+            let x = self.interior.origin.x - working.origin.x;
+            let y = self.interior.origin.y - working.origin.y;
+            let stride = working.size.width as usize * 4;
+            let start = y as usize * stride + x as usize * 4;
+            let width = pixel_width as usize * 4;
+            out.resize(self.raw_bytes(), 0);
+            for (src, dst) in readback.bytes()[start..]
+                .chunks(stride)
+                .zip(out.chunks_exact_mut(width))
+            {
+                let src = &src[..width];
+                if readback.is_bgra() {
+                    for (&[b, g, r, a], pixel) in src
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(dst.as_chunks_mut::<4>().0)
+                    {
+                        *pixel = [r, g, b, a];
+                    }
+                } else {
+                    dst.copy_from_slice(src);
+                }
+                if format == RasterFormat::StraightRgba {
+                    for [r, g, b, a] in dst.as_chunks_mut::<4>().0 {
+                        if *a != 255 {
+                            *r = straight_channel(*r, *a);
+                            *g = straight_channel(*g, *a);
+                            *b = straight_channel(*b, *a);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(RasterReceipt {
+            pixel_x: self.interior.origin.x,
+            pixel_y: self.interior.origin.y,
             pixel_width,
             pixel_height,
-            logical_rect: region.logical,
-            scale: region.scale,
-            pixels,
+            logical_rect: self.logical,
+            scale: self.scale,
         })
     }
 }
@@ -333,11 +454,15 @@ fn bind_images(
     frame: &Frame,
     images: &Images,
     content: &mut ContentCache,
+    variants: &mut HashMap<u64, Variant>,
     dimension: u32,
     working: PixelRect,
 ) -> Result<()> {
     let work = device_rect(working);
-    let mut variants = HashMap::new();
+    // SVG demand may change by one pixel on every frame. Retain only the working set.
+    for variant in variants.values_mut() {
+        variant.used = false;
+    }
     for (node, src) in &frame.image_nodes {
         let Some(Ok(image)) = images.get(src) else {
             continue;
@@ -367,7 +492,7 @@ fn bind_images(
             max,
         );
         let handle = image.handle << 32 | u64::from(edge);
-        let (decoded, mips) = match variants.entry(handle) {
+        let variant = match variants.entry(handle) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let decoded = match &image.data {
@@ -394,14 +519,20 @@ fn bind_images(
                 };
                 let mips: Vec<_> = zgui_static_core::image_mips(&decoded)
                     .into_iter()
-                    .map(|level| zgui_paint::content::MipLevel {
+                    .map(|level| MipLevel {
                         size: level.size,
                         texels: level.texels,
                     })
                     .collect();
-                entry.insert((decoded, mips))
+                entry.insert(Variant {
+                    decoded,
+                    mips,
+                    used: true,
+                })
             }
         };
+        variant.used = true;
+        let Variant { decoded, mips, .. } = variant;
         content
             .set_image_shared_mipped(
                 ReplacedId::new(*node),
@@ -413,6 +544,7 @@ fn bind_images(
             )
             .map_err(|error| Fault::denied(error.to_string()))?;
     }
+    variants.retain(|_, variant| variant.used);
     Ok(())
 }
 
